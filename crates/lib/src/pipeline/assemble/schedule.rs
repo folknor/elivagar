@@ -1,8 +1,8 @@
 //! Partition scheduling: the union of sort partitions and artifact-only
-//! ranges, hot-partition pieces, the claim window, each partition's reader
+//! ranges, hot-partition pieces, the claim budget, each partition's reader
 //! and encoder pair, and the ordered writer that drains them.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Condvar, Mutex, PoisonError, mpsc};
 
 use crate::archive::PmtilesWriter;
@@ -250,31 +250,103 @@ pub(super) struct PartitionBatchMeta {
     pub(super) reader_ns: u64,
 }
 
+type PartitionResult<'a> = Result<ChargedPartitionBatch<'a>, PipelineError>;
+
 #[derive(Default)]
-struct PendingPartitionBatches {
-    batches: std::collections::BTreeMap<usize, PartitionBatch>,
+struct PendingPartitionBatches<'a> {
+    batches: std::collections::BTreeMap<usize, ChargedPartitionBatch<'a>>,
+}
+
+struct ChargedPartitionBatch<'a> {
+    // Drop the batch's storage before releasing its charge on cancellation.
+    batch: PartitionBatch,
+    charge: BatchCharge<'a>,
 }
 
 #[derive(Default)]
 struct ClaimState {
+    stopped: bool,
+    next_job: usize,
     next_write: usize,
     parked_bytes: usize,
+    max_parked_bytes: usize,
 }
 
-#[derive(Default)]
+impl ClaimState {
+    fn can_claim(&self, park_budget: usize) -> bool {
+        self.next_job == self.next_write || self.parked_bytes <= park_budget
+    }
+}
+
 struct ClaimGate {
-    stopped: AtomicBool,
+    park_budget: usize,
     progress: Mutex<ClaimState>,
     changed: Condvar,
 }
 
 impl ClaimGate {
+    fn new(park_budget: usize) -> Self {
+        Self {
+            park_budget,
+            progress: Mutex::default(),
+            changed: Condvar::new(),
+        }
+    }
+
+    fn claim(&self, partition_count: usize) -> Option<usize> {
+        let _wait = wait_span(&WAIT.assemble_claim_window);
+        let state = self.progress.lock().expect("assemble write progress lock");
+        let mut state = self
+            .changed
+            .wait_while(state, |state| {
+                !state.stopped
+                    && state.next_job < partition_count
+                    && !state.can_claim(self.park_budget)
+            })
+            .expect("assemble write progress wait");
+        if state.stopped || state.next_job >= partition_count {
+            return None;
+        }
+        let order = state.next_job;
+        state.next_job += 1;
+        Some(order)
+    }
+
+    fn charge(&self, bytes: usize) -> BatchCharge<'_> {
+        let mut state = self.progress.lock().expect("assemble write progress lock");
+        state.parked_bytes += bytes;
+        state.max_parked_bytes = state.max_parked_bytes.max(state.parked_bytes);
+        BatchCharge {
+            claims: self,
+            bytes,
+        }
+    }
+
     fn stop_and_notify(&self) {
-        // Synchronize with workers checking the stop flag before waiting.
         // Recover a poisoned lock so shutdown can still wake those workers.
-        let _progress = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
-        self.stopped.store(true, Ordering::Relaxed);
+        let mut state = self.progress.lock().unwrap_or_else(PoisonError::into_inner);
+        state.stopped = true;
         self.changed.notify_all();
+    }
+}
+
+struct BatchCharge<'a> {
+    claims: &'a ClaimGate,
+    bytes: usize,
+}
+
+impl Drop for BatchCharge<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .claims
+            .progress
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let was_over_budget = state.parked_bytes > self.claims.park_budget;
+        state.parked_bytes -= self.bytes;
+        if was_over_budget && state.parked_bytes <= self.claims.park_budget {
+            self.claims.changed.notify_all();
+        }
     }
 }
 
@@ -288,19 +360,19 @@ impl Drop for StopClaimsOnUnwind<'_> {
     }
 }
 
-fn batch_encoded_bytes(batch: &PartitionBatch) -> usize {
-    batch
+fn batch_storage_bytes(batch: &PartitionBatch) -> usize {
+    let payload_capacity: usize = batch
         .items
         .iter()
         .filter_map(|item| match item {
-            PartitionItem::Encoded(tile) => {
-                Some(std::mem::size_of::<EncodedTile>() + tile.compressed.len())
-            }
-            // Artifact run copies borrow their payload from the mmap until the
-            // writer reaches them, so they do not consume parking budget.
+            PartitionItem::Encoded(tile) => Some(tile.compressed.capacity()),
+            // The descriptor occupies an item slot. Its payload is mmap-backed.
             PartitionItem::RunCopy { .. } => None,
         })
-        .sum()
+        .sum();
+    std::mem::size_of::<ChargedPartitionBatch<'_>>()
+        + batch.items.capacity() * std::mem::size_of::<PartitionItem>()
+        + payload_capacity
 }
 
 #[allow(clippy::too_many_lines)]
@@ -368,31 +440,14 @@ pub(super) fn phase_assemble_partitions(
     }
 
     let worker_count = resources.assemble_workers(partition_count);
-    let next_job = AtomicUsize::new(0);
-    let (tx, rx) = mpsc::channel::<Result<PartitionBatch, PipelineError>>();
-    // Claim window: the writer consumes partitions in order (PMTiles payload
-    // is written clustered in Hilbert order), so batches from partitions
-    // ahead of next_write park in `pending` until their turn. Without a
-    // bound, workers racing ahead of a dense straggler partition accumulate
-    // every finished batch in RAM - measured 19.5 GB of encoded tiles on the
-    // NA locations run (15442 partitions, 4 workers). Workers may not START
-    // partition N until N < next_write + window, bounding parked output to
-    // ~window partitions' worth by construction. The claimer of next_write
-    // itself is always inside the window, so progress is guaranteed.
-    let claim_window = worker_count * 2;
-    // Byte-budgeted claim relaxation: the partition-count window alone parks
-    // workers behind every straggler even when almost nothing is held in RAM
-    // (measured at 8 workers on NA locations: claim-window wait 83.6% of
-    // assemble wall while parked HWM stayed under 1.3 GB of a multi-GB
-    // budget). Workers may claim ANY distance ahead while the writer's
-    // parked bytes sit under the budget; past it, claims collapse back to
-    // the tight window. Progress guarantee unchanged - the claimer of
-    // next_write is always inside the window. RAM bound: parked bytes stop
-    // growing once over budget except for the <= worker_count partitions
-    // already claimed, so worst case is budget + workers x fattest
-    // partition - the same exposure class as the count window.
-    let claims = ClaimGate::default();
+    // The ordered writer may have to wait for the earliest unfinished
+    // partition while later batches hold the budget. That partition can
+    // always start, and every admitted partition can finish sending. This
+    // makes the budget a soft limit, with up to all active workers' output
+    // still to arrive when claims pause.
+    let claims = ClaimGate::new(park_budget);
     let claims = &claims;
+    let (tx, rx) = mpsc::channel::<PartitionResult<'_>>();
 
     let assemble_budget = resources.assemble_batch;
     let artifact_ctx = ocean.map(ArtifactPartitionCtx::new).transpose()?;
@@ -402,51 +457,24 @@ pub(super) fn phase_assemble_partitions(
     let mut max_batch_bytes: usize = 0;
     let mut reader_max_ns: u64 = 0;
     let mut reader_total_ns: u64 = 0;
-    let mut max_parked_bytes: usize = 0;
     let mut current_partition_encoded: usize = 0;
     let mut max_partition_encoded: usize = 0;
 
     let scope_result: Result<(), PipelineError> = std::thread::scope(|s| {
-        // Install before spawning so unwinding here wakes workers before join.
+        let mut pending = BTreeMap::<usize, PendingPartitionBatches<'_>>::new();
+        // Stop claims before discarding pending batches on unwind.
         let _stop_on_unwind = StopClaimsOnUnwind(claims);
         for _ in 0..worker_count {
             let tx = tx.clone();
             let artifact_ctx = artifact_ctx.as_ref();
             let union_ref = &union;
-            let next_job_ref = &next_job;
             s.spawn(move || {
                 // A panic can leave a batch missing. Wake parked workers so
                 // they drop their senders and the writer sees the channel close.
                 let _stop_on_unwind = StopClaimsOnUnwind(claims);
                 // The worker's raw batches, recycled across its partitions.
                 let mut pool = BatchPool::default();
-                loop {
-                    if claims.stopped.load(Ordering::Relaxed) {
-                        break;
-                    }
-                    let order = next_job_ref.fetch_add(1, Ordering::Relaxed);
-                    if order >= union_ref.len() {
-                        break;
-                    }
-                    {
-                        let _wait = wait_span(&WAIT.assemble_claim_window);
-                        let mut state = claims
-                            .progress
-                            .lock()
-                            .expect("assemble write progress lock");
-                        while order >= state.next_write + claim_window
-                            && state.parked_bytes >= park_budget
-                            && !claims.stopped.load(Ordering::Relaxed)
-                        {
-                            state = claims
-                                .changed
-                                .wait(state)
-                                .expect("assemble write progress wait");
-                        }
-                    }
-                    if claims.stopped.load(Ordering::Relaxed) {
-                        break;
-                    }
+                while let Some(order) = claims.claim(partition_count) {
                     let result = match &union_ref[order] {
                         UnionPartition::Sort(partition) => {
                             sort::SortPartitionReader::open(partition, compression)
@@ -460,6 +488,7 @@ pub(super) fn phase_assemble_partitions(
                                         assemble_budget,
                                         artifact_ctx,
                                         &tx,
+                                        claims,
                                         &mut pool,
                                     )
                                 })
@@ -479,6 +508,7 @@ pub(super) fn phase_assemble_partitions(
                                 assemble_budget,
                                 artifact_ctx,
                                 &tx,
+                                claims,
                                 &mut pool,
                             )
                         }),
@@ -492,6 +522,7 @@ pub(super) fn phase_assemble_partitions(
                                 let items = artifact_run_copy_items(*start, *end, artifact)?;
                                 send_partition_batch(
                                     &tx,
+                                    claims,
                                     PartitionBatch {
                                         order,
                                         batch_index: 0,
@@ -514,13 +545,12 @@ pub(super) fn phase_assemble_partitions(
         }
         drop(tx);
 
-        let mut pending = BTreeMap::<usize, PendingPartitionBatches>::new();
         let mut next_write = 0usize;
         let mut next_batch = 0usize;
         let mut current_partition_reader_ns = 0u64;
         // Writer body in an inner closure so every exit path (including `?`
         // errors) falls through to the stop+notify below - workers parked on
-        // the claim-window condvar must always be woken before scope join.
+        // the claim condvar must always be woken before scope join.
         let writer_result: Result<(), PipelineError> = (|| {
             loop {
                 let result = {
@@ -530,31 +560,18 @@ pub(super) fn phase_assemble_partitions(
                         Err(_) => break,
                     }
                 };
-                let batch = result?;
+                let charged = result?;
+                let batch = &charged.batch;
                 if batch.order >= partition_count {
                     return Err(PipelineError::internal(format!(
                         "assemble partition batch has invalid order {} of {partition_count}",
                         batch.order
                     )));
                 }
-                // RAM-ledger instrumentation: bytes parked in the pending map
-                // waiting for their partition's turn, and per-partition encoded
-                // totals - the two candidate holders of assemble's measured
-                // 17-19 GB plateau (live under all three allocators). The
-                // parked total lives inside the claim mutex: workers consult
-                // it for the byte-budgeted claim rule.
-                {
-                    let mut state = claims
-                        .progress
-                        .lock()
-                        .expect("assemble write progress lock");
-                    state.parked_bytes += batch_encoded_bytes(&batch);
-                    max_parked_bytes = max_parked_bytes.max(state.parked_bytes);
-                }
                 let batch_order = batch.order;
                 let batch_index = batch.batch_index;
                 let state = pending.entry(batch_order).or_default();
-                if state.batches.insert(batch_index, batch).is_some() {
+                if state.batches.insert(batch_index, charged).is_some() {
                     return Err(PipelineError::internal(format!(
                         "duplicate assemble partition batch {batch_index} for partition {batch_order}"
                     )));
@@ -567,23 +584,11 @@ pub(super) fn phase_assemble_partitions(
                     let state = pending
                         .get_mut(&next_write)
                         .expect("ready partition exists");
-                    let batch = state
+                    let ChargedPartitionBatch { batch, charge } = state
                         .batches
                         .remove(&next_batch)
                         .expect("ready batch exists");
                     let batch_is_last = batch.is_last;
-                    let drained_bytes = batch_encoded_bytes(&batch);
-                    {
-                        let mut state = claims
-                            .progress
-                            .lock()
-                            .expect("assemble write progress lock");
-                        state.parked_bytes = state.parked_bytes.saturating_sub(drained_bytes);
-                        // Parked bytes dropped - claims blocked on the byte
-                        // budget may proceed.
-                        claims.changed.notify_all();
-                    }
-                    current_partition_encoded += drained_bytes;
                     features_read += batch.features_read;
                     max_batch_bytes = max_batch_bytes.max(batch.max_batch_bytes);
                     reader_total_ns += batch.reader_ns;
@@ -591,6 +596,8 @@ pub(super) fn phase_assemble_partitions(
                     for item in batch.items {
                         match item {
                             PartitionItem::Encoded(tile) => {
+                                current_partition_encoded +=
+                                    std::mem::size_of::<EncodedTile>() + tile.compressed.len();
                                 tally.write_encoded(&mut pmtiles, &tile)?;
                             }
                             PartitionItem::RunCopy {
@@ -612,6 +619,7 @@ pub(super) fn phase_assemble_partitions(
                             }
                         }
                     }
+                    drop(charge);
                     if batch_is_last {
                         if !state.batches.is_empty() {
                             return Err(PipelineError::internal(format!(
@@ -626,7 +634,7 @@ pub(super) fn phase_assemble_partitions(
                         pending.remove(&next_write);
                         next_write += 1;
                         next_batch = 0;
-                        // Open the claim window one partition further.
+                        // The next partition can start even above budget.
                         let mut state = claims
                             .progress
                             .lock()
@@ -649,13 +657,17 @@ pub(super) fn phase_assemble_partitions(
             Ok(())
         })();
 
-        // Wake any worker parked on the claim window, success or error.
+        // Wake waiting workers and disconnect active senders on writer exit.
         claims.stop_and_notify();
+        drop(rx);
         writer_result
     });
     scope_result?;
 
-    crate::debug::emit_counter_usize("assemble_parked_bytes_hwm", max_parked_bytes);
+    let state = claims.progress.lock().map_err(|_| {
+        PipelineError::internal("assemble write progress lock poisoned".to_string())
+    })?;
+    crate::debug::emit_counter_usize("assemble_parked_bytes_hwm", state.max_parked_bytes);
     crate::debug::emit_counter_usize("assemble_partition_encoded_max", max_partition_encoded);
 
     Ok(AssembleCore {
@@ -715,14 +727,15 @@ fn acquire_batch(
 }
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-fn read_encode_partition(
+fn read_encode_partition<'a>(
     order: usize,
     mut reader: sort::SortPartitionReader,
     tile_range: (u64, u64),
     contract: TileContract,
     assemble_budget: usize,
     artifact: Option<&ArtifactPartitionCtx<'_>>,
-    tx: &std::sync::mpsc::Sender<Result<PartitionBatch, PipelineError>>,
+    tx: &mpsc::Sender<PartitionResult<'a>>,
+    claims: &'a ClaimGate,
     pool: &mut BatchPool,
 ) -> Result<(), PipelineError> {
     const BATCH_SIZE: usize = 4096;
@@ -755,14 +768,14 @@ fn read_encode_partition(
                 end: partition_end,
             };
             while let Ok((meta, mut batch)) = batch_rx.recv() {
-                encode_and_send_partition_batch(
-                    &writer_tx,
+                let output = encode_partition_output(
                     contract,
                     &meta,
                     &batch,
                     artifact,
                     &mut artifact_cursor,
                 )?;
+                send_partition_batch(&writer_tx, claims, output)?;
                 batch.recycle(assemble_budget);
                 drop(return_tx.send(batch)); // reader gone: the batch drops
             }
@@ -867,14 +880,13 @@ fn read_encode_partition(
     })
 }
 
-pub(super) fn encode_and_send_partition_batch(
-    tx: &std::sync::mpsc::Sender<Result<PartitionBatch, PipelineError>>,
+fn encode_partition_output(
     contract: TileContract,
     meta: &PartitionBatchMeta,
     pending_tiles: &RawBatch,
     artifact: Option<&ArtifactPartitionCtx<'_>>,
     artifact_cursor: &mut ArtifactCursor,
-) -> Result<(), PipelineError> {
+) -> Result<PartitionBatch, PipelineError> {
     let encoded_tiles = if pending_tiles.is_empty() {
         Vec::new()
     } else {
@@ -888,18 +900,29 @@ pub(super) fn encode_and_send_partition_batch(
             .map(PartitionItem::Encoded)
             .collect()
     };
-    send_partition_batch(
-        tx,
-        PartitionBatch {
-            order: meta.order,
-            batch_index: meta.batch_index,
-            is_last: meta.is_last,
-            features_read: meta.features_read,
-            max_batch_bytes: meta.max_batch_bytes,
-            reader_ns: meta.reader_ns,
-            items,
-        },
-    )
+    Ok(PartitionBatch {
+        order: meta.order,
+        batch_index: meta.batch_index,
+        is_last: meta.is_last,
+        features_read: meta.features_read,
+        max_batch_bytes: meta.max_batch_bytes,
+        reader_ns: meta.reader_ns,
+        items,
+    })
+}
+
+#[cfg(test)]
+pub(super) fn encode_and_send_partition_batch(
+    tx: &mpsc::Sender<Result<PartitionBatch, PipelineError>>,
+    contract: TileContract,
+    meta: &PartitionBatchMeta,
+    pending_tiles: &RawBatch,
+    artifact: Option<&ArtifactPartitionCtx<'_>>,
+    artifact_cursor: &mut ArtifactCursor,
+) -> Result<(), PipelineError> {
+    let batch = encode_partition_output(contract, meta, pending_tiles, artifact, artifact_cursor)?;
+    tx.send(Ok(batch))
+        .map_err(|_| PipelineError::failed("assemble partition receiver stopped"))
 }
 
 fn partition_union<'a>(
@@ -925,11 +948,13 @@ fn partition_union<'a>(
     union
 }
 
-fn send_partition_batch(
-    tx: &std::sync::mpsc::Sender<Result<PartitionBatch, PipelineError>>,
+fn send_partition_batch<'a>(
+    tx: &mpsc::Sender<PartitionResult<'a>>,
+    claims: &'a ClaimGate,
     batch: PartitionBatch,
 ) -> Result<(), PipelineError> {
-    tx.send(Ok(batch))
+    let charge = claims.charge(batch_storage_bytes(&batch));
+    tx.send(Ok(ChargedPartitionBatch { batch, charge }))
         .map_err(|_| PipelineError::failed("assemble partition receiver stopped"))
 }
 
@@ -945,10 +970,87 @@ mod tests {
     use super::*;
 
     #[test]
+    fn queued_batch_holds_its_storage_charge_through_drain() {
+        let mut compressed = vec![0];
+        compressed.reserve(64);
+        let payload_capacity = compressed.capacity();
+        let mut items = vec![
+            PartitionItem::Encoded(EncodedTile {
+                tile_id: TileId::at(1, 0, 0),
+                compressed,
+            }),
+            PartitionItem::RunCopy {
+                tile_id: TileId::at(1, 1, 0),
+                run_length: 1,
+                blob: crate::archive::BlobRef {
+                    offset: 0,
+                    length: 1_000,
+                },
+            },
+        ];
+        items.reserve(3);
+        let bytes = std::mem::size_of::<ChargedPartitionBatch<'_>>()
+            + items.capacity() * std::mem::size_of::<PartitionItem>()
+            + payload_capacity;
+        let claims = ClaimGate::new(bytes - 1);
+        assert_eq!(claims.claim(3), Some(0));
+        assert_eq!(claims.claim(3), Some(1));
+        let (tx, rx) = mpsc::channel();
+        send_partition_batch(
+            &tx,
+            &claims,
+            PartitionBatch {
+                order: 1,
+                batch_index: 0,
+                is_last: true,
+                features_read: 0,
+                max_batch_bytes: 0,
+                reader_ns: 0,
+                items,
+            },
+        )
+        .expect("send charged batch");
+        {
+            let state = claims.progress.lock().expect("assemble progress lock");
+            assert_eq!(state.parked_bytes, bytes);
+            assert!(!state.can_claim(claims.park_budget));
+        }
+
+        let ChargedPartitionBatch { batch, charge } =
+            rx.recv().expect("receive batch").expect("batch ok");
+        assert_eq!(
+            claims
+                .progress
+                .lock()
+                .expect("assemble progress lock")
+                .parked_bytes,
+            bytes
+        );
+        drop(batch);
+        drop(charge);
+
+        let state = claims.progress.lock().expect("assemble progress lock");
+        assert_eq!(state.parked_bytes, 0);
+        assert_eq!(state.max_parked_bytes, bytes);
+        assert!(state.can_claim(claims.park_budget));
+    }
+
+    #[test]
+    fn earliest_unfinished_partition_can_claim_above_budget() {
+        let claims = ClaimGate::new(1);
+        let _charge = claims.charge(2);
+        let mut state = claims.progress.lock().expect("assemble progress lock");
+        state.next_job = 1;
+        assert!(!state.can_claim(claims.park_budget));
+        state.next_write = 1;
+        assert!(state.can_claim(claims.park_budget));
+    }
+
+    #[test]
     fn worker_panic_releases_a_parked_workers_sender() {
         use std::time::Duration;
 
-        let claims = ClaimGate::default();
+        let claims = ClaimGate::new(1);
         let claims = &claims;
         let (waiting_tx, waiting_rx) = mpsc::channel();
         let (tx, rx) = mpsc::channel::<()>();
@@ -960,9 +1062,7 @@ mod tests {
                 // Bound the wait so a regression cannot hang the test's join.
                 let (_state, _) = claims
                     .changed
-                    .wait_timeout_while(state, Duration::from_secs(10), |_| {
-                        !claims.stopped.load(Ordering::Relaxed)
-                    })
+                    .wait_timeout_while(state, Duration::from_secs(10), |state| !state.stopped)
                     .expect("assemble progress wait");
                 drop(tx);
             });
@@ -1019,7 +1119,8 @@ mod tests {
         let partition = &partitions[0];
         let source =
             sort::SortPartitionReader::open(partition, sort::ChunkCompression::None).unwrap();
-        let (tx, _rx) = std::sync::mpsc::channel();
+        let claims = ClaimGate::new(1 << 20);
+        let (tx, _rx) = mpsc::channel();
         let contract = TileContract::Mvt {
             compression: super::super::super::TileCompression::Gzip,
             level: 6,
@@ -1032,6 +1133,7 @@ mod tests {
             1 << 20,
             None,
             &tx,
+            &claims,
             &mut BatchPool::default(),
         )
         .expect_err("assembly refuses the forged layer byte");

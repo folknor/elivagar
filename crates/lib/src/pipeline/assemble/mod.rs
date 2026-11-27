@@ -2,9 +2,9 @@
 //! encoding, artifact ocean serving, and the ordered PMTiles write.
 //!
 //! - `schedule` owns the partition union, hot-partition pieces, the claim
-//!   window, each partition's reader/encoder pair and the ordered writer -
-//!   one lifecycle, kept whole because writer exit and worker panic must
-//!   wake parked claimers before the threads can join.
+//!   budget, each partition's reader/encoder pair and the ordered writer.
+//!   Completed batches hold their charges from send through write. Writer
+//!   exit and worker panic wake waiting claimers before the threads join.
 //! - `encode` turns a batch of pending tiles into compressed payloads,
 //!   including the artifact ocean layer for tiles the artifact owns.
 //! - `artifact` plans the artifact's run copies between encoded tiles and

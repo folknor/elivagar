@@ -4,7 +4,7 @@ use super::overlay::IntPoint;
 
 /// Maximum vertex count per output linestring. Oversized input segments are
 /// split at shared vertices so all edges survive.
-const MAX_LINE_VERTICES: usize = 6000;
+pub(crate) const MAX_LINE_VERTICES: usize = 6000;
 
 // Use the same integer boundary that defines the float line clip buffer.
 const CLIP_BOUNDARY_LO: i32 = -crate::geometry::tiles::grid::BUFFER_UNITS;
@@ -156,7 +156,7 @@ fn dedup_parallel_segments(segments: &mut Vec<Vec<IntPoint>>) {
     });
 }
 
-fn segment_pieces(segment: &[IntPoint]) -> impl Iterator<Item = &[IntPoint]> {
+pub(crate) fn segment_pieces(segment: &[IntPoint]) -> impl Iterator<Item = &[IntPoint]> {
     // Share one vertex with the previous piece, and stop before a start that
     // would yield only the final vertex. Short inputs yield one piece.
     (0..=segment.len().saturating_sub(2))

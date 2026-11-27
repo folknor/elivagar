@@ -338,12 +338,13 @@ fn prepare_tile_layers(
         }
     }
 
-    // Full-resolution top-zoom lines retain the existing MVT policy. Below
-    // it, join through degree-2 endpoints with the same clip-boundary
-    // protection in both formats; the merger itself selects line geometries.
-    if tile.tile_id.zoom() < MAX_ZOOM {
-        for lb in s.layers.iter_mut().flatten() {
+    // Cap sub-lines at every zoom. Only join through degree-2 endpoints
+    // below top zoom, with the same clip-boundary protection in both formats.
+    for lb in s.layers.iter_mut().flatten() {
+        if tile.tile_id.zoom() < MAX_ZOOM {
             lb.merge_connected_lines(&mut s.line_merge_scratch);
+        } else {
+            lb.split_oversized_lines(&mut s.line_merge_scratch);
         }
     }
     Ok(())
@@ -433,6 +434,53 @@ mod tests {
                     writer.into_inner()
                 );
             }
+        }
+    }
+
+    #[test]
+    fn top_zoom_splits_oversized_sub_lines_without_joining() {
+        let cap = crate::geometry::line_merge::MAX_LINE_VERTICES;
+        let points: Vec<_> = (0..=i32::try_from(cap).expect("vertex cap fits i32"))
+            .map(|i| (100 + i % 2, 100 + i / 2))
+            .collect();
+        for len in [cap - 1, cap, cap + 1] {
+            let mut batch = RawBatch::default();
+            batch
+                .begin_tile(TileId::at(MAX_ZOOM, 0, 0))
+                .expect("begin top-zoom tile");
+            let (x, y) = points[len - 1];
+            for coords in [&points[..len], &[(x, y), (x + 1, y)]] {
+                let mut geometry = Vec::new();
+                mvt::encode_linestring(&mut geometry, coords);
+                batch
+                    .push_feature(
+                        Layer::Boundaries,
+                        &crate::wire_format::encode_feature_data_with_attrs(
+                            1,
+                            mvt::GeomType::LineString,
+                            &geometry,
+                            &[0],
+                        ),
+                    )
+                    .expect("add boundary line");
+            }
+
+            let mut scratch = AssemblyScratch::new();
+            let layers = prepare_non_empty_layers(&mut scratch, &batch.tile(0))
+                .expect("prepare top-zoom tile");
+            assert_eq!(layers[0].features().len(), 1);
+            let mut expected = Vec::new();
+            mvt::encode_linestring(&mut expected, &points[..len.min(cap)]);
+            if len > cap {
+                // Start at the shared vertex, then encode the final edge.
+                let (split_x, split_y) = points[cap - 1];
+                let mut tail = Vec::new();
+                mvt::encode_linestring(&mut tail, &[(0, 0), (x - split_x, y - split_y)]);
+                expected.extend(tail);
+            }
+            // The short line retains its own MoveTo and one edge to the right.
+            expected.extend([9, 0, 0, 10, 2, 0]);
+            assert_eq!(layers[0].features()[0].geometry, expected);
         }
     }
 

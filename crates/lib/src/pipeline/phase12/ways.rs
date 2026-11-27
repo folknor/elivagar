@@ -21,10 +21,11 @@ use pbfhogg::{Element, Way};
 
 use super::super::boundary_prescan::BoundaryWayMeta;
 use super::super::emit::{
-    EmitCtx, FeatureGeometry, LineEmitScratch, PointEmitScratch, PolygonEmitScratch, RecordSink,
-    emit_match, unwrap_antimeridian_path,
+    EmitCtx, FeatureGeometry, LineEmitScratch, PointEmitScratch, PolygonEmitScratch, emit_match,
+    unwrap_antimeridian_path,
 };
-use super::super::stats::{FanoutStats, MissingRefStatsAtomic, record_fanout_from_payload_records};
+use super::super::relations::SpillRecordSink;
+use super::super::stats::{FanoutStats, MissingRefStatsAtomic};
 use super::extent::CoordinateExtent;
 use super::input::{BlockKind, WayBlock, WayMembers, foreign_element_error};
 use super::plans::{
@@ -352,7 +353,7 @@ fn run_way_task(
         pins: cfg.pin_source,
         boundary_way_meta: &cfg.boundary_way_meta,
     };
-    let mut acc = WayAcc::new();
+    let mut acc = WayAcc::new(&cfg.spill, acc_flush_bytes);
     acc.location_extent = location_extent;
     let mut plans = plans.into_iter();
     for element in way_block.block.elements() {
@@ -383,9 +384,6 @@ fn run_way_task(
         cfg.counters
             .pins_marked
             .fetch_add(pins_marked, Ordering::Relaxed);
-        if acc.bytes >= acc_flush_bytes {
-            acc.flush(&cfg.spill);
-        }
     }
     // The acc dies with the task: residual records flush to the shared
     // coalescer, way_index puts and the tally ship through the drain. Accs
@@ -401,7 +399,7 @@ fn run_way_task(
     // coalescer instead of funneling through the drain thread's serial
     // sort_writer pushes - measured on germany locations: 12.3 GB of records
     // through one thread, 141s of tasks blocked on way_result_send behind it.
-    let result = acc.finish(&cfg.spill);
+    let result = acc.finish();
     {
         // Blocked here means the drain thread is the choke - tasks queue
         // behind its result channel while holding a rayon thread.
@@ -424,27 +422,21 @@ pub(super) struct WayTaskResult {
 
 /// A task-local accumulator: the record sink plus scratch reused across the
 /// ways of one block.
-pub(super) struct WayAcc {
-    pub(super) sink: RecordSink,
-    pub(super) bytes: usize,
-    /// Records already handed to the spill coalescer by `flush`; the drain
-    /// adds the residual sink's records when it writes them.
-    pub(super) count: u64,
-    pub(super) fanout: FanoutStats,
-    pub(super) way_puts: Vec<(WayId, Vec<LatLonE7>)>,
-    pub(super) location_extent: CoordinateExtent,
-    pub(super) merc: Vec<Point>,
-    pub(super) point_emit: PointEmitScratch,
-    pub(super) line_emit: LineEmitScratch,
-    pub(super) polygon_emit: PolygonEmitScratch,
+struct WayAcc<'a> {
+    sink: SpillRecordSink<'a>,
+    fanout: FanoutStats,
+    way_puts: Vec<(WayId, Vec<LatLonE7>)>,
+    location_extent: CoordinateExtent,
+    merc: Vec<Point>,
+    point_emit: PointEmitScratch,
+    line_emit: LineEmitScratch,
+    polygon_emit: PolygonEmitScratch,
 }
 
-impl WayAcc {
-    pub(super) fn new() -> Self {
+impl<'a> WayAcc<'a> {
+    fn new(spill: &'a SpillCoalescer, threshold: usize) -> Self {
         Self {
-            sink: RecordSink::new(),
-            bytes: 0,
-            count: 0,
+            sink: SpillRecordSink::new(spill, threshold),
             fanout: FanoutStats::new(),
             way_puts: Vec::new(),
             location_extent: CoordinateExtent::default(),
@@ -455,26 +447,13 @@ impl WayAcc {
         }
     }
 
-    /// Hand the sink's records to the shared spill coalescer (a memcpy under
-    /// its lock) and reset for reuse. Tally stays in the sink and is merged
-    /// when the residual acc ships through the drain at end of stream.
-    pub(super) fn flush(&mut self, spill: &SpillCoalescer) {
-        if self.sink.records.is_empty() {
-            return;
-        }
-        spill.append(&self.sink.records, &self.sink.payload);
-        self.count += self.sink.records.len() as u64;
-        self.sink.clear_payload();
-        self.bytes = 0;
-    }
-
     /// Flush the residual records and keep only the totals, so no interface
     /// can hand records past the coalescer.
-    pub(super) fn finish(mut self, spill: &SpillCoalescer) -> WayTaskResult {
-        self.flush(spill);
+    fn finish(self) -> WayTaskResult {
+        let tally = self.sink.finish();
         WayTaskResult {
-            count: self.count,
-            tally: self.sink.tally,
+            count: tally.total_records,
+            tally,
             fanout: self.fanout,
             way_puts: self.way_puts,
             location_extent: self.location_extent,
@@ -526,11 +505,11 @@ pub(super) struct WayCtx<'a> {
 // cognitive_complexity is visible only without the hotpath feature, whose
 // measure macro re-wraps the body.
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-pub(super) fn process_planned_way_into(
+fn process_planned_way_into(
     way: &Way<'_>,
     plan: &WayPlan,
     ctx: &WayCtx<'_>,
-    acc: &mut WayAcc,
+    acc: &mut WayAcc<'_>,
 ) -> Result<u64, PipelineError> {
     let way_id = plan.way_id.as_i64();
     let boundary_way_meta = ctx.boundary_way_meta;
@@ -626,7 +605,6 @@ pub(super) fn process_planned_way_into(
 
     #[allow(clippy::cast_sign_loss)]
     let osm_id = way_id as u64;
-    let before = acc.sink.records.len();
     let mut preserve_vertex_mask: Vec<bool> = vec![false; coords_e7.len()];
     match ctx.pins {
         PinSource::Injected => {
@@ -700,6 +678,7 @@ pub(super) fn process_planned_way_into(
             fanout_caps: ctx.fanout_caps,
             polygon_simplify_factor: ctx.polygon_simplify_factor,
         };
+        let mut records = acc.sink.feature();
         for m in &matches {
             emit_match(
                 osm_id,
@@ -716,13 +695,12 @@ pub(super) fn process_planned_way_into(
                 },
                 m,
                 &emit_ctx,
-                &mut acc.sink,
+                &mut records,
                 &mut acc.point_emit,
             )?;
         }
+        records.record_fanout(&mut acc.fanout);
     }
-    record_fanout_from_payload_records(&acc.sink.records[before..], &mut acc.fanout);
-    acc.bytes = acc.sink.bytes();
     Ok(pins_marked)
 }
 
@@ -842,5 +820,63 @@ mod boundary_synthesis_tests {
     fn no_meta_and_no_own_tags_synthesizes_nothing() {
         let meta = BoundaryWayMeta::default();
         assert!(synthesize(&[("highway", "residential")], &meta).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod spill_tests {
+    use super::*;
+    use crate::shortbread::Layer;
+    use crate::sort::{ChunkCompression, LayerZoom, SortWriter};
+
+    #[test]
+    fn one_way_spills_before_the_accumulator_finishes() {
+        let mut builder = pbfhogg::block_builder::BlockBuilder::new();
+        builder.add_way_with_locations(
+            7,
+            [("highway", "residential")],
+            &[1, 2],
+            &[(10_000_000, 10_000_000), (10_005_000, 10_005_000)],
+            None,
+        );
+        let bytes = builder.take().expect("build block").expect("way block");
+        let block = pbfhogg::PrimitiveBlock::from_vec(bytes.to_vec()).expect("decode block");
+        let Some(Element::Way(way)) = block.elements().next() else {
+            panic!("expected a way");
+        };
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("test directory");
+        let writer = SortWriter::new(dir.path(), 1, ChunkCompression::None).expect("sort writer");
+        let spill = SpillCoalescer::new(writer.chunk_sink(), 1);
+        let mut acc = WayAcc::new(&spill, 1);
+        let ctx = WayCtx {
+            node_reader: None,
+            window: ZoomRange::new(13, 14).expect("zoom range"),
+            missing_ref_stats: &MissingRefStatsAtomic::default(),
+            fanout_caps: &[None; Layer::count()],
+            polygon_simplify_factor: 1.0,
+            pins: PinSource::BlockLocal,
+            boundary_way_meta: &BoundaryWayMeta::default(),
+        };
+        let plan = WayPlan {
+            way_id: WayId::new(7),
+            node_refs: vec![1, 2],
+            preserve_node_refs: Vec::new(),
+            is_member: true,
+        };
+
+        process_planned_way_into(&way, &plan, &ctx, &mut acc).expect("emit way");
+        assert_eq!(
+            writer.chunk_count(),
+            2,
+            "one record per zoom must already be spilled"
+        );
+        let result = acc.finish();
+        assert_eq!(result.count, 2);
+        assert_eq!(result.way_puts.len(), 1);
+        assert_eq!(spill.finish().expect("spill paths").len(), 2);
+        for zoom in 13..=14 {
+            let at = LayerZoom::new(Layer::Streets, zoom).expect("streets zoom");
+            assert_eq!(result.fanout.sum_tiles[at], 1);
+        }
     }
 }

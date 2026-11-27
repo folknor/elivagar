@@ -1,8 +1,10 @@
+use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
 use crate::geometry::pyramid::RingCapError;
 use crate::geometry::{self, projection::Point};
 use crate::multipolygon::{self, MemberWay, WayRole};
+use crate::mvt::GeomType;
 use crate::shortbread::{self, Hits, Tags};
 use crate::sort::{self, SortWriter};
 use crate::tiling::ZoomRange;
@@ -11,8 +13,8 @@ use pbfhogg::MemberId;
 
 use super::PipelineError;
 use super::emit::{
-    EmitCtx, FeatureGeometry, MultipolygonEmitScratch, PointEmitScratch, RecordSink, emit_match,
-    relation_shared_vertex_keys, unwrap_antimeridian_path,
+    EmitCtx, FeatureGeometry, FeatureRecordSink, MultipolygonEmitScratch, PointEmitScratch,
+    RecordSink, emit_match, relation_shared_vertex_keys, unwrap_antimeridian_path,
 };
 use super::stats::{FanoutStats, MissingRefStatsAtomic, record_fanout_from_payload_records};
 
@@ -131,45 +133,127 @@ pub(super) fn prepare_relation(
     }))
 }
 
-/// Per-worker accumulator for streaming relation outputs. Modeled on
-/// the way phase's `WayAcc` (`phase12::ways`) - each rayon worker hands its sink to the shared
-/// spill coalescer, eliminating the `Vec<Vec<SortRecord>>`
-/// double-materialization without fragmenting the chunk directory.
-pub(super) struct RelAcc {
-    pub(super) sink: RecordSink,
-    pub(super) bytes: usize,
-    pub(super) count: u64,
-    pub(super) point_emit: PointEmitScratch,
-    pub(super) multipolygon_emit: MultipolygonEmitScratch,
-    pub(super) fanout: FanoutStats,
+/// Shared by the way tasks and the relation tail. Flush at record boundaries
+/// so even a single traversal cannot fill past the threshold by more than
+/// one record. The coalescer handles chunk sizing.
+pub(super) struct SpillRecordSink<'a> {
+    sink: RecordSink,
+    spill: &'a sort::SpillCoalescer,
+    threshold: usize,
 }
 
-impl RelAcc {
-    fn new() -> Self {
-        RelAcc {
+impl<'a> SpillRecordSink<'a> {
+    pub(super) fn new(spill: &'a sort::SpillCoalescer, threshold: usize) -> Self {
+        Self {
             sink: RecordSink::new(),
-            bytes: 0,
-            count: 0,
+            spill,
+            threshold,
+        }
+    }
+
+    pub(super) fn feature(&mut self) -> FeatureSpillSink<'_, 'a> {
+        let start = self.sink.records.len();
+        FeatureSpillSink {
+            acc: self,
+            start,
+            spilled_keys: None,
+        }
+    }
+
+    fn flush(&mut self) {
+        self.spill.append(&self.sink.records, &self.sink.payload);
+        self.sink.clear_payload();
+        // A single unusually large record can still grow the payload arena.
+        if self.sink.payload.capacity() > self.threshold.saturating_mul(4) {
+            self.sink.payload.shrink_to(self.threshold);
+        }
+    }
+
+    pub(super) fn finish(mut self) -> sort::RecordTally {
+        self.flush();
+        self.sink.tally
+    }
+}
+
+pub(super) struct FeatureSpillSink<'a, 'spill> {
+    acc: &'a mut SpillRecordSink<'spill>,
+    start: usize,
+    // Only needed when the current feature spans a flush. Keep distinct
+    // tile/layer keys across batches for exact fanout accounting.
+    spilled_keys: Option<FxHashSet<sort::SortKey>>,
+}
+
+impl FeatureSpillSink<'_, '_> {
+    pub(super) fn record_fanout(self, stats: &mut FanoutStats) {
+        let records = &self.acc.sink.records[self.start..];
+        let Some(mut keys) = self.spilled_keys else {
+            record_fanout_from_payload_records(records, stats);
+            return;
+        };
+        keys.extend(records.iter().map(fanout_key));
+        let mut counts = sort::PerLayerZoom::<u32>::default();
+        for key in keys {
+            if let Some(at) = sort::LayerZoom::of_key(key) {
+                counts[at] += 1;
+            }
+        }
+        for layer in shortbread::Layer::ALL {
+            for zoom in 0..=crate::tiling::MAX_ZOOM {
+                let at = sort::LayerZoom::new(layer, zoom).expect("profile zoom");
+                stats.record(at, counts[at]);
+            }
+        }
+    }
+}
+
+fn fanout_key(record: &sort::PayloadRef) -> sort::SortKey {
+    // Ignore paint rank, the low byte of the key.
+    sort::SortKey::from_raw(record.key.raw() & !0xff)
+}
+
+impl FeatureRecordSink for FeatureSpillSink<'_, '_> {
+    fn push_feature(
+        &mut self,
+        key: sort::SortKey,
+        osm_id: u64,
+        geom_type: GeomType,
+        geom_buf: &[u32],
+        attrs_buf: &[u8],
+    ) {
+        self.acc
+            .sink
+            .push_feature(key, osm_id, geom_type, geom_buf, attrs_buf);
+        if self.acc.sink.bytes() >= self.acc.threshold {
+            self.spilled_keys
+                .get_or_insert_default()
+                .extend(self.acc.sink.records[self.start..].iter().map(fanout_key));
+            self.acc.flush();
+            self.start = 0;
+        }
+    }
+}
+
+/// Per-worker relation emission scratch and record accumulator.
+struct RelAcc<'a> {
+    sink: SpillRecordSink<'a>,
+    point_emit: PointEmitScratch,
+    multipolygon_emit: MultipolygonEmitScratch,
+    fanout: FanoutStats,
+}
+
+impl<'a> RelAcc<'a> {
+    fn new(spill: &'a sort::SpillCoalescer, threshold: usize) -> Self {
+        Self {
+            sink: SpillRecordSink::new(spill, threshold),
             point_emit: PointEmitScratch::new(),
             multipolygon_emit: MultipolygonEmitScratch::new(),
             fanout: FanoutStats::new(),
         }
     }
-
-    pub(super) fn flush(&mut self, spill: &sort::SpillCoalescer) {
-        if self.sink.records.is_empty() {
-            return;
-        }
-        spill.append(&self.sink.records, &self.sink.payload);
-        self.count += self.sink.records.len() as u64;
-        self.sink.clear_payload();
-        self.bytes = 0;
-    }
 }
 
 /// One finished fold accumulator's totals, once its records are flushed.
 struct RelTotals {
-    count: u64,
     tally: sort::RecordTally,
     fanout: FanoutStats,
 }
@@ -177,7 +261,6 @@ struct RelTotals {
 impl RelTotals {
     fn new() -> Self {
         Self {
-            count: 0,
             tally: sort::RecordTally::default(),
             fanout: FanoutStats::new(),
         }
@@ -286,58 +369,48 @@ pub(super) fn process_relation_blocks(
             prepared.into_iter()
         })
         .par_bridge()
-        .fold(RelAcc::new, |mut acc, (rel, rel_bytes)| {
-            let before = acc.sink.records.len();
-            if let Err(error) = process_prepared_relation_into(
-                rel,
-                window,
-                &mut acc.sink,
-                &mut acc.point_emit,
-                &mut acc.multipolygon_emit,
-                fanout_caps,
-                polygon_simplify_factor,
-                &mut acc.fanout,
-            ) {
-                // Same first-error slot as preparation: the tail runs to its
-                // barrier and returns the failure, never a partial success.
-                let mut slot = preparation_error
-                    .lock()
-                    .expect("relation preparation error lock");
-                if slot.is_none() {
-                    *slot = Some(error.into());
+        .fold(
+            || RelAcc::new(spill, flush_threshold),
+            |mut acc, (rel, rel_bytes)| {
+                let mut records = acc.sink.feature();
+                if let Err(error) = process_prepared_relation_into(
+                    rel,
+                    window,
+                    &mut records,
+                    &mut acc.point_emit,
+                    &mut acc.multipolygon_emit,
+                    fanout_caps,
+                    polygon_simplify_factor,
+                    &mut acc.fanout,
+                ) {
+                    // The tail runs to its barrier and returns the first
+                    // failure from preparation or emission.
+                    let mut slot = preparation_error
+                        .lock()
+                        .expect("relation preparation error lock");
+                    if slot.is_none() {
+                        *slot = Some(error.into());
+                    }
                 }
-            }
-            // Track fanout for this relation's records.
-            record_fanout_from_payload_records(&acc.sink.records[before..], &mut acc.fanout);
-            // Drop the geometry-scaled scratches after EVERY relation. The
-            // fold accumulator lives for the whole tail (par_bridge keeps one
-            // per worker), so warm scratch ratchets to the fattest relation a
-            // worker ever processed - measured at NA scale as ~18 GB of
-            // phase12 anon across the pool (24 workers x ~750 MB), evicting
-            // the page cache the tail's own way_index mmap reads depend on
-            // (2M major faults). Gated variants were tried and refuted on the
-            // same day: a 1 MiB prepared-bytes gate left 14 GB and adding a
-            // 2 MiB emitted-bytes gate left 12.6 GB, because the ratchet is
-            // the aggregate of many sub-gate relations, not a few monsters.
-            // The unconditional drop measured 5.95 GB peak phase12 anon at an
-            // identical NA wall (288s): per-relation buffer regrowth is noise
-            // next to the relation's own processing, while the engine-internal
-            // reuse (the e2284ec de-churn win) lives WITHIN a single op and is
-            // untouched by this.
-            acc.multipolygon_emit = MultipolygonEmitScratch::new();
-            inflight_bytes.fetch_sub(rel_bytes, Ordering::Relaxed);
-            acc.bytes = acc.sink.bytes();
-            if acc.bytes >= flush_threshold {
-                acc.flush(spill);
-                // The flush keeps capacity for the next fill; release it when
-                // a monster emission ratcheted it far beyond the threshold.
-                if acc.sink.payload.capacity() > 4 * flush_threshold {
-                    acc.sink.payload.shrink_to(flush_threshold);
-                    acc.sink.records.shrink_to(flush_threshold / 64);
-                }
-            }
-            acc
-        })
+                records.record_fanout(&mut acc.fanout);
+                // Drop the geometry-scaled scratches after EVERY relation.
+                // The fold accumulator lives for the whole tail (par_bridge
+                // keeps one per worker), so warm scratch ratchets to the
+                // fattest relation a worker ever processed - measured at NA
+                // scale as ~18 GB of phase12 anon across the pool (24 workers
+                // x ~750 MB), evicting the page cache the tail's own way_index
+                // mmap reads depend on (2M major faults). Gated variants were
+                // tried and refuted: a 1 MiB prepared-bytes gate left 14 GB
+                // and adding a 2 MiB emitted-bytes gate left 12.6 GB, because
+                // many sub-gate relations contribute to the retained scratch.
+                // The unconditional drop measured 5.95 GB peak phase12 anon
+                // at an identical NA wall (288s). Engine-internal reuse
+                // (e2284ec) still happens within a single operation.
+                acc.multipolygon_emit = MultipolygonEmitScratch::new();
+                inflight_bytes.fetch_sub(rel_bytes, Ordering::Relaxed);
+                acc
+            },
+        )
         // Finalize each fold accumulator on its worker the moment its batch
         // completes: flush the residual records to the coalescer and drop the
         // scratches. A finished accumulator queues for its reduce sibling
@@ -345,18 +418,12 @@ pub(super) fn process_relation_blocks(
         // hundreds of batch accumulators - measured at NA as ~13 GB of
         // phase12 anon AFTER the per-relation monster gates landed. Every
         // record has left through the coalescer by here, so what reduces is
-        // totals only: count, tally (which a flush leaves in the sink) and
-        // fanout.
-        .map(|mut acc| {
-            acc.flush(spill);
-            RelTotals {
-                count: acc.count,
-                tally: acc.sink.tally,
-                fanout: acc.fanout,
-            }
+        // the record tally and fanout totals.
+        .map(|acc| RelTotals {
+            tally: acc.sink.finish(),
+            fanout: acc.fanout,
         })
         .reduce(RelTotals::new, |mut a, b| {
-            a.count += b.count;
             a.tally.merge(&b.tally);
             a.fanout.merge(&b.fanout);
             a
@@ -373,7 +440,7 @@ pub(super) fn process_relation_blocks(
     sort_writer.merge_tally(&result.tally);
     Ok(RelationTail {
         rel_count: rel_count.into_inner(),
-        features: result.count,
+        features: result.tally.total_records,
         max_inflight_bytes: max_inflight_bytes.into_inner(),
     })
 }
@@ -387,7 +454,7 @@ pub(super) fn process_relation_blocks(
 pub(super) fn process_prepared_relation_into(
     rel: PreparedRelation,
     window: ZoomRange,
-    sink: &mut RecordSink,
+    sink: &mut impl FeatureRecordSink,
     point_emit: &mut PointEmitScratch,
     multipolygon_emit: &mut MultipolygonEmitScratch,
     fanout_caps: &[Option<std::num::NonZeroU32>],
@@ -552,5 +619,51 @@ mod source_error_tests {
                 .raw_os_error(),
             Some(5)
         );
+    }
+}
+
+#[cfg(test)]
+mod spill_tests {
+    use super::*;
+    use crate::shortbread::Layer;
+    use crate::tiling::TileId;
+
+    #[test]
+    fn a_feature_can_flush_midway_without_splitting_its_fanout() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("test directory");
+        let writer =
+            SortWriter::new(dir.path(), 1, sort::ChunkCompression::None).expect("sort writer");
+        let spill = sort::SpillCoalescer::new(writer.chunk_sink(), 1);
+        let prior_key = sort::SortKey::new(TileId::at(1, 0, 0), Layer::Streets, 0);
+        let tile = TileId::at(1, 1, 0);
+        let key = sort::SortKey::new(tile, Layer::Streets, 0);
+        let ranked_key = sort::SortKey::new(tile, Layer::Streets, 1);
+        let geom = [9, 0, 0];
+        let mut sample = RecordSink::new();
+        sample.push_feature(prior_key, 7, GeomType::Point, &geom, &[]);
+        let mut acc = SpillRecordSink::new(&spill, 2 * sample.bytes());
+        let mut fanout = FanoutStats::new();
+
+        let mut prior = acc.feature();
+        prior.push_feature(prior_key, 7, GeomType::Point, &geom, &[]);
+        prior.record_fanout(&mut fanout);
+        assert_eq!(writer.chunk_count(), 0);
+
+        let mut records = acc.feature();
+        records.push_feature(key, 8, GeomType::Point, &geom, &[]);
+        assert_eq!(
+            writer.chunk_count(),
+            1,
+            "flush must occur before the feature ends"
+        );
+        records.push_feature(ranked_key, 8, GeomType::Point, &geom, &[]);
+        records.record_fanout(&mut fanout);
+        let at = sort::LayerZoom::new(Layer::Streets, 1).expect("streets zoom");
+        assert_eq!(fanout.feature_count[at], 2);
+        assert_eq!(fanout.sum_tiles[at], 2);
+        assert_eq!(fanout.max_tiles[at], 1);
+
+        assert_eq!(acc.finish().total_records, 3);
+        assert_eq!(spill.finish().expect("spill paths").len(), 2);
     }
 }

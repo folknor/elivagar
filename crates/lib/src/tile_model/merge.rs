@@ -171,12 +171,16 @@ impl LayerBuilder {
             }
             decode_line_segments(&feature.geometry, &mut scratch.segments);
             if scratch.segments.len() < 2 {
+                split_decoded_lines(&mut feature.geometry, scratch);
                 continue;
             }
             #[cfg(debug_assertions)]
             let input = scratch.segments.clone();
             line_merge::merge_line_segments(&mut scratch.segments, &mut scratch.merge);
-            encode_line_segments(&scratch.merge.merged, &mut scratch.encode_buf);
+            encode_line_segments(
+                scratch.merge.merged.iter().map(Vec::as_slice),
+                &mut scratch.encode_buf,
+            );
             #[cfg(debug_assertions)]
             {
                 let mut decoded = Vec::new();
@@ -194,6 +198,36 @@ impl LayerBuilder {
             }
             std::mem::swap(&mut feature.geometry, &mut scratch.encode_buf);
         }
+    }
+
+    /// Bound top-zoom sub-lines while preserving their order and endpoints.
+    pub(crate) fn split_oversized_lines(&mut self, scratch: &mut LineMergeScratch) {
+        for feature in &mut self.features {
+            // Each vertex takes two words, and a sub-line has two headers.
+            if feature.geom_type == GeomType::LineString
+                && feature.geometry.len() > 2 * line_merge::MAX_LINE_VERTICES + 2
+            {
+                decode_line_segments(&feature.geometry, &mut scratch.segments);
+                split_decoded_lines(&mut feature.geometry, scratch);
+            }
+        }
+    }
+}
+
+fn split_decoded_lines(geometry: &mut Vec<u32>, scratch: &mut LineMergeScratch) {
+    if scratch
+        .segments
+        .iter()
+        .any(|segment| segment.len() > line_merge::MAX_LINE_VERTICES)
+    {
+        encode_line_segments(
+            scratch
+                .segments
+                .iter()
+                .flat_map(|segment| line_merge::segment_pieces(segment)),
+            &mut scratch.encode_buf,
+        );
+        std::mem::swap(geometry, &mut scratch.encode_buf);
     }
 }
 
@@ -240,7 +274,7 @@ fn decode_line_segments(commands: &[u32], segments: &mut Vec<Vec<IntPoint>>) {
 /// Deltas outside i32 are encoder invariant violations, just as when rebasing
 /// appended geometry. Check even though pipeline coordinates are tile-local:
 /// two valid i32 coordinates need not have an i32-representable difference.
-fn encode_line_segments(segments: &[Vec<IntPoint>], buf: &mut Vec<u32>) {
+fn encode_line_segments<'a>(segments: impl Iterator<Item = &'a [IntPoint]>, buf: &mut Vec<u32>) {
     buf.clear();
     let mut cx: i32 = 0;
     let mut cy: i32 = 0;
@@ -380,13 +414,47 @@ mod encoding_tests {
     use super::*;
 
     #[test]
+    fn singleton_line_splits_only_over_the_vertex_cap() {
+        use crate::tile_model::Feature;
+
+        let cap = line_merge::MAX_LINE_VERTICES;
+        let points: Vec<_> = (0..=i32::try_from(cap).expect("vertex cap fits i32"))
+            .map(|i| IntPoint::new(100 + i % 2, 100 + i / 2))
+            .collect();
+        for len in [cap - 1, cap, cap + 1] {
+            let mut geometry = Vec::new();
+            encode_line_segments(std::iter::once(&points[..len]), &mut geometry);
+            let mut layer = LayerBuilder::new("lines");
+            layer.add_feature(Feature {
+                id: Some(1),
+                geom_type: GeomType::LineString,
+                geometry: geometry.clone(),
+                tags: Vec::new(),
+            });
+            layer.merge_connected_lines(&mut LineMergeScratch::new());
+            let feature = &layer.features()[0];
+            assert_eq!(feature.id, Some(1));
+            if len <= cap {
+                assert_eq!(feature.geometry, geometry);
+            } else {
+                let mut decoded = Vec::new();
+                decode_line_segments(&feature.geometry, &mut decoded);
+                assert_eq!(
+                    decoded,
+                    vec![points[..cap].to_vec(), points[cap - 1..].to_vec()]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn line_deltas_at_i32_limits_roundtrip() {
         let segments = vec![
             vec![IntPoint::new(i32::MIN, i32::MAX), IntPoint::new(-1, 0)],
             vec![IntPoint::new(0, -1), IntPoint::new(i32::MAX, i32::MIN)],
         ];
         let mut encoded = Vec::new();
-        encode_line_segments(&segments, &mut encoded);
+        encode_line_segments(segments.iter().map(Vec::as_slice), &mut encoded);
         let mut decoded = Vec::new();
         decode_line_segments(&encoded, &mut decoded);
         assert_eq!(decoded, segments);
@@ -408,7 +476,7 @@ mod encoding_tests {
                     vec![vec![point(0), point(start)], vec![point(end), point(0)]],
                 ] {
                     let result = std::panic::catch_unwind(|| {
-                        encode_line_segments(&segments, &mut Vec::new());
+                        encode_line_segments(segments.iter().map(Vec::as_slice), &mut Vec::new());
                     });
                     assert!(
                         result.is_err(),

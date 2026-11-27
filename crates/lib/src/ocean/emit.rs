@@ -205,7 +205,6 @@ struct OceanWorkItem {
 struct OceanAcc {
     records: Vec<sort::PayloadRef>,
     payload: Vec<u8>,
-    bytes: usize,
     count: u64,
 }
 
@@ -214,7 +213,6 @@ impl OceanAcc {
         Self {
             records: Vec::new(),
             payload: Vec::new(),
-            bytes: 0,
             count: 0,
         }
     }
@@ -242,20 +240,18 @@ impl OceanAcc {
         self.count += self.records.len() as u64;
         self.records.clear();
         self.payload.clear();
-        self.bytes = 0;
     }
 
-    fn merge_from(&mut self, other: Self) {
-        self.count += other.count;
-
-        let payload_base = self.payload.len();
-        self.payload.extend(other.payload);
-        self.records
-            .extend(other.records.into_iter().map(|r| sort::PayloadRef {
-                offset: payload_base + r.offset,
-                ..r
-            }));
-        self.bytes += other.bytes;
+    fn flush_if_full(&mut self, spill: &sort::SpillCoalescer, threshold: usize) {
+        let bytes =
+            self.payload.len() + self.records.len() * std::mem::size_of::<sort::PayloadRef>();
+        if bytes >= threshold {
+            self.flush(spill);
+            // Avoid retaining the capacity needed for a single oversized record.
+            if self.payload.capacity() > threshold.saturating_mul(4) {
+                self.payload.shrink_to(threshold);
+            }
+        }
     }
 }
 
@@ -493,14 +489,8 @@ fn process_ocean_shapefile_inner(
         "  {shape_count} shapes, {shapes_hit} in bounds, {poly_count} polygons - processing in parallel"
     );
 
-    // --- Process phase: parallel with rayon, direct chunk flushing ---
-    //
-    // Each rayon worker accumulates records in a thread-local buffer and flushes
-    // directly to a chunk file when the buffer exceeds chunk_size_bytes. This
-    // avoids holding all ocean sort records in memory simultaneously - at planet
-    // scale that could be 10-30 GB. The previous approach (par_iter().collect()
-    // into Vec<Vec<SortRecord>> + serial push) was fine for regional extracts but
-    // would blow memory and serialize sort+flush at planet scale.
+    // Flush each producer's records to the shared coalescer during traversal.
+    // Collecting all ocean sort records would hold 10-30 GB at planet scale.
     let mut empty_attrs_bytes = Vec::new();
     encode_attrs_bytes(&mut empty_attrs_bytes, &[], grid_zoom);
 
@@ -508,6 +498,7 @@ fn process_ocean_shapefile_inner(
     // ID sequence with PBF chunks, so resume scans find the complete set.
     let spill = sort::SpillCoalescer::new(sort_writer.chunk_sink(), sort_writer.chunk_size_bytes());
     let chunk_size = sort_writer.chunk_size_bytes().min(OCEAN_CHUNK_SIZE_LIMIT);
+    let flush_if_full = |acc: &mut OceanAcc| acc.flush_if_full(&spill, chunk_size);
 
     // The traversal filter is band ownership only. The emission window must
     // not join it: a pruned cell loses its whole subtree, so filtering zooms
@@ -524,11 +515,9 @@ fn process_ocean_shapefile_inner(
     // large piece usually exceed this on their own (the frontier loop is
     // then a no-op); it only forces expansion for single-root ranges.
     const SPLIT_ITEMS_PER_PIECE: usize = 16;
-    // Split phase runs in parallel across pieces; each large piece emits
-    // its above-frontier tiles into its own accumulator, merged (and
-    // flushed) serially afterwards.
-    type PiecePrep = (Vec<OceanWorkItem>, Option<OceanAcc>);
-    let piece_prep: Result<Vec<PiecePrep>, RingCapError> = pieces
+    // Flush above-frontier records on the worker so the collected results
+    // carry only remaining work and record counts.
+    let piece_prep = pieces
         .par_iter()
         .enumerate()
         .map(|(piece_idx, piece)| {
@@ -539,13 +528,19 @@ fn process_ocean_shapefile_inner(
                         feature_id,
                         kind: OceanWorkKind::Whole(piece_idx),
                     }],
-                    None,
+                    0,
                 ));
             }
             let mut acc = OceanAcc::new();
             let cells = {
                 let mut scratch = PyramidScratch::new();
-                let mut sink = ocean_sink(feature_id, &empty_attrs_bytes, first_emitted, &mut acc);
+                let mut sink = ocean_sink(
+                    feature_id,
+                    &empty_attrs_bytes,
+                    first_emitted,
+                    &mut acc,
+                    flush_if_full,
+                );
                 split_for_parallel(
                     piece,
                     &params,
@@ -554,9 +549,7 @@ fn process_ocean_shapefile_inner(
                     &mut sink,
                 )?
             };
-            if acc.bytes >= chunk_size {
-                acc.flush(&spill);
-            }
+            acc.flush(&spill);
             let items = cells
                 .into_iter()
                 .map(|(cell, frag)| OceanWorkItem {
@@ -564,25 +557,20 @@ fn process_ocean_shapefile_inner(
                     kind: OceanWorkKind::Cell(cell, frag),
                 })
                 .collect();
-            Ok((items, Some(acc)))
+            Ok((items, acc.count))
         })
-        .collect();
+        .collect::<Result<Vec<_>, RingCapError>>()?;
 
     let mut work_items = Vec::with_capacity(pieces.len());
-    let mut pre_emit = OceanAcc::new();
-    for (items, acc) in piece_prep? {
+    let mut split_count = 0;
+    for (items, count) in piece_prep {
         work_items.extend(items);
-        if let Some(acc) = acc {
-            pre_emit.merge_from(acc);
-            if pre_emit.bytes >= chunk_size {
-                pre_emit.flush(&spill);
-            }
-        }
+        split_count += count;
     }
 
     // A failed item fails the pass: try_fold stops scheduling new items, and
     // records already spilled belong to a run that is returning an error.
-    let mut result = work_items
+    let descent_count = work_items
         .into_par_iter()
         .try_fold(OceanAcc::new, |mut acc, item| {
             emit_ocean_piece(
@@ -592,28 +580,24 @@ fn process_ocean_shapefile_inner(
                 &empty_attrs_bytes,
                 first_emitted,
                 &mut acc,
+                flush_if_full,
             )?;
-            if acc.bytes >= chunk_size {
-                acc.flush(&spill);
-            }
             Ok::<_, RingCapError>(acc)
         })
-        .try_reduce(OceanAcc::new, |mut a, b| {
-            a.merge_from(b);
-            if a.bytes >= chunk_size {
-                a.flush(&spill);
-            }
-            Ok(a)
-        })?;
+        .map(|result| {
+            result.map(|mut acc| {
+                acc.flush(&spill);
+                acc.count
+            })
+        })
+        .try_reduce(|| 0, |a, b| Ok(a + b))?;
 
-    result.merge_from(pre_emit);
-    result.flush(&spill);
     // Every producer above has completed, so the verdict is final.
     let paths = spill
         .finish()
         .map_err(|err| PipelineError::io("ocean sort chunk write failed", err))?;
     sort_writer.adopt_chunk_files(paths);
-    let count = result.count;
+    let count = split_count + descent_count;
 
     eprintln!("  {poly_count} polygons, {count} features");
     Ok((count, hashes))
@@ -679,6 +663,7 @@ fn ocean_sink<'a>(
     attrs_bytes: &'a [u8],
     first_emitted: u8,
     acc: &'a mut OceanAcc,
+    mut after_record: impl FnMut(&mut OceanAcc) + 'a,
 ) -> impl FnMut(PyramidCell, &[u32], PyramidEmitKind) + 'a {
     move |cell: PyramidCell, geom: &[u32], kind: PyramidEmitKind| {
         if cell.z < first_emitted {
@@ -697,12 +682,12 @@ fn ocean_sink<'a>(
             geom,
             attrs_bytes,
         );
-        acc.bytes += range.len() + std::mem::size_of::<sort::PayloadRef>();
         acc.records.push(sort::PayloadRef {
             key,
             offset: range.start,
             len: range.len(),
         });
+        after_record(acc);
     }
 }
 
@@ -714,12 +699,19 @@ fn emit_ocean_piece(
     attrs_bytes: &[u8],
     first_emitted: u8,
     acc: &mut OceanAcc,
+    after_record: impl FnMut(&mut OceanAcc),
 ) -> Result<(), RingCapError> {
     OCEAN_INT_SCRATCH.with(|int_cell| {
         let mut int_scratch = int_cell.borrow_mut();
         let mut scratch = PyramidScratch::new();
         std::mem::swap(&mut scratch.int, &mut *int_scratch);
-        let mut sink = ocean_sink(item.feature_id, attrs_bytes, first_emitted, acc);
+        let mut sink = ocean_sink(
+            item.feature_id,
+            attrs_bytes,
+            first_emitted,
+            acc,
+            after_record,
+        );
         let result = match item.kind {
             OceanWorkKind::Whole(piece_idx) => {
                 emit_shape_pyramid(&pieces[piece_idx], params, &mut scratch, &mut sink)
@@ -749,6 +741,31 @@ mod tests {
         // The sort record payload leads with the raw little-endian osm_id
         // (wire_format.rs layout), not a protobuf message.
         u64::from_le_bytes(data[0..8].try_into().expect("record osm_id"))
+    }
+
+    #[test]
+    fn ocean_sink_spills_before_the_traversal_returns() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("test directory");
+        let writer =
+            SortWriter::new(dir.path(), 1, sort::ChunkCompression::None).expect("sort writer");
+        let spill = sort::SpillCoalescer::new(writer.chunk_sink(), 1);
+        let mut acc = OceanAcc::new();
+        let mut attrs = Vec::new();
+        encode_attrs_bytes(&mut attrs, &[], 1);
+        let cell = PyramidCell { z: 1, tx: 0, ty: 0 };
+        {
+            let mut sink = ocean_sink(77, &attrs, 1, &mut acc, |acc| acc.flush_if_full(&spill, 1));
+            sink(Z0_CELL, &[9, 0, 0], PyramidEmitKind::Fragment);
+            assert_eq!(writer.chunk_count(), 0, "skip zooms outside the window");
+            sink(cell, &[9, 0, 0], PyramidEmitKind::Fragment);
+            assert_eq!(writer.chunk_count(), 1);
+            sink(cell, &[9, 0, 0], PyramidEmitKind::FullFill);
+            assert_eq!(writer.chunk_count(), 2);
+        }
+        assert!(acc.records.is_empty());
+        assert!(acc.payload.is_empty());
+        assert_eq!(acc.count, 2);
+        assert_eq!(spill.finish().expect("spill paths").len(), 2);
     }
 
     #[test]
@@ -788,7 +805,7 @@ mod tests {
 
         let mut fragment_acc = OceanAcc::new();
         let mut fragment_kinds = Vec::new();
-        let mut fragment_sink = ocean_sink(0, &attrs, 0, &mut fragment_acc);
+        let mut fragment_sink = ocean_sink(0, &attrs, 0, &mut fragment_acc, |_| {});
         let mut scratch = PyramidScratch::new();
         emit_shape_pyramid(
             &piece_zero,
@@ -806,7 +823,7 @@ mod tests {
 
         let mut fill_acc = OceanAcc::new();
         let mut fill_kinds = Vec::new();
-        let mut fill_sink = ocean_sink(1, &attrs, 0, &mut fill_acc);
+        let mut fill_sink = ocean_sink(1, &attrs, 0, &mut fill_acc, |_| {});
         let mut scratch = PyramidScratch::new();
         emit_shape_pyramid(
             &piece_one,
@@ -837,7 +854,7 @@ mod tests {
     fn full_fill_uses_canonical_id_and_fragment_keeps_piece_id() {
         let mut acc = OceanAcc::new();
         let attrs = Vec::new();
-        let mut sink = ocean_sink(77, &attrs, 0, &mut acc);
+        let mut sink = ocean_sink(77, &attrs, 0, &mut acc, |_| {});
         sink(Z0_CELL, &[9, 0, 0], PyramidEmitKind::FullFill);
         sink(Z0_CELL, &[9, 0, 0], PyramidEmitKind::Fragment);
         drop(sink);
@@ -847,7 +864,7 @@ mod tests {
             FULL_FILL_FEATURE_ID
         );
         assert_eq!(record_osm_id(acc.records[1].bytes(&acc.payload)), 77);
-        let mut sink = ocean_sink(88, &attrs, 0, &mut acc);
+        let mut sink = ocean_sink(88, &attrs, 0, &mut acc, |_| {});
         sink(Z0_CELL, &[9, 0, 0], PyramidEmitKind::FullFill);
         drop(sink);
         assert_eq!(
@@ -865,7 +882,7 @@ mod tests {
         // truncated record and add_feature_to_layer rejects it.
         let mut attrs = Vec::new();
         encode_attrs_bytes(&mut attrs, &[], 14);
-        let mut sink = ocean_sink(0, &attrs, 0, &mut acc);
+        let mut sink = ocean_sink(0, &attrs, 0, &mut acc, |_| {});
         sink(Z0_CELL, &[9, 0, 0], PyramidEmitKind::Fragment);
         drop(sink);
         let data = acc.records[0].bytes(&acc.payload);

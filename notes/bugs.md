@@ -38,35 +38,14 @@ Reported by the shortbread-matching hunter; in pbfhogg, not elivagar.
 first id per literal and matching compares ids, so a later dictionary entry
 with identical text is missed.
 
-## BUG-008 - Memory budgets are checked only after the unit of work completes
+## BUG-008 - Way admission tickets release before the memory they admit is freed
 
-Reported by the relations, emission, ocean, phase12-actors and
-assemble-schedule hunters; one mechanism at five sites.
-
-- Relation tail: the 8 MiB accumulator threshold is checked after an entire
-  relation finishes (`pipeline/relations.rs` fold body), so one giant relation
-  accumulates all its records first; shrinking capacity afterwards does not
-  undo the peak.
-- Way processing: flush checks run after a whole feature (`phase12/ways.rs`).
-- Ocean: the 4 MiB threshold is checked after `split_for_parallel` or a whole
-  work item returns; collected preparation results hold many residual
-  accumulators at once (`ocean/emit.rs`).
-- Way admission: tickets cover block and plan bytes and release on result
-  send, not covering queued `way_puts`, emission scratch or coalescer buffers
-  being written; member-coordinate clones can stay queued after release.
-- Assemble: the result channel is unbounded; `parked_bytes` is charged only
-  when the writer receives a batch and subtracted before its items are
-  written (`assemble/schedule.rs`), so completed batches in the channel, the
-  batch being drained, unused payload capacity and run-copy descriptors are
-  not counted, and producers keep claiming partitions; admission is only at
-  partition boundaries.
-
-Proposed by the assemble hunter: credits attached to storage ownership,
-reserved before admission and held through channels, reordering and
-asynchronous writes until release, bounding descriptor counts as well as
-bytes, with an exclusive allowance for oversized tiles, designed so later work
-cannot take all credits the earliest unfinished range needs. The relations
-hunter: write through a bounded flushing `FeatureRecordSink` during traversal.
+Reported by the phase12-actors hunter. The relation tail, way processing,
+ocean and assemble sites of this finding are fixed. Remaining: way admission
+tickets cover block and plan bytes and release on result send, not covering
+queued `way_puts`, emission scratch or coalescer buffers being written;
+member-coordinate clones can stay queued after release. Proposed: hold the
+ticket's credit until the memory it admitted is actually released.
 
 ---
 
@@ -80,13 +59,6 @@ clipping uses buffered rectangles and polygon coverage includes the buffer
 (`pyramid.rs`). A point or line just inside one tile is never emitted into a
 neighbour whose buffer contains it. The code establishes the omission; a
 visible rendering defect was not established. Fixing it changes output.
-
-## BUG-012 - `MAX_LINE_VERTICES` does not bound lines that skip the merger
-
-Reported by the line-kernels hunter. The merger now splits oversized
-segments at shared vertices, but single-segment features skip it in
-`mvt/merge.rs` and assembly skips it at z14 (`assemble/encode.rs`), so the
-cap is still no hard bound on tile geometry size on those paths.
 
 ---
 
