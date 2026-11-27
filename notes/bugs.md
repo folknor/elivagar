@@ -38,14 +38,29 @@ Reported by the shortbread-matching hunter; in pbfhogg, not elivagar.
 first id per literal and matching compares ids, so a later dictionary entry
 with identical text is missed.
 
-## BUG-008 - Way admission tickets release before the memory they admit is freed
+## BUG-026 - The profile disagrees with the Shortbread spec fixtures in several places
 
-Reported by the phase12-actors hunter. The relation tail, way processing,
-ocean and assemble sites of this finding are fixed. Remaining: way admission
-tickets cover block and plan bytes and release on result send, not covering
-queued `way_puts`, emission scratch or coalescer buffers being written;
-member-coordinate clones can stay queued after release. Proposed: hold the
-ticket's credit until the memory it admitted is actually released.
+Found when the spec harness was made strict (the discrepancies are pinned as
+named exceptions in `shortbread_tests.rs` and `shortbread/fixture_tests.rs`, so
+the harness passes; each needs a decision: fix the profile, or keep and
+document the divergence):
+
+- The address polygon fixture expects integer `123`; the profile keeps the
+  house number as text `"123"`.
+- The dock fixture expects `way_area`; the profile omits it on water polygon
+  matches.
+- Closed dam and pier ways also match `dam_lines` and `pier_lines`.
+- Parking polygons also match `pois`, for both input geometries.
+- Named pedestrian polygons also match `streets` and `street_labels` as closed
+  ways; the pedestrian bridge case (`highway=service`) also matches `streets`.
+- All five boundary label examples also match `boundaries` as closed ways.
+- The fixture gates `tunnel` and `bridge` at z11 on water lines, water line
+  labels and street polygons; the profile leaves them ungated, which changes
+  visibility below z11 on water lines. `streets.rail` is also ungated (the
+  layer starts at z5).
+
+Several of these (the extra line and street matches) may be deliberate
+profile choices; nothing records which.
 
 ---
 

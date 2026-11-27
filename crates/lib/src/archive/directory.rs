@@ -300,6 +300,98 @@ pub(crate) fn decode_directory(data: &[u8]) -> Result<Vec<WireEntry>, DecodeErro
 mod tests {
     use super::*;
 
+    #[test]
+    fn directory_uses_column_order_and_offset_sentinels() {
+        let entries = [
+            WireEntry {
+                tile_id: 5,
+                offset: 0,
+                length: 100,
+                run_length: 3,
+            },
+            WireEntry {
+                tile_id: 10,
+                offset: 100,
+                length: 50,
+                run_length: 1,
+            },
+            WireEntry {
+                tile_id: 17,
+                offset: 500,
+                length: 25,
+                run_length: 0,
+            },
+        ];
+        let bytes = [
+            3, // Entry count
+            5, 5, 7, // Tile ID deltas
+            3, 1, 0, // Run lengths (zero marks a leaf pointer)
+            100, 50, 25, // Payload lengths
+            1, 0, 0xF5, 0x03, // Offset zero, contiguous offset, and explicit offset 500
+        ];
+
+        assert_eq!(
+            encode_directory(&entries)
+                .expect("encode directory")
+                .as_slice(),
+            &bytes[..]
+        );
+        assert_eq!(
+            decode_directory(&bytes)
+                .expect("decode directory")
+                .as_slice(),
+            &entries[..]
+        );
+    }
+
+    #[test]
+    fn directory_roundtrip_preserves_generated_entries() {
+        let mut state = 0xD1B5_4A32_D192_ED03_u64;
+
+        for case in 0_usize..128 {
+            let count = case % 48;
+            let mut entries: Vec<WireEntry> = Vec::with_capacity(count);
+            let mut tile_id = 0_u64;
+            let mut offset;
+
+            for index in 0..count {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                if index == 0 {
+                    tile_id = state % 5;
+                    offset = state % 100;
+                } else {
+                    tile_id += state % 11 + 1;
+                    let previous = entries.last().expect("previous entry exists");
+                    let end = previous.offset + u64::from(previous.length);
+                    offset = if state & 1 == 0 {
+                        end
+                    } else {
+                        end + (state % 53) + 1
+                    };
+                }
+
+                let value = u32::try_from(state >> 32).expect("shifted random value fits u32");
+                let length = value;
+                let run_length = if state & 4 == 0 { 0 } else { value };
+                entries.push(WireEntry {
+                    tile_id,
+                    offset,
+                    length,
+                    run_length,
+                });
+            }
+
+            let encoded = encode_directory(&entries).expect("encode generated directory");
+            let decoded = decode_directory(&encoded).expect("decode generated directory");
+            assert_eq!(
+                decoded, entries,
+                "directory roundtrip failed in case {case}"
+            );
+        }
+    }
+
     fn encode_directory_raw(
         tile_deltas: &[u64],
         run_lengths: &[u64],

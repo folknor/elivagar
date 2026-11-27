@@ -114,13 +114,11 @@ pub(super) struct WayDispatch {
 impl WayDispatch {
     pub(super) fn spawn(cfg: WayDispatchConfig, way_index: WayIndexWriter) -> Self {
         let (block_tx, block_rx) = std::sync::mpsc::sync_channel::<WayBlock>(1);
-        // Capacity must be at least the in-flight task ceiling: rayon tasks
-        // block on send() while holding a rayon thread. If capacity < inflight
-        // tasks, blocked senders tie up all rayon threads, the dispatcher
-        // (which runs inside rayon::in_place_scope) can't make progress, and
-        // the pool deadlocks.
+        // Every send holds an admission ticket, as does every queued result.
+        // Give the channel room for all tickets so sending cannot tie up a
+        // rayon worker waiting for the drain.
         let (result_tx, result_rx) =
-            std::sync::mpsc::sync_channel::<WayTaskResult>(cfg.admission.max_inflight);
+            std::sync::mpsc::sync_channel::<AdmittedWayResult>(cfg.admission.max_inflight);
 
         // The dispatcher takes cfg; the drain keeps its own failure handle.
         let counters = Arc::clone(&cfg.counters);
@@ -198,33 +196,28 @@ impl Drop for WayDispatch {
 
 /// The way-phase admission control: a count ceiling (primary) and a raw-byte
 /// budget (safety net against individually huge blocks; see the default's
-/// comment in `crate::resources`). A claim waits and returns a ticket; plan
-/// bytes are added to the ticket without waiting; dropping the ticket - after
-/// the task's result is sent, or on unwind if the task panics - releases
-/// everything it holds, so a panicking task cannot leave the dispatcher
-/// asleep on capacity that will never come back.
-struct Admission<'a> {
+/// comment in `crate::resources`). Only the dispatcher waits for capacity.
+/// The task adds plan bytes without waiting and the drain releases the
+/// ticket after consuming the result. Discarding work also drops its ticket.
+struct Admission {
     inflight: std::sync::Mutex<(usize, usize)>,
     cvar: std::sync::Condvar,
     max_inflight: usize,
     budget: usize,
-    hwm: &'a AtomicUsize,
+    counters: Arc<WayCounters>,
 }
 
-impl<'a> Admission<'a> {
-    fn new(admission: WayAdmission, hwm: &'a AtomicUsize) -> Self {
+impl Admission {
+    fn new(admission: WayAdmission, counters: Arc<WayCounters>) -> Self {
         Self {
             inflight: std::sync::Mutex::new((0, 0)),
             cvar: std::sync::Condvar::new(),
             max_inflight: admission.max_inflight,
             budget: admission.budget,
-            hwm,
+            counters,
         }
     }
 
-    /// Wait for capacity for a block of `cost` bytes. Always admits at least
-    /// one task - a single block over the byte budget must not deadlock the
-    /// condvar (no in-flight tasks means no notify, a permanent sleep).
     fn lock(&self) -> std::sync::MutexGuard<'_, (usize, usize)> {
         // No code panics while holding this lock, so poisoning can only come
         // from an unrelated unwind; the counts stay consistent either way.
@@ -233,7 +226,9 @@ impl<'a> Admission<'a> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn claim(&self, cost: usize) -> Ticket<'_> {
+    /// Wait for capacity for a block of `cost` bytes. Always admit the first
+    /// block, since a single block can exceed the byte budget.
+    fn claim(self: &Arc<Self>, cost: usize) -> Ticket {
         let _wait = wait_span(&WAIT.way_budget);
         let mut guard = self
             .cvar
@@ -243,21 +238,23 @@ impl<'a> Admission<'a> {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.0 += 1;
         guard.1 += cost;
-        self.hwm.fetch_max(guard.1, Ordering::Relaxed);
+        self.counters
+            .inflight_hwm
+            .fetch_max(guard.1, Ordering::Relaxed);
         Ticket {
-            admission: self,
+            admission: Arc::clone(self),
             bytes: cost,
         }
     }
 }
 
-/// One admitted task's share of the in-flight count and bytes.
-struct Ticket<'a> {
-    admission: &'a Admission<'a>,
+/// One block's share of the in-flight count and bytes, through result drain.
+struct Ticket {
+    admission: Arc<Admission>,
     bytes: usize,
 }
 
-impl Ticket<'_> {
+impl Ticket {
     /// Account bytes learned inside a task without waiting: blocking a rayon
     /// task on the budget condvar can deadlock the pool (every thread
     /// waiting, no completions to free budget).
@@ -265,11 +262,14 @@ impl Ticket<'_> {
         let mut guard = self.admission.lock();
         guard.1 += bytes;
         self.bytes += bytes;
-        self.admission.hwm.fetch_max(guard.1, Ordering::Relaxed);
+        self.admission
+            .counters
+            .inflight_hwm
+            .fetch_max(guard.1, Ordering::Relaxed);
     }
 }
 
-impl Drop for Ticket<'_> {
+impl Drop for Ticket {
     fn drop(&mut self) {
         let mut guard = self.admission.lock();
         guard.0 -= 1;
@@ -288,19 +288,17 @@ impl Drop for Ticket<'_> {
 fn dispatch(
     cfg: &WayDispatchConfig,
     block_rx: &std::sync::mpsc::Receiver<WayBlock>,
-    result_tx: std::sync::mpsc::SyncSender<WayTaskResult>,
+    result_tx: std::sync::mpsc::SyncSender<AdmittedWayResult>,
 ) {
-    let admission = Admission::new(cfg.admission, &cfg.counters.inflight_hwm);
-    let admission = &admission;
+    let admission = Arc::new(Admission::new(cfg.admission, Arc::clone(&cfg.counters)));
     let acc_flush_bytes = cfg.sort_chunk_budget.min(WAY_ACC_FLUSH_BYTES);
     rayon::in_place_scope(|s| {
         while let Ok(way_block) = block_rx.recv() {
             let block_cost = way_block.block.decompressed_size();
-            let mut ticket = admission.claim(block_cost);
+            let ticket = admission.claim(block_cost);
             let tx = result_tx.clone();
             s.spawn(move |_| {
-                run_way_task(cfg, &way_block, acc_flush_bytes, &mut ticket, &tx);
-                // The ticket drops here, after the result send.
+                run_way_task(cfg, ticket, way_block, acc_flush_bytes, &tx);
             });
         }
     });
@@ -313,10 +311,10 @@ fn dispatch(
 /// The plans' bytes are added to the task's admission ticket.
 fn run_way_task(
     cfg: &WayDispatchConfig,
-    way_block: &WayBlock,
+    mut ticket: Ticket,
+    way_block: WayBlock,
     acc_flush_bytes: usize,
-    ticket: &mut Ticket<'_>,
-    tx: &std::sync::mpsc::SyncSender<WayTaskResult>,
+    tx: &std::sync::mpsc::SyncSender<AdmittedWayResult>,
 ) {
     // The run is already failing: nothing this block emits would be kept.
     if cfg.counters.failed() {
@@ -399,25 +397,34 @@ fn run_way_task(
     // coalescer instead of funneling through the drain thread's serial
     // sort_writer pushes - measured on germany locations: 12.3 GB of records
     // through one thread, 141s of tasks blocked on way_result_send behind it.
+    drop(plans);
+    drop(way_block);
     let result = acc.finish();
-    {
-        // Blocked here means the drain thread is the choke - tasks queue
-        // behind its result channel while holding a rayon thread.
-        let _wait = wait_span(&WAIT.way_result_send);
-        // A closed result channel means the drain is gone, which only
-        // happens when its thread panicked; that panic surfaces at its join.
-        drop(tx.send(result));
-    }
+    let _wait = wait_span(&WAIT.way_result_send);
+    // A closed result channel means the drain is gone, which only
+    // happens when its thread panicked; that panic surfaces at its join.
+    drop(tx.send(AdmittedWayResult {
+        result,
+        _ticket: ticket,
+    }));
+}
+
+struct AdmittedWayResult {
+    result: WayTaskResult,
+    // Keep the block and plan charge while the drain owns the accumulated
+    // coordinate clones. Field order drops those clones first if the
+    // result is discarded.
+    _ticket: Ticket,
 }
 
 /// What a finished task ships to the drain. It carries no records: every
 /// record left through the spill coalescer when the acc finished.
-pub(super) struct WayTaskResult {
-    pub(super) count: u64,
-    pub(super) tally: RecordTally,
-    pub(super) fanout: FanoutStats,
-    pub(super) way_puts: Vec<(WayId, Vec<LatLonE7>)>,
-    pub(super) location_extent: CoordinateExtent,
+struct WayTaskResult {
+    count: u64,
+    tally: RecordTally,
+    fanout: FanoutStats,
+    way_puts: Vec<(WayId, Vec<LatLonE7>)>,
+    location_extent: CoordinateExtent,
 }
 
 /// A task-local accumulator: the record sink plus scratch reused across the
@@ -468,11 +475,12 @@ impl<'a> WayAcc<'a> {
 /// meets a closed channel; `Router::finish` takes the failure before the
 /// writer is ever finalized.
 #[hotpath::measure]
-pub(super) fn drain_way_task_result(
-    result: WayTaskResult,
+fn drain_way_task_result(
+    admitted: AdmittedWayResult,
     drained: &mut WayDrained,
     counters: &WayCounters,
 ) {
+    let result = admitted.result;
     drained.extent.merge(result.location_extent);
     if !drained.index_failed {
         for (way_id, coords_e7) in result.way_puts {
@@ -820,6 +828,62 @@ mod boundary_synthesis_tests {
     fn no_meta_and_no_own_tags_synthesizes_nothing() {
         let meta = BoundaryWayMeta::default();
         assert!(synthesize(&[("highway", "residential")], &meta).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod admission_tests {
+    use super::*;
+
+    #[test]
+    fn queued_way_puts_hold_admission_until_drained() {
+        let counters = Arc::new(WayCounters::default());
+        let admission = Arc::new(Admission::new(
+            WayAdmission {
+                budget: 64,
+                max_inflight: 1,
+                node_workers: 1,
+            },
+            Arc::clone(&counters),
+        ));
+        let mut ticket = admission.claim(32);
+        ticket.add(32);
+
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("test directory");
+        let mut drained = WayDrained {
+            way_index: WayIndexWriter::create(dir.path()).expect("way index"),
+            tally: RecordTally::default(),
+            features: 0,
+            fanout: FanoutStats::new(),
+            extent: CoordinateExtent::default(),
+            index_failed: false,
+        };
+        let way_id = WayId::new(7);
+        let coords = [LatLonE7::new(10, 20), LatLonE7::new(30, 40)];
+        let result = WayTaskResult {
+            count: 0,
+            tally: RecordTally::default(),
+            fanout: FanoutStats::new(),
+            way_puts: vec![(way_id, coords.to_vec())],
+            location_extent: CoordinateExtent::default(),
+        };
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let queued = AdmittedWayResult {
+            result,
+            _ticket: ticket,
+        };
+        assert!(tx.send(queued).is_ok());
+        assert_eq!(*admission.lock(), (1, 64));
+        let queued = rx.recv().expect("queued result");
+        assert_eq!(*admission.lock(), (1, 64));
+
+        drain_way_task_result(queued, &mut drained, &counters);
+        assert_eq!(*admission.lock(), (0, 0));
+        let index = drained
+            .way_index
+            .finish_writing()
+            .expect("finish way index");
+        assert_eq!(index.get(way_id).expect("read way"), Some(coords.to_vec()));
     }
 }
 

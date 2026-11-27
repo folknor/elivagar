@@ -12,6 +12,14 @@ validator, since the MVT command grammar checks do not apply. Surfaced by the
 2026-10-28 design hunt; set aside at triage on 2026-11-04 as a new capability
 rather than a fix.
 
+## Ocean workers build a fresh fragment pool per work item
+
+Ocean emission reuses each worker's inner overlay scratch across work items
+but creates a new outer `PyramidScratch` fragment pool for every item
+(`emit_ocean_piece` in ocean/emit.rs), so the world `ocean-build` reallocates
+fragment buffers about 14.5K times per pass. Check with `brokkr bench --alloc`
+on an ocean-build bench whether reusing the pool per worker is measurable.
+
 ## Planet assemble parallelism and memory
 
 Open after the 2026-11-16 planet round (measurements in the "Planet

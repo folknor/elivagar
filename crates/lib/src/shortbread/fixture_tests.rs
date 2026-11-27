@@ -96,12 +96,12 @@ fn complete<'a>(case: &[Tag<'a>], included: &[Case<'a>]) -> Case<'a> {
         .unwrap_or_else(|| panic!("fixture condition is incompatible with the layer: {case:?}"))
 }
 
-fn layer_match(
+fn layer_matches(
     layer: Layer,
     geom: OsmGeomType,
     case: &[Tag<'_>],
     area_m2: f64,
-) -> Option<LayerMatch> {
+) -> Vec<LayerMatch> {
     let mut tags: Vec<_> = case
         .iter()
         .map(|(key, value)| (*key, value.as_ref()))
@@ -112,7 +112,25 @@ fn layer_match(
     match_element(&Tags(&tags), geom, None)
         .finish(|| area_m2)
         .into_iter()
-        .find(|hit| hit.layer == layer)
+        .filter(|hit| hit.layer == layer)
+        .collect()
+}
+
+fn require_layer_match(
+    layer: Layer,
+    geom: OsmGeomType,
+    case: &[Tag<'_>],
+    area_m2: f64,
+) -> LayerMatch {
+    let [hit] = layer_matches(layer, geom, case, area_m2)
+        .try_into()
+        .unwrap_or_else(|hits: Vec<_>| {
+            panic!(
+                "{layer:?} {geom:?} {case:?}: expected one hit, got {}",
+                hits.len(),
+            )
+        });
+    hit
 }
 
 // These fixture values already differ from the compiled profile. Assert
@@ -177,8 +195,7 @@ fn check_zoom_overrides(layer: Layer, geom: OsmGeomType, min_zoom: &Value, inclu
         return;
     };
     for (zoom, predicate) in overrides {
-        let zoom = u8::try_from(zoom.as_u64().expect("override zoom is an integer"))
-            .expect("override zoom fits in u8");
+        let zoom = fixture_zoom(zoom).expect("override zoom");
         let (cases, area) = if let Some(expr) = predicate.as_str() {
             assert_eq!(layer, Layer::BoundaryLabels);
             let area = match expr {
@@ -195,14 +212,27 @@ fn check_zoom_overrides(layer: Layer, geom: OsmGeomType, min_zoom: &Value, inclu
         };
         for case in cases {
             let case = complete(&case, included);
-            let hit = layer_match(layer, geom, &case, area)
-                .unwrap_or_else(|| panic!("{layer:?}: no override match for {case:?}"));
+            let hit = require_layer_match(layer, geom, &case, area);
             assert_eq!(
                 hit.min_zoom,
                 expected_zoom(layer, &case, zoom),
-                "{layer:?}: {case:?}"
+                "{layer:?} {geom:?}: {case:?}",
             );
         }
+    }
+}
+
+fn expected_attribute_zoom(layer: Layer, key: &str, fixture_zoom: u8) -> u8 {
+    match (layer, key, fixture_zoom) {
+        // Water flags are visible as soon as the line is visible, including at z9.
+        (Layer::WaterLines, "tunnel" | "bridge", 11) => 0,
+        // Water labels already start at z12 or later.
+        (Layer::WaterLinesLabels, "tunnel" | "bridge", 11) => 0,
+        // Street polygons already start at z11 or later.
+        (Layer::StreetPolygons, "tunnel" | "bridge", 11) => 0,
+        // The streets layer floor already makes the rail attribute's z5 gate redundant.
+        (Layer::Streets, "rail", 5) => 0,
+        _ => fixture_zoom,
     }
 }
 
@@ -212,54 +242,79 @@ fn check_attribute_filters(
     feature: &Value,
     included: &[Case<'_>],
 ) {
-    if let Some(attributes) = feature["attributes"].as_sequence() {
-        for attr in attributes.iter().filter(|a| !a["include_when"].is_null()) {
-            let key = attr["key"].as_str().expect("attribute key");
-            let source_key = attr["tag_value"].as_str().unwrap_or(key);
-            for case in filter_cases(&attr["include_when"], false, included) {
-                if layer == Layer::Pois && case.iter().any(|(k, v)| missing_poi(k, v)) {
-                    continue; // Already checked that the feature itself is absent.
-                }
-                let mut case = complete(&case, included);
-                if !case.iter().any(|(k, _)| *k == source_key) {
-                    case.push((source_key, Cow::Borrowed("sample")));
-                }
-                let hit = layer_match(layer, geom, &case, 0.0).unwrap_or_else(|| {
-                    panic!("{layer:?}: no match for attribute {key} on {case:?}")
-                });
-                assert!(
-                    hit.attrs.iter().any(|a| a.key().name() == key),
-                    "{layer:?}: no attribute {key} for {case:?}",
-                );
+    let Some(attributes) = feature["attributes"].as_sequence() else {
+        return;
+    };
+    for attr in attributes {
+        let condition = &attr["include_when"];
+        let zoom = fixture_zoom(&attr["min_zoom"]);
+        let cases = if !condition.is_null() {
+            filter_cases(condition, false, included)
+        } else if zoom.is_some() {
+            vec![Vec::new()]
+        } else {
+            continue;
+        };
+        let key = attr["key"].as_str().expect("attribute key");
+        let source_key = attr["tag_value"].as_str().unwrap_or(key);
+        let expected_zoom = expected_attribute_zoom(layer, key, zoom.unwrap_or(0));
+        for case in cases {
+            if layer == Layer::Pois && case.iter().any(|(k, v)| missing_poi(k, v)) {
+                continue; // Already checked that the feature itself is absent.
             }
+            let mut case = complete(&case, included);
+            if !case.iter().any(|(k, _)| *k == source_key) {
+                case.push((source_key, Cow::Borrowed("sample")));
+            }
+            let hit = require_layer_match(layer, geom, &case, 0.0);
+            let attrs: Vec<_> = hit.attrs.iter().filter(|a| a.key().name() == key).collect();
+            let [actual] = attrs.as_slice() else {
+                panic!("{layer:?} {geom:?} {case:?}: expected one {key} attribute");
+            };
+            assert_eq!(
+                actual.min_zoom(),
+                expected_zoom,
+                "{layer:?} {geom:?} {case:?}: {key} minimum zoom",
+            );
         }
     }
 }
 
-fn check_feature(layer: Layer, feature: &Value) {
-    let geom = match feature["geometry"].as_str().expect("feature geometry") {
-        "point" => OsmGeomType::Node,
-        "line" => OsmGeomType::OpenWay,
-        "polygon"
-        | "polygon_centroid"
-        | "polygon_centroid_if_convex"
-        | "polygon_point_on_surface" => OsmGeomType::ClosedWay,
-        geom => panic!("unknown feature geometry: {geom}"),
-    };
+// None means "no zoom given"; a malformed zoom is a broken fixture and panics.
+#[allow(clippy::unwrap_in_result)]
+fn fixture_zoom(value: &Value) -> Option<u8> {
+    if value.is_null() {
+        return None;
+    }
+    let zoom = u8::try_from(value.as_u64().expect("integer zoom")).expect("zoom fits in u8");
+    assert!(zoom <= MAX_ZOOM, "fixture zoom {zoom} exceeds z{MAX_ZOOM}");
+    Some(zoom)
+}
+
+fn check_feature(layer: Layer, geom: OsmGeomType, feature: &Value) {
     let included = filter_cases(&feature["include_when"], false, &[]);
     assert!(!included.is_empty(), "{layer:?} has no inclusion cases");
     for case in &included {
         let absent = layer == Layer::Pois
             && case.iter().any(|(key, value)| missing_poi(key, value))
             || layer == Layer::Sites && has_tag(case, "leisure", "sports_center");
+        let hits = layer_matches(layer, geom, case, 0.0);
         assert_eq!(
-            layer_match(layer, geom, case, 0.0).is_none(),
-            absent,
-            "{layer:?}: {case:?}"
+            hits.len(),
+            usize::from(!absent),
+            "{layer:?} {geom:?}: {case:?}",
         );
+        if layer == Layer::BoundaryLabels {
+            let default_zoom = fixture_zoom(&feature["min_zoom"]["default_value"])
+                .expect("boundary label default zoom");
+            assert_eq!(
+                hits[0].min_zoom, default_zoom,
+                "{layer:?} {geom:?}: {case:?}",
+            );
+        }
         if layer == Layer::Sites && absent {
             let osm_spelling = vec![("leisure", Cow::Borrowed("sports_centre"))];
-            assert!(layer_match(layer, geom, &osm_spelling, 0.0).is_some());
+            require_layer_match(layer, geom, &osm_spelling, 0.0);
         }
     }
     check_zoom_overrides(layer, geom, &feature["min_zoom"], &included);
@@ -285,8 +340,22 @@ fn profile_covers_upstream_filters_and_zoom_overrides() {
         {
             if feature["source"].as_str() == Some("ocean") {
                 assert!(matches!(&layer_id.spec().matcher, Matcher::External));
-            } else {
-                check_feature(layer_id, feature);
+                continue;
+            }
+            let geometry = feature["geometry"].as_str().expect("feature geometry");
+            let geometries: &[OsmGeomType] = match geometry {
+                "point" => &[OsmGeomType::Node],
+                "line" => &[OsmGeomType::OpenWay],
+                "polygon"
+                | "polygon_centroid"
+                | "polygon_centroid_if_convex"
+                | "polygon_point_on_surface" => {
+                    &[OsmGeomType::ClosedWay, OsmGeomType::MultiPolygon]
+                }
+                geom => panic!("unknown feature geometry: {geom}"),
+            };
+            for &geom in geometries {
+                check_feature(layer_id, geom, feature);
             }
         }
     }

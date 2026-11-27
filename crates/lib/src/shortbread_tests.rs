@@ -422,6 +422,40 @@ fn test_layer_count() {
 }
 
 #[test]
+fn all_layers_have_consistent_profile_and_vector_layer_descriptors() {
+    use std::collections::BTreeSet;
+
+    let tileset = crate::pipeline::shortbread_tileset(&Layer::ALL);
+    assert_eq!(PROFILE.len(), Layer::ALL.len());
+    assert_eq!(tileset.vector_layers.len(), Layer::ALL.len());
+    assert_eq!(MAX_ZOOM, 14);
+
+    let mut names = BTreeSet::new();
+    for (index, layer) in Layer::ALL.into_iter().enumerate() {
+        let name = layer.name();
+        let row = &PROFILE[index];
+        let declaration = &tileset.vector_layers[index];
+        assert!(!name.is_empty());
+        assert!(names.insert(name), "duplicate layer name {name}");
+        assert_eq!(Layer::from_name(name), Some(layer));
+        assert_eq!(row.layer, layer, "profile row for {name}");
+        assert_eq!(usize::from(layer.tile_order()), index, "{name} tile order",);
+        assert!(
+            crate::tiling::ZoomRange::new(layer.min_zoom(), MAX_ZOOM).is_some(),
+            "{name} has an invalid zoom range",
+        );
+        assert_eq!(declaration.id, name);
+        assert_eq!(declaration.min_zoom, layer.min_zoom(), "{name}");
+        assert_eq!(declaration.fields, layer.fields(), "{name}");
+        assert_eq!(
+            declaration.fields.len(),
+            row.fields.len(),
+            "{name} has duplicate field names",
+        );
+    }
+}
+
+#[test]
 fn test_water_polygon_natural_water() {
     let tags = Tags(&[("natural", "water")]);
     let matches = match_element(&tags, OsmGeomType::ClosedWay);
@@ -1080,275 +1114,297 @@ fn test_motorway_junction() {
 // YAML spec test - validates against Planetiler's shortbread.spec.yml
 // -----------------------------------------------------------------------
 
-fn input_geom_type(geom_str: &str) -> OsmGeomType {
-    match geom_str {
-        "point" => OsmGeomType::Node,
-        "line" => OsmGeomType::OpenWay,
-        "polygon" => OsmGeomType::ClosedWay,
-        s if s.starts_with("POLYGON") => OsmGeomType::ClosedWay,
+fn input_geom_types(geom: &str) -> &'static [OsmGeomType] {
+    match geom {
+        "point" => &[OsmGeomType::Node],
+        "line" => &[OsmGeomType::OpenWay],
+        s if s == "polygon" || s.starts_with("POLYGON") => {
+            &[OsmGeomType::ClosedWay, OsmGeomType::MultiPolygon]
+        }
         other => panic!("unknown input geometry: {other}"),
     }
 }
 
-fn acceptable_geom_expects(output_geom: &str, input_geom: &str) -> Vec<GeomExpect> {
-    match (output_geom, input_geom) {
-        ("polygon", _) => vec![GeomExpect::Polygon],
-        ("line", _) => vec![GeomExpect::Line],
-        ("point", "point") => vec![GeomExpect::Point],
-        ("point", _) => vec![
-            GeomExpect::PolygonCentroid,
-            GeomExpect::PolygonPointOnSurface,
-        ],
-        _ => panic!("unknown output geometry: {output_geom}"),
+// None means "no zoom given"; a malformed zoom is a broken spec and panics.
+#[allow(clippy::unwrap_in_result)]
+fn spec_zoom(value: &serde_yaml::Value) -> Option<u8> {
+    if value.is_null() {
+        return None;
+    }
+    let zoom = u8::try_from(value.as_u64().expect("integer zoom")).expect("zoom fits in u8");
+    assert!(zoom <= MAX_ZOOM, "spec zoom {zoom} exceeds z{MAX_ZOOM}");
+    Some(zoom)
+}
+
+fn yaml_to_attr_value(value: &serde_yaml::Value) -> AttrValue {
+    use serde_yaml::Value;
+    match value {
+        Value::Bool(value) => AttrValue::Bool(*value),
+        Value::Number(value) => match value.as_i64() {
+            Some(value) => AttrValue::Int(value),
+            None => AttrValue::Float(value.as_f64().expect("attribute number")),
+        },
+        Value::String(value) => AttrValue::Str(Cow::Owned(value.clone())),
+        _ => panic!("expected a scalar attribute, got {value:?}"),
     }
 }
 
-fn yaml_to_attr_value(v: &serde_yaml::Value) -> Option<AttrValue> {
-    use serde_yaml::Value;
-    match v {
-        Value::Bool(b) => Some(AttrValue::Bool(*b)),
-        Value::Number(n) => {
-            if let Some(i) = n.as_i64() {
-                Some(AttrValue::Int(i))
-            } else {
-                n.as_f64().map(AttrValue::Float)
+fn spec_area_m2(outputs: &[serde_yaml::Value]) -> f64 {
+    // The examples give the measured boundary area in hectares. Supply it
+    // to Hits::finish in square metres to exercise the matcher's area rule.
+    outputs
+        .iter()
+        .find(|output| output["layer"].as_str() == Some("boundary_labels"))
+        .map_or(0.0, |output| {
+            output["tags"]["way_area"]
+                .as_f64()
+                .expect("boundary area in hectares")
+                * 10_000.0
+        })
+}
+
+fn known_extra_spec_hits(name: &str, geom: OsmGeomType) -> &'static [(Layer, GeomExpect, u8)] {
+    use GeomExpect::{Line, PolygonPointOnSurface};
+    match (name, geom) {
+        // Closed dams and piers also match the corresponding line layer.
+        ("waterway=dam polygon", OsmGeomType::ClosedWay) => &[(Layer::DamLines, Line, 12)],
+        ("man_made=pier polygon", OsmGeomType::ClosedWay) => &[(Layer::PierLines, Line, 12)],
+        // Parking matches both the site polygon and POI rules.
+        ("amenity=parking", OsmGeomType::ClosedWay | OsmGeomType::MultiPolygon) => {
+            &[(Layer::Pois, PolygonPointOnSurface, 14)]
+        }
+        // Closed pedestrian ways also match the street and named street line rules.
+        (
+            "pedestrian polygon"
+            | "pedestrian polygon without area=yes gets also interpreted as an polygon",
+            OsmGeomType::ClosedWay,
+        ) => &[(Layer::Streets, Line, 13), (Layer::StreetLabels, Line, 14)],
+        // The closed highway=service bridge also matches the street line rule.
+        ("pedestrian polygon bridge", OsmGeomType::ClosedWay) => &[(Layer::Streets, Line, 13)],
+        // Closed boundary ways carry their own admin tags and also match boundary lines.
+        (
+            "boundary_labels"
+            | "boundary_labels admin_level=2 z4"
+            | "boundary_labels admin_level=2 z3"
+            | "boundary_labels admin_level=2 z2",
+            OsmGeomType::ClosedWay,
+        ) => &[(Layer::Boundaries, Line, 0)],
+        ("boundary_labels admin_level=4 z3", OsmGeomType::ClosedWay) => {
+            &[(Layer::Boundaries, Line, 7)]
+        }
+        _ => &[],
+    }
+}
+
+fn check_spec_attrs(name: &str, context: &str, output: &serde_yaml::Value, matched: &LayerMatch) {
+    let zoom = spec_zoom(&output["at_zoom"]).unwrap_or(MAX_ZOOM);
+    let mut attrs = std::collections::BTreeMap::new();
+    for attr in matched.attrs.iter().filter(|attr| attr.visible_at(zoom)) {
+        let key = attr.key().name();
+        assert!(
+            attrs.insert(key, attr.value()).is_none(),
+            "{context}: duplicate {key} at z{zoom}",
+        );
+    }
+    if let Some(tags) = output["tags"].as_mapping() {
+        for (key, value) in tags {
+            let key = key.as_str().expect("attribute key");
+            let actual = attrs.remove(key);
+            let expected = yaml_to_attr_value(value);
+            match (name, matched.layer, key, expected) {
+                // Water polygon hits currently have no way_area attribute.
+                ("waterway=dock", Layer::WaterPolygons, "way_area", AttrValue::Float(_)) => {
+                    assert_eq!(actual, None, "{context}: water area discrepancy changed");
+                }
+                // House numbers preserve the original OSM text, including nonnumeric values.
+                (
+                    "address polygon with house number",
+                    Layer::Addresses,
+                    "housenumber",
+                    AttrValue::Int(123),
+                ) => {
+                    assert_eq!(
+                        actual,
+                        Some(&AttrValue::Str(Cow::Borrowed("123"))),
+                        "{context}: {key}",
+                    );
+                }
+                // A missing false flag has the same meaning to the tile consumer.
+                (_, _, _, AttrValue::Bool(false)) if actual.is_none() => {}
+                (_, _, _, expected) => {
+                    let equal = match actual {
+                        Some(AttrValue::Kind(kind)) => {
+                            expected == AttrValue::Str(Cow::Borrowed(kind.name()))
+                        }
+                        _ => actual == Some(&expected),
+                    };
+                    assert!(
+                        equal,
+                        "{context}: {key} at z{zoom}: expected {expected:?}, got {actual:?}",
+                    );
+                }
             }
         }
-        Value::String(s) => match s.as_str() {
-            "true" => Some(AttrValue::Bool(true)),
-            "false" => Some(AttrValue::Bool(false)),
-            _ => Some(AttrValue::Str(Cow::Owned(s.clone()))),
-        },
-        _ => None,
+    }
+    if output["allow_extra_tags"].as_bool() == Some(false) {
+        assert!(
+            attrs.is_empty(),
+            "{context}: extra attributes at z{zoom}: {attrs:?}",
+        );
     }
 }
 
-fn attr_values_match(key: &str, expected: &AttrValue, actual: &AttrValue) -> bool {
-    let _ = key;
-    match (expected, actual) {
-        (AttrValue::Float(e), AttrValue::Float(a)) => (e - a).abs() < e.abs() * 1e-6,
-        (AttrValue::Int(e), AttrValue::Float(a)) => (*e as f64 - a).abs() < 1.0,
-        (AttrValue::Float(e), AttrValue::Int(a)) => (e - *a as f64).abs() < 1.0,
-        (AttrValue::Int(e), AttrValue::Str(a)) => a.as_ref() == e.to_string(),
-        (AttrValue::Str(e), AttrValue::Int(a)) => e.as_ref() == a.to_string(),
-        _ => expected == actual,
+fn check_spec_matches(
+    name: &str,
+    geom: OsmGeomType,
+    tags: &Tags<'_>,
+    mut outputs: &[serde_yaml::Value],
+) {
+    let area_m2 = spec_area_m2(outputs);
+    let mut hits = super::match_element(tags, geom, None).finish(|| area_m2);
+    // A zoom-only expectation asserts no visible feature. A named output's
+    // at_zoom selects its attribute snapshot independently of its min_zoom.
+    if let [output] = outputs
+        && output["layer"].is_null()
+    {
+        let zoom = spec_zoom(&output["at_zoom"]).expect("zoom-only expectation");
+        hits.retain(|hit| hit.min_zoom <= zoom);
+        outputs = &[];
+    }
+    let context = format!("[{name}] {geom:?}");
+    let known_extra = known_extra_spec_hits(name, geom);
+    let actual_layers: Vec<_> = hits.iter().map(|hit| hit.layer).collect();
+    assert_eq!(
+        hits.len(),
+        outputs.len() + known_extra.len(),
+        "{context}: unexpected match count, got {actual_layers:?}",
+    );
+    for output in outputs {
+        let layer_name = output["layer"].as_str().expect("expected layer name");
+        let layer = Layer::from_name(layer_name).expect("known layer name");
+        let index = hits
+            .iter()
+            .position(|hit| hit.layer == layer)
+            .unwrap_or_else(|| {
+                panic!("{context}: missing match for {layer_name}, got {actual_layers:?}")
+            });
+        let hit = hits.remove(index);
+        let context = format!("{context} {layer_name}");
+        if let Some(zoom) = spec_zoom(&output["min_zoom"]) {
+            assert_eq!(hit.min_zoom, zoom, "{context}: minimum zoom");
+        }
+        if let Some(geometry) = output["geometry"].as_str() {
+            let geometry_matches = match geometry {
+                "polygon" => hit.geom_expect == GeomExpect::Polygon,
+                "line" => hit.geom_expect == GeomExpect::Line,
+                "point" if geom == OsmGeomType::Node => hit.geom_expect == GeomExpect::Point,
+                "point" => matches!(
+                    hit.geom_expect,
+                    GeomExpect::PolygonCentroid | GeomExpect::PolygonPointOnSurface
+                ),
+                other => panic!("{context}: unknown expected geometry {other}"),
+            };
+            assert!(
+                geometry_matches,
+                "{context}: expected {geometry}, got {:?}",
+                hit.geom_expect,
+            );
+        }
+        check_spec_attrs(name, &context, output, &hit);
+    }
+    let extra: Vec<_> = hits
+        .iter()
+        .map(|hit| (hit.layer, hit.geom_expect, hit.min_zoom))
+        .collect();
+    assert_eq!(
+        extra.as_slice(),
+        known_extra,
+        "{context}: additional matches"
+    );
+}
+
+#[test]
+fn shortbread_spec_yaml() {
+    use serde_yaml::Value;
+    let doc: Value = serde_yaml::from_str(include_str!("../tests/fixtures/shortbread.spec.yml"))
+        .expect("valid Shortbread spec YAML");
+    for case in doc["examples"].as_sequence().expect("examples") {
+        let name = case["name"].as_str().expect("example name");
+        let input = &case["input"];
+        // Ocean features come from the external producer.
+        if input["source"].as_str() == Some("ocean") {
+            continue;
+        }
+
+        let tags: Vec<_> = input["tags"]
+            .as_mapping()
+            .into_iter()
+            .flatten()
+            .map(|(key, value)| {
+                let key = key.as_str().expect("input tag key");
+                let value = match value {
+                    Value::String(value) => Cow::Borrowed(value.as_str()),
+                    Value::Number(value) => Cow::Owned(value.to_string()),
+                    Value::Bool(value) => Cow::Owned(value.to_string()),
+                    _ => panic!("[{name}] unsupported input tag {key}: {value:?}"),
+                };
+                (key, value)
+            })
+            .collect();
+        let tag_refs: Vec<_> = tags
+            .iter()
+            .map(|(key, value)| (*key, value.as_ref()))
+            .collect();
+        let output = &case["output"];
+        let outputs = match output {
+            Value::Sequence(outputs) => outputs.as_slice(),
+            Value::Mapping(_) => std::slice::from_ref(output),
+            _ => panic!("[{name}] expected output mapping or sequence"),
+        };
+        let geometry = input["geometry"].as_str().expect("input geometry");
+        for &geom in input_geom_types(geometry) {
+            check_spec_matches(name, geom, &Tags(&tag_refs), outputs);
+        }
     }
 }
 
 #[test]
-#[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-fn shortbread_spec_yaml() {
-    let yaml = std::fs::read_to_string("tests/fixtures/shortbread.spec.yml")
-        .expect("failed to read shortbread.spec.yml");
-    let doc: serde_yaml::Value = serde_yaml::from_str(&yaml).expect("failed to parse YAML");
-    let cases = doc["examples"]
-        .as_sequence()
-        .expect("expected 'examples' array");
+fn street_attributes_are_visible_at_their_declared_zoom_boundaries() {
+    use AttrKey::{Bicycle, Bridge, Horse, Kind, Link, Oneway, OnewayReverse, Tunnel};
 
-    let mut passed = 0u32;
-    let mut skipped = 0u32;
-    let mut failed = 0u32;
-    let mut failures: Vec<String> = Vec::new();
-
-    for case in cases {
-        let name = case["name"].as_str().unwrap_or("unnamed");
-        let input = &case["input"];
-
-        // Skip ocean source tests
-        if input["source"].as_str() == Some("ocean") {
-            skipped += 1;
-            continue;
-        }
-
-        let geom_str = input["geometry"].as_str().unwrap_or("point");
-        let osm_geom = input_geom_type(geom_str);
-
-        // Build tags
-        let tag_pairs: Vec<(String, String)> = input["tags"]
-            .as_mapping()
-            .map(|m| {
-                m.iter()
-                    .map(|(k, v)| {
-                        let key = k.as_str().unwrap_or_default().to_string();
-                        let val = match v {
-                            serde_yaml::Value::String(s) => s.clone(),
-                            serde_yaml::Value::Number(n) => n.to_string(),
-                            serde_yaml::Value::Bool(b) => b.to_string(),
-                            _ => String::new(),
-                        };
-                        (key, val)
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        let tag_refs: Vec<(&str, &str)> = tag_pairs
+    let tags = Tags(&[
+        ("highway", "primary_link"),
+        ("tunnel", "yes"),
+        ("bridge", "yes"),
+        ("oneway", "-1"),
+        ("bicycle", "yes"),
+        ("horse", "yes"),
+    ]);
+    let hits = super::match_element(&tags, OsmGeomType::OpenWay, None).finish_without_area();
+    let [street] = hits.as_slice() else {
+        panic!("expected one street match, got {}", hits.len());
+    };
+    assert_eq!(street.layer, Layer::Streets);
+    let z11 = &[Kind, Link, Tunnel, Bridge];
+    let z14 = &[
+        Kind,
+        Link,
+        Tunnel,
+        Bridge,
+        Oneway,
+        OnewayReverse,
+        Bicycle,
+        Horse,
+    ];
+    let cases: [(u8, &[AttrKey]); 4] = [(10, &[Kind]), (11, z11), (13, z11), (14, z14)];
+    for (zoom, expected) in cases {
+        let keys: Vec<_> = street
+            .attrs
             .iter()
-            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .filter(|attr| attr.visible_at(zoom))
+            .map(Attr::key)
             .collect();
-        let tags = Tags(&tag_refs);
-
-        let matches = match_element(&tags, osm_geom);
-
-        // Parse expected outputs
-        let output = &case["output"];
-        let expected_outputs: Vec<&serde_yaml::Value> = if output.is_null() {
-            skipped += 1;
-            continue;
-        } else if output.is_sequence() {
-            output.as_sequence().unwrap().iter().collect()
-        } else if output.is_mapping() {
-            vec![output]
-        } else {
-            skipped += 1;
-            continue;
-        };
-
-        // Empty array = expect no matches
-        if expected_outputs.is_empty() {
-            if matches.is_empty() {
-                passed += 1;
-            } else {
-                let layer_names: Vec<&str> = matches.iter().map(|m| m.layer.name()).collect();
-                failures.push(format!(
-                    "[{name}] expected no matches, got: {layer_names:?}"
-                ));
-                failed += 1;
-            }
-            continue;
-        }
-
-        // Skip tests that only have at_zoom (no layer field)
-        if expected_outputs.len() == 1 && expected_outputs[0].get("layer").is_none() {
-            skipped += 1;
-            continue;
-        }
-
-        let mut case_ok = true;
-
-        for exp in &expected_outputs {
-            let Some(exp_layer) = exp["layer"].as_str() else {
-                continue;
-            };
-
-            let found = matches.iter().find(|m| m.layer.name() == exp_layer);
-
-            let Some(m) = found else {
-                let layer_names: Vec<&str> = matches.iter().map(|m| m.layer.name()).collect();
-                failures.push(format!(
-                    "[{name}] expected layer '{exp_layer}', got: {layer_names:?}"
-                ));
-                case_ok = false;
-                continue;
-            };
-
-            // Check min_zoom (skip for boundary_labels - area-dependent,
-            // requires geometry we don't have in match_element)
-            if exp_layer != "boundary_labels"
-                && let Some(expected_zoom) = exp["min_zoom"].as_u64()
-            {
-                #[allow(clippy::cast_possible_truncation)]
-                let ez = expected_zoom as u8;
-                if m.min_zoom != ez {
-                    failures.push(format!(
-                        "[{name}] layer '{exp_layer}' min_zoom: expected {ez}, got {}",
-                        m.min_zoom
-                    ));
-                    case_ok = false;
-                }
-            }
-
-            // Check output geometry type
-            if let Some(exp_geom) = exp["geometry"].as_str() {
-                let acceptable = acceptable_geom_expects(exp_geom, geom_str);
-                if !acceptable.contains(&m.geom_expect) {
-                    failures.push(format!(
-                        "[{name}] layer '{exp_layer}' geometry: expected {exp_geom}, got {:?}",
-                        m.geom_expect
-                    ));
-                    case_ok = false;
-                }
-            }
-
-            // Check tags/attributes
-            if let Some(exp_tags) = exp["tags"].as_mapping() {
-                for (k, v) in exp_tags {
-                    let key = k.as_str().unwrap_or_default();
-
-                    // Skip way_area - requires geometry area calculation
-                    if key == "way_area" {
-                        continue;
-                    }
-
-                    let Some(expected_val) = yaml_to_attr_value(v) else {
-                        continue;
-                    };
-
-                    let actual = m.attrs.iter().find(|(ak, _, _)| *ak == key);
-
-                    match actual {
-                        Some((_, actual_val, _)) => {
-                            if !attr_values_match(key, &expected_val, actual_val) {
-                                failures.push(format!(
-                                    "[{name}] layer '{exp_layer}' attr '{key}': expected {expected_val:?}, got {actual_val:?}"
-                                ));
-                                case_ok = false;
-                            }
-                        }
-                        None => {
-                            // Absent Bool(false) is OK - we omit false booleans
-                            // to save space (absent = default = false).
-                            if expected_val != AttrValue::Bool(false) {
-                                failures.push(format!(
-                                    "[{name}] layer '{exp_layer}' missing attr '{key}' (expected {expected_val:?})"
-                                ));
-                                case_ok = false;
-                            }
-                        }
-                    }
-                }
-
-                // If allow_extra_tags is false, check no unexpected attrs.
-                // Skip this check when at_zoom is set - we don't implement
-                // zoom-dependent attribute filtering yet.
-                let has_at_zoom = exp.get("at_zoom").is_some();
-                if !has_at_zoom
-                    && exp
-                        .get("allow_extra_tags")
-                        .and_then(serde_yaml::Value::as_bool)
-                        == Some(false)
-                {
-                    for (ak, _, _) in &m.attrs {
-                        let in_expected = exp_tags.keys().any(|k| k.as_str() == Some(*ak));
-                        if !in_expected {
-                            failures.push(format!(
-                                "[{name}] layer '{exp_layer}' unexpected extra attr '{ak}'"
-                            ));
-                            case_ok = false;
-                        }
-                    }
-                }
-            }
-        }
-
-        if case_ok {
-            passed += 1;
-        } else {
-            failed += 1;
-        }
-    }
-
-    eprintln!("\n=== Shortbread spec results ===");
-    eprintln!("  Passed:  {passed}");
-    eprintln!("  Failed:  {failed}");
-    eprintln!("  Skipped: {skipped}");
-
-    if !failures.is_empty() {
-        eprintln!("\nFailures:");
-        for f in &failures {
-            eprintln!("  {f}");
-        }
-        panic!("{failed} test cases failed out of {}", passed + failed);
+        assert_eq!(keys.as_slice(), expected, "street attributes at z{zoom}");
     }
 }
 

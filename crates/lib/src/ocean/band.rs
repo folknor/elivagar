@@ -303,7 +303,6 @@ mod tests {
         for z in [0, 7, 8, 14] {
             let edge = (1_u32 << z) - 1;
             for (x, y) in [(0, 0), (edge, 0), (0, edge), (edge, edge)] {
-                assert!(!ocean_band_tile(z, x, y, band.grid(OceanPass::for_zoom(z))));
                 assert!(!band.computed_owns(z, x, y));
             }
         }
@@ -317,64 +316,54 @@ mod tests {
             max_x: 0.8,
             max_y: 0.8,
         };
-        let grid = OceanPassGrid::for_bounds(&bounds, 14);
-        assert!(ocean_band_tile(14, 0, 4_000, &grid));
+        let band = OceanBand::for_bounds(&bounds);
+        assert!(band.computed_owns(14, 0, 4_000));
         let edge_bounds = MercBbox {
             min_x: 0.0,
             min_y: 0.2,
             max_x: 0.8,
             max_y: 0.8,
         };
-        let edge = OceanPassGrid::for_bounds(&edge_bounds, 14);
-        assert!(ocean_band_tile(14, 0, 4_000, &edge));
+        let edge = OceanBand::for_bounds(&edge_bounds);
+        assert!(edge.computed_owns(14, 0, 4_000));
     }
 
     #[test]
     fn ocean_band_tile_respects_the_128_unit_inner_edge_buffer() {
-        let cell = 4096;
-        let world = IntRect {
-            min_x: 0,
-            min_y: 0,
-            max_x: 1 << 26,
-            max_y: 1 << 26,
+        let cell = 4_096;
+        let world_scale = f64::from(1 << 26);
+        // Tile (14, 100, 200) needs 128 units of clearance on both axes.
+        // The bounds reach the y buffer exactly in both cases.
+        let at_buffer = MercBbox {
+            min_x: f64::from(100 * cell - 128) / world_scale,
+            min_y: f64::from(200 * cell - 128) / world_scale,
+            ..world()
         };
-        // Tile (14, 100, 200) has a buffered footprint starting at
-        // 100*cell - 128. Containment (non-band) requires the inner rect to
-        // reach at or below that edge; one unit short of the buffer leaves
-        // the tile band.
-        let just_inside = OceanPassGrid {
-            max_zoom: 14,
-            inner_rect: IntRect {
-                min_x: 100 * cell - 127,
-                min_y: 200 * cell - 128,
-                max_x: world.max_x,
-                max_y: world.max_y,
-            },
-            world_rect: world,
+        let one_unit_short = MercBbox {
+            min_x: f64::from(100 * cell - 127) / world_scale,
+            ..at_buffer
         };
-        let at_buffer = OceanPassGrid {
-            inner_rect: IntRect {
-                min_x: 100 * cell - 128,
-                ..just_inside.inner_rect
-            },
-            ..just_inside
-        };
-        assert!(ocean_band_tile(14, 100, 200, &just_inside));
-        assert!(!ocean_band_tile(14, 100, 200, &at_buffer));
+
+        let band = OceanBand::for_bounds(&one_unit_short);
+        assert!(band.computed_owns(14, 100, 200));
+        let artifact = band.artifact_tile_rect(14).expect("artifact interior");
+        assert_eq!(artifact.min_x, 101);
+
+        let band = OceanBand::for_bounds(&at_buffer);
+        assert!(!band.computed_owns(14, 100, 200));
+        let artifact = band.artifact_tile_rect(14).expect("artifact interior");
+        assert_eq!(artifact.min_x, 100);
     }
 
     #[test]
     fn ocean_band_tile_keeps_the_right_world_edge_computed() {
-        let grid = OceanPassGrid::for_bounds(
-            &MercBbox {
-                min_x: 0.2,
-                min_y: 0.2,
-                max_x: 1.0,
-                max_y: 0.8,
-            },
-            14,
-        );
-        assert!(ocean_band_tile(14, (1 << 14) - 1, 4_000, &grid));
+        let band = OceanBand::for_bounds(&MercBbox {
+            min_x: 0.2,
+            min_y: 0.2,
+            max_x: 1.0,
+            max_y: 0.8,
+        });
+        assert!(band.computed_owns(14, (1 << 14) - 1, 4_000));
     }
 
     #[test]
@@ -390,30 +379,30 @@ mod tests {
         assert_eq!(band.grid(OceanPass::for_zoom(7)).max_zoom, 7);
         assert_eq!(band.grid(OceanPass::for_zoom(8)).max_zoom, 14);
         assert_eq!(band.grid(OceanPass::for_zoom(14)).max_zoom, 14);
-        assert!(!band.computed_owns(14, 8_192, 8_192));
-        assert!(band.computed_owns(14, 0, 8_192));
+        for z in [7, 8, 14] {
+            let center = 1_u32 << (z - 1);
+            assert!(!band.computed_owns(z, center, center));
+            assert!(band.computed_owns(z, 0, center));
+        }
     }
 
     #[test]
     fn ocean_band_tile_clamps_polar_edges() {
-        let grid = OceanPassGrid::for_bounds(
-            &MercBbox {
-                min_x: 0.2,
-                min_y: 0.0,
-                max_x: 0.8,
-                max_y: 0.7,
-            },
-            14,
-        );
+        let band = OceanBand::for_bounds(&MercBbox {
+            min_x: 0.2,
+            min_y: 0.0,
+            max_x: 0.8,
+            max_y: 0.7,
+        });
         // Bounds that REACH the world top edge behave like the world there:
         // the buffered footprint is clipped by the world rect before the
         // containment test, and the computed clip at y=0 is identical to the
         // world build's - so the top row is NOT band.
-        assert!(!ocean_band_tile(14, 5_000, 0, &grid));
+        assert!(!band.computed_owns(14, 5_000, 0));
         // The bottom row lies entirely OUTSIDE the data bounds: it must be
         // band (computed owns it and emits nothing), or the artifact would
         // inject ocean beyond the extract's coverage.
-        assert!(ocean_band_tile(14, 5_000, (1 << 14) - 1, &grid));
+        assert!(band.computed_owns(14, 5_000, (1 << 14) - 1));
     }
 
     /// Bounds that exercise the interior, every world edge, the antimeridian

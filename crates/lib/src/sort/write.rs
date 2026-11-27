@@ -485,6 +485,147 @@ impl SpillCoalescer {
 }
 
 #[cfg(test)]
+mod resume_tests {
+    use super::*;
+
+    fn chunk_path_for_id(dir: &Path, id: usize) -> Option<PathBuf> {
+        chunk_files_by_id(dir)
+            .expect("sort test operation")
+            .get(id)
+            .and_then(Option::as_ref)
+            .map(|(_, path)| path.clone())
+    }
+
+    #[test]
+    fn resume_keeps_checkpoint_chunks_and_deletes_leftovers() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+
+        // Write checkpoint chunks and stale chunks to disk.
+        let mut writer =
+            SortWriter::new(dir.path(), 120, ChunkCompression::None).expect("sort test operation");
+        for i in 0u64..300 {
+            writer
+                .push(SortRecord {
+                    key: SortKey::from_raw(i),
+                    data: Box::from(i.to_le_bytes().as_slice()),
+                })
+                .expect("sort test operation");
+        }
+        let total_chunks = writer.chunk_count();
+        assert!(total_chunks >= 3, "expected >=3 chunks, got {total_chunks}");
+        let _ = writer.finish().expect("sort test operation");
+
+        // Resume from checkpoint that keeps only first 2 chunks.
+        let resumed = SortWriter::resume(dir.path(), 120, 2, ChunkCompression::None)
+            .expect("sort test operation");
+        assert_eq!(resumed.chunk_count(), 2);
+
+        // Chunk id 2 should have been deleted as stale leftover.
+        assert!(chunk_path_for_id(dir.path(), 2).is_none());
+        // checkpoint chunks must still exist.
+        assert!(chunk_path_for_id(dir.path(), 0).is_some());
+        assert!(chunk_path_for_id(dir.path(), 1).is_some());
+    }
+
+    #[test]
+    fn resume_rejects_missing_checkpoint_chunk() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+
+        // Create two chunks, then remove chunk_0001 to simulate corrupted checkpoint state.
+        let mut writer =
+            SortWriter::new(dir.path(), 120, ChunkCompression::None).expect("sort test operation");
+        for i in 0u64..200 {
+            writer
+                .push(SortRecord {
+                    key: SortKey::from_raw(i),
+                    data: Box::from(i.to_le_bytes().as_slice()),
+                })
+                .expect("sort test operation");
+        }
+        assert!(writer.chunk_count() >= 2);
+        let _ = writer.finish().expect("sort test operation");
+        let missing_path = chunk_path_for_id(dir.path(), 1).expect("chunk 1 exists");
+        std::fs::remove_file(missing_path).expect("sort test operation");
+
+        let err = SortWriter::resume(dir.path(), 120, 2, ChunkCompression::None)
+            .err()
+            .expect("resume should fail");
+        assert_eq!(err.kind(), ChunkStoreErrorKind::Missing);
+        assert!(err.to_string().contains("missing chunk file"));
+    }
+
+    #[test]
+    fn resume_on_empty_directory_produces_no_partitions() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+        let writer = SortWriter::resume(dir.path(), 1024, 0, ChunkCompression::None)
+            .expect("sort test operation");
+        assert_eq!(writer.chunk_count(), 0);
+        let mut reader = writer.finish().expect("sort test operation");
+        assert!(reader.take_partitions().is_empty());
+    }
+
+    #[test]
+    fn resume_from_zero_prunes_stale_chunks_and_restarts_at_zero() {
+        let dir = tempfile::tempdir().expect("create tempdir");
+
+        // Seed stale chunks from a previous interrupted run.
+        let mut seeded =
+            SortWriter::new(dir.path(), 120, ChunkCompression::None).expect("sort test operation");
+        for i in 0u64..200 {
+            seeded
+                .push(SortRecord {
+                    key: SortKey::from_raw(i),
+                    data: Box::from(i.to_le_bytes().as_slice()),
+                })
+                .expect("sort test operation");
+        }
+        assert!(seeded.chunk_count() >= 2, "expected stale chunks to exist");
+        let _ = seeded.finish().expect("sort test operation");
+        assert!(chunk_path_for_id(dir.path(), 0).is_some());
+
+        // Empty-checkpoint resume should prune all stale chunks and start clean.
+        let mut resumed = SortWriter::resume(dir.path(), 120, 0, ChunkCompression::None)
+            .expect("sort test operation");
+        assert_eq!(resumed.chunk_count(), 0);
+        assert!(chunk_path_for_id(dir.path(), 0).is_none());
+        assert!(chunk_path_for_id(dir.path(), 1).is_none());
+
+        // New writes should restart at chunk id zero.
+        resumed
+            .push(SortRecord {
+                key: SortKey::from_raw(7),
+                data: Box::from(7u64.to_le_bytes().as_slice()),
+            })
+            .expect("sort test operation");
+        resumed.flush().expect("sort test operation");
+        assert!(chunk_path_for_id(dir.path(), 0).is_some());
+    }
+
+    #[test]
+    fn resume_preserves_leftovers_when_retained_headers_are_invalid() {
+        let dir = tempfile::Builder::new()
+            .prefix("resume-headers")
+            .tempdir_in(".")
+            .expect("test directory");
+        let retained = multi_chunk_path(dir.path(), 0);
+        let leftover = multi_chunk_path(dir.path(), 1);
+        fs::write(&retained, MULTI_CHUNK_MAGIC_LZ4).expect("write retained magic");
+        fs::write(&leftover, b"leftover").expect("write leftover");
+        let error = SortWriter::resume(dir.path(), 1024, 1, ChunkCompression::None)
+            .err()
+            .expect("compression mismatch");
+        assert_eq!(error.kind(), ChunkStoreErrorKind::CompressionMismatch);
+        assert!(leftover.exists());
+        fs::write(&retained, b"short").expect("truncate retained chunk");
+        let error = SortWriter::resume(dir.path(), 1024, 1, ChunkCompression::None)
+            .err()
+            .expect("corrupt retained header");
+        assert_eq!(error.kind(), ChunkStoreErrorKind::Corrupt);
+        assert!(leftover.exists());
+    }
+}
+
+#[cfg(test)]
 mod spill_tests {
     use super::*;
 

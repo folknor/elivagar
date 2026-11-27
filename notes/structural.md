@@ -183,19 +183,6 @@ on the same tile-local coordinate in every layer" true.
 
 Reported by the coordinate-spaces hunt.
 
-## STR-017 - Pool ownership in the polygon engine
-
-`IntEmitScratch` owns the `BoolOverlay` and exposes its pool methods;
-`PyramidScratch` owns an `IntEmitScratch` plus its own `frag_pool` and
-reaches into `scratch.int.recycle_*`. "Return every `Shapes` you took" is
-enforced by convention across about 20 call sites in pyramid.rs. Proposed: an
-RAII `PooledShapes<'a>` that returns on drop (likely needing the pool behind
-a `RefCell` or arena index), after the module split. The `PyramidParams` test
-helper leaks a `Box` per call to get `'static` closures, a symptom of the
-closure-typed policy.
-
-Reported by the polygon-engine hunt.
-
 ## STR-019 - Assemble OSM multipolygons in integer space
 
 `multipolygon.rs` receives member ways already projected to f64 Mercator
@@ -287,45 +274,19 @@ Reported by the storage, polygon-engine and pipeline hunts.
   sentinel survives). Proposed: per-module tests after the splits, the PBF
   fixture builders as a shared `test_support` synthetic-PBF writer, and a
   `TilegenConfig::for_test()` / resolved-resources builder.
-- `geometry_tests.rs` (loaded via `#[path]`) covers the float side; the integer engine's tests sit
-  inline in int_ocean.rs under `tests` and `landing1_tests` (a landing name);
-  `bounds_boolean_skipped_when_bbox_contained` asserts an ocean.rs property
-  (`push_quantized_pieces` in ocean/emit.rs) from inside int_ocean; `landing_b_*` names encode project history. pyramid
-  tests use a test-only `rescale_shape` and a `collect_direct` reference that
-  relies on dead `tile_range_for_rect`, so the cover-function drift between
-  emit.rs and pyramid.rs is not covered. Proposed: tests per module named by
-  property.
-- `shortbread_tests.rs` (about 1400 lines, `#[path]` from
-  `shortbread/mod.rs`) mixes ad hoc cases, the spec harness and a dated
-  "2026-03-03 audit" block (B1-B7). The harness is lenient in ways that hide
-  drift: polygon inputs dispatch only as `ClosedWay`, so `match_multipolygon`
-  is never exercised; any expectation with `at_zoom` skips the extra-attrs
-  check and per-attr min zoom is never checked (the zoom-gated attribute
-  policy - link/tunnel/bridge at 11, oneway/bicycle/horse at 14 - has no spec
-  coverage); `attr_values_match` accepts Int vs Float within 1.0 and Int vs
-  Str by formatting; `find` takes the first match per layer, hiding a wrong
-  second match; boundary_labels min zoom is skipped. Proposed: per-layer tests
-  beside layer specs plus a conformance harness running the spec for both
-  ClosedWay and MultiPolygon, checking attr zoom gating, comparing values
-  strictly, and loading `shortbread.yml` (currently orphaned) to assert every
-  upstream `include_when` value and `min_zoom` override is represented. The
-  Shortbread hunt says the last point would have caught both the
-  public_transport and water-label findings.
+- `geometry_tests.rs` (loaded via `#[path]`) covers the float side;
+  `bounds_boolean_skipped_when_bbox_contained` asserts an ocean property
+  (`push_quantized_pieces` in ocean/emit.rs) from inside the polygon engine's
+  tests. Proposed: tests per module named by property.
+- `shortbread_tests.rs` (`#[path]` from `shortbread/mod.rs`) still mixes ad
+  hoc cases, the now-strict spec harness and a dated "2026-03-03 audit" block
+  (B1-B7); per-layer tests beside the layer table would read better.
 - `mvt/tests.rs` (about 1.6k lines) mixes encoder tests, a private protobuf
   fixture parser, `append_geometry`, same-attr merge and line-merger/checker
   tests, reaching internals through `test_*` shims (`test_append_geometry`,
   `test_merge`, `TestMergeRun`, `TEST_CLIP_BOUNDARY`); `LayerBuilder` grows
   `test_feature`/`test_key` accessors duplicating the `pub(crate)` ones MLT
   uses.
-- Several band-ownership tests in `ocean/band.rs` still hand-build a z14
-  `OceanPassGrid` rather than going through `OceanBand`.
-- `src/sort/merge.rs` tests mix format round-trips and resume semantics;
-  resume tests belong beside `SortWriter::resume` and `SortReader::from_dir`
-  (there is no persisted chunk-store manifest to host them).
-- `archive/writer_tests.rs` hand-decodes directory varints and holds the
-  directory codec tests that belong in `archive/directory.rs`, plus
-  `test_varint_*` testing protohoggr, not this crate; verify tests assert on
-  error-string prefixes.
-- No test iterates `Layer::ALL` against a descriptor invariant.
+- verify tests assert on error-string prefixes.
 
 Reported by every hunt.

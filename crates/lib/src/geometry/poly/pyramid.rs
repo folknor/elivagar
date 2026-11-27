@@ -148,6 +148,8 @@ impl std::error::Error for RingCapError {}
 pub(crate) struct PyramidScratch {
     pub int: IntEmitScratch,
     frag_pool: Vec<Shapes>,
+    #[cfg(debug_assertions)]
+    outstanding_fragments: usize,
     edge_flags: PinnedRings,
     flags_z: PinnedRings,
     source_pins_z: FxHashSet<(i32, i32)>,
@@ -158,6 +160,8 @@ impl PyramidScratch {
         Self {
             int: IntEmitScratch::new(),
             frag_pool: Vec::new(),
+            #[cfg(debug_assertions)]
+            outstanding_fragments: 0,
             edge_flags: PinnedRings::default(),
             flags_z: PinnedRings::default(),
             source_pins_z: FxHashSet::default(),
@@ -165,12 +169,37 @@ impl PyramidScratch {
     }
 
     fn take_shapes(&mut self) -> Shapes {
+        #[cfg(debug_assertions)]
+        self.track_fragment();
         self.frag_pool.pop().unwrap_or_default()
     }
 
     fn return_shapes(&mut self, mut shapes: Shapes) {
+        #[cfg(debug_assertions)]
+        {
+            self.outstanding_fragments = self
+                .outstanding_fragments
+                .checked_sub(1)
+                .expect("returning a pyramid fragment with none outstanding");
+        }
         self.int.recycle_shapes(&mut shapes);
         self.frag_pool.push(shapes);
+    }
+
+    #[cfg(debug_assertions)]
+    fn track_fragment(&mut self) {
+        self.outstanding_fragments += 1;
+    }
+
+    // Parallel frontier fragments leave this scratch and may be recycled by
+    // a different worker. All other fragment buffers must have come back.
+    #[cfg(debug_assertions)]
+    fn finish_fragments(&mut self, handed_off: usize) {
+        assert_eq!(
+            self.outstanding_fragments, handed_off,
+            "pyramid fragment buffers remain checked out"
+        );
+        self.outstanding_fragments = 0;
     }
 
     fn collect_source_pins_z(&mut self, shape: &Shape, pins: &FxHashSet<(i32, i32)>, shift: u8) {
@@ -224,6 +253,8 @@ pub(crate) fn emit_shape_pyramid(
     sink: PyramidSink<'_>,
 ) -> Result<(), RingCapError> {
     if shape_base.is_empty() {
+        #[cfg(debug_assertions)]
+        scratch.finish_fragments(0);
         return Ok(());
     }
 
@@ -233,9 +264,13 @@ pub(crate) fn emit_shape_pyramid(
             for (_, frag) in roots {
                 scratch.return_shapes(frag);
             }
+            #[cfg(debug_assertions)]
+            scratch.finish_fragments(0);
             return Err(err);
         }
     }
+    #[cfg(debug_assertions)]
+    scratch.finish_fragments(0);
     Ok(())
 }
 
@@ -246,11 +281,18 @@ pub(crate) fn emit_shape_pyramid_cell(
     scratch: &mut PyramidScratch,
     sink: PyramidSink<'_>,
 ) -> Result<(), RingCapError> {
-    if cell.z < params.zooms.top() || cell.z > params.zooms.bottom() {
+    // This fragment enters from the parallel frontier and is now ours to recycle.
+    #[cfg(debug_assertions)]
+    scratch.track_fragment();
+    let result = if cell.z < params.zooms.top() || cell.z > params.zooms.bottom() {
         scratch.return_shapes(frag);
-        return Ok(());
-    }
-    descend(cell, frag, params, scratch, sink)
+        Ok(())
+    } else {
+        descend(cell, frag, params, scratch, sink)
+    };
+    #[cfg(debug_assertions)]
+    scratch.finish_fragments(0);
+    result
 }
 
 pub(crate) fn split_for_parallel(
@@ -261,6 +303,8 @@ pub(crate) fn split_for_parallel(
     sink: PyramidSink<'_>,
 ) -> Result<Vec<(PyramidCell, Shapes)>, RingCapError> {
     if shape_base.is_empty() {
+        #[cfg(debug_assertions)]
+        scratch.finish_fragments(0);
         return Ok(Vec::new());
     }
 
@@ -303,6 +347,8 @@ pub(crate) fn split_for_parallel(
             for (_, frag) in items {
                 scratch.return_shapes(frag);
             }
+            #[cfg(debug_assertions)]
+            scratch.finish_fragments(0);
             return Err(err);
         }
         for child in children(cell) {
@@ -321,6 +367,8 @@ pub(crate) fn split_for_parallel(
         }
         scratch.return_shapes(frag);
     }
+    #[cfg(debug_assertions)]
+    scratch.finish_fragments(items.len());
     Ok(items)
 }
 
@@ -634,7 +682,8 @@ fn enforce_ring_cap(
     rect: IntRect,
     out: &mut Shapes,
 ) -> Result<(), RingCapError> {
-    for shape in normalized.drain(..) {
+    let mut pending = normalized.drain(..);
+    let result = pending.try_for_each(|shape| {
         if shape.len() > MAX_FEATURE_RINGS {
             let before = out.len();
             partition_shape_to_ring_cap(scratch, shape, rect, out)?;
@@ -646,8 +695,14 @@ fn enforce_ring_cap(
         } else {
             out.push(shape);
         }
+        Ok(())
+    });
+    if result.is_err() {
+        for shape in pending {
+            scratch.int.recycle_owned_shape(shape);
+        }
     }
-    Ok(())
+    result
 }
 
 /// Split one over-cap shape into pieces that each carry at most
@@ -695,22 +750,25 @@ fn partition_shape_to_ring_cap(
         return Err(RingCapError { rect, contours });
     };
     let mut result = Ok(());
-    'halves: for half in [low, high] {
+    for half in [low, high] {
         let mut pieces = scratch.take_shapes();
         intersect_rect_into(&mut scratch.int, &shape, half, Area::ZERO, &mut pieces);
-        for piece in pieces.drain(..) {
+        let mut pending = pieces.drain(..);
+        result = pending.try_for_each(|piece| {
             if piece.len() > MAX_FEATURE_RINGS {
-                result = partition_shape_to_ring_cap(scratch, piece, half, out);
-                if result.is_err() {
-                    break;
-                }
+                partition_shape_to_ring_cap(scratch, piece, half, out)
             } else {
                 out.push(piece);
+                Ok(())
             }
+        });
+        // The drain still owns any pieces left after a recursive error.
+        for piece in pending {
+            scratch.int.recycle_owned_shape(piece);
         }
         scratch.return_shapes(pieces);
         if result.is_err() {
-            break 'halves;
+            break;
         }
     }
     scratch.int.recycle_owned_shape(shape);
@@ -816,12 +874,10 @@ mod tests {
     use crate::test_support::next_random;
     use std::collections::BTreeMap;
 
-    fn params(maxz: u8, z_top: u8, z_bottom: u8, tol: i64) -> PyramidParams<'static> {
-        let dp_tol: &'static (dyn Fn(u8) -> ExtentUnits + Sync) =
-            Box::leak(Box::new(move |_| ExtentUnits::new(tol)));
+    fn params<const TOL: i64>(maxz: u8, z_top: u8, z_bottom: u8) -> PyramidParams<'static> {
         PyramidParams {
             zooms: PyramidZooms::new(maxz, z_top, z_bottom).expect("test pyramid zooms"),
-            dp_tol,
+            dp_tol: &|_| ExtentUnits::new(TOL),
             min_area: &|_| Area::ZERO,
             pins: None,
             tile_filter: None,
@@ -1065,7 +1121,7 @@ mod tests {
                 .all(|point| point_in_contour(point.x, point.y, &shape[0]))
         );
 
-        let emitted = collect_pyramid(&shape, &params(PROPERTY_GRID, 0, PROPERTY_GRID, 0));
+        let emitted = collect_pyramid(&shape, &params::<0>(PROPERTY_GRID, 0, PROPERTY_GRID));
         assert!(
             emitted.keys().all(|&(z, _, _)| z > 2),
             "a collapsed outer emits nothing at or above z2"
@@ -1107,7 +1163,7 @@ mod tests {
 
         for (z, expected) in [(0, (513, 1025)), (1, junction)] {
             let key = (z, 0, 0);
-            let unpinned = params(1, z, z, 16);
+            let unpinned = params::<16>(1, z, z);
             let plain = collect_pyramid(&source, &unpinned);
             assert!(!polygon_rings(&plain[&key])[0].contains(&expected));
 
@@ -1248,7 +1304,7 @@ mod tests {
         let outer = [(900, 900), (13500, 900), (13500, 13200), (900, 13200)];
         let inner = [(5200, 5200), (5200, 7200), (7200, 7200), (7200, 5200)];
         let shape = shape(&outer, &[&inner]);
-        let params = params(2, 0, 2, 0);
+        let params = params::<0>(2, 0, 2);
         let got = collect_pyramid(&shape, &params);
         let expected = collect_direct(&shape, &params);
         assert_eq!(
@@ -1279,7 +1335,7 @@ mod tests {
 
     #[test]
     fn full_subtree_shortcut_emits_full_tile_record_set() {
-        let params = params(2, 0, 2, 0);
+        let params = params::<0>(2, 0, 2);
         let rect = buffered_cell_rect_base(2, PyramidCell { z: 0, tx: 0, ty: 0 });
         let full: Shape = vec![vec![
             p(rect.min_x, rect.min_y),
@@ -1306,7 +1362,7 @@ mod tests {
 
     #[test]
     fn seam_window_dp_tol_16_xor_empty_for_shared_window() {
-        let params = params(1, 1, 1, 16);
+        let params = params::<16>(1, 1, 1);
         let source = shape(
             &[
                 (3300, 600),
@@ -1381,7 +1437,7 @@ mod tests {
         // shared seam vertices are identical on both sides and the tol-2
         // window thinning applies equally. Cross-side drift stays inside the
         // same 2-unit-per-side budget.
-        let mut params = params(1, 1, 1, 16);
+        let mut params = params::<16>(1, 1, 1);
         params.simplifier = Simplifier::Visvalingam;
         let source = shape(
             &[
@@ -1512,6 +1568,33 @@ mod tests {
     }
 
     #[test]
+    fn ring_cap_error_recycles_pending_shapes() {
+        let mut scratch = PyramidScratch::new();
+        let mut pending = scratch.int.take_shape(1);
+        pending[0].push(p(7, 9));
+        let shape_storage = pending.as_ptr();
+        let contour_storage = pending[0].as_ptr();
+        let mut normalized = vec![vec![Vec::new(); MAX_FEATURE_RINGS + 1], pending];
+        let rect = IntRect {
+            min_x: 7,
+            min_y: 9,
+            max_x: 8,
+            max_y: 10,
+        };
+        let mut out = Vec::new();
+
+        enforce_ring_cap(&mut scratch, &mut normalized, rect, &mut out)
+            .expect_err("an indivisible rect must refuse");
+
+        assert!(normalized.is_empty());
+        assert!(out.is_empty());
+        let recycled = scratch.int.take_shape(1);
+        assert_eq!(recycled.as_ptr(), shape_storage);
+        assert_eq!(recycled[0].as_ptr(), contour_storage);
+        scratch.int.recycle_owned_shape(recycled);
+    }
+
+    #[test]
     fn ring_cap_partition_bounds_every_piece() {
         let original = holed_tile_shape(600);
         let (pieces, partitioned) = cap_pieces(original.clone(), buffered_tile_rect(0, 0));
@@ -1561,15 +1644,37 @@ mod tests {
 
     #[test]
     fn empty_pruning_emits_nothing() {
-        let params = params(2, 0, 2, 0);
+        let params = params::<0>(2, 0, 2);
         let got = collect_pyramid(&Vec::new(), &params);
         assert!(got.is_empty());
     }
 
     #[test]
+    fn parallel_frontier_can_return_fragments_to_another_scratch() {
+        let source = shape(&[(600, 600), (1200, 600), (1200, 1200), (600, 1200)], &[]);
+        let params = params::<0>(1, 0, 1);
+        let mut emitted = BTreeMap::new();
+        let mut sink = |cell: PyramidCell, geom: &[u32], _| {
+            emitted.insert((cell.z, cell.tx, cell.ty), geom.to_vec());
+        };
+        let mut prep_scratch = PyramidScratch::new();
+        let frontier = split_for_parallel(&source, &params, 2, &mut prep_scratch, &mut sink)
+            .expect("frontier preparation succeeds");
+        assert_eq!(frontier.len(), 1);
+
+        let mut worker_scratch = PyramidScratch::new();
+        for (cell, frag) in frontier {
+            emit_shape_pyramid_cell(cell, frag, &params, &mut worker_scratch, &mut sink)
+                .expect("frontier emission succeeds");
+        }
+        assert!(!worker_scratch.frag_pool.is_empty());
+        assert_eq!(emitted, collect_pyramid(&source, &params));
+    }
+
+    #[test]
     fn singleton_world_edge_root_clips_before_emission() {
         let source = shape(&[(-600, 500), (700, 500), (700, 1400), (-600, 1400)], &[]);
-        let emitted = collect_pyramid(&source, &params(2, 1, 1, 0));
+        let emitted = collect_pyramid(&source, &params::<0>(2, 1, 1));
         assert_eq!(emitted.len(), 1);
         let rings = polygon_rings(&emitted[&(1, 0, 0)]);
         assert_eq!(rings.len(), 1);
@@ -1589,7 +1694,7 @@ mod tests {
         // The next root's buffer reaches the polygon, but its tile does not.
         let source = shape(&[(7800, 500), (8100, 500), (8100, 1400), (7800, 1400)], &[]);
         let mut scratch = PyramidScratch::new();
-        let roots = root_fragments(&source, &params(2, 1, 1, 0), &mut scratch);
+        let roots = root_fragments(&source, &params::<0>(2, 1, 1), &mut scratch);
         assert_eq!(
             roots,
             vec![(
@@ -1597,6 +1702,11 @@ mod tests {
                 normalize(source, Area::ZERO),
             )],
         );
+        for (_, frag) in roots {
+            scratch.return_shapes(frag);
+        }
+        #[cfg(debug_assertions)]
+        scratch.finish_fragments(0);
     }
 
     #[test]
@@ -1609,7 +1719,7 @@ mod tests {
         assert!(max_rect.max_y > 1_i32 << 14);
 
         let source = shape(&[(-80, 500), (700, 500), (700, 1400), (-80, 1400)], &[]);
-        let params = params(2, 1, 1, 0);
+        let params = params::<0>(2, 1, 1);
         let got = collect_pyramid(&source, &params);
         assert!(!got.is_empty());
         assert!(got.keys().all(|&(_, tx, ty)| tx == 0 && ty == 0));
