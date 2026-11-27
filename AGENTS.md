@@ -292,6 +292,7 @@ Paths are relative to `crates/lib/src/`.
 - `telemetry/` - sidecar FIFO protocol, typed phase markers and counters, allocator snapshots (`debug.rs` re-exports it).
 - `decode_error.rs` - shared decode errors.
 - `diag.rs` - tile diagnostics.
+- `emit.rs` - feature-to-sort-record emission shared by the way and relation paths.
 - `geometry/` - projection, clipping, simplification and polygon emission.
 - `inspect.rs` - archive inspection.
 - `mlt.rs` - MapLibre Tile encoding.

@@ -1,8 +1,11 @@
 // Water layers: water_polygons, water_polygons_labels, water_lines, water_lines_labels,
 // dam_lines, dam_polygons, pier_lines, pier_polygons.
 
+use super::attrs::{Attr, BoolKey, attr_bool};
 use super::matcher::{KindRow, kind_rows};
-use super::*;
+use super::tags::Tags;
+use super::{is_bridge, is_tunnel};
+use smallvec::SmallVec;
 
 wire_kinds! {
     /// `kind` of water_polygons and water_polygons_labels.

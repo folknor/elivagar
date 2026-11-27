@@ -112,6 +112,19 @@ params.verbose = { choices = ["yes", "no"], default = "no", help = "yes: print t
 
 # -- run
 
+[bench.ocean-build]
+script_file = "../benches/run/ocean-build.lua"
+description = "elivagar ocean-build of the world ocean artifact from the host's split shapefiles"
+version = 1
+date = 2026-11-27
+changelog = [
+  { version = 1, date = 2026-11-27, note = "Measure one world ocean build from the host block's split shapefiles, with iteration-local output and tmp paths" },
+]
+target = "elivagar"
+profile = "release"
+iterations = 1
+params.tilegen = { from = "host.tilegen", default = "default", help = "the host tilegen block whose split ocean shapefiles to build from" }
+
 [bench.tilegen]
 script_file = "../benches/run/tilegen.lua"
 description = "elivagar run of a dataset under the host's tilegen block, optionally resumed or stopped at a phase marker"

@@ -419,7 +419,13 @@ fn get_or_create_layer(layers: &mut [Option<LayerBuilder>], idx: usize) -> &mut 
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    #[cfg(feature = "mlt")]
+    use crate::shortbread::AttrValue;
     use crate::tiling::TileId;
+    #[cfg(feature = "mlt")]
+    use flate2::read::GzDecoder;
+    #[cfg(feature = "mlt")]
+    use std::{borrow::Cow, io::Read};
 
     #[test]
     fn explicit_brotli_finish_preserves_writer_bytes() {
@@ -543,6 +549,162 @@ mod tests {
                     .iter()
                     .all(|feature| feature.geometry == polygon)
             );
+        }
+    }
+
+    /// Fixture for the MLT/MVT layer-model parity test.
+    #[cfg(feature = "mlt")]
+    fn parity_pending_tile(tile_id: TileId) -> RawBatch {
+        let point_attrs = vec![("kind", AttrValue::Str(Cow::Borrowed("city")), 0)];
+        let line_attrs = vec![("kind", AttrValue::Str(Cow::Borrowed("residential")), 0)];
+
+        let mut batch = RawBatch::default();
+        batch.begin_tile(tile_id).expect("open tile");
+        batch
+            .push_feature(
+                Layer::Pois,
+                &crate::wire_format::encode_feature_data(
+                    11,
+                    mvt::GeomType::Point,
+                    &[9, 0, 0],
+                    &point_attrs,
+                    14,
+                ),
+            )
+            .expect("push feature");
+        batch
+            .push_feature(
+                Layer::Streets,
+                &crate::wire_format::encode_feature_data(
+                    21,
+                    mvt::GeomType::LineString,
+                    &[9, 4, 4, 18, 0, 16, 16, 0],
+                    &line_attrs,
+                    14,
+                ),
+            )
+            .expect("push feature");
+        batch
+    }
+
+    #[cfg(feature = "mlt")]
+    #[test]
+    fn encode_tile_batch_mlt_empty_batch_is_empty() {
+        match encode_tile_batch(
+            &RawBatch::default(),
+            6,
+            TilePayloadFormat::Mlt,
+            TileCompression::Gzip,
+        ) {
+            Ok(encoded) => assert!(encoded.is_empty(), "empty batches should remain empty"),
+            Err(err) => panic!("empty mlt batch should not fail: {err}"),
+        }
+    }
+
+    #[test]
+    fn encode_tile_batch_mvt_empty_batch_is_empty() {
+        let encoded = encode_tile_batch(
+            &RawBatch::default(),
+            6,
+            TilePayloadFormat::Mvt,
+            TileCompression::Gzip,
+        )
+        .expect("mvt format should encode successfully");
+        assert!(encoded.is_empty());
+    }
+
+    #[cfg(feature = "mlt")]
+    #[test]
+    fn encode_tile_batch_mlt_empty_tile_encodes_to_no_output() {
+        let mut tile = RawBatch::default();
+        tile.begin_tile(TileId::at(3, 4, 5)).expect("open tile");
+        match encode_tile_batch(&tile, 6, TilePayloadFormat::Mlt, TileCompression::Gzip) {
+            Ok(encoded) => assert!(encoded.is_empty(), "empty tiles should be skipped"),
+            Err(err) => panic!("mlt format should not fail for empty tile: {err}"),
+        }
+    }
+
+    #[cfg(feature = "mlt")]
+    #[test]
+    fn shared_layer_prep_model_matches_mvt_layer_assembly() {
+        let tile_id = TileId::at(4, 8, 9);
+        let tile = parity_pending_tile(tile_id);
+
+        let mut scratch = AssemblyScratch::new();
+        let non_empty =
+            prepare_non_empty_layers(&mut scratch, &tile.tile(0)).expect("prepare layers");
+        let model = mlt::build_tile_model(&non_empty).expect("schema properties");
+        let mvt_encoded = encode_tile_batch(
+            &parity_pending_tile(tile_id),
+            6,
+            TilePayloadFormat::Mvt,
+            TileCompression::Gzip,
+        )
+        .expect("mvt batch encode should succeed");
+        assert_eq!(mvt_encoded.len(), 1, "expected one encoded mvt tile");
+
+        let mut decoder = GzDecoder::new(mvt_encoded[0].compressed.as_slice());
+        let mut raw = Vec::new();
+        decoder.read_to_end(&mut raw).expect("gunzip mvt tile");
+        let mvt_layers =
+            crate::mvt::message::parse_tile(&raw, crate::tile_detail::Strictness::Strict)
+                .expect("decode mvt layers");
+
+        assert_eq!(
+            model.layers.len(),
+            mvt_layers.len(),
+            "layer count mismatch between prep model and MVT"
+        );
+
+        let mut model_sorted: Vec<_> = model.layers.iter().collect();
+        model_sorted.sort_by(|a, b| a.name.cmp(&b.name));
+        let mut mvt_sorted: Vec<_> = mvt_layers.iter().collect();
+        mvt_sorted.sort_by(|a, b| a.name.cmp(b.name));
+
+        for (ml, mvt) in model_sorted.iter().zip(mvt_sorted.iter()) {
+            assert_eq!(ml.name, mvt.name, "layer name mismatch");
+            assert_eq!(
+                ml.feature_count,
+                mvt.features.len(),
+                "feature count mismatch in {}",
+                ml.name
+            );
+            let geom_types: Vec<u8> = mvt
+                .features
+                .iter()
+                .map(|bytes| {
+                    crate::mvt::message::parse_feature(
+                        bytes,
+                        crate::tile_detail::Strictness::Strict,
+                    )
+                    .expect("decode mvt feature")
+                    .geom_type
+                })
+                .collect();
+            let count = |t: u8| geom_types.iter().filter(|&&g| g == t).count();
+            assert_eq!(
+                ml.geometry_mix.points,
+                count(1),
+                "point count mismatch in {}",
+                ml.name
+            );
+            assert_eq!(
+                ml.geometry_mix.lines,
+                count(2),
+                "line count mismatch in {}",
+                ml.name
+            );
+            assert_eq!(
+                ml.geometry_mix.polygons,
+                count(3),
+                "polygon count mismatch in {}",
+                ml.name
+            );
+            let mut model_keys: Vec<&str> = ml.columns.iter().map(|c| c.key.as_str()).collect();
+            model_keys.sort();
+            let mut mvt_keys: Vec<&str> = mvt.keys.clone();
+            mvt_keys.sort();
+            assert_eq!(model_keys, mvt_keys, "property key mismatch in {}", ml.name);
         }
     }
 }

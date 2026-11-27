@@ -220,7 +220,7 @@ fn simplify_closed(points: &[Point], tol_sq: f64, keep: &mut [bool]) {
     // re-closes the output).
     keep[0] |= keep[unique_len];
     keep[unique_len] = false;
-    let start = least_rotation(points, keep, unique_len);
+    let start = least_rotation(&points[..unique_len], &keep[..unique_len]);
     let mut canonical = Vec::with_capacity(unique_len);
     for offset in 0..unique_len {
         canonical.push(points[(start + offset) % unique_len]);
@@ -265,15 +265,17 @@ fn is_own_reverse(points: &[Point]) -> bool {
     })
 }
 
-/// Start index of the lexicographically least rotation of the first
-/// `unique_len` vertices, each compared as (y, x, required) in f64 total order.
+/// Start index of the lexicographically least rotation of a cycle without
+/// its closing duplicate. Compare (y, x, required) in f64 total order. An
+/// empty `required` slice compares coordinates alone.
 /// Two-pointer minimal rotation, linear in the cycle length.
-fn least_rotation(points: &[Point], required: &[bool], unique_len: usize) -> usize {
+pub(crate) fn least_rotation(points: &[Point], required: &[bool]) -> usize {
+    let unique_len = points.len();
     let cmp = |i: usize, j: usize| {
         let (p, q) = (points[i], points[j]);
         p.y.total_cmp(&q.y)
             .then(p.x.total_cmp(&q.x))
-            .then(required[i].cmp(&required[j]))
+            .then_with(|| required.get(i).cmp(&required.get(j)))
     };
     let (mut i, mut j, mut k) = (0usize, 1usize, 0usize);
     while i < unique_len && j < unique_len && k < unique_len {

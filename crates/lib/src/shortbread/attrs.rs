@@ -1,6 +1,284 @@
-use super::{Attr, AttrKey, AttrValue, BoolKey, FloatKey, IntKey, StrKey, Tags, WireKind};
+use super::tags::Tags;
 use smallvec::SmallVec;
 use std::borrow::Cow;
+
+pub(super) mod sealed {
+    pub(crate) trait Sealed {}
+}
+
+/// A `kind` value declared by `wire_kinds!`. The typed attribute constructor
+/// takes one of these, and the profile's tag rows store their interned IDs.
+pub(crate) trait WireKind: sealed::Sealed + Copy {
+    fn kind_id(self) -> crate::wire_format::KindId;
+}
+
+/// The value type a key declares. Interned kinds are `Str`: the dictionary
+/// is a sort-record encoding, and every consumer sees a string.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ValueType {
+    Str,
+    Int,
+    Bool,
+    Float,
+}
+
+/// Declares the attribute key schema once: each key's wire id (its
+/// discriminant in every generated enum), output name and value type. The
+/// typed key enums are what the `attr_*` constructors take, so a value of the
+/// wrong type for its key, or a `kind` built from a string, does not compile.
+/// `AttrKey` is the union. Ids land in sort-record bytes, which tie-break
+/// equal sort keys: append new keys, never renumber, and moving an id moves
+/// `CHECKPOINT_VERSION`.
+macro_rules! attr_keys {
+    (
+        kind: $kind:ident = $kind_id:literal, $kind_name:literal;
+        $($group:ident => $vt:ident { $($v:ident = $id:literal, $name:literal;)+ })+
+    ) => {
+        /// Every attribute key the profile emits.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(u8)]
+        pub(crate) enum AttrKey {
+            $kind = $kind_id,
+            $($($v = $id,)+)+
+        }
+
+        $(
+            #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+            #[repr(u8)]
+            pub(crate) enum $group {
+                $($v = $id,)+
+            }
+
+            impl From<$group> for AttrKey {
+                fn from(key: $group) -> Self {
+                    match key {
+                        $($group::$v => Self::$v,)+
+                    }
+                }
+            }
+
+            impl $group {
+                /// The key's output name.
+                #[allow(dead_code)]
+                pub(crate) fn name(self) -> &'static str {
+                    AttrKey::from(self).name()
+                }
+            }
+        )+
+
+        impl AttrKey {
+            pub(crate) const ALL: [Self; [$kind_name, $($($name,)+)+].len()] =
+                [Self::$kind, $($(Self::$v,)+)+];
+
+            pub(crate) const fn name(self) -> &'static str {
+                match self {
+                    Self::$kind => $kind_name,
+                    $($(Self::$v => $name,)+)+
+                }
+            }
+
+            pub(crate) const fn value_type(self) -> ValueType {
+                match self {
+                    Self::$kind => ValueType::Str,
+                    $($(Self::$v => ValueType::$vt,)+)+
+                }
+            }
+
+            pub(crate) const fn from_id(id: u8) -> Option<Self> {
+                match id {
+                    $kind_id => Some(Self::$kind),
+                    $($($id => Some(Self::$v),)+)+
+                    _ => None,
+                }
+            }
+
+            #[allow(dead_code)]
+            pub(crate) fn from_name(name: &str) -> Option<Self> {
+                match name {
+                    $kind_name => Some(Self::$kind),
+                    $($($name => Some(Self::$v),)+)+
+                    _ => None,
+                }
+            }
+        }
+
+        // Ids are dense from 0 and names distinct, so `from_id` covers
+        // exactly the declared keys.
+        const _: () = {
+            let all = AttrKey::ALL;
+            assert!(all.len() <= 256, "attribute key ids are u8");
+            let mut seen = [false; AttrKey::ALL.len()];
+            let mut i = 0;
+            while i < all.len() {
+                let id = all[i] as usize;
+                assert!(id < all.len(), "attribute key ids must be dense from 0");
+                assert!(!seen[id], "two attribute keys share an id");
+                seen[id] = true;
+                let mut j = i + 1;
+                while j < all.len() {
+                    assert!(
+                        !crate::wire_format::const_str_eq(all[i].name(), all[j].name()),
+                        "two attribute keys share a name"
+                    );
+                    j += 1;
+                }
+                i += 1;
+            }
+        };
+    };
+}
+
+attr_keys! {
+    kind: Kind = 0, "kind";
+    StrKey => Str {
+        Name = 1, "name";
+        NameEn = 2, "name_en";
+        NameDe = 3, "name_de";
+        Surface = 9, "surface";
+        Tracktype = 10, "tracktype";
+        Service = 11, "service";
+        Bicycle = 14, "bicycle";
+        Horse = 15, "horse";
+        Ref = 16, "ref";
+        Iata = 22, "iata";
+        Housenumber = 23, "housenumber";
+        Housename = 24, "housename";
+        Amenity = 25, "amenity";
+        Highway = 26, "highway";
+        Office = 27, "office";
+        Leisure = 28, "leisure";
+        ManMade = 29, "man_made";
+        Tourism = 30, "tourism";
+        Cuisine = 31, "cuisine";
+        Vending = 32, "vending";
+        Religion = 33, "religion";
+        Denomination = 34, "denomination";
+        Sport = 35, "sport";
+        TowerType = 36, "tower:type";
+        Information = 37, "information";
+        Shop = 43, "shop";
+        Emergency = 44, "emergency";
+        Historic = 45, "historic";
+        Natural = 51, "natural";
+    }
+    IntKey => Int {
+        AdminLevel = 4, "admin_level";
+        RefRows = 17, "ref_rows";
+        RefCols = 18, "ref_cols";
+        Population = 19, "population";
+        Ele = 48, "ele";
+    }
+    BoolKey => Bool {
+        Bridge = 5, "bridge";
+        Tunnel = 6, "tunnel";
+        Link = 7, "link";
+        Rail = 8, "rail";
+        Oneway = 12, "oneway";
+        OnewayReverse = 13, "oneway_reverse";
+        Maritime = 20, "maritime";
+        Disputed = 21, "disputed";
+        Atm = 38, "atm";
+        RecyclingGlassBottles = 39, "recycling:glass_bottles";
+        RecyclingPaper = 40, "recycling:paper";
+        RecyclingClothes = 41, "recycling:clothes";
+        RecyclingScrapMetal = 42, "recycling:scrap_metal";
+    }
+    FloatKey => Float {
+        WayArea = 46, "way_area";
+        Height = 47, "height";
+        MinHeight = 49, "min_height";
+        BuildingLevels = 50, "building:levels";
+    }
+}
+
+/// Attribute value for a layer match. `Kind` carries the dictionary id of a
+/// `wire_kinds!` value; it is a string to every consumer.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum AttrValue {
+    /// Owned when built from tag text: relation matches outlive the PBF
+    /// block their tags borrow from.
+    Str(Cow<'static, str>),
+    Int(i64),
+    Bool(bool),
+    Float(f64),
+    Kind(crate::wire_format::KindId),
+}
+
+impl AttrValue {
+    /// The string a consumer sees, for `Str` and `Kind` values.
+    #[cfg(test)]
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::Str(s) => Some(s),
+            Self::Kind(kind) => Some(kind.name()),
+            Self::Int(_) | Self::Bool(_) | Self::Float(_) => None,
+        }
+    }
+}
+
+/// One attribute of a match. The typed constructors below ensure its value
+/// has its key's declared type and `kind` comes from a `wire_kinds!` family.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Attr {
+    pub(super) key: AttrKey,
+    /// The first zoom the attribute is emitted at; 0 means always.
+    pub(super) from_zoom: u8,
+    pub(super) value: AttrValue,
+}
+
+impl Attr {
+    /// Emit this attribute only from zoom `z` up.
+    #[must_use]
+    pub(crate) fn visible_from(mut self, z: u8) -> Self {
+        self.from_zoom = z;
+        self
+    }
+
+    pub(crate) fn key(&self) -> AttrKey {
+        self.key
+    }
+
+    pub(crate) fn value(&self) -> &AttrValue {
+        &self.value
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn min_zoom(&self) -> u8 {
+        self.from_zoom
+    }
+
+    pub(crate) fn visible_at(&self, zoom: u8) -> bool {
+        zoom >= self.from_zoom
+    }
+
+    /// A test attribute named by its key string, checked against the schema:
+    /// an unknown key, a value of the wrong type or a kind missing from the
+    /// dictionary panics. A `kind` string becomes the interned value.
+    #[cfg(test)]
+    pub(crate) fn for_test(name: &str, value: AttrValue, from_zoom: u8) -> Self {
+        let key = AttrKey::from_name(name).unwrap_or_else(|| panic!("unknown key {name:?}"));
+        let value = match (key, value) {
+            (AttrKey::Kind, AttrValue::Str(s)) => {
+                let id = crate::wire_format::KindId::for_test(&s)
+                    .unwrap_or_else(|| panic!("kind {s:?} is not interned"));
+                AttrValue::Kind(id)
+            }
+            (_, value) => value,
+        };
+        let declared = match &value {
+            AttrValue::Str(_) | AttrValue::Kind(_) => ValueType::Str,
+            AttrValue::Int(_) => ValueType::Int,
+            AttrValue::Bool(_) => ValueType::Bool,
+            AttrValue::Float(_) => ValueType::Float,
+        };
+        assert_eq!(declared, key.value_type(), "{name} value type");
+        Self {
+            key,
+            from_zoom,
+            value,
+        }
+    }
+}
 
 // The only constructors of `Attr`. Each takes the key enum of its value
 // type. A `kind` comes from a `wire_kinds!` family directly or through

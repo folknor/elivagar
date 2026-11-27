@@ -1,6 +1,10 @@
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 
+use crate::emit::{
+    EmitCtx, FeatureGeometry, FeatureRecordSink, MultipolygonEmitScratch, PointEmitScratch,
+    RecordSink, emit_match, relation_shared_vertex_keys, unwrap_antimeridian_path,
+};
 use crate::geometry::pyramid::RingCapError;
 use crate::geometry::{self, projection::Point};
 use crate::multipolygon::{self, MemberWay, WayRole};
@@ -12,10 +16,6 @@ use crate::way_index::{WayId, WayIndexReader};
 use pbfhogg::MemberId;
 
 use super::PipelineError;
-use super::emit::{
-    EmitCtx, FeatureGeometry, FeatureRecordSink, MultipolygonEmitScratch, PointEmitScratch,
-    RecordSink, emit_match, relation_shared_vertex_keys, unwrap_antimeridian_path,
-};
 use super::stats::{FanoutStats, MissingRefStatsAtomic, record_fanout_from_payload_records};
 
 /// A relation with geometry resolved from way_index, ready for parallel processing.
@@ -667,3 +667,6 @@ mod spill_tests {
         assert_eq!(spill.finish().expect("spill paths").len(), 2);
     }
 }
+
+#[cfg(test)]
+mod tests;

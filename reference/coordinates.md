@@ -177,10 +177,12 @@ therefore not kept for its own sake. With injected shared-node pins it needs
 no special case, because a start shared with another way is pinned like any
 junction. Block-local pins (raw input) cannot see junctions with ways in
 other blocks, so on that path a closed line also requires its source start,
-which makes raw-input output start-dependent by construction. A ring whose
-coordinates cross the antimeridian is also outside the guarantee: unwrapping
-runs from the source start, so different starts can produce different
-unwrapped coordinates.
+which makes raw-input output start-dependent by construction. A closed way
+crossing the antimeridian is unwrapped from the canonical rotation of its
+wrapped coordinates, so it is start-independent too; a ring that winds around
+the world puts its unavoidable discontinuity on the edge entering that
+canonical start. Relation rings assembled in `multipolygon.rs` unwrap on a
+separate path that still runs from the assembled ring's start.
 
 Integer polygon simplification works after rescaling to a zoom grid. Its
 tolerance is measured in zoom-grid MVT extent units; 16 units equal one
@@ -202,5 +204,5 @@ coordinates, not persistent feature identifiers or archive hashes.
 
 The implementation for these conversions lives in `geometry/projection.rs`,
 `geometry/tiles.rs`, `geometry/poly/` (`space.rs` and `pyramid.rs`),
-`pipeline/emit.rs`, `tiling.rs` (zoom domains, tile ids and the Hilbert
+`emit.rs`, `tiling.rs` (zoom domains, tile ids and the Hilbert
 curve), and `sort/key.rs`.

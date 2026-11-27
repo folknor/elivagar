@@ -31,12 +31,6 @@ use super::TilegenConfig;
 use super::stats::TileSizeDiagnostics;
 use super::{PbfInput, PipelineError};
 
-#[cfg(test)]
-pub(super) use encode::encode_tile_batch;
-// Used only by the MLT/MVT layer-model parity test.
-#[cfg(all(test, feature = "mlt"))]
-pub(super) use encode::{AssemblyScratch, prepare_non_empty_layers};
-
 /// One raw batch of tiles read from a partition, stored flat: tile slots
 /// index a feature table, features index one payload slab. The merge reader
 /// appends each payload straight into the slab (`next_into`), so reading a
@@ -606,3 +600,6 @@ fn write_provenance(
     pmtiles.set_elivagar_metadata(value)?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,9 +1,14 @@
 // Street infrastructure layers: streets, street_polygons, street_labels,
 // street_labels_points, streets_polygons_labels, bridges.
 
-use super::matcher::{KindRow, kind_rows};
-use super::*;
-use smallvec::smallvec;
+use super::attrs::{
+    Attr, BoolKey, IntKey, StrKey, attr_bool, attr_dyn, attr_int, attr_kind, name_attrs,
+};
+use super::matcher::{KindRow, first_tag_match, kind_rows};
+use super::tags::Tags;
+use super::types::{GeomExpect, Hits, Layer, LayerMatch, RankAttributes, RankError};
+use super::{has_name, is_bridge, is_tunnel};
+use smallvec::{SmallVec, smallvec};
 
 const STREET_FLAG_ATTRIBUTE_MIN_ZOOM: u8 = 11;
 
@@ -314,7 +319,7 @@ pub(super) fn match_street_labels_line(tags: &Tags<'_>, out: &mut Hits) {
     };
     let mut attrs = smallvec![kind.label_attr()];
     attrs.extend(name_attrs(tags));
-    // ref: semicolons → newlines
+    // ref: semicolons become newlines
     if let Some(r) = tags.get("ref") {
         let replaced = r.replace(';', "\n");
         let ref_rows = replaced.lines().count();

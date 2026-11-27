@@ -5,8 +5,12 @@
 //! was a small part of the run. The lists fit in L1 cache, and hits are rare
 //! enough that binary search or a perfect hash would save little.
 
-use super::attrs::{attr_bool, attr_dyn, attr_int, attr_str, name_attrs};
-use super::{Attr, BoolKey, Hits, IntKey, Layer, LayerMatch, OsmGeomType, StrKey, Tags, osm_value};
+use super::attrs::{
+    Attr, BoolKey, IntKey, StrKey, attr_bool, attr_dyn, attr_int, attr_str, name_attrs,
+};
+use super::osm_value;
+use super::tags::Tags;
+use super::types::{Hits, Layer, LayerMatch, OsmGeomType};
 use smallvec::{SmallVec, smallvec};
 
 // ---------------------------------------------------------------------------
@@ -407,4 +411,37 @@ fn pois_match_tourism(tags: &Tags<'_>) -> Option<SmallVec<[Attr; 8]>> {
         attrs.push(attr_dyn(StrKey::Information, i));
     }
     Some(attrs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::match_element;
+    use super::super::types::GeomExpect;
+    use super::*;
+
+    #[test]
+    fn poi_dispatch_preserves_geometry_and_attribute_order() {
+        let tags = Tags(&[("name", "School"), ("amenity", "school")]);
+        for (geom, expected) in [
+            (OsmGeomType::Node, GeomExpect::Point),
+            (OsmGeomType::ClosedWay, GeomExpect::PolygonPointOnSurface),
+        ] {
+            let matches = match_element(&tags, geom, None).into_provisional();
+            let poi = matches
+                .iter()
+                .find(|matched| matched.layer == Layer::Pois)
+                .expect("school matches the POI layer");
+            assert_eq!(poi.min_zoom, 14);
+            assert_eq!(poi.geom_expect, expected);
+            let attrs: Vec<_> = poi
+                .attrs
+                .iter()
+                .map(|attr| (attr.key().name(), attr.value().as_str()))
+                .collect();
+            assert_eq!(
+                attrs,
+                [("amenity", Some("school")), ("name", Some("School"))]
+            );
+        }
+    }
 }

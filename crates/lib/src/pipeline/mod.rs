@@ -39,15 +39,12 @@
 mod assemble;
 mod boundary_prescan;
 mod checkpoint;
-pub(crate) mod emit;
 mod ocean_build;
 mod phase12;
 mod relations;
-mod stats;
+pub(crate) mod stats;
 
 use crate::archive;
-#[cfg(test)]
-use crate::geometry;
 use crate::geometry::projection::MercBbox;
 use crate::ocean::OceanBand;
 use crate::provenance::{Effective, InputIdentity};
@@ -74,8 +71,6 @@ use std::time::{Duration, Instant};
 
 pub use ocean_build::ocean_build;
 use stats::Phase12Stats;
-#[cfg(test)]
-use stats::missing_ref_summary_lines;
 
 mod error;
 pub use error::{ArtifactRefusal, ErrorKind, KeyMismatch, PipelineError, ResumeRefusal};
@@ -250,6 +245,37 @@ pub struct TilegenConfig {
     /// to vertex precision than stroked lines, so higher tolerances are safe.
     /// Expected sweet spot: 1.0-2.0. Default: 1.0 (no change).
     pub polygon_simplify_factor: crate::SimplifyFactor,
+}
+
+#[cfg(test)]
+impl TilegenConfig {
+    /// Small-fixture defaults. Tests that use the filesystem supply their own paths.
+    pub(crate) fn for_test() -> Self {
+        Self {
+            pbf_path: PathBuf::from("unused.osm.pbf"),
+            output_path: PathBuf::from("unused.pmtiles"),
+            tmp_dir: PathBuf::from("unused"),
+            min_zoom: 0,
+            max_zoom: crate::tiling::MAX_ZOOM,
+            ocean: None,
+            skip_to: None,
+            in_memory: true,
+            compression_level: 6,
+            force_sorted: false,
+            allow_unsafe_flat_index: false,
+            threads: std::num::NonZeroUsize::MIN,
+            way_inflight_budget: None,
+            assemble_batch_budget: None,
+            dedup_cap: None,
+            sort_chunk_size: None,
+            locations_on_ways: false,
+            tile_format: TilePayloadFormat::Mvt,
+            tile_compression: TileCompression::Gzip,
+            compress_sort_chunks: sort::ChunkCompression::None,
+            fanout_caps: crate::FanoutCaps::default(),
+            polygon_simplify_factor: crate::SimplifyFactor::default(),
+        }
+    }
 }
 
 const SORT_CHUNKS_DIR: &str = "sort_chunks";
@@ -1361,55 +1387,5 @@ mod phase_marker_tests {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests (see pipeline_tests.rs)
-// ---------------------------------------------------------------------------
-
-// Re-export submodule items so `use super::*` in pipeline_tests.rs works.
 #[cfg(test)]
-use crate::geometry::projection::Point;
-#[cfg(test)]
-use crate::geometry::tiles::merc_bbox;
-#[cfg(all(test, feature = "mlt"))]
-use crate::mlt;
-#[cfg(test)]
-use crate::multipolygon::{MemberWay, WayRole};
-#[cfg(test)]
-use crate::sort::SortRecord;
-#[cfg(test)]
-use assemble::{RawBatch, encode_tile_batch, phase_assemble};
-// Used only by the MLT/MVT layer-model parity test.
-#[cfg(all(test, feature = "mlt"))]
-use assemble::{AssemblyScratch, prepare_non_empty_layers};
-#[cfg(test)]
-use emit::{
-    LineEmitScratch, MultipolygonEmitScratch, PointEmitScratch, PolygonEmitScratch,
-    antimeridian_shifts_for_bbox, emit_line_feature, emit_multipolygon_feature,
-    emit_point_or_centroid, emit_polygon_feature, merc_point_key, relation_shared_vertex_keys,
-    unwrap_antimeridian_path,
-};
-#[cfg(test)]
-use phase12::{
-    MembersForBlock, NodeStoreMode, PinSource, RawWay, annotate_block_shared_node_refs,
-    build_way_plans, crosses_antimeridian, lon_e7_shifted_360, select_node_store_mode,
-};
-#[cfg(test)]
-use stats::{
-    MissingRefStats, MissingRefStatsAtomic, OversizeTile, TILE_OVERSIZE_SEVERE_BYTES,
-    TILE_OVERSIZE_TOP_N, TILE_OVERSIZE_WARN_BYTES, TileSizeDiagnostics, insert_top_oversized,
-    record_tile_size_diagnostics,
-};
-
-#[cfg(test)]
-fn phase_read_and_process(
-    config: &RunPlan,
-    resources: &crate::resources::Resources,
-) -> Result<(sort::SortWriter, MercBbox, Phase12Stats), PipelineError> {
-    let input = PbfInput::open(&config.pbf_path)?;
-    phase12::phase_read_and_process(config, resources, &input)
-}
-
-#[cfg(test)]
-#[allow(clippy::unwrap_used)]
-#[path = "../pipeline_tests.rs"]
 mod tests;

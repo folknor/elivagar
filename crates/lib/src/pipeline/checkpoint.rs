@@ -367,3 +367,6 @@ fn parse_versioned<T: serde::de::DeserializeOwned>(content: &[u8]) -> Option<T> 
     }
     serde_json::from_value(doc).ok()
 }
+
+#[cfg(test)]
+mod tests;

@@ -73,7 +73,7 @@ impl MissingRefStatsAtomic {
 }
 
 #[cfg(test)]
-pub(super) fn missing_ref_summary_lines(summary: MissingRefStats) -> [String; 6] {
+fn missing_ref_summary_lines(summary: MissingRefStats) -> [String; 6] {
     [
         format!("missing_way_node_refs={}", summary.missing_way_node_refs),
         format!(
@@ -245,7 +245,7 @@ pub(super) const FANOUT_HIST_BUCKETS: usize = 12;
 
 /// Per-(layer, zoom) tiles-touched distribution. Accumulated sequentially
 /// (drain thread for ways, reduce for relations).
-pub(super) struct FanoutStats {
+pub(crate) struct FanoutStats {
     /// Max tiles touched by any single feature.
     pub(super) max_tiles: PerLayerZoom<u32>,
     /// Total features that emitted at least one record.
@@ -264,15 +264,15 @@ pub(super) struct FanoutStats {
 
 /// One feature skipped by its layer's fanout cap at one zoom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) struct CapEvent {
-    pub(super) at: LayerZoom,
+pub(crate) struct CapEvent {
+    pub(crate) at: LayerZoom,
     /// Tiles the feature's bbox covers at that zoom.
-    pub(super) bbox_tiles: u64,
-    pub(super) osm_id: u64,
+    pub(crate) bbox_tiles: u64,
+    pub(crate) osm_id: u64,
 }
 
 impl FanoutStats {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             max_tiles: PerLayerZoom::default(),
             feature_count: PerLayerZoom::default(),
@@ -305,7 +305,7 @@ impl FanoutStats {
     }
 
     /// Record that a feature was capped (skipped) at (layer, zoom) with bbox tile count.
-    pub(super) fn record_cap(&mut self, event: CapEvent) {
+    pub(crate) fn record_cap(&mut self, event: CapEvent) {
         let CapEvent { at, bbox_tiles, .. } = event;
         self.capped_features[at] += 1;
         self.capped_tiles[at] += bbox_tiles;
@@ -656,5 +656,115 @@ mod tests {
         assert_eq!(stats.hist[buildings_z1][..2], [1, 1]);
         assert_eq!(stats.sum_tiles[buildings_z2], 1);
         assert_eq!(stats.sum_tiles[water_z1], 1);
+    }
+
+    #[test]
+    fn missing_ref_stats_accumulates_and_snapshots() {
+        let stats = MissingRefStatsAtomic::default();
+        stats.record_way_missing_nodes(3);
+        stats.record_way_missing_nodes(2);
+        stats.record_relation_missing_way_ref();
+        stats.record_relation_missing_way_ref();
+        stats.record_relation_with_missing_way_refs();
+        stats.record_relation_non_way_member();
+        stats.record_relation_nested_member();
+
+        let snap = stats.snapshot();
+        assert_eq!(snap.missing_way_node_refs, 5);
+        assert_eq!(snap.ways_with_missing_node_refs, 2);
+        assert_eq!(snap.missing_relation_way_refs, 2);
+        assert_eq!(snap.relations_with_missing_way_refs, 1);
+        assert_eq!(snap.relation_non_way_members, 1);
+        assert_eq!(snap.relation_nested_members, 1);
+    }
+
+    #[test]
+    fn missing_ref_summary_lines_include_all_counters() {
+        let lines = missing_ref_summary_lines(MissingRefStats {
+            missing_way_node_refs: 5,
+            ways_with_missing_node_refs: 2,
+            missing_relation_way_refs: 3,
+            relations_with_missing_way_refs: 1,
+            relation_non_way_members: 4,
+            relation_nested_members: 2,
+        });
+        assert_eq!(
+            lines,
+            [
+                "missing_way_node_refs=5".to_string(),
+                "ways_with_missing_node_refs=2".to_string(),
+                "missing_relation_way_refs=3".to_string(),
+                "relations_with_missing_way_refs=1".to_string(),
+                "relation_non_way_members=4".to_string(),
+                "relation_nested_members=2".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn missing_ref_summary_omitted_when_phase12_is_skipped() {
+        let maybe_summary: Option<MissingRefStats> = None;
+        let lines: Vec<String> = maybe_summary
+            .map(missing_ref_summary_lines)
+            .into_iter()
+            .flatten()
+            .collect();
+        assert!(
+            lines.is_empty(),
+            "skip/resume paths without phase12 stats should emit no missing-ref metrics"
+        );
+    }
+
+    #[test]
+    fn oversize_top_list_keeps_largest_tiles_sorted() {
+        let mut top = [OversizeTile::default(); TILE_OVERSIZE_TOP_N];
+        insert_top_oversized(
+            &mut top,
+            OversizeTile {
+                tile_id: TileId::at(1, 0, 0),
+                bytes: 100,
+            },
+        );
+        insert_top_oversized(
+            &mut top,
+            OversizeTile {
+                tile_id: TileId::at(1, 1, 0),
+                bytes: 900,
+            },
+        );
+        insert_top_oversized(
+            &mut top,
+            OversizeTile {
+                tile_id: TileId::at(1, 1, 1),
+                bytes: 500,
+            },
+        );
+
+        assert_eq!(top[0].bytes, 900);
+        assert_eq!(top[1].bytes, 500);
+        assert_eq!(top[2].bytes, 100);
+    }
+
+    #[test]
+    fn tile_size_diag_thresholds_are_strictly_greater_than_boundaries() {
+        let mut diag = TileSizeDiagnostics::default();
+        let warn = TILE_OVERSIZE_WARN_BYTES;
+        let severe = TILE_OVERSIZE_SEVERE_BYTES;
+
+        record_tile_size_diagnostics(&mut diag, TileId::at(0, 0, 0), warn);
+        assert_eq!(diag.oversize_warn_count, 0);
+        assert_eq!(diag.oversize_severe_count, 0);
+
+        record_tile_size_diagnostics(&mut diag, TileId::at(1, 0, 0), warn + 1);
+        assert_eq!(diag.oversize_warn_count, 1);
+        assert_eq!(diag.oversize_severe_count, 0);
+
+        record_tile_size_diagnostics(&mut diag, TileId::at(2, 0, 0), severe);
+        assert_eq!(diag.oversize_warn_count, 2);
+        assert_eq!(diag.oversize_severe_count, 0);
+
+        record_tile_size_diagnostics(&mut diag, TileId::at(3, 0, 0), severe + 1);
+        assert_eq!(diag.oversize_warn_count, 3);
+        assert_eq!(diag.oversize_severe_count, 1);
     }
 }

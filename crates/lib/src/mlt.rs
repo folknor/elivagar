@@ -497,7 +497,7 @@ mod tests {
         ] {
             assert!(matches!(
                 result,
-                Err(MltGeometryError::Command(GeometryError::Grammar(_)))
+                Err(MltGeometryError::Command(GeometryError::EmptyGeometry))
             ));
         }
         assert_eq!(close_ring(Vec::new()), Err(MltGeometryError::ShortRing));

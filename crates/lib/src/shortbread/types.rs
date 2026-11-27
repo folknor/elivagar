@@ -1,0 +1,364 @@
+//! Shared Shortbread layer and match types.
+
+#[cfg(test)]
+use super::attrs::AttrKey;
+use super::attrs::{Attr, AttrValue, FloatKey, attr_float};
+#[cfg(test)]
+use crate::tiling::MAX_ZOOM;
+use smallvec::SmallVec;
+use std::borrow::Cow;
+
+/// MVT layer in the Shortbread schema.
+/// The wire ID indexes layer arrays and must match the archived tile order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Layer {
+    WaterPolygons = 0,
+    WaterPolygonsLabels = 1,
+    WaterLines = 2,
+    WaterLinesLabels = 3,
+    DamLines = 4,
+    DamPolygons = 5,
+    PierLines = 6,
+    PierPolygons = 7,
+    Boundaries = 8,
+    BoundaryLabels = 9,
+    PlaceLabels = 10,
+    Land = 11,
+    Sites = 12,
+    Buildings = 13,
+    Addresses = 14,
+    Streets = 15,
+    StreetPolygons = 16,
+    StreetLabels = 17,
+    StreetLabelsPoints = 18,
+    StreetsPolygonsLabels = 19,
+    Bridges = 20,
+    Aerialways = 21,
+    Ferries = 22,
+    PublicTransport = 23,
+    Pois = 24,
+    Ocean = 25,
+}
+
+/// What geometry the MVT feature should carry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GeomExpect {
+    Point,
+    Line,
+    Polygon,
+    PolygonCentroid,
+    PolygonPointOnSurface,
+}
+
+/// Classification of the incoming OSM element.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OsmGeomType {
+    Node,
+    OpenWay,
+    ClosedWay,
+    MultiPolygon,
+}
+
+/// How a layer places a point when its source geometry is an area.
+/// `tests/fixtures/shortbread.yml` distinguishes water label centroids,
+/// address centroids only for convex polygons, and point-on-surface for the
+/// other polygon point layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PolygonPointStrategy {
+    Centroid,
+    CentroidIfConvex,
+    PointOnSurface,
+}
+
+impl PolygonPointStrategy {
+    pub(super) const fn geom_expect(self) -> GeomExpect {
+        match self {
+            // The emitter reads this layer policy to distinguish unconditional
+            // centroids from the convex-only policy sharing this dispatch arm.
+            Self::Centroid | Self::CentroidIfConvex => GeomExpect::PolygonCentroid,
+            Self::PointOnSurface => GeomExpect::PolygonPointOnSurface,
+        }
+    }
+}
+
+/// A finished layer match: every decision the profile makes is in it, and
+/// emission reads only this. Matching yields [`Hits`], which become
+/// `LayerMatch`es only through [`Hits::finish`].
+/// SmallVec avoids heap allocation: most matches have 1-6 attrs (inline up to 8),
+/// and most elements match 1-3 layers. Every profile layer's range ends at
+/// `tiling::MAX_ZOOM`, so a match carries only where it starts.
+pub(crate) struct LayerMatch {
+    pub(crate) layer: Layer,
+    pub(crate) min_zoom: u8,
+    pub(crate) geom_expect: GeomExpect,
+    /// The sort key's low byte. A bare `u8` on purpose: the only invariant
+    /// it carries, that it is the rank `Layer::paint_rank_for` recovers from
+    /// the match's own attributes (0 for unordered layers), is relational,
+    /// and test builds assert it on every match instead.
+    pub(crate) paint_rank: u8,
+    pub(crate) attrs: SmallVec<[Attr; 8]>,
+}
+// Inline in every `Hits` and in relation memory accounting.
+const _: () = assert!(std::mem::size_of::<LayerMatch>() == 280);
+
+/// Supported administrative boundary levels, ordered from country to state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[repr(u8)]
+pub(crate) enum AdminLevel {
+    Country = 2,
+    State = 4,
+}
+
+/// A profile rule that needs a measurement of the element's geometry.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum AreaRule {
+    /// Boundary labels add `way_area` and lower their zoom by area.
+    BoundaryLabel(AdminLevel),
+}
+
+struct Hit {
+    matched: LayerMatch,
+    area_rule: Option<AreaRule>,
+}
+
+/// The provisional result of matching one element. Nothing here can be
+/// emitted: [`Hits::finish`] applies every pending rule and yields the
+/// finished matches.
+pub(crate) struct Hits(SmallVec<[Hit; 4]>);
+
+impl Hits {
+    pub(super) fn new() -> Self {
+        Self(SmallVec::new())
+    }
+
+    /// A match with no pending rule.
+    pub(super) fn push(&mut self, matched: LayerMatch) {
+        self.0.push(Hit {
+            matched,
+            area_rule: None,
+        });
+    }
+
+    pub(super) fn push_pending(&mut self, matched: LayerMatch, rule: AreaRule) {
+        self.0.push(Hit {
+            matched,
+            area_rule: Some(rule),
+        });
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// Bytes reserved by match-owned heap allocations.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let mut bytes = 0;
+        if self.0.spilled() {
+            bytes += self.0.capacity() * std::mem::size_of::<Hit>();
+        }
+        for hit in &self.0 {
+            let attrs = &hit.matched.attrs;
+            if attrs.spilled() {
+                bytes += attrs.capacity() * std::mem::size_of::<Attr>();
+            }
+            for attr in attrs {
+                if let AttrValue::Str(Cow::Owned(value)) = attr.value() {
+                    bytes += value.capacity();
+                }
+            }
+        }
+        bytes
+    }
+
+    /// Finish every match. `area_m2` is the element's area in square metres
+    /// (projected), called at most once and only when a match needs it.
+    pub(crate) fn finish(self, area_m2: impl FnOnce() -> f64) -> SmallVec<[LayerMatch; 4]> {
+        let mut area_m2 = Some(area_m2);
+        let mut area = None;
+        self.0
+            .into_iter()
+            .map(|hit| {
+                let mut matched = hit.matched;
+                if let Some(rule) = hit.area_rule {
+                    let area = *area.get_or_insert_with(|| {
+                        (area_m2.take().expect("area is measured at most once"))()
+                    });
+                    match rule {
+                        AreaRule::BoundaryLabel(level) => {
+                            finish_boundary_label(&mut matched, level, area);
+                        }
+                    }
+                }
+                #[cfg(test)]
+                check_declared_keys(&matched);
+                matched
+            })
+            .collect()
+    }
+
+    /// Finish an element that has no area (a node or an open way). Only
+    /// area-accepting layers carry area rules, so none is pending.
+    pub(crate) fn finish_without_area(self) -> SmallVec<[LayerMatch; 4]> {
+        self.finish(|| unreachable!("an area rule matched an element without area"))
+    }
+}
+
+/// Apply the boundary label attributes and zoom policy that depend on area.
+fn finish_boundary_label(matched: &mut LayerMatch, level: AdminLevel, area_m2: f64) {
+    let hectares = area_m2 / 10_000.0;
+    matched.attrs.push(attr_float(FloatKey::WayArea, hectares));
+
+    let area_km2 = area_m2 / 1e6;
+    let is_country = level == AdminLevel::Country;
+    if is_country && area_km2 >= 2_000_000.0 {
+        matched.min_zoom = 2;
+    } else if area_km2 >= 700_000.0 {
+        matched.min_zoom = 3;
+    } else if area_km2 >= 100_000.0 {
+        matched.min_zoom = 4;
+    }
+}
+
+/// Test matches built by hand carry no pending rule.
+#[cfg(test)]
+impl FromIterator<LayerMatch> for Hits {
+    fn from_iter<I: IntoIterator<Item = LayerMatch>>(iter: I) -> Self {
+        let mut hits = Self::new();
+        for matched in iter {
+            hits.push(matched);
+        }
+        hits
+    }
+}
+
+impl Hits {
+    #[cfg(test)]
+    pub(super) fn check_matches(&self, geom_type: OsmGeomType) {
+        for hit in &self.0 {
+            check_match(&hit.matched, geom_type);
+        }
+    }
+
+    /// The matches as matched, with pending rules dropped: what the profile
+    /// decided before any measurement.
+    #[cfg(test)]
+    pub(crate) fn into_provisional(self) -> SmallVec<[LayerMatch; 4]> {
+        self.0.into_iter().map(|hit| hit.matched).collect()
+    }
+}
+
+/// The paint attributes decoded from one feature of an ordered layer.
+#[derive(Clone, Copy)]
+pub(crate) struct RankAttributes<'a> {
+    /// The feature's `kind` string.
+    pub kind: &'a str,
+    pub link: bool,
+    pub tunnel: bool,
+    pub bridge: bool,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum RankError {
+    /// The land feature's kind is not a `LandKind`.
+    UnknownLandKind,
+    /// The streets or street_polygons feature's kind is not a `StreetClass`.
+    UnknownStreetKind,
+}
+
+#[cfg(test)]
+fn check_declared_keys(matched: &LayerMatch) {
+    for attr in &matched.attrs {
+        assert!(
+            matched.layer.allowed_keys().contains(&attr.key()),
+            "{} undeclared key {}",
+            matched.layer.name(),
+            attr.key().name()
+        );
+    }
+}
+
+/// Profile invariants every match holds, asserted on every test match.
+#[cfg(test)]
+fn check_match(matched: &LayerMatch, geom_type: OsmGeomType) {
+    let name = matched.layer.name();
+    assert!(
+        matched.layer.accepts(geom_type),
+        "{name} emitted for unsupported OSM geometry {geom_type:?}"
+    );
+    assert!(
+        matched.min_zoom >= matched.layer.min_zoom(),
+        "{name} emitted at z{} below its layer floor z{}",
+        matched.min_zoom,
+        matched.layer.min_zoom(),
+    );
+    check_declared_keys(matched);
+    for attr in &matched.attrs {
+        assert!(
+            attr.min_zoom() <= MAX_ZOOM,
+            "{name} attribute {} starts past z{MAX_ZOOM}",
+            attr.key().name()
+        );
+    }
+    // The rank a match carries is the rank verify recovers from its
+    // attributes: ordered layers through their kind methods, others 0.
+    let flag = |key: AttrKey| {
+        matched
+            .attrs
+            .iter()
+            .any(|a| a.key() == key && a.value() == &AttrValue::Bool(true))
+    };
+    let kind = matched
+        .attrs
+        .iter()
+        .find(|a| a.key() == AttrKey::Kind)
+        .and_then(|a| a.value().as_str())
+        .unwrap_or("");
+    let recovered = matched
+        .layer
+        .paint_rank_for(&RankAttributes {
+            kind,
+            link: flag(AttrKey::Link),
+            tunnel: flag(AttrKey::Tunnel),
+            bridge: flag(AttrKey::Bridge),
+        })
+        .unwrap_or_else(|e| panic!("{name} rank is unrecoverable: {e:?}"));
+    assert_eq!(
+        matched.paint_rank,
+        recovered.unwrap_or(0),
+        "{name} paint rank differs from its attributes"
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn hits_heap_bytes_counts_owned_capacity() {
+    let mut hits = Hits::new();
+    hits.push(LayerMatch {
+        layer: Layer::WaterPolygonsLabels,
+        min_zoom: 0,
+        geom_expect: GeomExpect::PolygonPointOnSurface,
+        paint_rank: 0,
+        attrs: smallvec::smallvec![Attr::for_test(
+            "name",
+            AttrValue::Str(Cow::Borrowed("lake")),
+            0,
+        )],
+    });
+    assert_eq!(hits.heap_bytes(), 0);
+
+    let mut name = String::with_capacity(64);
+    name.push_str("lake");
+    let string_bytes = name.capacity();
+    hits.0[0].matched.attrs[0] = Attr::for_test("name", AttrValue::Str(Cow::Owned(name)), 0);
+    assert_eq!(hits.heap_bytes(), string_bytes);
+
+    hits.0.reserve(4);
+    let hit_bytes = hits.0.capacity() * std::mem::size_of::<Hit>();
+    assert_eq!(hits.heap_bytes(), string_bytes + hit_bytes);
+
+    let attrs = &mut hits.0[0].matched.attrs;
+    attrs.reserve(8);
+    let attr_bytes = attrs.capacity() * std::mem::size_of::<Attr>();
+    assert_eq!(hits.heap_bytes(), string_bytes + hit_bytes + attr_bytes);
+}

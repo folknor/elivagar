@@ -1,19 +1,14 @@
 // Boundary line and label matching for the Shortbread schema.
 
-use super::*;
+use super::attrs::{BoolKey, IntKey, attr_bool, attr_int, name_attrs};
+use super::tags::Tags;
+pub(crate) use super::types::AdminLevel;
+use super::types::{AreaRule, GeomExpect, Hits, Layer, LayerMatch};
 use smallvec::smallvec;
 
 // ---------------------------------------------------------------------------
 // Boundaries
 // ---------------------------------------------------------------------------
-
-/// Supported administrative boundary levels, ordered from country to state.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-#[repr(u8)]
-pub(crate) enum AdminLevel {
-    Country = 2,
-    State = 4,
-}
 
 impl AdminLevel {
     /// Administrative levels are categorical codes, not locale-formatted counts.
@@ -118,22 +113,6 @@ pub(super) fn match_boundary_labels(tags: &Tags<'_>, out: &mut Hits) {
             },
             AreaRule::BoundaryLabel(admin_level),
         );
-    }
-}
-
-/// Apply the boundary label attributes and zoom policy that depend on area.
-pub(super) fn finish_boundary_label(matched: &mut LayerMatch, level: AdminLevel, area_m2: f64) {
-    let hectares = area_m2 / 10_000.0;
-    matched.attrs.push(attr_float(FloatKey::WayArea, hectares));
-
-    let area_km2 = area_m2 / 1e6;
-    let is_country = level == AdminLevel::Country;
-    if is_country && area_km2 >= 2_000_000.0 {
-        matched.min_zoom = 2;
-    } else if area_km2 >= 700_000.0 {
-        matched.min_zoom = 3;
-    } else if area_km2 >= 100_000.0 {
-        matched.min_zoom = 4;
     }
 }
 

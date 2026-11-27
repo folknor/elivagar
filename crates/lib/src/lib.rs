@@ -74,6 +74,7 @@ pub mod archive;
 pub(crate) mod debug;
 mod decode_error;
 pub mod diag;
+pub(crate) mod emit;
 pub(crate) mod geometry;
 pub mod inspect;
 #[cfg(feature = "mlt")]

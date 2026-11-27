@@ -1,0 +1,254 @@
+use super::*;
+use crate::pipeline::{ErrorKind, TilegenConfig};
+use crate::sort;
+use crate::test_support::{
+    WayBlockShape, way_members_payload, write_injected_members_pbf, write_injected_way_pins_pbf,
+    write_reshaped_way_block_pbf, write_synthetic_pbf,
+};
+use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
+use pbfhogg::writer::Compression as PbfCompression;
+
+#[allow(clippy::unwrap_in_result)]
+fn process_fixture(
+    config: &TilegenConfig,
+) -> Result<(sort::SortWriter, MercBbox, Phase12Stats), PipelineError> {
+    let plan = RunPlan::resolve(config).expect("resolve fixture plan");
+    let input = PbfInput::open(&plan.pbf_path)?;
+    phase_read_and_process(&plan, &plan.resources, &input)
+}
+
+#[allow(clippy::unwrap_in_result)]
+fn injected_members_fixture(payload: Option<&[u8]>) -> Result<Phase12Stats, PipelineError> {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let config = TilegenConfig {
+        pbf_path: dir.path().join("injected.osm.pbf"),
+        tmp_dir: dir.path().join("tmp"),
+        ..TilegenConfig::for_test()
+    };
+    write_injected_members_pbf(&config.pbf_path, payload);
+    process_fixture(&config).map(|(_, _, stats)| stats)
+}
+
+#[allow(clippy::unwrap_in_result)]
+fn block_kind_fixture(shape: WayBlockShape) -> Result<Phase12Stats, PipelineError> {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let config = TilegenConfig {
+        pbf_path: dir.path().join("block-kinds.osm.pbf"),
+        tmp_dir: dir.path().join("tmp"),
+        force_sorted: true,
+        ..TilegenConfig::for_test()
+    };
+    write_reshaped_way_block_pbf(&config.pbf_path, shape);
+    process_fixture(&config).map(|(_, _, stats)| stats)
+}
+
+#[allow(clippy::unwrap_in_result)]
+fn injected_pins_fixture(
+    pin_bitmap: Option<&[u8]>,
+) -> Result<(tempfile::TempDir, sort::SortWriter, Phase12Stats), PipelineError> {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let config = TilegenConfig {
+        pbf_path: dir.path().join("injected-pins.osm.pbf"),
+        tmp_dir: dir.path().join("tmp"),
+        ..TilegenConfig::for_test()
+    };
+    write_injected_way_pins_pbf(&config.pbf_path, pin_bitmap);
+    process_fixture(&config).map(|(writer, _, stats)| (dir, writer, stats))
+}
+
+#[test]
+fn unsorted_nodes_under_force_sorted_refuse_the_input() {
+    // The sorted node store used to assert on this, aborting the process;
+    // it now fails the run as refused input, carried out of the node worker.
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let pbf_path = dir.path().join("unsorted.osm.pbf");
+    let mut builder = BlockBuilder::new();
+    builder.add_node(10, 550_000_000, 100_000_000, [], None);
+    builder.add_node(5, 550_000_100, 100_000_100, [], None);
+    write_synthetic_pbf(
+        &pbf_path,
+        PbfCompression::None,
+        HeaderBuilder::new(),
+        [builder],
+    );
+    let config = TilegenConfig {
+        pbf_path,
+        tmp_dir: dir.path().join("tmp"),
+        force_sorted: true,
+        ..TilegenConfig::for_test()
+    };
+    let err = process_fixture(&config)
+        .map(|_| ())
+        .expect_err("non-increasing node IDs must fail the run");
+    assert_eq!(err.kind(), ErrorKind::InputRefused);
+    assert!(matches!(
+        std::error::Error::source(&err)
+            .and_then(|e| e.downcast_ref::<crate::node_index::NodeStoreError>()),
+        Some(crate::node_index::NodeStoreError::NotIncreasing {
+            node_id: 5,
+            previous: 10
+        })
+    ));
+}
+
+#[test]
+fn a_node_block_after_the_first_way_block_refuses_the_input() {
+    // The raw path finalizes its node store at the first way block; a later
+    // node block used to panic and now refuses the input.
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let pbf_path = dir.path().join("late-nodes.osm.pbf");
+    let mut nodes = BlockBuilder::new();
+    nodes.add_node(1, 550_000_000, 100_000_000, [], None);
+    let mut ways = BlockBuilder::new();
+    ways.add_way(10, [("highway", "residential")], &[1, 2], None);
+    let mut late = BlockBuilder::new();
+    late.add_node(2, 550_000_100, 100_000_100, [], None);
+    write_synthetic_pbf(
+        &pbf_path,
+        PbfCompression::None,
+        HeaderBuilder::new(),
+        [nodes, ways, late],
+    );
+    let config = TilegenConfig {
+        pbf_path,
+        tmp_dir: dir.path().join("tmp"),
+        force_sorted: true,
+        ..TilegenConfig::for_test()
+    };
+    let err = process_fixture(&config)
+        .map(|_| ())
+        .expect_err("a late node block must fail the run");
+    assert_eq!(err.kind(), ErrorKind::InputRefused);
+}
+
+#[test]
+fn a_mixed_labelled_block_of_one_kind_is_routed_by_its_elements() {
+    // pbfhogg labels a block with a changeset group Mixed; its ways used to
+    // be dropped without a trace.
+    let stats = block_kind_fixture(WayBlockShape::ChangesetGroup)
+        .expect("a ways-only block labelled Mixed is read");
+    assert_eq!(stats.way_count, 1);
+    assert_eq!(stats.rel_count, 1);
+}
+
+#[test]
+fn a_block_of_several_kinds_refuses_the_input() {
+    let err = block_kind_fixture(WayBlockShape::RelationGroup)
+        .map(|_| ())
+        .expect_err("ways and a relation in one block must fail the run");
+    assert_eq!(err.kind(), ErrorKind::InputRefused);
+}
+
+#[test]
+fn a_relation_hidden_behind_a_way_label_refuses_the_input() {
+    // The group's first element names the label, so the block reads as
+    // ways; the way task meets the relation and refuses.
+    let err = block_kind_fixture(WayBlockShape::RelationInWayGroup)
+        .map(|_| ())
+        .expect_err("a relation in a way group must fail the run");
+    assert_eq!(err.kind(), ErrorKind::InputRefused);
+}
+
+#[test]
+fn injected_members_end_to_end_marks_ways_with_block_local_pins() {
+    let stats = injected_members_fixture(Some(&way_members_payload(3, &[0x04])))
+        .expect("valid injected PBF should succeed");
+    // The header declares WayMembers-v1 but NOT SharedNodePins-v1, so membership
+    // is injected while pins fall back to the block-local path. This proves the
+    // two injected sources compose independently: MemberSource::Injected riding
+    // alongside PinSource::BlockLocal.
+    assert_eq!(stats.relation_plan_needed_ways, 0);
+    assert_eq!(stats.relation_plan_superset_ways, 0);
+    // Exactly the one set bit (position 2) was consumed - no over-marking.
+    assert_eq!(stats.way_members_marked, 1);
+    // The relation resolved its member way in the way_index, proving the bit
+    // marked way position 2 and not some neighbour: an off-by-one leaves way 3
+    // out of the index and this counter fires.
+    assert_eq!(stats.rel_count, 1);
+    assert_eq!(stats.missing_refs.missing_relation_way_refs, 0);
+}
+
+#[test]
+fn injected_members_missing_field5_fails_run() {
+    // Header still declares WayMembers-v1 but no field 5 is present: absence is
+    // corrupt enrichment.
+    assert!(injected_members_fixture(None).is_err());
+}
+
+#[test]
+fn injected_members_malformed_field5_fails_run() {
+    // Version byte 0x02 - pbfhogg's accessor yields None, same corrupt class,
+    // proving the malformed arm flows through the decode worker and the `?`.
+    assert!(injected_members_fixture(Some(&[2, 3, 4])).is_err());
+}
+
+#[test]
+fn injected_members_count_mismatch_fails_run() {
+    // Encoded count 4 with a one-byte bitmap over 3 actual ways. 4.div_ceil(8)
+    // == 1, so pbfhogg's internal length check passes; the failure comes from
+    // elivagar's encoded-vs-actual compare - the within-one-byte producer bug.
+    assert!(injected_members_fixture(Some(&way_members_payload(4, &[0x04]))).is_err());
+}
+
+/// Drain a sort reader, returning (record count, total geometry command words).
+/// The wire record layout is [8 osm_id][1 geom_type][4 cmd_count][cmd_count * 4
+/// geometry words][attrs]; a line that retains one more vertex carries two more
+/// command words, so the total is a monotone proxy for retained vertices.
+fn sum_geometry_cmd_words(mut reader: sort::SortReader) -> (u64, u64) {
+    let mut records = 0u64;
+    let mut words = 0u64;
+    for partition in reader.take_partitions() {
+        let mut reader = sort::SortPartitionReader::open(&partition, sort::ChunkCompression::None)
+            .expect("open sort partition");
+        while let Some(rec) = reader.next().expect("read sort record") {
+            records += 1;
+            if rec.data.len() >= 13 {
+                let cmd_count = u32::from_le_bytes(rec.data[9..13].try_into().expect("cmd_count"));
+                words += u64::from(cmd_count);
+            }
+        }
+    }
+    (records, words)
+}
+
+#[test]
+fn injected_pins_end_to_end_pins_vertex_through_dp() {
+    // Pinned: field 20 = 0x02 pins ref position 1, the collinear middle vertex.
+    let (pin_dir, pin_sw, pin_stats) =
+        injected_pins_fixture(Some(&[0x02])).expect("pinned injected PBF should succeed");
+    assert_eq!(
+        pin_stats.way_pins_marked, 1,
+        "one vertex pinned via field 20"
+    );
+    let (pin_records, pin_words) = sum_geometry_cmd_words(pin_sw.finish().expect("finish pinned"));
+    drop(pin_dir);
+
+    // Unpinned: no field 20 -> all-false mask, DP free to drop the middle vertex.
+    let (nopin_dir, nopin_sw, nopin_stats) =
+        injected_pins_fixture(None).expect("unpinned injected PBF should succeed");
+    assert_eq!(
+        nopin_stats.way_pins_marked, 0,
+        "no field 20 -> nothing pinned"
+    );
+    let (nopin_records, nopin_words) =
+        sum_geometry_cmd_words(nopin_sw.finish().expect("finish unpinned"));
+    drop(nopin_dir);
+
+    assert!(
+        pin_records > 0 && nopin_records > 0,
+        "the motorway emits records at simplified zooms in both runs"
+    );
+    assert!(
+        pin_words > nopin_words,
+        "the pin retains the collinear middle vertex that DP otherwise drops: \
+         pinned {pin_words} geometry words vs unpinned {nopin_words}"
+    );
+}
+
+#[test]
+fn injected_pins_wrong_length_bitmap_fails_run() {
+    // A 3-ref way needs ceil(3/8) = 1 bitmap byte; a 2-byte field 20 is corrupt
+    // enrichment, caught in the decode worker as a PipelineError (mirrors the
+    // field-5 count-mismatch test - is_err, not should_panic).
+    assert!(injected_pins_fixture(Some(&[0x02, 0x00])).is_err());
+}

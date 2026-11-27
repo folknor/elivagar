@@ -1,6 +1,10 @@
-use super::*;
+use super::attrs::{Attr, attr_kind_id, name_attrs};
+use super::boundaries;
+use super::has_name;
+use super::tags::Tags;
+use super::types::{GeomExpect, Hits, Layer, LayerMatch, OsmGeomType};
 use crate::wire_format::KindId;
-use smallvec::smallvec;
+use smallvec::{SmallVec, smallvec};
 
 type TagRow<T> = (&'static str, &'static str, T);
 pub(super) type KindRow = TagRow<(KindId, Option<u8>)>;
@@ -102,7 +106,7 @@ impl TagMatcher {
             first_value_match(tags, self.rows)
         };
         if let Some((kind, zoom)) = matched {
-            let mut attrs = smallvec![attrs::attr_kind_id(kind)];
+            let mut attrs = smallvec![attr_kind_id(kind)];
             if self.require_name {
                 attrs.extend(name_attrs(tags));
             }

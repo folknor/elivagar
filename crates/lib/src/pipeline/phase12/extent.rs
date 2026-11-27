@@ -123,7 +123,7 @@ impl CoordinateExtent {
 
 #[cfg(test)]
 mod tests {
-    use super::{CoordinateExtent, crosses_antimeridian};
+    use super::{CoordinateExtent, crosses_antimeridian, lon_e7_shifted_360};
 
     #[test]
     fn coordinate_extent_merges_inline_way_coordinates() {
@@ -165,5 +165,40 @@ mod tests {
         extent.include(0, -1_790_000_000);
         let bounds = extent.data_bounds();
         assert_eq!((bounds.min_x, bounds.max_x), (0.0, 1.0));
+    }
+
+    #[test]
+    fn crosses_antimeridian_detects_true_dateline_crossing() {
+        // Tight dateline-spanning interval: [170, 180] U [-180, -170].
+        let min_lon_e7 = -1_700_000_000;
+        let max_lon_e7 = 1_700_000_000;
+        let min_shifted = lon_e7_shifted_360(-1_700_000_000);
+        let max_shifted = lon_e7_shifted_360(1_700_000_000);
+        assert!(crosses_antimeridian(
+            min_lon_e7,
+            max_lon_e7,
+            min_shifted.min(max_shifted),
+            min_shifted.max(max_shifted),
+        ));
+    }
+
+    #[test]
+    fn crosses_antimeridian_rejects_wide_non_crossing_interval() {
+        // Wide but non-crossing interval: [-170, 20].
+        let min_lon_e7 = -1_700_000_000;
+        let max_lon_e7 = 200_000_000;
+        let shifted_lons = [
+            lon_e7_shifted_360(-1_700_000_000),
+            lon_e7_shifted_360(200_000_000),
+            lon_e7_shifted_360(0),
+        ];
+        let min_shifted = *shifted_lons.iter().min().expect("non-empty shifted sample");
+        let max_shifted = *shifted_lons.iter().max().expect("non-empty shifted sample");
+        assert!(!crosses_antimeridian(
+            min_lon_e7,
+            max_lon_e7,
+            min_shifted,
+            max_shifted,
+        ));
     }
 }

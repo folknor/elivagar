@@ -1,9 +1,10 @@
+//! Convert matched OSM features into sort records.
+
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use std::num::NonZeroU32;
 use std::sync::atomic::Ordering;
 
-use super::stats::CapEvent;
 use crate::debug::RING_CAP;
 use crate::geometry::poly::Shape;
 use crate::geometry::poly::pyramid::{
@@ -20,15 +21,14 @@ use crate::geometry::{
     self,
     clip::{self, ClipRect},
     projection::{MercBbox, Point},
+    simplify::least_rotation,
     tiles::{BUFFER_FRACTION, merc_bbox},
 };
 use crate::multipolygon::MemberWay;
 use crate::mvt::{self, GeomType};
-#[cfg(test)]
-use crate::shortbread::AttrValue;
+use crate::pipeline::stats::{CapEvent, FanoutStats};
 use crate::shortbread::{GeomExpect, Layer, LayerMatch, OsmGeomType, PolygonPointStrategy};
-pub(crate) use crate::sort::RecordTally;
-use crate::sort::{self, LayerZoom, SortRecord};
+use crate::sort::{self, LayerZoom, RecordTally, SortRecord};
 use crate::tiling::{MAX_ZOOM, TileId, ZOOM_COUNT, ZoomRange};
 use crate::wire_format::{
     append_feature_data_with_attrs, encode_attrs_bytes, encode_feature_data_with_attrs,
@@ -40,13 +40,28 @@ use rustc_hash::FxHashMap;
 // ---------------------------------------------------------------------------
 
 #[inline]
-pub(super) fn wrap_unit_x(x: f64) -> f64 {
+fn wrap_unit_x(x: f64) -> f64 {
     x.rem_euclid(1.0)
 }
 
-pub(super) fn unwrap_antimeridian_path(points: &mut [Point], closed: bool) -> bool {
+fn has_antimeridian_jump(points: &[Point]) -> bool {
+    points
+        .windows(2)
+        .any(|edge| (edge[1].x - edge[0].x).abs() > 0.5)
+}
+
+pub(crate) fn unwrap_antimeridian_path(points: &mut [Point], closed: bool) -> bool {
     if points.len() < 2 {
         return false;
+    }
+    if closed {
+        let last = points.len() - 1;
+        let crosses = has_antimeridian_jump(points);
+        if crosses {
+            unwrap_antimeridian_cycle(&mut points[..last]);
+        }
+        points[last] = points[0];
+        return crosses;
     }
     let mut changed = false;
     for i in 1..points.len() {
@@ -62,15 +77,34 @@ pub(super) fn unwrap_antimeridian_path(points: &mut [Point], closed: bool) -> bo
         }
         points[i].x = x;
     }
-    if closed {
-        let last = points.len() - 1;
-        points[last].x = points[0].x;
-        points[last].y = points[0].y;
-    }
     changed
 }
 
-pub(super) fn antimeridian_shifts_for_bbox(bbox: &MercBbox) -> SmallVec<[f64; 3]> {
+fn unwrap_antimeridian_cycle(cycle: &mut [Point]) {
+    let start = least_rotation(cycle, &[]);
+    // Visit the wrapped cycle from its canonical start without moving the
+    // vertices: pin masks and the raw line start refer to source indices.
+    // A world-winding cycle cannot close with all its short edges. Put
+    // the discontinuity on the edge entering the canonical start.
+    let (before_start, from_start) = cycle.split_at_mut(start);
+    let mut prev_x = from_start[0].x;
+    let mut offset = 0.0;
+    for point in from_start[1..].iter_mut().chain(before_start) {
+        let x = point.x;
+        let dx = x - prev_x;
+        // A half-world edge has two equally short lifts. Keep the signed
+        // wrapped delta so the choice does not depend on the world's offset.
+        if dx > 0.5 {
+            offset -= 1.0;
+        } else if dx < -0.5 {
+            offset += 1.0;
+        }
+        point.x = x + offset;
+        prev_x = x;
+    }
+}
+
+fn antimeridian_shifts_for_bbox(bbox: &MercBbox) -> SmallVec<[f64; 3]> {
     let mut shifts = SmallVec::new();
     shifts.push(0.0);
     if bbox.min_x < 0.0 {
@@ -82,12 +116,52 @@ pub(super) fn antimeridian_shifts_for_bbox(bbox: &MercBbox) -> SmallVec<[f64; 3]
     shifts
 }
 
+fn canonical_seam_line(
+    points: &[Point],
+    pins: &[bool],
+    bbox: &MercBbox,
+) -> Option<(Vec<Point>, Vec<bool>)> {
+    let (last, cycle) = points.split_last()?;
+    let first = cycle.first()?;
+    if cycle.len() < 3
+        || first.x.to_bits() != last.x.to_bits()
+        || first.y.to_bits() != last.y.to_bits()
+    {
+        return None;
+    }
+    // A winding ring can keep all its vertices in the base world and
+    // cross the seam only at its closing discontinuity.
+    if bbox.min_x >= 0.0
+        && bbox.max_x <= 1.0
+        && (bbox.max_x - bbox.min_x <= 0.5 || !has_antimeridian_jump(points))
+    {
+        return None;
+    }
+
+    // Clipping a loop from its source start can split a visible segment
+    // there. Canonicalize the sequence and move the pins with it.
+    let mut rotated_pins: Vec<bool> = (0..cycle.len())
+        .map(|i| pins.get(i).copied().unwrap_or(false))
+        .collect();
+    rotated_pins[0] |= pins.get(cycle.len()).copied().unwrap_or(false);
+    let start = least_rotation(cycle, &rotated_pins);
+    let rotated = cycle[start..]
+        .iter()
+        .chain(&cycle[..start])
+        .copied()
+        .chain(std::iter::once(cycle[start]))
+        .collect();
+    rotated_pins.rotate_left(start);
+    rotated_pins.push(rotated_pins[0]);
+    Some((rotated, rotated_pins))
+}
+
 // ---------------------------------------------------------------------------
 // Shared vertex helpers (used by both phase12 and relations)
 // ---------------------------------------------------------------------------
 
 #[inline]
-pub(super) fn merc_point_key(p: &Point) -> (i64, i64) {
+fn merc_point_key(p: &Point) -> (i64, i64) {
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let x = (p.x * 1_000_000_000_000.0).round() as i64;
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -95,7 +169,7 @@ pub(super) fn merc_point_key(p: &Point) -> (i64, i64) {
     (x, y)
 }
 
-pub(super) fn relation_shared_vertex_keys(member_ways: &[MemberWay]) -> FxHashSet<(i64, i64)> {
+pub(crate) fn relation_shared_vertex_keys(member_ways: &[MemberWay]) -> FxHashSet<(i64, i64)> {
     let mut counts: FxHashMap<(i64, i64), u8> = FxHashMap::default();
     let mut local: FxHashSet<(i64, i64)> = FxHashSet::default();
     for mw in member_ways {
@@ -140,13 +214,13 @@ fn relation_vertex_is_pinned(keys: &FxHashSet<(i64, i64)>, point: &Point) -> boo
 // Scratch types for geometry emission
 // ---------------------------------------------------------------------------
 
-pub(super) struct PointEmitScratch {
-    pub(super) geom_buf: Vec<u32>,
-    pub(super) attrs_buf: Vec<u8>,
+pub(crate) struct PointEmitScratch {
+    geom_buf: Vec<u32>,
+    attrs_buf: Vec<u8>,
 }
 
 impl PointEmitScratch {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             geom_buf: Vec::new(),
             attrs_buf: Vec::new(),
@@ -154,17 +228,17 @@ impl PointEmitScratch {
     }
 }
 
-pub(super) struct LineEmitScratch {
-    pub(super) geom_buf: Vec<u32>,
-    pub(super) attrs_buf: Vec<u8>,
-    pub(super) tc_buf: Vec<(i32, i32)>,
-    pub(super) simplify_keep: Vec<bool>,
-    pub(super) simplify_buf: Vec<Point>,
-    pub(super) pinned_idxs: Vec<usize>,
+pub(crate) struct LineEmitScratch {
+    geom_buf: Vec<u32>,
+    attrs_buf: Vec<u8>,
+    tc_buf: Vec<(i32, i32)>,
+    simplify_keep: Vec<bool>,
+    simplify_buf: Vec<Point>,
+    pinned_idxs: Vec<usize>,
 }
 
 impl LineEmitScratch {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             geom_buf: Vec::new(),
             attrs_buf: Vec::new(),
@@ -176,20 +250,20 @@ impl LineEmitScratch {
     }
 }
 
-pub(super) struct PolygonEmitScratch {
-    pub(super) pyramid: PyramidScratch,
-    pub(super) attrs_by_zoom: [Option<Vec<u8>>; ZOOM_COUNT],
-    pub(super) pin_keys: FxHashSet<(i64, i64)>,
-    pub(super) base_pins: FxHashSet<(i32, i32)>,
-    pub(super) cap_events: Vec<CapEvent>,
+pub(crate) struct PolygonEmitScratch {
+    pyramid: PyramidScratch,
+    attrs_by_zoom: [Option<Vec<u8>>; ZOOM_COUNT],
+    pin_keys: FxHashSet<(i64, i64)>,
+    base_pins: FxHashSet<(i32, i32)>,
+    cap_events: Vec<CapEvent>,
     /// Quantized base shape + pin flags, ring Vecs recycled across features
     /// (H6: one fresh Shape per feature was 5.2 GB per denmark build).
-    pub(super) shape_base: Shape,
-    pub(super) flags_base: PinnedRings,
+    shape_base: Shape,
+    flags_base: PinnedRings,
 }
 
 impl PolygonEmitScratch {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             pyramid: PyramidScratch::new(),
             attrs_by_zoom: std::array::from_fn(|_| None),
@@ -202,18 +276,18 @@ impl PolygonEmitScratch {
     }
 }
 
-pub(super) struct MultipolygonEmitScratch {
-    pub(super) pyramid: PyramidScratch,
-    pub(super) attrs_by_zoom: [Option<Vec<u8>>; ZOOM_COUNT],
-    pub(super) base_pins: FxHashSet<(i32, i32)>,
-    pub(super) cap_events: Vec<CapEvent>,
+pub(crate) struct MultipolygonEmitScratch {
+    pyramid: PyramidScratch,
+    attrs_by_zoom: [Option<Vec<u8>>; ZOOM_COUNT],
+    base_pins: FxHashSet<(i32, i32)>,
+    cap_events: Vec<CapEvent>,
     /// See `PolygonEmitScratch::shape_base`.
-    pub(super) shape_base: Shape,
-    pub(super) flags_base: PinnedRings,
+    shape_base: Shape,
+    flags_base: PinnedRings,
 }
 
 impl MultipolygonEmitScratch {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             pyramid: PyramidScratch::new(),
             attrs_by_zoom: std::array::from_fn(|_| None),
@@ -229,14 +303,14 @@ impl MultipolygonEmitScratch {
 // Sort record push helper
 // ---------------------------------------------------------------------------
 
-pub(super) struct RecordSink {
-    pub(super) records: Vec<sort::PayloadRef>,
-    pub(super) payload: Vec<u8>,
-    pub(super) tally: RecordTally,
+pub(crate) struct RecordSink {
+    pub(crate) records: Vec<sort::PayloadRef>,
+    pub(crate) payload: Vec<u8>,
+    pub(crate) tally: RecordTally,
 }
 
 impl RecordSink {
-    pub(super) fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             records: Vec::new(),
             payload: Vec::new(),
@@ -244,11 +318,11 @@ impl RecordSink {
         }
     }
 
-    pub(super) fn bytes(&self) -> usize {
+    pub(crate) fn bytes(&self) -> usize {
         self.payload.len() + self.records.len() * std::mem::size_of::<sort::PayloadRef>()
     }
 
-    pub(super) fn clear_payload(&mut self) {
+    pub(crate) fn clear_payload(&mut self) {
         self.records.clear();
         self.payload.clear();
     }
@@ -260,7 +334,7 @@ impl Default for RecordSink {
     }
 }
 
-pub(super) trait FeatureRecordSink {
+pub(crate) trait FeatureRecordSink {
     fn push_feature(
         &mut self,
         key: sort::SortKey,
@@ -384,7 +458,7 @@ impl FeatureRecordSink for RecordSink {
 /// Shared by all geometry emitters (point, line, polygon, multipolygon).
 #[inline]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn push_sort_record<T: FeatureRecordSink + ?Sized>(
+fn push_sort_record<T: FeatureRecordSink + ?Sized>(
     tile_id: TileId,
     osm_id: u64,
     layer: Layer,
@@ -532,42 +606,42 @@ fn clear_attrs_cache(cache: &mut [Option<Vec<u8>>; ZOOM_COUNT]) {
 // ---------------------------------------------------------------------------
 
 /// Per-invocation emission policy. Layer indices must have a configured cap slot.
-pub(super) struct EmitCtx<'a> {
+pub(crate) struct EmitCtx<'a> {
     /// The run's zoom window: only zooms inside it are emitted.
-    pub(super) window: ZoomRange,
-    pub(super) fanout_caps: &'a [Option<NonZeroU32>],
-    pub(super) polygon_simplify_factor: f64,
+    pub(crate) window: ZoomRange,
+    pub(crate) fanout_caps: &'a [Option<NonZeroU32>],
+    pub(crate) polygon_simplify_factor: f64,
 }
 
-pub(super) enum FeatureGeometry<'a> {
+pub(crate) enum FeatureGeometry<'a> {
     Node(&'a Point),
     Way {
         coords: &'a [Point],
         pins: &'a [bool],
-        /// Line emission must also keep the source start of a closed way:
-        /// set when the pin source cannot vouch that an unpinned start is
-        /// not a junction (block-local detection misses cross-block shared
-        /// nodes). Closed-line simplification is otherwise independent of
-        /// the start, so without this an undetected junction at the start
-        /// could move. Polygons ignore it.
+        /// Raw input keeps a closed line's source start because block-local
+        /// pins can miss a junction there. Raw input trades exact cross-block
+        /// junction pinning for lower RSS and serial wall time by skipping
+        /// the global prepass. This keeps raw simplification start-dependent.
+        /// With pbfhogg's injected global pins, closed-line simplification is
+        /// start-independent. Polygons ignore this flag.
         line_start_required: bool,
         line: &'a mut LineEmitScratch,
         polygon: &'a mut PolygonEmitScratch,
-        fanout: &'a mut super::stats::FanoutStats,
+        fanout: &'a mut FanoutStats,
     },
     Area {
         outer: &'a [Point],
         inners: &'a [Vec<Point>],
         pins: &'a FxHashSet<(i64, i64)>,
         polygon: &'a mut MultipolygonEmitScratch,
-        fanout: &'a mut super::stats::FanoutStats,
+        fanout: &'a mut FanoutStats,
     },
     AreaLabel {
         point: &'a Point,
     },
 }
 
-fn harvest_cap_events(events: &mut Vec<CapEvent>, fanout: &mut super::stats::FanoutStats) {
+fn harvest_cap_events(events: &mut Vec<CapEvent>, fanout: &mut FanoutStats) {
     for event in events.drain(..) {
         fanout.record_cap(event);
     }
@@ -576,7 +650,7 @@ fn harvest_cap_events(events: &mut Vec<CapEvent>, fanout: &mut super::stats::Fan
 /// The only LayerMatch dispatch. Harvest after each polygon call, before the
 /// next shifted copy or component can clear the emitter's event buffer.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub(super) fn emit_match(
+pub(crate) fn emit_match(
     osm_id: u64,
     geometry: FeatureGeometry<'_>,
     m: &LayerMatch,
@@ -686,9 +760,21 @@ pub(super) fn emit_match(
             } else {
                 None
             };
+            let bbox = merc_bbox(coords);
+            let seam_line = match &geometry {
+                FeatureGeometry::Way {
+                    pins,
+                    line_start_required: false,
+                    ..
+                } if m.geom_expect == GeomExpect::Line => canonical_seam_line(coords, pins, &bbox),
+                _ => None,
+            };
+            let coords = seam_line
+                .as_ref()
+                .map_or(coords, |(points, _)| points.as_slice());
             let mut geometry = geometry;
             let mut count = 0;
-            for shift in antimeridian_shifts_for_bbox(&merc_bbox(coords)) {
+            for shift in antimeridian_shifts_for_bbox(&bbox) {
                 let shifted;
                 let shifted_inners;
                 let (coords, holes) = if shift == 0.0 {
@@ -730,7 +816,9 @@ pub(super) fn emit_match(
                             emit_line_feature(
                                 osm_id,
                                 coords,
-                                pins,
+                                seam_line
+                                    .as_ref()
+                                    .map_or(*pins, |(_, pins)| pins.as_slice()),
                                 *line_start_required,
                                 m,
                                 z_lo,
@@ -792,7 +880,7 @@ pub(super) fn emit_match(
 
 #[hotpath::measure]
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_point_or_centroid(
+fn emit_point_or_centroid(
     osm_id: u64,
     coords: &[Point],
     inners: Option<&[Vec<Point>]>,
@@ -878,7 +966,7 @@ fn emit_projected_point(
 // Visible only without the hotpath feature (the measure macro's wrapping
 // masks it under --all-features).
 #[allow(clippy::too_many_lines)]
-pub(super) fn emit_line_feature(
+fn emit_line_feature(
     osm_id: u64,
     merc: &[Point],
     preserve_vertex_mask: &[bool],
@@ -1028,7 +1116,7 @@ fn record_ring_cap_stats(stats: PyramidStats) {
 
 #[hotpath::measure]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub(super) fn emit_polygon_feature(
+fn emit_polygon_feature(
     osm_id: u64,
     merc: &[Point],
     preserve_vertex_mask: &[bool],
@@ -1143,7 +1231,7 @@ pub(super) fn emit_polygon_feature(
 
 #[hotpath::measure]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
-pub(super) fn emit_multipolygon_feature(
+fn emit_multipolygon_feature(
     osm_id: u64,
     outer: &[Point],
     inners: &[Vec<Point>],
@@ -1258,361 +1346,110 @@ pub(super) fn emit_multipolygon_feature(
 }
 
 #[cfg(test)]
-mod landing2_tests {
+mod tests;
+
+#[cfg(test)]
+mod antimeridian_tests {
     use super::*;
-    use crate::mvt;
-    use crate::shortbread::Attr;
-    use smallvec::smallvec;
-    use std::borrow::Cow;
 
     #[test]
-    fn mixed_source_ids_stay_distinct_as_javascript_numbers() {
-        let mut numbers = Vec::new();
-        for osm_id in [
-            0,
-            42,
-            13_000_000_000,
-            13_000_000_001,
-            FeatureId::MAX_OSM_ID - 1,
-            FeatureId::MAX_OSM_ID,
-        ] {
-            for source in [
-                FeatureSource::Node,
-                FeatureSource::Way,
-                FeatureSource::Relation,
-            ] {
-                let id = FeatureId::for_osm_feature(Layer::Pois, source, osm_id).0;
-                // Parsing as f64 models the consumer's JavaScript Number.
-                let decimal = id.to_string();
-                let number = decimal.parse::<f64>().expect("numeric feature id");
-                assert_eq!(format!("{number:.0}"), decimal);
-                assert!(!numbers.contains(&number), "consumer feature id collision");
-                numbers.push(number);
-            }
-        }
-    }
-
-    #[test]
-    fn mixed_source_ids_reject_raw_ids_above_the_safe_bound() {
-        assert_eq!(FeatureId::MAX_OSM_ID, 900_719_925_474_098);
-        for osm_id in [FeatureId::MAX_OSM_ID + 1, u64::MAX] {
-            for source in [
-                FeatureSource::Node,
-                FeatureSource::Way,
-                FeatureSource::Relation,
-            ] {
-                assert!(
-                    std::panic::catch_unwind(|| {
-                        FeatureId::for_osm_feature(Layer::Pois, source, osm_id)
-                    })
-                    .is_err()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn dispatch_clamps_node_zooms_and_preserves_world_edge() {
+    fn crossing_closed_line_emits_identical_records_for_every_start() {
+        let cycle = [
+            Point::new(0.984375, 0.28125),
+            Point::new(0.015625, 0.28125),
+            Point::new(0.015625, 0.3125),
+            Point::new(0.015625, 0.34375),
+            Point::new(0.984375, 0.34375),
+        ];
         let m = LayerMatch {
-            layer: Layer::PlaceLabels,
-            min_zoom: 10,
-            geom_expect: GeomExpect::Point,
+            layer: Layer::Streets,
+            min_zoom: 0,
+            geom_expect: GeomExpect::Line,
             paint_rank: 0,
-            attrs: smallvec![],
+            attrs: SmallVec::new(),
         };
         let ctx = EmitCtx {
-            window: ZoomRange::new(12, 12).expect("z12 window"),
+            window: ZoomRange::new(2, 2).expect("valid zoom range"),
             fanout_caps: &[],
             polygon_simplify_factor: 1.0,
         };
-        let p = pt(1.0, 0.500_1);
-        let mut records = Vec::new();
-        let mut point = PointEmitScratch::new();
-        assert_eq!(
+        let emit = |start| {
+            let mut ring = cycle.to_vec();
+            ring.rotate_left(start);
+            ring.push(ring[0]);
+            let mut pins = vec![false, false, true, false, false];
+            pins.rotate_left(start);
+            pins.push(pins[0]);
+            assert!(unwrap_antimeridian_path(&mut ring, true));
+            let mut records = Vec::new();
             emit_match(
-                7,
-                FeatureGeometry::Node(&p),
+                42,
+                FeatureGeometry::Way {
+                    coords: &ring,
+                    pins: &pins,
+                    line_start_required: false,
+                    line: &mut LineEmitScratch::new(),
+                    polygon: &mut PolygonEmitScratch::new(),
+                    fanout: &mut FanoutStats::new(),
+                },
                 &m,
                 &ctx,
                 &mut records,
-                &mut point
-            ),
-            Ok(1)
-        );
-        let (z, x, _) = records[0].key.tile().coord();
-        assert_eq!((z, x), (12, 4095));
-    }
-
-    fn assert_z1_street_line(coords: &[Point], expected: &[(u32, [(i32, i32); 2])]) {
-        let m = LayerMatch {
-            layer: Layer::Streets,
-            min_zoom: 1,
-            geom_expect: GeomExpect::Line,
-            paint_rank: 0,
-            attrs: smallvec![],
+                &mut PointEmitScratch::new(),
+            )
+            .expect("emit seam-crossing line");
+            let mut records: Vec<_> = records.into_iter().map(|rec| (rec.key, rec.data)).collect();
+            records.sort_unstable();
+            records
         };
-        let mut records = Vec::new();
-        let mut scratch = LineEmitScratch::new();
-        let count = emit_line_feature(7, coords, &[], false, &m, 1, 1, &mut records, &mut scratch);
-        assert_eq!(
-            usize::try_from(count).expect("record count fits usize"),
-            records.len()
-        );
-        assert_eq!(records.len(), expected.len());
-        for (record, &(x, tile_coords)) in records.iter().zip(expected) {
-            assert_eq!(record.key.tile(), TileId::at(1, x, 0));
-            let mut layer = mvt::LayerBuilder::new("streets");
-            crate::wire_format::add_feature_to_layer(&mut layer, &record.data)
-                .expect("emitted record decodes");
-            let feature = layer.test_feature(0);
-            assert_eq!(feature.id, Some(7));
-            assert_eq!(feature.geom_type, GeomType::LineString);
-            let mut commands = Vec::new();
-            mvt::encode_linestring(&mut commands, &tile_coords);
-            assert_eq!(feature.geometry, commands);
+        let expected = emit(0);
+        let mut tiles: Vec<_> = expected.iter().map(|(key, _)| key.tile().coord()).collect();
+        tiles.sort_unstable();
+        tiles.dedup();
+        assert_eq!(tiles, vec![(2, 0, 1), (2, 3, 1)]);
+        for start in 1..cycle.len() {
+            assert_eq!(emit(start), expected, "rotated start {start}");
         }
     }
 
     #[test]
-    fn line_in_one_tile_is_clipped_into_its_neighbours_buffer() {
-        let coords = [pt(0.507_812_5, 0.25), pt(0.523_437_5, 0.375)];
-        assert_z1_street_line(
-            &coords,
-            &[
-                (0, [(4160, 2048), (4224, 2560)]),
-                (1, [(64, 2048), (192, 3072)]),
-            ],
-        );
-
-        // A line on the inclusive buffer edge also belongs in both tiles.
-        let coords = [pt(0.515_625, 0.25), pt(0.515_625, 0.375)];
-        assert_z1_street_line(
-            &coords,
-            &[
-                (0, [(4224, 2048), (4224, 3072)]),
-                (1, [(128, 2048), (128, 3072)]),
-            ],
-        );
-    }
-
-    #[test]
-    fn line_away_from_tile_edges_keeps_its_tile_and_geometry() {
-        let coords = [pt(0.625, 0.25), pt(0.75, 0.375)];
-        assert_z1_street_line(&coords, &[(1, [(1024, 2048), (2048, 3072)])]);
-    }
-
-    #[test]
-    fn area_plain_point_and_line_are_explicit_skips() {
-        // Entire square fits inside tile (2048, 2048) at z12.
-        let outer = square(0.500_10, 0.500_11);
-        let keys = FxHashSet::default();
-        let mut polygon = MultipolygonEmitScratch::new();
-        let mut point = PointEmitScratch::new();
-        let mut fanout = super::super::stats::FanoutStats::new();
-        let mut records = Vec::new();
-        let ctx = EmitCtx {
-            window: ZoomRange::new(12, 12).expect("z12 window"),
-            fanout_caps: &[],
-            polygon_simplify_factor: 1.0,
-        };
-        for geom_expect in [GeomExpect::Point, GeomExpect::Line] {
-            let m = LayerMatch {
-                layer: Layer::Boundaries,
-                min_zoom: 12,
-                geom_expect,
-                paint_rank: 0,
-                attrs: smallvec![],
-            };
-            assert_eq!(
-                emit_match(
-                    7,
-                    FeatureGeometry::Area {
-                        outer: &outer,
-                        inners: &[],
-                        pins: &keys,
-                        polygon: &mut polygon,
-                        fanout: &mut fanout,
-                    },
-                    &m,
-                    &ctx,
-                    &mut records,
-                    &mut point
-                ),
-                Ok(0)
-            );
-        }
-        assert!(records.is_empty());
-    }
-
-    #[test]
-    fn relation_pins_survive_world_translation() {
-        let mut keys = FxHashSet::default();
-        keys.insert(merc_point_key(&Point::new(0.25, 0.5)));
-        keys.insert(merc_point_key(&Point::new(1.0, 0.5)));
-        for x in [-0.75, 0.25, 1.25] {
-            assert!(relation_vertex_is_pinned(&keys, &Point::new(x, 0.5)));
-        }
-        assert!(relation_vertex_is_pinned(&keys, &Point::new(0.0, 0.5)));
-        assert!(!relation_vertex_is_pinned(&keys, &Point::new(0.5, 0.5)));
-    }
-
-    #[test]
-    fn fanout_count_includes_buffer_neighbours() {
-        // The bbox fits entirely inside one tile, but all four buffered
-        // cells at this corner can receive its polygon.
-        let rect = IntRect {
-            min_x: 4100,
-            min_y: 4100,
-            max_x: 4200,
-            max_y: 4200,
-        };
-        assert_eq!(tile_count_for_base_rect(rect, 2, 2), 4);
-        let rect_base = IntRect {
-            min_x: rect.min_x << 12,
-            min_y: rect.min_y << 12,
-            max_x: rect.max_x << 12,
-            max_y: rect.max_y << 12,
-        };
-        assert_eq!(tile_count_for_base_rect(rect_base, 14, 2), 4);
-    }
-
-    fn pt(x: f64, y: f64) -> Point {
-        Point { x, y }
-    }
-
-    fn square(min: f64, max: f64) -> Vec<Point> {
-        vec![
-            pt(min, min),
-            pt(max, min),
-            pt(max, max),
-            pt(min, max),
-            pt(min, min),
-        ]
-    }
-
-    fn brute_force_zoom_set(merc: &[Point], z_lo: u8, z_hi: u8) -> Vec<u8> {
-        let mut out = Vec::new();
-        for z in (z_lo..=z_hi).rev() {
-            if z < OSM_POLYGON_MAX_Z && geometry::simplify::merc_bbox_is_subpixel(merc, z) {
-                break;
-            }
-            out.push(z);
-        }
-        out.sort_unstable();
-        out
-    }
-
-    fn planned_zoom_set(merc: &[Point], z_lo: u8, z_hi: u8) -> Vec<u8> {
-        polygon_z_start(merc, z_lo, z_hi).map_or_else(Vec::new, |start| (start..=z_hi).collect())
-    }
-
-    #[test]
-    fn zoom_set_parity_bruteforce() {
-        let wide = square(0.25, 0.75);
-        assert_eq!(
-            planned_zoom_set(&wide, 0, 14),
-            brute_force_zoom_set(&wide, 0, 14)
-        );
-
-        let tiny_z14_only = square(0.5, 0.500_000_001);
-        assert_eq!(
-            planned_zoom_set(&tiny_z14_only, 0, 14),
-            brute_force_zoom_set(&tiny_z14_only, 0, 14)
-        );
-        assert_eq!(planned_zoom_set(&tiny_z14_only, 0, 14), vec![14]);
-
-        let tiny_empty = square(0.5, 0.500_000_001);
-        assert_eq!(
-            planned_zoom_set(&tiny_empty, 0, 13),
-            brute_force_zoom_set(&tiny_empty, 0, 13)
-        );
-        assert!(planned_zoom_set(&tiny_empty, 0, 13).is_empty());
-    }
-
-    #[test]
-    fn cap_suffix_property() {
-        let mut shape = Shape::new();
-        quantize_polygon_into(&square(0.1, 0.9), &[], OSM_POLYGON_MAX_Z, &mut shape)
-            .expect("an in-world square is representable");
-        let mut cap_events = Vec::new();
-        let z_bottom = polygon_z_bottom_after_caps(
-            &shape,
-            0,
-            4,
-            Layer::Buildings,
-            777,
-            NonZeroU32::new(4),
-            &mut cap_events,
-        )
-        .expect("low zooms stay below cap");
-        assert_eq!(z_bottom, 1);
-        let capped_zooms: Vec<u8> = cap_events.iter().map(|event| event.at.zoom()).collect();
-        assert_eq!(capped_zooms, vec![2, 3, 4]);
-        assert!(
-            cap_events
-                .windows(2)
-                .all(|w| w[0].bbox_tiles <= w[1].bbox_tiles)
-        );
-    }
-
-    fn attr_count(data: &[u8]) -> u8 {
-        let cmd_count = u32::from_le_bytes(data[9..13].try_into().expect("cmd count")) as usize;
-        data[13 + cmd_count * 4]
-    }
-
-    #[test]
-    fn zoom_gated_attr_parity() {
-        let m = LayerMatch {
-            layer: Layer::Buildings,
-            min_zoom: 12,
-            geom_expect: GeomExpect::Polygon,
-            paint_rank: 0,
-            attrs: smallvec![
-                Attr::for_test("kind", AttrValue::Str(Cow::Borrowed("water")), 0),
-                Attr::for_test("height", AttrValue::Float(12.0), 13),
-            ],
-        };
-        let mut records = Vec::new();
-        let mut scratch = PolygonEmitScratch::new();
-        let count = emit_polygon_feature(
-            42,
-            &square(0.500_10, 0.500_11),
-            &[],
-            &m,
-            12,
-            14,
-            &mut records,
-            &mut scratch,
-            None,
-            1.0,
-        )
-        .expect("emission succeeds");
-        assert_eq!(
-            usize::try_from(count).expect("record count fits usize"),
-            records.len()
-        );
-        assert!(!records.is_empty());
-
-        for rec in &records {
-            let tile_id = rec.key.tile();
-            let z = tile_id.zoom();
-            let want_count = if z >= 13 { 2 } else { 1 };
-            assert_eq!(attr_count(&rec.data), want_count, "z{z}");
-
-            let mut lb = mvt::LayerBuilder::new("test");
-            crate::wire_format::add_feature_to_layer(&mut lb, &rec.data)
-                .expect("emitted record decodes");
-            let feature = lb.test_feature(0);
-            let keys: Vec<&str> = feature
-                .tags
-                .iter()
-                .map(|(key, _)| lb.test_key(*key))
-                .collect();
-            if z >= 13 {
-                assert!(keys.contains(&"height"));
-            } else {
-                assert!(!keys.contains(&"height"));
+    fn winding_cycles_cut_at_the_canonical_start_and_keep_half_world_direction() {
+        // The first edge crosses the seam. The second edge is exactly half a
+        // world, even after the previous edge changes the offset.
+        for (wrapped, lifted) in [
+            ([0.875, 0.125, 0.625], [0.875, 1.125, 1.625]),
+            ([0.125, 0.875, 0.375], [0.125, -0.125, -0.625]),
+        ] {
+            let ys = [0.25, 0.375, 0.5];
+            for start in 0..wrapped.len() {
+                let indices = (start..wrapped.len()).chain(0..=start);
+                let mut ring: Vec<_> = indices
+                    .clone()
+                    .map(|i| Point::new(wrapped[i], ys[i]))
+                    .collect();
+                assert!(unwrap_antimeridian_path(&mut ring, true));
+                for (point, i) in ring.iter().zip(indices) {
+                    assert_eq!(point.x.to_bits(), f64::to_bits(lifted[i]));
+                    assert_eq!(point.y.to_bits(), ys[i].to_bits());
+                }
             }
         }
+    }
+
+    #[test]
+    fn closed_line_without_an_antimeridian_crossing_keeps_source_order() {
+        let original = [
+            Point::new(0.75, 0.25),
+            Point::new(0.25, 0.375),
+            Point::new(0.5, 0.25),
+            Point::new(0.75, 0.25),
+        ];
+        let mut ring = original;
+        assert!(!unwrap_antimeridian_path(&mut ring, true));
+        assert_eq!(
+            ring.map(|p| (p.x.to_bits(), p.y.to_bits())),
+            original.map(|p| (p.x.to_bits(), p.y.to_bits())),
+        );
+        assert!(canonical_seam_line(&ring, &[], &merc_bbox(&ring)).is_none());
     }
 }

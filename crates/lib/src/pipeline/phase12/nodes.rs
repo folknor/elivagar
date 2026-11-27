@@ -8,6 +8,7 @@
 //! source and per-worker sinks make node work order-free. Records flow to the
 //! shared spill coalescer, so workers never own the sort writer.
 
+use crate::emit::{EmitCtx, FeatureGeometry, PointEmitScratch, RecordSink, emit_match};
 use crate::geometry;
 use crate::node_index::{LatLonE7, NodeId, NodeStore};
 use crate::pipeline::PipelineError;
@@ -17,7 +18,6 @@ use crate::telemetry::{BUSY, WAIT, wait_span};
 use crate::tiling::ZoomRange;
 use pbfhogg::{Element, PrimitiveBlock};
 
-use super::super::emit::{EmitCtx, FeatureGeometry, PointEmitScratch, RecordSink, emit_match};
 use super::extent::CoordinateExtent;
 use super::input::{BlockKind, foreign_element_error};
 

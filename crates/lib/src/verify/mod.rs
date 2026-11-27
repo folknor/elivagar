@@ -675,14 +675,13 @@ mod tests {
         error.source()?.downcast_ref()
     }
 
-    // The shared decoder exposes grammar violations as one variant with a
-    // diagnostic string. Check that payload to distinguish the grammar rules.
-    fn assert_grammar_error(error: &crate::DecodeError, reason: &str) {
-        assert!(
-            matches!(
-                error.source().and_then(|cause| cause.downcast_ref::<GeometryError>()),
-                Some(GeometryError::Grammar(message)) if message.contains(reason)
-            ),
+    #[allow(clippy::needless_pass_by_value)] // callers pass a fresh literal
+    fn assert_grammar_error(error: &crate::DecodeError, expected: GeometryError) {
+        assert_eq!(
+            error
+                .source()
+                .and_then(|cause| cause.downcast_ref::<GeometryError>()),
+            Some(&expected),
             "{error:?}"
         );
     }
@@ -971,7 +970,7 @@ mod tests {
         let err =
             validate_geometry_commands(&[cmd(1, 0)], 2, ValidationClass::for_tile(10, 1), 1000)
                 .expect_err("zero repeat count should fail");
-        assert_grammar_error(&err, "zero repeat count");
+        assert_grammar_error(&err, GeometryError::ZeroRepeatCount);
     }
 
     #[test]
@@ -979,7 +978,7 @@ mod tests {
         let commands = vec![cmd(2, 1), zz(1), zz(0)];
         let err = validate_geometry_commands(&commands, 2, ValidationClass::for_tile(10, 1), 1000)
             .expect_err("LineTo without MoveTo should fail");
-        assert_grammar_error(&err, "LineTo must follow MoveTo");
+        assert_grammar_error(&err, GeometryError::LineStringLineToWithoutMoveTo);
     }
 
     #[test]
@@ -987,7 +986,7 @@ mod tests {
         let commands = vec![cmd(1, 2), zz(0), zz(0), zz(1), zz(1)];
         let err = validate_geometry_commands(&commands, 2, ValidationClass::for_tile(10, 1), 1000)
             .expect_err("linestring MoveTo count other than one should fail");
-        assert_grammar_error(&err, "MoveTo count must be 1");
+        assert_grammar_error(&err, GeometryError::LineStringMoveToCount);
     }
 
     #[test]
@@ -1032,7 +1031,7 @@ mod tests {
         let commands = vec![cmd(1, 2), zz(0), zz(0), zz(1), zz(1)];
         let err = validate_geometry_commands(&commands, 3, ValidationClass::for_tile(10, 1), 1000)
             .expect_err("polygon MoveTo count != 1 should fail");
-        assert_grammar_error(&err, "MoveTo count must be 1");
+        assert_grammar_error(&err, GeometryError::PolygonMoveToCount);
     }
 
     #[test]
@@ -1040,7 +1039,7 @@ mod tests {
         let commands = vec![cmd(1, 1), zz(0), zz(0), cmd(7, 1)];
         let err = validate_geometry_commands(&commands, 2, ValidationClass::for_tile(10, 1), 1000)
             .expect_err("ClosePath in non-polygon should fail");
-        assert_grammar_error(&err, "ClosePath in non-polygon");
+        assert_grammar_error(&err, GeometryError::ClosePathOutsidePolygon);
     }
 
     #[test]
@@ -1048,7 +1047,7 @@ mod tests {
         let commands = vec![cmd(1, 1), zz(0), zz(0), cmd(7, 1)];
         let err = validate_geometry_commands(&commands, 3, ValidationClass::for_tile(10, 1), 1000)
             .expect_err("polygon ClosePath without enough points should fail");
-        assert_grammar_error(&err, "too few points");
+        assert_grammar_error(&err, GeometryError::PolygonRingTooShort);
     }
 
     #[test]
@@ -1065,7 +1064,7 @@ mod tests {
         ];
         let err = validate_geometry_commands(&commands, 3, ValidationClass::for_tile(10, 1), 1000)
             .expect_err("polygon without ClosePath should fail");
-        assert_grammar_error(&err, "missing ClosePath");
+        assert_grammar_error(&err, GeometryError::PolygonMissingClosePath);
     }
 
     #[test]

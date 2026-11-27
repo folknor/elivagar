@@ -97,8 +97,23 @@ pub(crate) enum GeometryError {
     Truncated,
     /// An absolute coordinate does not fit i32.
     CoordinateOverflow(&'static str),
-    /// The stream breaks the spec 4.3.4 grammar.
-    Grammar(&'static str),
+    ZeroRepeatCount,
+    ClosePathOutsidePolygon,
+    MultiplePointMoveTo,
+    PointLineTo,
+    LineStringMoveToCount,
+    LineStringMoveToWithoutLineTo,
+    LineStringLineToWithoutMoveTo,
+    PolygonMoveToCount,
+    PolygonMissingLineTo,
+    PolygonMissingClosePath,
+    PolygonLineToWithoutMoveTo,
+    PolygonLineToCount,
+    ClosePathCount,
+    PolygonRingTooShort,
+    PolygonClosePathWithoutLineTo,
+    EmptyGeometry,
+    LineStringMissingLineTo,
     /// A consumer refused an event.
     Consumer(String),
 }
@@ -111,7 +126,41 @@ impl fmt::Display for GeometryError {
             Self::UnknownCommand(id) => write!(f, "unknown geometry command id {id}"),
             Self::Truncated => f.write_str("truncated geometry command parameters"),
             Self::CoordinateOverflow(axis) => write!(f, "geometry {axis} coordinate overflows i32"),
-            Self::Grammar(message) => f.write_str(message),
+            Self::ZeroRepeatCount => f.write_str("geometry command with zero repeat count"),
+            Self::ClosePathOutsidePolygon => f.write_str("ClosePath in non-polygon geometry"),
+            Self::MultiplePointMoveTo => {
+                f.write_str("point geometry must use a single MoveTo command (spec 4.3.4.2)")
+            }
+            Self::PointLineTo => f.write_str("LineTo is invalid for point geometry (spec 4.3.4.2)"),
+            Self::LineStringMoveToCount => {
+                f.write_str("linestring MoveTo count must be 1 (spec 4.3.4.3)")
+            }
+            Self::LineStringMoveToWithoutLineTo => {
+                f.write_str("linestring MoveTo must follow a LineTo (spec 4.3.4.3)")
+            }
+            Self::LineStringLineToWithoutMoveTo => {
+                f.write_str("linestring LineTo must follow MoveTo (spec 4.3.4.3)")
+            }
+            Self::PolygonMoveToCount => {
+                f.write_str("polygon ring MoveTo count must be 1 (spec 4.3.4.4)")
+            }
+            Self::PolygonMissingLineTo => f.write_str("polygon ring missing LineTo"),
+            Self::PolygonMissingClosePath => f.write_str("polygon ring missing ClosePath"),
+            Self::PolygonLineToWithoutMoveTo => {
+                f.write_str("polygon LineTo must follow MoveTo (spec 4.3.4.4)")
+            }
+            Self::PolygonLineToCount => {
+                f.write_str("polygon ring LineTo count must be greater than 1 (spec 4.3.4.4)")
+            }
+            Self::ClosePathCount => f.write_str("ClosePath command count is not 1 (spec 4.3.3.3)"),
+            Self::PolygonRingTooShort => f.write_str("polygon ring has too few points (need >=3)"),
+            Self::PolygonClosePathWithoutLineTo => {
+                f.write_str("polygon ClosePath must follow LineTo (spec 4.3.4.4)")
+            }
+            Self::EmptyGeometry => f.write_str("feature has empty geometry command stream"),
+            Self::LineStringMissingLineTo => {
+                f.write_str("linestring MoveTo missing LineTo (spec 4.3.4.3)")
+            }
             Self::Consumer(message) => f.write_str(message),
         }
     }
@@ -208,54 +257,53 @@ impl GrammarState {
 
     fn check(&mut self, command: Command) -> Result<(), GeometryError> {
         use CommandKind::{ClosePath, LineTo, MoveTo};
-        let err = |message| Err(GeometryError::Grammar(message));
         self.any = true;
         if command.count == 0 {
-            return err("geometry command with zero repeat count");
+            return Err(GeometryError::ZeroRepeatCount);
         }
         match (self.grammar, command.kind) {
             (Grammar::Polygon, ClosePath) => {}
-            (_, ClosePath) => return err("ClosePath in non-polygon geometry"),
+            (_, ClosePath) => return Err(GeometryError::ClosePathOutsidePolygon),
             (Grammar::Point, MoveTo) => {
                 if self.pending {
-                    return err("point geometry must use a single MoveTo command (spec 4.3.4.2)");
+                    return Err(GeometryError::MultiplePointMoveTo);
                 }
                 self.pending = true;
             }
             (Grammar::Point, LineTo) => {
-                return err("LineTo is invalid for point geometry (spec 4.3.4.2)");
+                return Err(GeometryError::PointLineTo);
             }
             (Grammar::LineString, MoveTo) => {
                 if command.count != 1 {
-                    return err("linestring MoveTo count must be 1 (spec 4.3.4.3)");
+                    return Err(GeometryError::LineStringMoveToCount);
                 }
                 if self.pending {
-                    return err("linestring MoveTo must follow a LineTo (spec 4.3.4.3)");
+                    return Err(GeometryError::LineStringMoveToWithoutLineTo);
                 }
                 self.pending = true;
             }
             (Grammar::LineString, LineTo) => {
                 if !self.pending {
-                    return err("linestring LineTo must follow MoveTo (spec 4.3.4.3)");
+                    return Err(GeometryError::LineStringLineToWithoutMoveTo);
                 }
                 self.pending = false;
             }
             (Grammar::Polygon, MoveTo) => {
                 if command.count != 1 {
-                    return err("polygon ring MoveTo count must be 1 (spec 4.3.4.4)");
+                    return Err(GeometryError::PolygonMoveToCount);
                 }
                 match self.phase {
-                    1 => return err("polygon ring missing LineTo"),
-                    2 => return err("polygon ring missing ClosePath"),
+                    1 => return Err(GeometryError::PolygonMissingLineTo),
+                    2 => return Err(GeometryError::PolygonMissingClosePath),
                     _ => self.phase = 1,
                 }
             }
             (Grammar::Polygon, LineTo) => {
                 if self.phase != 1 {
-                    return err("polygon LineTo must follow MoveTo (spec 4.3.4.4)");
+                    return Err(GeometryError::PolygonLineToWithoutMoveTo);
                 }
                 if command.count <= 1 {
-                    return err("polygon ring LineTo count must be greater than 1 (spec 4.3.4.4)");
+                    return Err(GeometryError::PolygonLineToCount);
                 }
                 self.phase = 2;
             }
@@ -263,11 +311,11 @@ impl GrammarState {
         }
         if self.grammar == Grammar::Polygon && command.kind == ClosePath {
             if command.count != 1 {
-                return err("ClosePath command count is not 1 (spec 4.3.3.3)");
+                return Err(GeometryError::ClosePathCount);
             }
             match self.phase {
-                1 => return err("polygon ring has too few points (need >=3)"),
-                0 => return err("polygon ClosePath must follow LineTo (spec 4.3.4.4)"),
+                1 => return Err(GeometryError::PolygonRingTooShort),
+                0 => return Err(GeometryError::PolygonClosePathWithoutLineTo),
                 _ => self.phase = 0,
             }
         }
@@ -275,16 +323,13 @@ impl GrammarState {
     }
 
     fn finish(&self) -> Result<(), GeometryError> {
-        let err = |message| Err(GeometryError::Grammar(message));
         if !self.any {
-            return err("feature has empty geometry command stream");
+            return Err(GeometryError::EmptyGeometry);
         }
         match self.grammar {
-            Grammar::LineString if self.pending => {
-                err("linestring MoveTo missing LineTo (spec 4.3.4.3)")
-            }
-            Grammar::Polygon if self.phase == 1 => err("polygon ring missing LineTo"),
-            Grammar::Polygon if self.phase == 2 => err("polygon ring missing ClosePath"),
+            Grammar::LineString if self.pending => Err(GeometryError::LineStringMissingLineTo),
+            Grammar::Polygon if self.phase == 1 => Err(GeometryError::PolygonMissingLineTo),
+            Grammar::Polygon if self.phase == 2 => Err(GeometryError::PolygonMissingClosePath),
             _ => Ok(()),
         }
     }
@@ -527,9 +572,11 @@ mod tests {
         assert!(error.to_string().contains("overflows i32"));
     }
 
+    // One table row per grammar rule; splitting it would scatter the table.
+    #[allow(clippy::too_many_lines)]
     #[test]
     fn grammar_rejects_what_the_spec_forbids() {
-        let reject = |grammar, words: &[u32], needle: &str| {
+        let reject = |grammar, words: &[u32], expected, message| {
             struct Null;
             impl CommandSink for Null {
                 fn command(&mut self, _: Command) -> Result<(), GeometryError> {
@@ -541,32 +588,128 @@ mod tests {
             }
             let error = decode(Words::slice(words), Some(grammar), &mut Null)
                 .expect_err("grammar violation");
-            assert!(error.to_string().contains(needle), "{error} lacks {needle}");
+            assert_eq!(error, expected);
+            assert_eq!(error.to_string(), message);
         };
-        reject(Grammar::Polygon, &[], "empty geometry");
-        reject(Grammar::Point, &[9, 0, 0, 9, 2, 2], "single MoveTo");
-        reject(Grammar::LineString, &[9, 0, 0], "missing LineTo");
         reject(
-            Grammar::LineString,
-            &[9, 0, 0, 10, 2, 2, 10, 2, 2],
-            "LineTo must follow MoveTo",
+            Grammar::Unknown,
+            &[1],
+            GeometryError::ZeroRepeatCount,
+            "geometry command with zero repeat count",
         );
         reject(
             Grammar::LineString,
-            &[9, 0, 0, 10, 2, 2, 15],
-            "ClosePath in non-polygon",
+            &[15],
+            GeometryError::ClosePathOutsidePolygon,
+            "ClosePath in non-polygon geometry",
+        );
+        reject(
+            Grammar::Point,
+            &[9, 0, 0, 9, 2, 2],
+            GeometryError::MultiplePointMoveTo,
+            "point geometry must use a single MoveTo command (spec 4.3.4.2)",
+        );
+        reject(
+            Grammar::Point,
+            &[10, 2, 2],
+            GeometryError::PointLineTo,
+            "LineTo is invalid for point geometry (spec 4.3.4.2)",
+        );
+        reject(
+            Grammar::LineString,
+            &[17],
+            GeometryError::LineStringMoveToCount,
+            "linestring MoveTo count must be 1 (spec 4.3.4.3)",
+        );
+        reject(
+            Grammar::LineString,
+            &[9, 0, 0, 9],
+            GeometryError::LineStringMoveToWithoutLineTo,
+            "linestring MoveTo must follow a LineTo (spec 4.3.4.3)",
+        );
+        reject(
+            Grammar::LineString,
+            &[9, 0, 0, 10, 2, 2, 10, 2, 2],
+            GeometryError::LineStringLineToWithoutMoveTo,
+            "linestring LineTo must follow MoveTo (spec 4.3.4.3)",
+        );
+        reject(
+            Grammar::Polygon,
+            &[17],
+            GeometryError::PolygonMoveToCount,
+            "polygon ring MoveTo count must be 1 (spec 4.3.4.4)",
+        );
+        reject(
+            Grammar::Polygon,
+            &[9, 0, 0, 9],
+            GeometryError::PolygonMissingLineTo,
+            "polygon ring missing LineTo",
+        );
+        reject(
+            Grammar::Polygon,
+            &[9, 0, 0],
+            GeometryError::PolygonMissingLineTo,
+            "polygon ring missing LineTo",
+        );
+        reject(
+            Grammar::Polygon,
+            &[9, 0, 0, 18, 20, 0, 0, 20, 9],
+            GeometryError::PolygonMissingClosePath,
+            "polygon ring missing ClosePath",
         );
         reject(
             Grammar::Polygon,
             &[9, 0, 0, 18, 20, 0, 0, 20],
-            "missing ClosePath",
+            GeometryError::PolygonMissingClosePath,
+            "polygon ring missing ClosePath",
+        );
+        reject(
+            Grammar::Polygon,
+            &[18],
+            GeometryError::PolygonLineToWithoutMoveTo,
+            "polygon LineTo must follow MoveTo (spec 4.3.4.4)",
         );
         reject(
             Grammar::Polygon,
             &[9, 0, 0, 10, 20, 0, 15],
-            "greater than 1",
+            GeometryError::PolygonLineToCount,
+            "polygon ring LineTo count must be greater than 1 (spec 4.3.4.4)",
         );
-        reject(Grammar::Polygon, &[9, 0, 0, 15], "too few points");
-        reject(Grammar::Unknown, &[9, 0, 0, 15], "ClosePath in non-polygon");
+        reject(
+            Grammar::Polygon,
+            &[23],
+            GeometryError::ClosePathCount,
+            "ClosePath command count is not 1 (spec 4.3.3.3)",
+        );
+        reject(
+            Grammar::Polygon,
+            &[9, 0, 0, 15],
+            GeometryError::PolygonRingTooShort,
+            "polygon ring has too few points (need >=3)",
+        );
+        reject(
+            Grammar::Polygon,
+            &[15],
+            GeometryError::PolygonClosePathWithoutLineTo,
+            "polygon ClosePath must follow LineTo (spec 4.3.4.4)",
+        );
+        reject(
+            Grammar::Polygon,
+            &[],
+            GeometryError::EmptyGeometry,
+            "feature has empty geometry command stream",
+        );
+        reject(
+            Grammar::LineString,
+            &[9, 0, 0],
+            GeometryError::LineStringMissingLineTo,
+            "linestring MoveTo missing LineTo (spec 4.3.4.3)",
+        );
+        reject(
+            Grammar::Unknown,
+            &[9, 0, 0, 15],
+            GeometryError::ClosePathOutsidePolygon,
+            "ClosePath in non-polygon geometry",
+        );
     }
 }

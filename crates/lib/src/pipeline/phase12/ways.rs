@@ -8,6 +8,10 @@ use rustc_hash::FxHashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
+use crate::emit::{
+    EmitCtx, FeatureGeometry, LineEmitScratch, PointEmitScratch, PolygonEmitScratch, emit_match,
+    unwrap_antimeridian_path,
+};
 use crate::geometry::{self, projection::Point};
 use crate::node_index::{LatLonE7, NodeId, NodeStoreReader};
 use crate::pipeline::PipelineError;
@@ -20,10 +24,6 @@ use crate::way_index::{WayId, WayIndexWriter};
 use pbfhogg::{Element, Way};
 
 use super::super::boundary_prescan::BoundaryWayMeta;
-use super::super::emit::{
-    EmitCtx, FeatureGeometry, LineEmitScratch, PointEmitScratch, PolygonEmitScratch, emit_match,
-    unwrap_antimeridian_path,
-};
 use super::super::relations::SpillRecordSink;
 use super::super::stats::{FanoutStats, MissingRefStatsAtomic};
 use super::extent::CoordinateExtent;

@@ -1,8 +1,10 @@
 // Transport layers: aerialways, ferries, public_transport.
 
+use super::attrs::{Attr, StrKey, attr_dyn, attr_kind, name_attrs};
 use super::matcher::{KindRow, kind_rows};
-use super::*;
-use smallvec::smallvec;
+use super::tags::Tags;
+use super::types::{GeomExpect, Hits, Layer, LayerMatch};
+use smallvec::{SmallVec, smallvec};
 
 wire_kinds! {
     /// `kind` of aerialways: the OSM `aerialway` value, unchanged.

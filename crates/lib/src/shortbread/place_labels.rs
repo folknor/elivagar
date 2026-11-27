@@ -1,6 +1,9 @@
 // Place label matching for the Shortbread schema.
 
-use super::*;
+use super::attrs::{IntKey, attr_int, attr_kind, name_attrs};
+use super::tags::Tags;
+use super::types::{GeomExpect, Hits, Layer, LayerMatch};
+use super::{has_name, parse_i64};
 use smallvec::smallvec;
 
 wire_kinds! {

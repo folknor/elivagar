@@ -194,7 +194,11 @@ pub(in crate::pipeline) fn annotate_block_shared_node_refs(raw_ways: &mut [RawWa
 
 #[cfg(test)]
 mod tests {
-    use super::{fill_mask_from_pin_bitmap, member_bit};
+    use super::{
+        MembersForBlock, PinSource, RawWay, annotate_block_shared_node_refs, build_way_plans,
+        fill_mask_from_pin_bitmap, member_bit,
+    };
+    use crate::test_support::way_block_for_members;
 
     #[test]
     fn member_bit_is_lsb_first() {
@@ -220,5 +224,167 @@ mod tests {
         let mut zeroes = vec![true; 5];
         fill_mask_from_pin_bitmap(&[0], &mut zeroes);
         assert_eq!(zeroes, [false; 5]);
+    }
+
+    #[test]
+    fn build_way_plans_bitmap_arm_marks_positionally() {
+        let three = way_block_for_members(&[10, 11, 12]);
+        let (plans, marked, extent) = build_way_plans(
+            &three,
+            &MembersForBlock::Bitmap(&[0x05]),
+            PinSource::BlockLocal,
+            true,
+        );
+        assert_eq!(marked, 2);
+        assert_eq!(extent.min_lat_e7, 590_000_000);
+        assert_eq!(extent.max_lat_e7, 590_000_100);
+        assert_eq!(extent.min_lon_e7, 100_000_000);
+        assert_eq!(extent.max_lon_e7, 100_000_100);
+        assert_eq!(
+            plans.iter().map(|plan| plan.is_member).collect::<Vec<_>>(),
+            [true, false, true]
+        );
+
+        let nine = way_block_for_members(&(1..=9).collect::<Vec<_>>());
+        let (plans, marked, _) = build_way_plans(
+            &nine,
+            &MembersForBlock::Bitmap(&[0, 1]),
+            PinSource::BlockLocal,
+            true,
+        );
+        assert_eq!(marked, 1);
+        assert_eq!(
+            plans.iter().map(|plan| plan.is_member).collect::<Vec<_>>(),
+            [false, false, false, false, false, false, false, false, true]
+        );
+    }
+
+    #[test]
+    fn bitmap_and_set_arms_agree() {
+        let block = way_block_for_members(&[10, 11, 12]);
+        let expected: rustc_hash::FxHashSet<i64> = [11].into_iter().collect();
+        let (bitmap, _, _) = build_way_plans(
+            &block,
+            &MembersForBlock::Bitmap(&[0x02]),
+            PinSource::BlockLocal,
+            true,
+        );
+        let (set, _, _) = build_way_plans(
+            &block,
+            &MembersForBlock::Set(&expected),
+            PinSource::BlockLocal,
+            true,
+        );
+        assert_eq!(
+            bitmap.iter().map(|plan| plan.is_member).collect::<Vec<_>>(),
+            set.iter().map(|plan| plan.is_member).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            bitmap
+                .iter()
+                .map(|plan| &plan.preserve_node_refs)
+                .collect::<Vec<_>>(),
+            set.iter()
+                .map(|plan| &plan.preserve_node_refs)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn block_shared_node_annotation_marks_only_shared_refs() {
+        let mut raw = vec![
+            RawWay {
+                way_id: 1,
+                node_refs: vec![10, 20, 30],
+                preserve_node_refs: Vec::new(),
+                coords_e7: Vec::new(),
+                tags: Vec::new(),
+            },
+            RawWay {
+                way_id: 2,
+                node_refs: vec![99, 20, 88],
+                preserve_node_refs: Vec::new(),
+                coords_e7: Vec::new(),
+                tags: Vec::new(),
+            },
+            RawWay {
+                way_id: 3,
+                // A two-ref connector counts: it pins the node it shares.
+                node_refs: vec![88, 777],
+                preserve_node_refs: Vec::new(),
+                coords_e7: Vec::new(),
+                tags: Vec::new(),
+            },
+        ];
+
+        annotate_block_shared_node_refs(&mut raw);
+
+        assert_eq!(raw[0].preserve_node_refs, vec![20]);
+        assert_eq!(raw[1].preserve_node_refs, vec![20, 88]);
+        assert_eq!(raw[2].preserve_node_refs, vec![88]);
+    }
+
+    #[test]
+    fn block_shared_node_annotation_marks_closed_ring_shared_vertices() {
+        let mut raw = vec![
+            RawWay {
+                way_id: 10,
+                node_refs: vec![1, 2, 3, 4, 1],
+                preserve_node_refs: Vec::new(),
+                coords_e7: Vec::new(),
+                tags: Vec::new(),
+            },
+            RawWay {
+                way_id: 11,
+                node_refs: vec![3, 4, 5, 6, 3],
+                preserve_node_refs: Vec::new(),
+                coords_e7: Vec::new(),
+                tags: Vec::new(),
+            },
+        ];
+
+        annotate_block_shared_node_refs(&mut raw);
+
+        assert_eq!(raw[0].preserve_node_refs, vec![3, 4]);
+        assert_eq!(raw[1].preserve_node_refs, vec![3, 4]);
+    }
+
+    #[test]
+    fn block_shared_node_annotation_does_not_detect_cross_block_junctions() {
+        let mut block_a = vec![RawWay {
+            way_id: 100,
+            node_refs: vec![1, 20, 2],
+            preserve_node_refs: Vec::new(),
+            coords_e7: Vec::new(),
+            tags: Vec::new(),
+        }];
+        let mut block_b = vec![RawWay {
+            way_id: 101,
+            node_refs: vec![3, 20, 4],
+            preserve_node_refs: Vec::new(),
+            coords_e7: Vec::new(),
+            tags: Vec::new(),
+        }];
+
+        annotate_block_shared_node_refs(&mut block_a);
+        annotate_block_shared_node_refs(&mut block_b);
+
+        assert!(
+            block_a[0].preserve_node_refs.is_empty(),
+            "cross-block shared interior junctions are intentionally not detected"
+        );
+        assert!(
+            block_b[0].preserve_node_refs.is_empty(),
+            "cross-block shared interior junctions are intentionally not detected"
+        );
+
+        let mut combined = vec![block_a.remove(0), block_b.remove(0)];
+        annotate_block_shared_node_refs(&mut combined);
+        assert_eq!(
+            combined[0].preserve_node_refs,
+            vec![20],
+            "same data in one block should detect the shared interior node"
+        );
+        assert_eq!(combined[1].preserve_node_refs, vec![20]);
     }
 }

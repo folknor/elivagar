@@ -107,7 +107,7 @@ local function budget(name, key, v, minimum)
 end
 
 -- One ocean entry in elivagar's --ocean spec, its path joined onto data.
-local function ocean_spec(name, raw, data)
+function M.ocean_spec(name, raw, data)
     if type(raw) ~= "string" then fail(where(name, "ocean") .. " entries must be strings") end
     local colon = raw:find(":", 1, true)
     local band, file
@@ -225,7 +225,7 @@ function M.flags(name, block, entry, data)
     if ocean ~= nil then
         if type(ocean) ~= "table" then fail(where(name, "ocean") .. " must be a list") end
         for _, raw in ipairs(ocean) do
-            push("--ocean", ocean_spec(name, raw, data))
+            push("--ocean", M.ocean_spec(name, raw, data))
         end
     end
     return args

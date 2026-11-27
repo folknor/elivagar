@@ -24,14 +24,8 @@ decision it lives with that decision in `notes/consolidations.md`, not here.
 
 ## STR-008 - Fix the dependency edges that point the wrong way
 
-- `emit` is `pub(crate) mod` with `pub(super)` items, but it is the
-  feature-to-sort-record layer shared by way and relation paths, not
-  orchestration - it belongs top-level beside `geometry`.
 - The geometry engine depends on the MVT encoder: `PyramidSink` receives
-  encoded command streams (see STR-013).
-- `shortbread -> pois -> shortbread`: the attribute constructors and
-  `name_attrs` now live in the leaf `shortbread/attrs.rs`, but `pois.rs`
-  still takes the shared profile types from its parent module.
+  encoded command streams (see STR-013, which removes it).
 
 Reported by the pipeline, polygon-engine, archive-surface, coordinate-spaces,
 encoding and Shortbread hunts.
@@ -200,20 +194,13 @@ Reported by the storage hunt.
 
 ## STR-046 - Closed-line simplification depends on the source start vertex
 
-`simplify_closed` now runs on the least rotation of the (y, x, required)
-cycle and no longer forces the start, so closed lines are start-independent
-on injected-pin input. Two residues remain start-dependent:
-
-- Raw input (block-local pins) requires the closed way's source start on the
-  line path (`line_start_required` in `FeatureGeometry::Way`), because a
-  junction with a way in another block is unpinned. Closing it needs
-  cross-block pins on raw input, i.e. the global prepass removed for RSS and
-  serial wall cost.
-- Rings crossing the antimeridian: `unwrap_antimeridian_path` walks from the
-  source start, so a different start can give a different (not merely
-  translated) lift. Closing it means choosing the canonical start on wrapped
-  coordinates before unwrapping, with a defined policy for winding cycles and
-  exact half-world edges.
+Closed ways are start-independent on injected-pin input, including across
+the antimeridian (canonical rotation of the wrapped coordinates before
+unwrapping). The raw-input residue stays by decision, recorded at
+`line_start_required`. Remaining: relation rings assembled in
+`multipolygon.rs` unwrap on a separate path that still walks from the
+assembled ring's start; it folds naturally into STR-019's integer
+assembly.
 
 ---
 
@@ -221,15 +208,6 @@ on injected-pin input. Two residues remain start-dependent:
 
 ## STR-035 - Test layouts mirror history and module privacy, not the design
 
-- `pipeline_tests.rs` (about 3741 lines) is one `#[path]` file reaching
-  private items through a block of `cfg(test)` re-exports in `mod.rs`; it
-  mixes injected-PBF fixture builders (hand-written protobuf splicing,
-  `splice_way_members`, `rebuild_blobheader_datasize`), emitter decode tests,
-  assemble metadata tests, checkpoint tests and boundary-label tests, and builds `TilegenConfig` struct literals seven or
-  eight times repeating every budget field as 0 (which is why the zero
-  sentinel survives). Proposed: per-module tests after the splits, the PBF
-  fixture builders as a shared `test_support` synthetic-PBF writer, and a
-  `TilegenConfig::for_test()` / resolved-resources builder.
 - `geometry_tests.rs` (loaded via `#[path]`) covers the float side;
   `bounds_boolean_skipped_when_bbox_contained` asserts an ocean property
   (`push_quantized_pieces` in ocean/emit.rs) from inside the polygon engine's
@@ -238,12 +216,8 @@ on injected-pin input. Two residues remain start-dependent:
   hoc cases, the now-strict spec harness and a dated "2026-03-03 audit" block
   (B1-B7); per-layer tests beside the layer table would read better.
 - `LayerBuilder` still carries `test_feature_count`/`test_feature`/
-  `test_key`/`test_value` shims, because tests outside mvt and tile_model
-  (pipeline_tests among them) call them; `TEST_CLIP_BOUNDARY` remains because
-  the bounds it exposes are private.
-- The shared geometry command decoder (`tile_model/commands.rs`) reports
-  every grammar violation as one variant with a string payload, so verify's
-  grammar tests still match text to tell rules apart; a variant per rule
-  would let them assert the kind.
+  `test_key`/`test_value` shims, because `wire_format` and MLT tests call
+  them; `TEST_CLIP_BOUNDARY` remains because the bounds it exposes are
+  private.
 
 Reported by every hunt.

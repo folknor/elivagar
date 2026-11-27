@@ -1,8 +1,10 @@
 // Land coverage layers: land, sites, buildings, addresses.
 
+use super::attrs::{FloatKey, StrKey, attr_dyn, attr_float, attr_kind};
 use super::matcher::{KindRow, kind_rows};
 use super::osm_value;
-use super::*;
+use super::tags::Tags;
+use super::types::{GeomExpect, Hits, Layer, LayerMatch, OsmGeomType, RankAttributes, RankError};
 use smallvec::{SmallVec, smallvec};
 
 // ---------------------------------------------------------------------------

@@ -534,7 +534,10 @@ impl FrameRange {
 
 #[cfg(test)]
 mod tests {
-    use super::{PbfInput, detect_injected_features, validate_and_take_members};
+    use super::{
+        NodeStoreMode, PbfInput, detect_injected_features, resolve_locations_on_ways,
+        select_node_store_mode, validate_and_take_members,
+    };
 
     #[test]
     fn readers_and_hashes_keep_the_pinned_generation_after_a_rename() {
@@ -635,6 +638,54 @@ mod tests {
                 .expect("valid bitmap")
                 .bitmap(),
             &[0x05]
+        );
+    }
+
+    #[test]
+    fn locations_on_ways_flag_requires_header_feature() {
+        assert!(resolve_locations_on_ways(true, false).is_err());
+        assert!(resolve_locations_on_ways(true, true).expect("declared feature"));
+        assert!(resolve_locations_on_ways(false, true).expect("header detection"));
+        assert!(!resolve_locations_on_ways(false, false).expect("raw input"));
+    }
+
+    #[test]
+    fn flat_index_guard_sorted_large_allowed() {
+        let mode = select_node_store_mode(false, true, false, 50 * 1024 * 1024 * 1024, false)
+            .expect("sorted input should be allowed");
+        assert_eq!(mode, NodeStoreMode::Sorted);
+    }
+
+    #[test]
+    fn flat_index_guard_unsorted_small_requires_explicit_override() {
+        let err = select_node_store_mode(false, false, false, 512 * 1024 * 1024, false)
+            .expect_err("even small unsorted input requires an explicit override");
+        assert!(err.to_string().contains("--allow-unsafe-flat-index"));
+
+        let mode = select_node_store_mode(false, false, true, 512 * 1024 * 1024, false)
+            .expect("force-sorted selects the compact store without the header flag");
+        assert_eq!(mode, NodeStoreMode::Sorted);
+    }
+
+    #[test]
+    fn flat_index_guard_unsorted_large_rejected_with_stable_error() {
+        let err = select_node_store_mode(false, false, false, 2 * 1024 * 1024 * 1024, false)
+            .expect_err("large unsorted input should be rejected");
+        let msg = err.to_string();
+        assert!(msg.contains("does not declare Sort.Type_then_ID"));
+        assert!(msg.contains("pbfhogg sort input.pbf -o sorted.pbf"));
+        assert!(msg.contains("--force-sorted"));
+    }
+
+    #[test]
+    fn explicit_override_admits_large_unsorted_input_with_a_flat_index() {
+        let mode = select_node_store_mode(false, false, false, 2 * 1024 * 1024 * 1024, true)
+            .expect("override should allow large unsorted input");
+        assert_eq!(
+            mode,
+            NodeStoreMode::Flat {
+                unsafe_override: true
+            }
         );
     }
 }

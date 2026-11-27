@@ -182,15 +182,12 @@ struct ParsedOceanRecord {
     shapes_hit: u64,
 }
 
-// Pyramid recursion scratch is built per work item, NOT pooled per thread: a
-// thread-local fragment pool grows to the fattest piece each rayon thread ever
-// descends and retains it for the whole phase. Only IntEmitScratch is reused by
-// a rayon worker thread. Its overlay buffers are bounded by one operation, and
-// root/rescale inputs are drawn from its ring and shape pools, so the pools do
-// not grow once the worker is warm.
+// Both emission entry points balance fragment accounting before returning.
+// The worker keeps the empty fragment buffers, including those returned by
+// frontier cells, until the thread exits.
 thread_local! {
-    static OCEAN_INT_SCRATCH: std::cell::RefCell<IntEmitScratch> =
-        std::cell::RefCell::new(IntEmitScratch::new());
+    static OCEAN_PYRAMID_SCRATCH: std::cell::RefCell<PyramidScratch> =
+        std::cell::RefCell::new(PyramidScratch::new());
 }
 
 enum OceanWorkKind {
@@ -701,10 +698,8 @@ fn emit_ocean_piece(
     acc: &mut OceanAcc,
     after_record: impl FnMut(&mut OceanAcc),
 ) -> Result<(), RingCapError> {
-    OCEAN_INT_SCRATCH.with(|int_cell| {
-        let mut int_scratch = int_cell.borrow_mut();
-        let mut scratch = PyramidScratch::new();
-        std::mem::swap(&mut scratch.int, &mut *int_scratch);
+    OCEAN_PYRAMID_SCRATCH.with(|scratch| {
+        let mut scratch = scratch.borrow_mut();
         let mut sink = ocean_sink(
             item.feature_id,
             attrs_bytes,
@@ -720,7 +715,6 @@ fn emit_ocean_piece(
                 emit_shape_pyramid_cell(cell, frag, params, &mut scratch, &mut sink)
             }
         };
-        std::mem::swap(&mut scratch.int, &mut *int_scratch);
         record_ring_cap_stats(emission.stats);
         emission.result
     })
@@ -754,6 +748,38 @@ mod tests {
         // The sort record payload leads with the raw little-endian osm_id
         // (wire_format.rs layout), not a protobuf message.
         u64::from_le_bytes(data[0..8].try_into().expect("record osm_id"))
+    }
+
+    #[test]
+    fn ocean_worker_reuses_scratch_across_whole_and_frontier_items() {
+        // The square fits inside z1/0/0 and is 300 units wide at z0,
+        // above the ocean minimum area at both zooms.
+        let pieces = [vec![vec![
+            IntPoint::new(600, 600),
+            IntPoint::new(1200, 600),
+            IntPoint::new(1200, 1200),
+            IntPoint::new(600, 1200),
+        ]]];
+        let params = ocean_params(PyramidZooms::new(1, 0, 1).expect("test zooms"), None);
+        let mut attrs = Vec::new();
+        encode_attrs_bytes(&mut attrs, &[], 1);
+        let emit = |kind| {
+            let mut acc = OceanAcc::new();
+            let item = OceanWorkItem {
+                feature_id: 77,
+                kind,
+            };
+            emit_ocean_piece(item, &pieces, &params, &attrs, 0, &mut acc, |_| {})
+                .expect("ocean item emits");
+            // The no-op spill callback leaves emitted records buffered.
+            assert!(!acc.records.is_empty(), "ocean item must emit records");
+            (acc.payload, acc.records)
+        };
+        let frontier = || OceanWorkKind::Cell(Z0_CELL, pieces.to_vec());
+        let whole = emit(OceanWorkKind::Whole(0));
+        let cell = emit(frontier());
+        assert_eq!(emit(OceanWorkKind::Whole(0)), whole);
+        assert_eq!(emit(frontier()), cell);
     }
 
     #[test]

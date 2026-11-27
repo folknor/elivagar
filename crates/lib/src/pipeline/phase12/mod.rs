@@ -42,13 +42,6 @@ use ways::{WayCounters, WayDispatch, WayDispatchConfig};
 
 pub(super) use input::resolve_locations_on_ways;
 
-#[cfg(test)]
-pub(super) use extent::{crosses_antimeridian, lon_e7_shifted_360};
-#[cfg(test)]
-pub(super) use input::{NodeStoreMode, select_node_store_mode};
-#[cfg(test)]
-pub(super) use plans::{MembersForBlock, RawWay, annotate_block_shared_node_refs, build_way_plans};
-
 /// Node routing. The raw path's single store-owning worker ends at the first
 /// way block, which takes the store back to build its reader; a node block
 /// after that would silently lose puts, so the input is refused - block
@@ -733,3 +726,6 @@ pub(super) fn phase_read_and_process(
     };
     Ok((sort_writer, data_bounds, stats))
 }
+
+#[cfg(test)]
+mod tests;
