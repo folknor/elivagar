@@ -271,6 +271,7 @@ attr_keys! {
     }
 }
 
+mod attrs;
 pub(crate) mod boundaries;
 mod land;
 pub(crate) mod osm_value;
@@ -279,6 +280,8 @@ pub(crate) mod pois;
 mod streets;
 mod transport;
 mod water;
+
+pub(crate) use attrs::{attr_bool, attr_dyn, attr_float, attr_int, attr_kind, name_attrs};
 
 // ---------------------------------------------------------------------------
 // Data types
@@ -993,45 +996,8 @@ fn match_layer(
 }
 
 // ---------------------------------------------------------------------------
-// Shared attribute helpers
+// Shared tag predicates
 // ---------------------------------------------------------------------------
-
-// The only constructors of `Attr`. Each takes the key enum of its value
-// type, and `kind` is not a `StrKey`: a kind comes only from a
-// `wire_kinds!` family through `attr_kind`.
-
-fn attr(key: impl Into<AttrKey>, value: AttrValue) -> Attr {
-    Attr {
-        key: key.into(),
-        from_zoom: 0,
-        value,
-    }
-}
-
-pub(crate) fn attr_kind(kind: impl WireKind) -> Attr {
-    attr(AttrKey::Kind, AttrValue::Kind(kind.kind_id()))
-}
-
-pub(crate) fn attr_str(key: StrKey, val: &'static str) -> Attr {
-    attr(key, AttrValue::Str(Cow::Borrowed(val)))
-}
-
-/// A string attribute copied from tag text.
-pub(crate) fn attr_dyn(key: StrKey, val: &str) -> Attr {
-    attr(key, AttrValue::Str(Cow::Owned(val.to_string())))
-}
-
-pub(crate) fn attr_int(key: IntKey, val: i64) -> Attr {
-    attr(key, AttrValue::Int(val))
-}
-
-pub(crate) fn attr_bool(key: BoolKey, val: bool) -> Attr {
-    attr(key, AttrValue::Bool(val))
-}
-
-pub(crate) fn attr_float(key: FloatKey, val: f64) -> Attr {
-    attr(key, AttrValue::Float(val))
-}
 
 fn is_tunnel(tags: &Tags<'_>) -> bool {
     tags.has_any("tunnel", &["yes", "building_passage"]) || tags.has_value("covered", "yes")
@@ -1051,26 +1017,6 @@ fn is_bridge(tags: &Tags<'_>) -> bool {
             "trestle",
         ],
     )
-}
-
-pub(crate) fn name_attrs(tags: &Tags<'_>) -> SmallVec<[Attr; 8]> {
-    let mut attrs = SmallVec::new();
-    if let Some(v) = tags.get("name")
-        && !v.is_empty()
-    {
-        attrs.push(attr_dyn(StrKey::Name, v));
-    }
-    if let Some(v) = tags.get("name:en")
-        && !v.is_empty()
-    {
-        attrs.push(attr_dyn(StrKey::NameEn, v));
-    }
-    if let Some(v) = tags.get("name:de")
-        && !v.is_empty()
-    {
-        attrs.push(attr_dyn(StrKey::NameDe, v));
-    }
-    attrs
 }
 
 fn has_name(tags: &Tags<'_>) -> bool {

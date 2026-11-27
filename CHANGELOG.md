@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `--compression-level` above 9 with gzip is now a configuration error
+  instead of a panic, and brotli encoder failures are reported instead
+  of dropped. A PBF that repeats a way id is rejected with the id named,
+  rather than building relation geometry from whichever copy came first.
+  Corrupt sort chunks whose records are out of order, and payloads too
+  large for the chunk format, now fail the run.
+
 - Polygon intersection snapping follows i_overlay 9.2.0: a rounded
   crossing that lies close to its exact position is kept instead of being
   snapped to a nearby segment end, and crossings on axis-aligned segments

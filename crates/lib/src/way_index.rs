@@ -31,7 +31,7 @@ impl WayId {
 }
 
 /// 256 MB sort budget = 16M entries per chunk.
-/// North America (210M ways) ≈ 13 chunks. Denmark fits in 1 chunk.
+/// North America (210M ways) takes about 13 chunks. Denmark fits in 1 chunk.
 const OFFSETS_SORT_BUDGET: usize = 256 * 1024 * 1024;
 const ENTRIES_PER_CHUNK: usize = OFFSETS_SORT_BUDGET / OFFSET_ENTRY_SIZE;
 
@@ -210,6 +210,13 @@ fn write_entries(writer: &mut BufWriter<File>, entries: &[WayEntry]) -> io::Resu
 
 // --- External sort for offset entries ---
 
+fn duplicate_way_id(way_id: WayId) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidData,
+        format!("duplicate way ID {} in way index", way_id.as_i64()),
+    )
+}
+
 /// Sequential reader for a sorted chunk of 16-byte offset entries.
 struct OffsetChunkReader {
     reader: BufReader<File>,
@@ -300,7 +307,12 @@ fn merge_offset_chunks(chunk_paths: &[PathBuf], sorted_path: &Path) -> io::Resul
         .open(sorted_path)?;
     let mut writer = BufWriter::with_capacity(1 << 20, out_file);
 
+    let mut previous_id = None;
     while let Some(entry) = heap.pop() {
+        if previous_id == Some(entry.way_id) {
+            return Err(duplicate_way_id(entry.way_id));
+        }
+        previous_id = Some(entry.way_id);
         writer.write_all(&entry.way_id.as_i64().to_le_bytes())?;
         writer.write_all(&entry.data_offset.to_le_bytes())?;
 
@@ -342,6 +354,11 @@ fn sort_offsets_file(unsorted_path: &Path, sorted_path: &Path) -> io::Result<usi
         // Fast path: everything fits in one chunk - sort in memory, write directly
         let mut entries = read_entries(&mut reader, entry_count)?;
         entries.sort_unstable_by_key(|e| e.way_id);
+        for pair in entries.windows(2) {
+            if pair[0].way_id == pair[1].way_id {
+                return Err(duplicate_way_id(pair[0].way_id));
+            }
+        }
         let out_file = File::options()
             .write(true)
             .create(true)
@@ -378,14 +395,14 @@ fn sort_offsets_file(unsorted_path: &Path, sorted_path: &Path) -> io::Result<usi
     // Drop reader to close unsorted file before merge
     drop(reader);
 
-    merge_offset_chunks(&chunk_paths, sorted_path)?;
+    let merged = merge_offset_chunks(&chunk_paths, sorted_path);
 
     // Cleanup temp chunk files
     for p in &chunk_paths {
         drop(std::fs::remove_file(p));
     }
 
-    Ok(entry_count)
+    merged.map(|()| entry_count)
 }
 
 // --- WayIndex ---
@@ -473,6 +490,7 @@ impl WayIndexWriter {
     /// Call after all ways have been written. Sorts offset entries by way_id on disk
     /// via external merge sort, then mmaps both sorted offsets and compressed data
     /// for zero-heap-allocation reads during relation processing.
+    /// Returns InvalidData if an ID has more than one offset entry.
     pub fn finish_writing(mut self) -> io::Result<WayIndexReader> {
         self.offsets_writer.flush()?;
         self.data_writer.flush()?;
@@ -490,7 +508,7 @@ impl WayIndexWriter {
             });
         }
 
-        // External sort offsets by way_id → sorted file
+        // Sort offsets by way ID.
         let entry_count = sort_offsets_file(&self.offsets_path, &self.sorted_offsets_path)?;
 
         // Remove unsorted offsets - no longer needed
@@ -758,5 +776,42 @@ mod tests {
             [LatLonE7::new(50, 60)]
         );
         assert!(idx.get(WayId::new(200)).unwrap().is_none());
+    }
+
+    #[test]
+    fn finish_rejects_duplicate_way_ids() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .expect("create way index test directory");
+        let mut idx = WayIndexWriter::create(dir.path()).expect("create way index");
+        for (id, coord) in [(42, 10), (1, 20), (42, 30)] {
+            idx.put(WayId::new(id), &[LatLonE7::new(coord, coord)])
+                .expect("append way geometry");
+        }
+
+        let Err(error) = idx.finish_writing() else {
+            panic!("finalized way index with a duplicate ID");
+        };
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "duplicate way ID 42 in way index");
+    }
+
+    #[test]
+    fn merge_rejects_duplicate_way_ids_across_chunks() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .expect("create way index test directory");
+        let chunk_paths = [dir.path().join("first.bin"), dir.path().join("second.bin")];
+        for (path, ids) in chunk_paths.iter().zip([[1, 7], [3, 7]]) {
+            let entries = ids.map(|id| WayEntry {
+                way_id: WayId::new(id),
+                data_offset: 0,
+            });
+            let file = File::create(path).expect("create sorted chunk");
+            write_entries(&mut BufWriter::new(file), &entries).expect("write sorted chunk");
+        }
+
+        let error = merge_offset_chunks(&chunk_paths, &dir.path().join("sorted.bin"))
+            .expect_err("merge must reject duplicate IDs across chunks");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert_eq!(error.to_string(), "duplicate way ID 7 in way index");
     }
 }

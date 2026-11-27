@@ -35,9 +35,8 @@ pub(crate) trait Reserve {
 impl<T> Reserve for Vec<T> {
     #[inline]
     fn reserve_capacity(&mut self, new_capacity: usize) {
-        let old_capacity = self.capacity();
-        if old_capacity < new_capacity {
-            self.reserve(new_capacity - old_capacity);
+        if self.capacity() < new_capacity {
+            self.reserve(new_capacity - self.len());
         }
     }
 }
@@ -1604,6 +1603,21 @@ mod util_log_tests {
             let b = test[1];
             assert_eq!(a, b);
         }
+    }
+}
+
+#[cfg(test)]
+mod reserve_tests {
+    use super::Reserve;
+    use alloc::vec::Vec;
+
+    #[test]
+    fn reserve_capacity_grows_an_empty_allocated_vec() {
+        let mut buffer = Vec::<u8>::with_capacity(8);
+        let target = buffer.capacity() + 4;
+        buffer.reserve_capacity(target);
+        assert!(buffer.capacity() >= target);
+        assert!(buffer.is_empty());
     }
 }
 

@@ -189,19 +189,79 @@ fn encode_tile_mvt(
             std::io::Write::write_all(&mut encoder, &s.mvt_buf)?;
             encoder.finish()?
         }
-        TileCompression::Brotli => {
-            let mut compressed = Vec::new();
-            let mut encoder =
-                brotli::CompressorWriter::new(&mut compressed, BROTLI_BUFFER_BYTES, level, 22);
-            std::io::Write::write_all(&mut encoder, &s.mvt_buf)?;
-            drop(encoder);
-            compressed
-        }
+        TileCompression::Brotli => compress_brotli(&s.mvt_buf, level)?,
     };
     Ok(Some(EncodedTile {
         tile_id: tile.tile_id,
         compressed,
     }))
+}
+
+fn compress_brotli(input: &[u8], level: u32) -> std::io::Result<Vec<u8>> {
+    use brotli::enc::StandardAlloc;
+    use brotli::enc::encode::{
+        BrotliEncoderDestroyInstance, BrotliEncoderOperation, BrotliEncoderParameter,
+        BrotliEncoderStateStruct,
+    };
+    use brotli::enc::interface::{
+        InputPair, InputReferenceMut, PredictionModeContextMap, StaticCommand,
+    };
+
+    let mut encoder = BrotliEncoderStateStruct::new(StandardAlloc::default());
+    encoder.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_QUALITY, level);
+    encoder.set_parameter(BrotliEncoderParameter::BROTLI_PARAM_LGWIN, 22);
+    let mut ignore_metablock = |_: &mut PredictionModeContextMap<InputReferenceMut>,
+                                _: &mut [StaticCommand],
+                                _: InputPair,
+                                _: &mut StandardAlloc| ();
+    let mut buffer = [0; BROTLI_BUFFER_BYTES];
+    let mut compressed = Vec::new();
+    let mut total_out = Some(0);
+
+    // Match CompressorWriter's PROCESS calls followed by FINISH. Its Drop
+    // and into_inner both discard FINISH errors.
+    let mut available_in = input.len();
+    let mut input_offset = 0;
+    let result = loop {
+        let (operation, input, stage) = if available_in == 0 {
+            input_offset = 0;
+            (
+                BrotliEncoderOperation::BROTLI_OPERATION_FINISH,
+                &[][..],
+                "FINISH",
+            )
+        } else {
+            (
+                BrotliEncoderOperation::BROTLI_OPERATION_PROCESS,
+                input,
+                "PROCESS",
+            )
+        };
+        let mut available_out = buffer.len();
+        let mut output_offset = 0;
+        if !encoder.compress_stream(
+            operation,
+            &mut available_in,
+            input,
+            &mut input_offset,
+            &mut available_out,
+            &mut buffer,
+            &mut output_offset,
+            &mut total_out,
+            &mut ignore_metablock,
+        ) {
+            break Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Brotli encoder failed during {stage}"),
+            ));
+        }
+        compressed.extend_from_slice(&buffer[..output_offset]);
+        if encoder.is_finished() {
+            break Ok(compressed);
+        }
+    };
+    BrotliEncoderDestroyInstance(&mut encoder);
+    result
 }
 
 /// Both encoders consume this stage so format selection cannot change the
@@ -319,6 +379,22 @@ fn get_or_create_layer(layers: &mut [Option<LayerBuilder>], idx: usize) -> &mut 
 mod tests {
     use super::*;
     use crate::tiling::TileId;
+
+    #[test]
+    fn explicit_brotli_finish_preserves_writer_bytes() {
+        let data: Vec<_> = (0..=u8::MAX).cycle().take(128 * 1024).collect();
+        for input in [&[][..], b"tile payload".as_slice(), data.as_slice()] {
+            for level in [0, 6, 9, 10, 11] {
+                let mut writer =
+                    brotli::CompressorWriter::new(Vec::new(), BROTLI_BUFFER_BYTES, level, 22);
+                std::io::Write::write_all(&mut writer, input).expect("write reference input");
+                assert_eq!(
+                    compress_brotli(input, level).expect("finish Brotli stream"),
+                    writer.into_inner()
+                );
+            }
+        }
+    }
 
     #[test]
     fn shared_preparation_preserves_ocean_and_line_zoom_policy() {

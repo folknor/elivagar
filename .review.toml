@@ -19,11 +19,8 @@ generator that is chasing planet-scale operations on a 26 GB RAM host. When \
 asked to review or opine, ground your answers in tippecanoe's code and \
 documents."""
 
-[_groups]
-competitors = ["planetiler", "tilemaker", "tippecanoe"]
-
 [_defaults]
-providers = ["codex"]
+prefer = ["codex"]
 
 [_audit]
 id = "eb28"

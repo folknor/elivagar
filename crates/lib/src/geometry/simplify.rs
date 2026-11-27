@@ -1,3 +1,5 @@
+use smallvec::SmallVec;
+
 use super::projection::Point;
 use super::tiles::{EXTENT, RENDER_PX};
 
@@ -7,11 +9,11 @@ use super::tiles::{EXTENT, RENDER_PX};
 const SIMPLIFY_PIXELS: f64 = RENDER_PX.get() as f64 * 256.0 / EXTENT;
 
 /// Minimum line length squared in tile extent units (1 pixel = 16 extent units).
-/// A line whose bounding box diagonal² is below this is sub-pixel and invisible.
+/// A line whose squared bounding box diagonal is below this is sub-pixel and invisible.
 pub const MIN_LINE_EXTENT_SQ: i64 = RENDER_PX.get() * RENDER_PX.get();
 
 /// Check if a geometry's Mercator bounding box diagonal is sub-pixel at the
-/// given zoom level. One pixel = 1 / (256 × 2^z) Mercator units. Used as a
+/// given zoom level. One pixel = 1 / (256 * 2^z) Mercator units. Used as a
 /// pre-simplification early exit: if the entire geometry is sub-pixel, DP is
 /// pointless and all coarser zooms can be skipped too.
 pub(crate) fn merc_bbox_is_subpixel(points: &[Point], zoom: u8) -> bool {
@@ -144,9 +146,16 @@ fn simplify_impl(
         keep_buf[0] = true;
         keep_buf[points.len() - 1] = true;
         if required_indices.is_empty() {
-            dp_recurse(points, 0, points.len() - 1, tolerance * tolerance, keep_buf);
+            dp_segment(
+                points,
+                0,
+                points.len() - 1,
+                tolerance * tolerance,
+                keep_buf,
+                &mut DpStack::new(),
+            );
         } else {
-            dp_recurse_with_required(points, 0, points.len() - 1, tolerance * tolerance, keep_buf);
+            dp_with_required(points, 0, points.len() - 1, tolerance * tolerance, keep_buf);
         }
     }
     for (i, &keep) in keep_buf.iter().enumerate() {
@@ -229,19 +238,13 @@ fn simplify_closed(points: &[Point], tol_sq: f64, keep: &mut [bool]) {
     }
     rotated.push(rotated[0]);
     original.push(a);
-    let b_rotated = original[..unique_len]
-        .iter()
-        .position(|&idx| idx == b)
-        .expect("farthest-pair anchor must be in rotated ring");
     let mut rotated_keep = vec![false; rotated.len()];
     for (rotated_idx, &original_idx) in original.iter().enumerate() {
         rotated_keep[rotated_idx] = keep[original_idx];
     }
-    rotated_keep[0] = true;
-    rotated_keep[b_rotated] = true;
-    rotated_keep[unique_len] = true;
-    dp_recurse_with_required(&rotated, 0, b_rotated, tol_sq, &mut rotated_keep);
-    dp_recurse_with_required(&rotated, b_rotated, unique_len, tol_sq, &mut rotated_keep);
+    // The rotated start and end are copies of anchor a. Anchor b is already
+    // pinned in rotated_keep, so DP partitions the two arcs there.
+    dp_with_required(&rotated, 0, unique_len, tol_sq, &mut rotated_keep);
     for (rotated_idx, &original_idx) in original.iter().enumerate() {
         keep[original_idx] |= rotated_keep[rotated_idx];
     }
@@ -309,41 +312,51 @@ pub fn simplify(points: &[Point], tolerance: f64) -> Vec<Point> {
     output
 }
 
-/// Recursive step of Douglas-Peucker. Uses squared tolerance to avoid sqrt.
-fn dp_recurse(points: &[Point], start: usize, end: usize, tol_sq: f64, keep: &mut [bool]) {
-    if end <= start + 1 {
-        return;
-    }
-    let (max_idx, max_dist_sq) = find_farthest(points, start, end);
-    if max_dist_sq > tol_sq {
-        keep[max_idx] = true;
-        dp_recurse(points, start, max_idx, tol_sq, keep);
-        dp_recurse(points, max_idx, end, tol_sq, keep);
-    }
-}
+// Ordinary lines fit in the inline stack. Deep subdivisions spill to the heap.
+type DpStack = SmallVec<[(usize, usize); 8]>;
 
-fn dp_recurse_with_required(
+/// Simplify a single span with no required interior vertices.
+fn dp_segment(
     points: &[Point],
     start: usize,
     end: usize,
     tol_sq: f64,
     keep: &mut [bool],
+    pending: &mut DpStack,
 ) {
     if end <= start + 1 {
         return;
     }
-
-    if let Some(split_idx) = (start + 1..end).find(|&i| keep[i]) {
-        dp_recurse_with_required(points, start, split_idx, tol_sq, keep);
-        dp_recurse_with_required(points, split_idx, end, tol_sq, keep);
-        return;
+    pending.push((start, end));
+    while let Some((start, end)) = pending.pop() {
+        let (max_idx, max_dist_sq) = find_farthest(points, start, end);
+        if max_dist_sq > tol_sq {
+            keep[max_idx] = true;
+            // Push right first so the left span is visited first, as before.
+            if end > max_idx + 1 {
+                pending.push((max_idx, end));
+            }
+            if max_idx > start + 1 {
+                pending.push((start, max_idx));
+            }
+        }
     }
+}
 
-    let (max_idx, max_dist_sq) = find_farthest(points, start, end);
-    if max_dist_sq > tol_sq {
-        keep[max_idx] = true;
-        dp_recurse_with_required(points, start, max_idx, tol_sq, keep);
-        dp_recurse_with_required(points, max_idx, end, tol_sq, keep);
+fn dp_with_required(
+    points: &[Point],
+    mut start: usize,
+    end: usize,
+    tol_sq: f64,
+    keep: &mut [bool],
+) {
+    let mut pending = DpStack::new();
+    while end > start + 1 {
+        // Partition at the next pin before considering distances. DP only
+        // adds flags inside this span, so subsequent pin searches ignore them.
+        let split = (start + 1..end).find(|&i| keep[i]).unwrap_or(end);
+        dp_segment(points, start, split, tol_sq, keep, &mut pending);
+        start = split;
     }
 }
 
@@ -353,7 +366,7 @@ fn dp_recurse_with_required(
 /// true maximum, not just any above-tolerance point. Early termination was
 /// investigated and rejected: there's no usable upper bound to prune against,
 /// and the loop body (one `perp_dist_sq` + compare per point) is already minimal.
-/// The real DP cost driver is the number of recursive calls; the line emitter's
+/// The real DP cost driver is the number of subdivisions. The line emitter's
 /// subpixel early break is what keeps those off invisible geometry.
 fn find_farthest(points: &[Point], start: usize, end: usize) -> (usize, f64) {
     let a = points[start];
@@ -391,6 +404,123 @@ fn perp_dist_sq(p: &Point, a: &Point, dx: f64, dy: f64, len_sq: f64) -> f64 {
     let ex = p.x - proj_x;
     let ey = p.y - proj_y;
     ex * ex + ey * ey
+}
+
+#[cfg(test)]
+mod dp_tests {
+    use super::{Point, find_farthest, simplify_into_with_required};
+
+    fn dp_recurse(points: &[Point], start: usize, end: usize, tol_sq: f64, keep: &mut [bool]) {
+        if end <= start + 1 {
+            return;
+        }
+        let (max_idx, max_dist_sq) = find_farthest(points, start, end);
+        if max_dist_sq > tol_sq {
+            keep[max_idx] = true;
+            dp_recurse(points, start, max_idx, tol_sq, keep);
+            dp_recurse(points, max_idx, end, tol_sq, keep);
+        }
+    }
+
+    fn dp_recurse_with_required(
+        points: &[Point],
+        start: usize,
+        end: usize,
+        tol_sq: f64,
+        keep: &mut [bool],
+    ) {
+        if end <= start + 1 {
+            return;
+        }
+
+        if let Some(split_idx) = (start + 1..end).find(|&i| keep[i]) {
+            dp_recurse_with_required(points, start, split_idx, tol_sq, keep);
+            dp_recurse_with_required(points, split_idx, end, tol_sq, keep);
+            return;
+        }
+
+        let (max_idx, max_dist_sq) = find_farthest(points, start, end);
+        if max_dist_sq > tol_sq {
+            keep[max_idx] = true;
+            dp_recurse_with_required(points, start, max_idx, tol_sq, keep);
+            dp_recurse_with_required(points, max_idx, end, tol_sq, keep);
+        }
+    }
+
+    fn p(x: f64, y: f64) -> Point {
+        Point { x, y }
+    }
+
+    fn assert_matches_recursive(points: &[Point], tolerance: f64, required: &[usize]) {
+        let end = points.len() - 1;
+        let mut expected = vec![false; points.len()];
+        expected[0] = true;
+        expected[end] = true;
+        for &idx in required {
+            if idx < points.len() {
+                expected[idx] = true;
+            }
+        }
+        let tol_sq = tolerance * tolerance;
+        if required.is_empty() {
+            dp_recurse(points, 0, end, tol_sq, &mut expected);
+        } else {
+            dp_recurse_with_required(points, 0, end, tol_sq, &mut expected);
+        }
+
+        let mut actual = Vec::new();
+        simplify_into_with_required(points, tolerance, required, &mut actual, &mut Vec::new());
+        assert_eq!(actual, expected, "tolerance {tolerance}, pins {required:?}");
+    }
+
+    #[test]
+    fn iterative_dp_matches_recursive_keep_flags() {
+        let cases: &[&[Point]] = &[
+            // The two interior points tie. At tolerance 0.75, only the first
+            // survives. At 1.0, both lie exactly on the distance threshold.
+            &[p(0.0, 0.0), p(1.0, 1.0), p(2.0, 1.0), p(3.0, 0.0)],
+            &[p(0.0, 0.0), p(2.0, 1.0), p(0.0, 0.0)],
+            &[p(0.0, 0.0), p(1.0, 0.0), p(2.0, 0.0), p(3.0, 0.0)],
+            &[
+                p(-0.0, 0.0),
+                p(1.0, 3.0),
+                p(1.0, 3.0),
+                p(f64::NAN, 0.0),
+                p(2.0, -1.0),
+                p(0.0, 0.0),
+            ],
+        ];
+        for &points in cases {
+            for tolerance in [0.0, 0.75, 1.0, 2.0, f64::INFINITY, f64::NAN] {
+                for required in [&[][..], &[usize::MAX][..], &[3, 1, 0, 1][..]] {
+                    assert_matches_recursive(points, tolerance, required);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn iterative_dp_matches_recursive_on_long_sawtooth() {
+        let points: Vec<_> = (0..=1024)
+            .map(|i| p(f64::from(i), f64::from(i % 2)))
+            .collect();
+        let required: Vec<_> = (2..points.len() - 1).step_by(2).rev().collect();
+        for tolerance in [0.0, 0.75, 1.0] {
+            assert_matches_recursive(&points, tolerance, &[]);
+            assert_matches_recursive(&points, tolerance, &required);
+        }
+    }
+
+    #[test]
+    fn iterative_dp_matches_recursive_when_many_spans_are_pending() {
+        let points: Vec<_> = (0..=1024)
+            .map(|i| {
+                let x = f64::from(i);
+                p(x, x * x / 1024.0)
+            })
+            .collect();
+        assert_matches_recursive(&points, 0.0, &[]);
+    }
 }
 
 #[cfg(test)]

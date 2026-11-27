@@ -1369,6 +1369,72 @@ fn test_dedup_fingerprint_rejection() {
 }
 
 #[test]
+fn dedup_checks_payload_bytes_before_reusing_an_offset() {
+    let config = PmtilesConfig::new(
+        0,
+        1,
+        LonLatBbox {
+            west: -180.0,
+            south: -85.0,
+            east: 180.0,
+            north: 85.0,
+        },
+        MapCenter {
+            lon: 0.0,
+            lat: 0.0,
+            zoom: 0,
+        },
+    )
+    .expect("valid archive config");
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let path = dir.path().join("collision.pmtiles");
+    let data = b"tile-b";
+    let (hash, fingerprint) = PmtilesWriter::compute_dedup_hashes(data);
+    let length = u32::try_from(data.len()).expect("payload length fits");
+
+    for streaming in [false, true] {
+        let mut writer = if streaming {
+            PmtilesWriter::new_streaming(config, dir.path(), &path)
+                .expect("create streaming writer")
+        } else {
+            PmtilesWriter::new(config)
+        };
+        assert!(
+            writer
+                .add_tile(0, 0, 0, b"tile-a")
+                .expect("store first tile")
+        );
+        writer.blob.sink.flush().expect("flush first tile");
+
+        // Simulate matching fingerprints for different bytes and for an
+        // unavailable payload. Neither candidate can establish equality.
+        writer.inject_dedup_entry(hash, 0, length, fingerprint);
+        writer.inject_dedup_entry(hash, u64::MAX, length, fingerprint);
+        assert!(
+            writer
+                .add_tile(1, 0, 0, data)
+                .expect("store colliding tile")
+        );
+        assert!(!writer.add_tile(1, 0, 1, data).expect("reuse buffered tile"));
+
+        writer.blob.sink.flush().expect("flush colliding tile");
+        assert!(
+            !writer
+                .add_run(TileId::at(1, 1, 1), 2, data)
+                .expect("reuse flushed tile for run")
+        );
+        assert_eq!(writer.unique_tile_count(), 2);
+        assert_eq!(writer.dedup_stats().tiles_reused, 3);
+        let entries = writer
+            .collect_dir_entries()
+            .expect("read directory entries");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].offset, u64::from(length));
+        assert_eq!(entries[1].run_length, 4);
+    }
+}
+
+#[test]
 fn test_dedup_bucket_collision() {
     let config = PmtilesConfig::new(
         0,

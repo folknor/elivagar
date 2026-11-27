@@ -50,6 +50,7 @@ use rustc_hash::FxHashMap;
 use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufReader, BufWriter, Cursor, Seek, Write};
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 
 use super::directory::{WireEntry, encode_directory};
@@ -200,7 +201,7 @@ const MAX_ROOT_BYTES: usize = INIT_SECTION as usize - HEADER_LEN;
 pub struct DedupStats {
     /// Number of hash-map lookups that found a matching primary hash.
     pub candidates: u64,
-    /// Number of tiles successfully deduplicated (hash + length + fingerprint all matched).
+    /// Number of tiles that share an already stored payload.
     pub tiles_reused: u64,
     /// Cumulative compressed bytes saved by dedup.
     pub bytes_saved: u64,
@@ -248,7 +249,12 @@ impl DedupIndex {
         }
     }
 
-    fn lookup(&self, data: &[u8], stats: &mut DedupStats) -> io::Result<(DedupKey, Option<u64>)> {
+    fn lookup(
+        &self,
+        data: &[u8],
+        blob: &TileBlob,
+        stats: &mut DedupStats,
+    ) -> io::Result<(DedupKey, Option<u64>)> {
         let length = u32::try_from(data.len())
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "tile data exceeds 4 GB"))?;
         let (hash, fingerprint) = dedup_hashes(data);
@@ -265,7 +271,7 @@ impl DedupIndex {
                     stats.reject_len_mismatch += 1;
                 } else if candidate_fingerprint != fingerprint {
                     stats.reject_fp_mismatch += 1;
-                } else {
+                } else if blob.matches(offset, data) {
                     return Ok((key, Some(offset)));
                 }
             }
@@ -552,7 +558,12 @@ impl Partial {
             let mut name = output_path.as_os_str().to_owned();
             name.push(format!(".partial-{}-{n}", std::process::id()));
             let path = PathBuf::from(name);
-            match File::options().write(true).create_new(true).open(&path) {
+            match File::options()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .open(&path)
+            {
                 Ok(file) => {
                     return Ok((
                         Self {
@@ -665,6 +676,54 @@ struct TileBlob {
     data_length: u64,
 }
 
+impl TileBlob {
+    fn matches(&self, offset: u64, data: &[u8]) -> bool {
+        let length = data.len() as u64;
+        if offset > self.data_length || length > self.data_length - offset {
+            return false;
+        }
+        let offset = INIT_SECTION + offset;
+
+        match &self.sink {
+            BlobSink::Memory(cursor) => usize::try_from(offset).is_ok_and(|start| {
+                cursor
+                    .get_ref()
+                    .get(start..)
+                    .is_some_and(|bytes| bytes.starts_with(data))
+            }),
+            BlobSink::File { writer, .. } => {
+                // During tile insertion the write buffer holds the tail of the
+                // archive. Check it in place and read any earlier bytes without
+                // flushing the buffer or moving the file's write position.
+                let buffered = writer.buffer();
+                let buffered_offset = INIT_SECTION + self.data_length - buffered.len() as u64;
+                if offset >= buffered_offset {
+                    let start = usize::try_from(offset - buffered_offset)
+                        .expect("offset is within the write buffer");
+                    return buffered[start..].starts_with(data);
+                }
+
+                let disk_len = usize::try_from(length.min(buffered_offset - offset))
+                    .expect("disk portion fits within the input slice");
+                buffered.starts_with(&data[disk_len..])
+                    && file_bytes_match(writer.get_ref(), offset, &data[..disk_len])
+            }
+        }
+    }
+}
+
+fn file_bytes_match(file: &File, mut offset: u64, data: &[u8]) -> bool {
+    let mut buffer = [0; 4096];
+    for chunk in data.chunks(buffer.len()) {
+        let bytes = &mut buffer[..chunk.len()];
+        if file.read_exact_at(bytes, offset).is_err() || &*bytes != chunk {
+            return false;
+        }
+        offset += chunk.len() as u64;
+    }
+    true
+}
+
 // ---------------------------------------------------------------------------
 // Writer
 // ---------------------------------------------------------------------------
@@ -673,8 +732,8 @@ struct TileBlob {
 ///
 /// Tile IDs must increase strictly in Hilbert order across calls to
 /// [`add_tile()`](Self::add_tile) and [`add_run()`](Self::add_run).
-/// Duplicate tile contents are automatically deduplicated using dual SipHash
-/// fingerprints plus compressed length matching.
+/// Duplicate tile contents are automatically deduplicated by comparing bytes
+/// after filtering candidates by compressed length and dual SipHash fingerprints.
 ///
 /// Two storage modes are available:
 /// - [`new()`](Self::new) - in-memory (tile data in a `Vec`). Best for small
@@ -884,7 +943,7 @@ impl PmtilesWriter {
     pub fn add_tile(&mut self, z: u8, x: u32, y: u32, data: &[u8]) -> io::Result<bool> {
         let tile_id = TileId::from_coord(z, x, y)?.raw();
         self.check_tile_order(tile_id)?;
-        let (key, duplicate_offset) = self.dedup.lookup(data, &mut self.dedup_stats)?;
+        let (key, duplicate_offset) = self.dedup.lookup(data, &self.blob, &mut self.dedup_stats)?;
 
         if let Some(offset) = duplicate_offset {
             self.dedup_stats.record_reuse(key.length, 1);
@@ -931,7 +990,7 @@ impl PmtilesWriter {
                 )
             })?;
         self.check_tile_order(tile_id)?;
-        let (key, duplicate_offset) = self.dedup.lookup(data, &mut self.dedup_stats)?;
+        let (key, duplicate_offset) = self.dedup.lookup(data, &self.blob, &mut self.dedup_stats)?;
 
         let (offset, stored) = if let Some(offset) = duplicate_offset {
             self.dedup_stats
@@ -1182,7 +1241,7 @@ impl PmtilesWriter {
     }
 
     /// Inject a dedup entry with specific hash/fingerprint values (test-only).
-    /// Used to test fingerprint rejection without needing real hash collisions.
+    /// Used to test candidate rejection without needing real hash collisions.
     #[cfg(test)]
     fn inject_dedup_entry(&mut self, hash1: u64, offset: u64, length: u32, fp2: u64) {
         self.dedup.inject(hash1, offset, length, fp2);

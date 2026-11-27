@@ -228,7 +228,6 @@ pub(super) fn chunk_files_by_id(tmp_dir: &Path) -> Result<ChunkById, ChunkStoreE
     Ok(by_id)
 }
 
-#[allow(clippy::cast_possible_truncation)]
 pub(super) fn write_chunk_records_presorted(
     records: &[SortRecord],
     path: &Path,
@@ -294,7 +293,15 @@ impl RecordSource for PayloadSource<'_> {
     }
 }
 
-#[allow(clippy::cast_possible_truncation)]
+fn chunk_u32(value: usize, field: &str) -> io::Result<u32> {
+    u32::try_from(value).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("sort chunk {field} exceeds u32"),
+        )
+    })
+}
+
 pub(super) fn write_records<S: RecordSource + ?Sized>(
     source: &S,
     ranges: Option<&[PartitionRange]>,
@@ -305,11 +312,16 @@ pub(super) fn write_records<S: RecordSource + ?Sized>(
     let serialize = |out: &mut dyn Write, start: usize, end: usize| -> io::Result<()> {
         for index in start..end {
             let (key, data) = source.record(index);
+            let len = chunk_u32(data.len(), "payload length")?;
             out.write_all(&key.raw().to_le_bytes())?;
-            out.write_all(&(data.len() as u32).to_le_bytes())?;
+            out.write_all(&len.to_le_bytes())?;
             out.write_all(data)?;
         }
         Ok(())
+    };
+    let header_count = match ranges {
+        Some(ranges) => chunk_u32(ranges.len(), "section count")?,
+        None => chunk_u32(source.len(), "record count")?,
     };
     let file = File::create(path)?;
     let mut writer = BufWriter::with_capacity(1 << 20, file);
@@ -320,14 +332,16 @@ pub(super) fn write_records<S: RecordSource + ?Sized>(
     });
     if let Some(ranges) = ranges {
         writer.write_all(multi_chunk_magic(compression))?;
-        writer.write_all(&(ranges.len() as u32).to_le_bytes())?;
+        writer.write_all(&header_count.to_le_bytes())?;
         let mut sections = Vec::with_capacity(ranges.len());
         if compression == ChunkCompression::None {
             // Plain offsets are known before writing. Keep this path sequential:
             // stream_position would flush the file buffer at every section.
-            let mut offset = 12 + ranges.len() as u64 * 16;
+            let mut offset = 12 + u64::from(header_count) * 16;
             for range in ranges {
-                sections.push((range.partition, range.end - range.start, offset));
+                let partition = chunk_u32(range.partition, "partition id")?;
+                let count = chunk_u32(range.end - range.start, "section record count")?;
+                sections.push((partition, count, offset));
                 for index in range.start..range.end {
                     offset += 12 + source.record(index).1.len() as u64;
                 }
@@ -335,19 +349,21 @@ pub(super) fn write_records<S: RecordSource + ?Sized>(
         } else {
             writer.write_all(&vec![0u8; ranges.len() * 16])?;
             for range in ranges {
+                let partition = chunk_u32(range.partition, "partition id")?;
+                let count = chunk_u32(range.end - range.start, "section record count")?;
                 let offset = writer.stream_position()?;
                 write_compressed_frame(&mut writer, compression, &mut scratch, |out| {
                     serialize(out, range.start, range.end)
                 })?;
-                sections.push((range.partition, range.end - range.start, offset));
+                sections.push((partition, count, offset));
             }
             // Compressed sizes are known only after encoding each independent
             // frame. Patch the same section table without staging chunk bytes.
             writer.seek(SeekFrom::Start(12))?;
         }
         for (partition, count, offset) in sections {
-            writer.write_all(&(partition as u32).to_le_bytes())?;
-            writer.write_all(&(count as u32).to_le_bytes())?;
+            writer.write_all(&partition.to_le_bytes())?;
+            writer.write_all(&count.to_le_bytes())?;
             writer.write_all(&offset.to_le_bytes())?;
         }
         if compression == ChunkCompression::None {
@@ -356,11 +372,11 @@ pub(super) fn write_records<S: RecordSource + ?Sized>(
             }
         }
     } else if compression == ChunkCompression::None {
-        writer.write_all(&(source.len() as u32).to_le_bytes())?;
+        writer.write_all(&header_count.to_le_bytes())?;
         serialize(&mut writer, 0, source.len())?;
     } else {
         write_compressed_frame(&mut writer, compression, &mut scratch, |out| {
-            out.write_all(&(source.len() as u32).to_le_bytes())?;
+            out.write_all(&header_count.to_le_bytes())?;
             serialize(out, 0, source.len())
         })?;
     }
@@ -416,7 +432,6 @@ pub(super) fn write_partitioned_payload_chunk(
     )
 }
 
-#[allow(clippy::cast_possible_truncation)]
 pub(super) fn write_payload_chunk_records_presorted(
     records: &[PayloadRef],
     payload: &[u8],
@@ -765,6 +780,9 @@ pub(super) struct ChunkReader {
     // Decompressed record bytes read from this chunk, flushed to
     // SORT_MERGE_BYTES on drop so the per-record path stays atomic-free.
     bytes_read: u64,
+    previous_key: SortKey,
+    previous_payload_len: Option<usize>,
+    tie_buffer: Vec<u8>,
     pub(super) tile_range: (u64, u64),
 }
 
@@ -797,6 +815,9 @@ impl ChunkReader {
             reader,
             remaining,
             bytes_read: 0,
+            previous_key: SortKey::from_raw(0),
+            previous_payload_len: None,
+            tie_buffer: Vec::new(),
             tile_range: (0, crate::tiling::PROFILE_ID_END),
         })
     }
@@ -826,6 +847,9 @@ impl ChunkReader {
                     reader,
                     remaining: section.count,
                     bytes_read: 0,
+                    previous_key: SortKey::from_raw(0),
+                    previous_payload_len: None,
+                    tie_buffer: Vec::new(),
                     tile_range,
                 })
             }
@@ -850,14 +874,22 @@ impl ChunkReader {
                 format!("sort chunk tile id {tile} outside source range [{start}, {end})"),
             ));
         }
+        if key < self.previous_key {
+            return Err(ChunkStoreError::new(
+                ChunkStoreErrorKind::Corrupt,
+                format!(
+                    "sort chunk key {key} follows larger key {}",
+                    self.previous_key
+                ),
+            ));
+        }
         Ok(key)
     }
 
     /// Read the next record's payload into `buf`, returning its key and
-    /// length. `buf` keeps its initialized length at the largest record it
-    /// has held: a smaller record overwrites a prefix and only a larger one
-    /// grows it, so no record is zero-filled before being read over. The
-    /// payload is `buf[..len]`.
+    /// length. Keep the same buffer and leave its payload prefix unchanged
+    /// between calls so equal keys can be checked against the previous record.
+    /// Reads reuse initialized storage and return the payload in `buf[..len]`.
     ///
     /// This is the merge's hot path: the per-record allocation it replaced
     /// was about 2.5 billion boxes at planet, each allocated on a reader
@@ -879,21 +911,47 @@ impl ChunkReader {
         let data_len = u32::from_le_bytes(buf4);
         let len = data_len as usize;
 
-        if buf.len() < len {
-            buf.resize(len, 0);
+        let previous_len = self
+            .previous_payload_len
+            .filter(|_| key == self.previous_key);
+        let target = if previous_len.is_some() {
+            &mut self.tie_buffer
+        } else {
+            &mut *buf
+        };
+        if target.len() < len {
+            target.resize(len, 0);
         }
         self.reader
-            .read_exact(&mut buf[..len])
+            .read_exact(&mut target[..len])
             .map_err(ChunkStoreError::read)?;
 
+        if let Some(previous_len) = previous_len {
+            if record_cmp(
+                key,
+                &self.tie_buffer[..len],
+                self.previous_key,
+                &buf[..previous_len],
+            ) == Ordering::Less
+            {
+                return Err(ChunkStoreError::new(
+                    ChunkStoreErrorKind::Corrupt,
+                    format!("sort chunk payload order regressed for key {key}"),
+                ));
+            }
+            std::mem::swap(buf, &mut self.tie_buffer);
+        }
+        self.previous_key = key;
+        self.previous_payload_len = Some(len);
         self.remaining -= 1;
         self.bytes_read += 12 + u64::from(data_len);
         Ok(Some((key, len)))
     }
 
     /// Read the next record's header and discard its payload without
-    /// allocating. Serves the hot-partition piece pre-scan and the
-    /// compressed-source piece skip. Deliberately does NOT feed
+    /// allocating. Checks packed key order. Payload tie order is checked
+    /// when the merge reads the records. Serves the hot-partition piece
+    /// pre-scan and the compressed-source piece skip. Deliberately does NOT feed
     /// `bytes_read`: SORT_MERGE_BYTES accounts merged records, and a
     /// skipped or scanned record is not merged.
     pub(super) fn next_header_discard_payload(
@@ -919,6 +977,8 @@ impl ChunkReader {
                 "sort chunk record truncated during payload skip",
             ));
         }
+        self.previous_key = key;
+        self.previous_payload_len = None;
         self.remaining -= 1;
         Ok(Some((key, data_len)))
     }
@@ -1073,6 +1133,114 @@ mod tests {
         }
     }
 
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn chunk_writer_rejects_oversized_record_counts() {
+        struct OversizedSource;
+
+        impl RecordSource for OversizedSource {
+            fn len(&self) -> usize {
+                usize::try_from(u64::from(u32::MAX) + 1).expect("count fits on 64-bit targets")
+            }
+
+            fn record(&self, _: usize) -> (SortKey, &[u8]) {
+                panic!("reject oversized count before reading records");
+            }
+        }
+
+        let dir = tempfile::Builder::new()
+            .prefix("chunk-count")
+            .tempdir_in(".")
+            .expect("create test directory");
+        let path = dir.path().join("chunk.bin");
+        let ranges = [PartitionRange {
+            partition: 0,
+            start: 0,
+            end: OversizedSource.len(),
+        }];
+        for compression in [
+            ChunkCompression::None,
+            ChunkCompression::Lz4,
+            ChunkCompression::Snappy,
+        ] {
+            for range in [None, Some(ranges.as_slice())] {
+                let err = write_records(&OversizedSource, range, &path, compression)
+                    .expect_err("record count exceeds the wire limit");
+                assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+            }
+        }
+        assert_eq!(
+            chunk_u32(OversizedSource.len(), "payload length")
+                .expect_err("payload length exceeds the wire limit")
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn chunk_readers_reject_in_range_order_regressions() {
+        let dir = tempfile::Builder::new()
+            .prefix("chunk-order")
+            .tempdir_in(".")
+            .expect("create test directory");
+        let path = dir.path().join("chunk.bin");
+        for compression in [
+            ChunkCompression::None,
+            ChunkCompression::Lz4,
+            ChunkCompression::Snappy,
+        ] {
+            for (last_key, last_payload) in [(0, &[8][..]), (1, &[6][..])] {
+                let first_key = SortKey::from_raw(1);
+                let records = [
+                    SortRecord {
+                        key: first_key,
+                        data: Box::from([7u8]),
+                    },
+                    SortRecord {
+                        key: first_key,
+                        data: Box::from([7u8]),
+                    },
+                    SortRecord {
+                        key: SortKey::from_raw(last_key),
+                        data: Box::from(last_payload),
+                    },
+                ];
+                write_records(records.as_slice(), None, &path, compression)
+                    .expect("write out-of-order fixture");
+
+                let mut reader = ChunkReader::open(&path, compression).expect("open chunk");
+                let mut buf = Vec::new();
+                for _ in 0..2 {
+                    assert_eq!(
+                        reader
+                            .read_record_into(&mut buf)
+                            .expect("read equal records"),
+                        Some((first_key, 1))
+                    );
+                }
+                assert_eq!(
+                    reader
+                        .read_record_into(&mut buf)
+                        .expect_err("reject order regression")
+                        .kind(),
+                    ChunkStoreErrorKind::Corrupt
+                );
+
+                if last_key == 0 {
+                    let mut reader = ChunkReader::open(&path, compression).expect("open scan");
+                    reader.skip_records(2).expect("skip equal keys");
+                    assert_eq!(
+                        reader
+                            .next_header_discard_payload()
+                            .expect_err("reject key regression during scan")
+                            .kind(),
+                        ChunkStoreErrorKind::Corrupt
+                    );
+                }
+            }
+        }
+    }
+
     #[test]
     fn sort_chunk_record_layout_round_trips_keys_and_payloads() {
         let mut seed = 0x6a09_e667_f3bc_c909;
@@ -1105,6 +1273,7 @@ mod tests {
             });
         }
         records[4].data = (0..=u8::MAX).collect::<Vec<_>>().into_boxed_slice();
+        sort_records_total(&mut records);
 
         let dir = tempfile::Builder::new()
             .prefix("chunk-layout")

@@ -4832,11 +4832,11 @@ fn effective_tile_contract_matches_provenance_and_mlt_header() {
 #[test]
 fn library_entry_points_reject_invalid_compression_levels_before_io() {
     let mut config = minimal_config();
-    for level in [11, u32::MAX] {
+    for level in [10, 11, u32::MAX] {
         config.compression_level = level;
         let error =
             run(&config).expect_err("invalid compression level must fail before PBF access");
-        assert!(error.to_string().contains("maximum supported level 10"));
+        assert!(error.to_string().contains("maximum supported level 9"));
         let error = ocean_build(
             &config.pbf_path,
             None,
@@ -4846,7 +4846,7 @@ fn library_entry_points_reject_invalid_compression_levels_before_io() {
             config.threads,
         )
         .expect_err("invalid compression level must fail before shapefile access");
-        assert!(error.to_string().contains("maximum supported level 10"));
+        assert!(error.to_string().contains("maximum supported level 9"));
     }
 }
 

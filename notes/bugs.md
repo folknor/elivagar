@@ -22,14 +22,6 @@ that added this file. Performance findings are in `notes/performance.md`.
 
 # Ingest
 
-## BUG-001 - Duplicate way ids make relation geometry scheduling-dependent
-
-Reported by the phase12-actors hunter. The way index has no duplicate-id
-policy: repeated way ids produce equal offset keys and lookup picks an
-arbitrary equal entry (`way_index.rs`). With unordered append, conflicting
-duplicates can make relation geometry depend on scheduling. Reject duplicates
-or define a source-order winner.
-
 ## BUG-002 - Input identity is checked against pathnames, not open handles
 
 Reported by the phase12-actors and ocean hunters. `same_file` compares the
@@ -39,15 +31,6 @@ assembly's provenance-header read each open the PBF separately, so a pathname
 replacement mid-run can mix input generations, and the check does not
 establish what its comment claims. Outside normal immutable-input operation.
 pbfhogg's `PinnedInput` is the model for one retained identity.
-
-## BUG-003 - Elivagar source comment describes an unbounded pbfhogg decode window that no longer exists
-
-Reported by the phase12-actors, relations and sort hunters. pbfhogg's ordered
-pipeline now has an admission gate whose permit survives reordering and
-consumption (`research/pbfhogg/src/read/pipeline.rs`), but elivagar's comment
-justifying its custom unordered source (`phase12/input.rs`) still describes
-the old unbounded reorder window. The remaining reasons for the custom source
-are bounded retention, head-of-line blocking and extra handoffs.
 
 ## BUG-004 - Malformed tag indices silently truncate an element's tags
 
@@ -124,22 +107,6 @@ clipping uses buffered rectangles and polygon coverage includes the buffer
 neighbour whose buffer contains it. The code establishes the omission; a
 visible rendering defect was not established. Fixing it changes output.
 
-## BUG-010 - Fan-out statistics count records, not tiles
-
-Reported by the emission hunter. Fan-out accounting (`pipeline/stats.rs`)
-counts records per layer and zoom without deduplicating tile ids, so several
-clipped pieces in one tile count as several tiles touched, inflating fan-out
-where fragmentation is worst.
-
-## BUG-011 - Douglas-Peucker recursion has no depth bound
-
-Reported by the line-kernels hunter. Both DP routines recurse
-(`geometry/simplify.rs`); required vertices split at the first required
-interior index, giving depth proportional to pin count on heavily pinned
-lines, and adversarial splits give deep recursion and quadratic work. A stack
-overflow is possible. An explicit work stack with pre-partitioned required
-intervals removes it.
-
 ## BUG-012 - `MAX_LINE_VERTICES` does not bound a single input segment
 
 Reported by the line-kernels hunter. The cap applies to concatenation; an
@@ -189,17 +156,6 @@ signed shoelace area, but a self-crossing ring can cancel to zero while
 enclosing nonempty NonZero regions, so it is discarded before normalization
 could repair it.
 
-## BUG-018 - Overlay workspace reservations under-reserve
-
-Reported by the overlay hunter. `Reserve::reserve_capacity`
-(`overlay/port/extract.rs`) passes `desired_capacity - current_capacity` to
-`Vec::reserve`, which reserves beyond length, not capacity (length 0, capacity
-8, desired 12 reserves nothing). `KeyExpList` (`overlay/port/scan.rs`) has
-the same issue. `init_fragment_buffer` (`overlay/port/grid.rs`) counts
-nonvertical fragments over `[i0, i1)` while insertion also writes group `i1`,
-so single-column nonvertical segments reserve nothing. Pushes stay safe;
-growth moves into hot loops. Geometry is unaffected.
-
 ---
 
 # Ocean
@@ -212,51 +168,3 @@ record order without proving hole containment, and the comment states disjoint
 interiors as the requirement when the real danger is contributions with
 negative winding (consistently oriented, correctly nested polygons may
 overlap safely). No evidence the shipped sources violate it.
-
----
-
-# Sort and output
-
-## BUG-020 - Chunk serializer narrows lengths and counts unchecked
-
-Reported by the sort hunter. Payload lengths and record counts are cast with
-`as u32` (`sort/format.rs`); command count is checked elsewhere but full
-payload length and batch count are not, so oversized input writes a wrong
-length or count.
-
-## BUG-021 - Chunk readers do not validate record order
-
-Reported by the sort hunter. Readers check tile-range membership but not
-monotonic order (`sort/format.rs`), so in-range corruption can reorder layers,
-ranks or payloads without tripping the archive writer's tile-order check. A
-persisted-data validation gap, not evidence producers emit unsorted records.
-
-## BUG-022 - Archive dedup treats two hashes as equality
-
-Reported by the assemble-schedule and encode-write hunters. Matching length
-and both SipHashes reuses an offset without comparing bytes
-(`archive/writer.rs`). A collision is extremely unlikely but the contract is
-exact content. A content index should compare retained bytes and miss safely
-when it cannot.
-
-## BUG-023 - Assemble worker panic can hang the scheduler
-
-Reported by the assemble-schedule hunter. Error paths reach stop-and-notify,
-but a worker panic has no guard; if the writer waits for that worker's batch
-while other workers hold senders and sleep on the claim condition, the channel
-never closes. The nested encoder join can propagate such a panic. pbfhogg's
-ordered pools guard gate closure against unwinding.
-
-## BUG-024 - Gzip level 10 passes validation and panics in zlib-rs
-
-Reported by the encode-write hunter. Validation permits level 10
-(`pipeline/mod.rs`) and the zoom mapping passes it through at z0-z12; zlib-rs
-rejects levels outside 0-9 and its constructor asserts success, so the run
-panics instead of returning a configuration error.
-
-## BUG-025 - Brotli finish errors are dropped
-
-Reported by the encode-write hunter. Brotli output finishes by dropping
-`CompressorWriter`, and the dependency suppresses errors from its final
-`FINISH`. With a `Vec` sink ordinary I/O errors cannot occur, but an encoder
-finalization failure cannot reach the caller.

@@ -53,9 +53,8 @@ impl<V: Copy> KeyExpList<V> {
 
     #[inline(always)]
     pub(crate) fn reserve_capacity(&mut self, capacity: usize) {
-        let additional = capacity.saturating_sub(self.buffer.capacity());
-        if additional > 0 {
-            self.buffer.reserve(additional);
+        if capacity > self.buffer.capacity() {
+            self.buffer.reserve(capacity - self.buffer.len());
         }
     }
 
@@ -805,5 +804,19 @@ impl<V: Copy> KeyExpTree<V> {
         } else {
             p.right = EMPTY_REF;
         }
+    }
+}
+
+#[cfg(test)]
+mod list_tests {
+    use super::KeyExpList;
+
+    #[test]
+    fn reserve_capacity_grows_an_empty_scan_list() {
+        let mut list = KeyExpList::<u32>::new(8);
+        let target = list.buffer.capacity() + 4;
+        list.reserve_capacity(target);
+        assert!(list.buffer.capacity() >= target);
+        assert!(list.buffer.is_empty());
     }
 }

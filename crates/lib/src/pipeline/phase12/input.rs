@@ -276,25 +276,18 @@ pub(super) fn create_node_store(
 
 /// Bounded, UNORDERED pipelined block source for the locations-on-ways read.
 ///
-/// Replaces pbfhogg's `into_blocks_pipelined` for the production input shape.
-/// That reader's decode fan-out holds unbounded raw blobs in its pool queue
-/// (the dispatcher spawns per blob without backpressure, so effective
-/// read-ahead is the whole file at NVMe rate) and unbounded decoded blocks in
-/// its reorder window whenever one decode straggles - measured on the NA
-/// locations re-baseline: 660-1134-blob reorder windows, a 20 GB RSS ramp in
-/// the first 20s of the run. pbfhogg itself migrated its planet-scale
-/// commands off that reader for the same pathology (see cat_filtered's notes
-/// on cross-thread PrimitiveBlock retention, ~25 GB at planet, OOM at
-/// 28.9 GB); this is elivagar's equivalent move, built on the public
-/// BlobReader + Blob::to_primitiveblock surface.
+/// pbfhogg's `into_blocks_pipelined` bounds its decode window with permits
+/// that stay with each item through reordering and delivery to the bounded
+/// iterator queue. File-order delivery still holds completed blocks behind
+/// a slow earlier decode. The iterator also adds a handoff from the reorder
+/// thread to the caller. This source sends completed blocks directly from
+/// decode workers to the caller and records frame ranges for relation replay.
 ///
 /// Locations mode consumes every block order-free - there is no node store,
 /// the external sort erases way emission order, and relation blocks are
-/// buffered or re-read - so no reorder buffer exists AT ALL: raw blobs are
-/// bounded by the raw channel, decoded blocks by the decoded channel, and
-/// total in-flight is raw_cap + decoded_cap + decode workers, each bounded
-/// and input-independent. Backpressure propagates to the reader thread: the
-/// file is read at the rate the consumer absorbs it.
+/// buffered or replayed. The two bounded channels, the decode workers, and
+/// the reader's frame lookahead bound the source's in-flight block count
+/// independently of file size. Backpressure propagates to the reader thread.
 ///
 /// The raw path (node store, order-dependent) stays on pbfhogg's ordered
 /// reader.

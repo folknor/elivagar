@@ -72,7 +72,7 @@ impl FragmentBuffer {
             let i0 = self.layout.index(s.a.x);
             if s.a.x < s.b.x {
                 let i1 = self.layout.index(s.b.x - 1i32);
-                for count in self.counts.iter_mut().take(i1).skip(i0) {
+                for count in self.counts.iter_mut().take(i1 + 1).skip(i0) {
                     *count += 1;
                 }
             } else {
@@ -402,6 +402,32 @@ mod tests {
             let span =
                 u64::try_from(i64::from(max) - i64::from(min) + 1).expect("test range is positive");
             min + i32::try_from(self.next_u64() % span).expect("test range fits i32")
+        }
+    }
+
+    #[test]
+    fn fragment_reservation_includes_each_segments_last_column() {
+        let layout = GridLayout {
+            min_x: 0,
+            max_x: 12,
+            power: 2,
+        };
+        let mut buffer = FragmentBuffer::new(layout);
+        let segments = [
+            XSegment {
+                a: IntPoint { x: 1, y: 0 },
+                b: IntPoint { x: 3, y: 2 },
+            },
+            XSegment {
+                a: IntPoint { x: 5, y: 0 },
+                b: IntPoint { x: 12, y: 0 },
+            },
+        ];
+
+        buffer.init_fragment_buffer(segments.iter().copied());
+        assert_eq!(buffer.counts.as_slice(), &[1, 1, 1, 0]);
+        for group in &buffer.groups[..3] {
+            assert!(group.capacity() >= 1);
         }
     }
 

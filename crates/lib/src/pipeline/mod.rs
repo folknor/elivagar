@@ -137,7 +137,7 @@ pub struct TilegenConfig {
     /// Keep tile blob in memory instead of streaming to a temp file.
     /// Faster for small extracts, but uses more RAM at planet scale.
     pub in_memory: bool,
-    /// Gzip compression level (0-10). Lower = faster, larger output.
+    /// Base compression level (gzip 0-9, Brotli 0-11). Lower = faster, larger output.
     /// Default: 6. Level 3-4 is noticeably faster with ~5% larger output.
     pub compression_level: u32,
     /// Force the compact in-RAM node store even if the PBF header doesn't
@@ -317,9 +317,20 @@ impl serde::Serialize for TileContract {
 pub(crate) const COMPRESSION_POLICY: &str = "zoom-v1";
 
 fn validate_compression_level(level: u32) -> Result<(), PipelineError> {
-    if level > 10 {
+    validate_tile_compression_level(TileCompression::Gzip, level)
+}
+
+fn validate_tile_compression_level(
+    compression: TileCompression,
+    level: u32,
+) -> Result<(), PipelineError> {
+    let (algorithm, max) = match compression {
+        TileCompression::Gzip => ("gzip", 9),
+        TileCompression::Brotli => ("brotli", 11),
+    };
+    if level > max {
         return Err(PipelineError::config(format!(
-            "compression level {level} exceeds maximum supported level 10"
+            "{algorithm} compression level {level} exceeds maximum supported level {max}"
         )));
     }
     Ok(())
@@ -331,6 +342,22 @@ pub(super) fn compression_level_for_zoom(z: u8, compression_level: u32) -> u32 {
         13..=crate::tiling::MAX_ZOOM => compression_level.min(3),
         _ => compression_level,
     }
+}
+
+#[cfg(test)]
+#[test]
+fn compression_level_validation_uses_each_codec_range() {
+    for (compression, max, message) in [
+        (TileCompression::Gzip, 9, "gzip compression level 10"),
+        (TileCompression::Brotli, 11, "brotli compression level 12"),
+    ] {
+        assert!(validate_tile_compression_level(compression, 0).is_ok());
+        assert!(validate_tile_compression_level(compression, max).is_ok());
+        let error = validate_tile_compression_level(compression, max + 1)
+            .expect_err("level above the codec maximum must be rejected");
+        assert!(error.to_string().contains(message));
+    }
+    assert!(validate_compression_level(10).is_err());
 }
 
 /// Resolve the ocean producer from the config, or fail.
@@ -555,7 +582,7 @@ impl RunPlan {
             ));
         }
         if config.tile_format == TilePayloadFormat::Mvt {
-            validate_compression_level(config.compression_level)?;
+            validate_tile_compression_level(config.tile_compression, config.compression_level)?;
         }
         let window = zoom_window(config.min_zoom, config.max_zoom)?;
 

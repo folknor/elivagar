@@ -304,18 +304,19 @@ impl FanoutStats {
     }
 }
 
-/// Extract tiles-touched per (layer, zoom) from a set of payload sort records
-/// belonging to a single feature and record into FanoutStats.
+/// Count distinct tiles per (layer, zoom) for a single feature's payload records.
 pub(super) fn record_fanout_from_payload_records(
     records: &[sort::PayloadRef],
     stats: &mut FanoutStats,
 ) {
-    if records.is_empty() {
-        return;
-    }
+    let mut keys: SmallVec<[sort::SortKey; 16]> = records.iter().map(|record| record.key).collect();
+    keys.sort_unstable();
+    // The low byte is paint rank. All ranks in one tile and layer count once.
+    keys.dedup_by_key(|key| key.raw() >> 8);
+
     let mut counts: SmallVec<[(LayerZoom, u32); 8]> = SmallVec::new();
-    for record in records {
-        let Some(layer_zoom) = LayerZoom::of_key(record.key) else {
+    for key in keys {
+        let Some(layer_zoom) = LayerZoom::of_key(key) else {
             continue;
         };
         if let Some(entry) = counts.iter_mut().find(|e| e.0 == layer_zoom) {
@@ -398,4 +399,43 @@ pub(super) fn record_tile_size_diagnostics(
             bytes: tile_bytes,
         },
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::shortbread::Layer;
+
+    #[test]
+    fn fanout_counts_distinct_tiles_per_feature_layer_and_zoom() {
+        let record = |tile, layer, rank| sort::PayloadRef {
+            key: sort::SortKey::new(TileId::new(tile).expect("valid tile id"), layer, rank),
+            offset: 0,
+            len: 0,
+        };
+        let buildings = Layer::Buildings;
+        let water = Layer::WaterPolygons;
+        let first = record(1, buildings, 0);
+        let records = [
+            first,
+            record(2, buildings, 0),
+            record(1, water, 0),
+            record(5, buildings, 0),
+            record(1, buildings, 1),
+            first,
+        ];
+        let mut stats = FanoutStats::new();
+        record_fanout_from_payload_records(&records, &mut stats);
+        record_fanout_from_payload_records(&[first], &mut stats);
+
+        let buildings_z1 = LayerZoom::new(buildings, 1).expect("profile zoom");
+        let buildings_z2 = LayerZoom::new(buildings, 2).expect("profile zoom");
+        let water_z1 = LayerZoom::new(water, 1).expect("profile zoom");
+        assert_eq!(stats.feature_count[buildings_z1], 2);
+        assert_eq!(stats.max_tiles[buildings_z1], 2);
+        assert_eq!(stats.sum_tiles[buildings_z1], 3);
+        assert_eq!(stats.hist[buildings_z1][..2], [1, 1]);
+        assert_eq!(stats.sum_tiles[buildings_z2], 1);
+        assert_eq!(stats.sum_tiles[water_z1], 1);
+    }
 }

@@ -9,10 +9,8 @@
 // binary_search saves ~19 comparisons per hit but hits are rare; phf adds a
 // dependency for zero measurable gain.
 
-use crate::shortbread::{
-    Attr, BoolKey, GeomExpect, Hits, IntKey, Layer, LayerMatch, StrKey, Tags, attr_bool, attr_dyn,
-    attr_int, attr_str, name_attrs, osm_value,
-};
+use super::attrs::{attr_bool, attr_dyn, attr_int, attr_str, name_attrs};
+use super::{Attr, BoolKey, GeomExpect, Hits, IntKey, Layer, LayerMatch, StrKey, Tags, osm_value};
 use smallvec::{SmallVec, smallvec};
 
 // ---------------------------------------------------------------------------

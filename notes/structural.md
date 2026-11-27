@@ -55,8 +55,9 @@ Reported by the pipeline hunt.
   stats and let the producer emit counters.
 - `mlt -> mvt`: MLT consumes the tile model through
   `cfg_attr(not(feature = "mlt"), allow(dead_code))` accessors in `mvt`.
-- `shortbread -> pois -> shortbread`: `pois.rs` reaches back into
-  `crate::shortbread::{attr_*, name_attrs, ..}`.
+- `shortbread -> pois -> shortbread`: the attribute constructors and
+  `name_attrs` now live in the leaf `shortbread/attrs.rs`, but `pois.rs`
+  still takes the shared profile types from its parent module.
 
 Reported by the pipeline, polygon-engine, archive-surface, coordinate-spaces,
 encoding and Shortbread hunts.

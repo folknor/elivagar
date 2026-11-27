@@ -27,7 +27,9 @@ pub(super) struct PreparedRelation {
     pub(super) member_ways: Vec<MemberWay>,
 }
 
-/// Estimate heap bytes for a single prepared relation (struct + member way coords).
+/// Estimate bytes for the inline relation and its member geometry.
+/// Match-owned strings and spilled vectors are omitted because `Hits` keeps
+/// its provisional matches private.
 fn estimate_prepared_rel_bytes(r: &PreparedRelation) -> usize {
     std::mem::size_of::<PreparedRelation>()
         + r.member_ways
