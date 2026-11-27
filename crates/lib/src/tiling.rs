@@ -40,7 +40,7 @@
 //!
 //! There is no `TileCoord` type either. A coordinate triple lives only
 //! between a tile enumeration and `TileId::at`: the pyramid hands its sinks a
-//! named `PyramidCell`, and everything downstream of a sink addresses tiles
+//! named `TileAddr`, and everything downstream of a sink addresses tiles
 //! by `TileId`. [`TileId::coord`] returns a `(z, x, y)` tuple for display and
 //! for writers whose own API takes the three numbers.
 

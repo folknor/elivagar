@@ -622,6 +622,13 @@ pub(crate) fn gzip(data: &[u8]) -> Vec<u8> {
 /// run-length entry - which is exactly the shape the engine's blob-pair grouping
 /// is built around.
 pub(crate) fn write_archive(path: &Path, mut tiles: Vec<(u8, u32, u32, Vec<u8>)>) {
+    for (_, _, _, tile) in &mut tiles {
+        *tile = gzip(tile);
+    }
+    write_raw_archive(path, tiles);
+}
+
+pub(crate) fn write_raw_archive(path: &Path, mut tiles: Vec<(u8, u32, u32, Vec<u8>)>) {
     tiles.sort_by_key(|(z, x, y, _)| xy_to_tile_id(*z, *x, *y));
     let config = PmtilesConfig::new(
         0,
@@ -642,7 +649,7 @@ pub(crate) fn write_archive(path: &Path, mut tiles: Vec<(u8, u32, u32, Vec<u8>)>
     let mut writer = PmtilesWriter::new(config);
     for (z, x, y, tile) in tiles {
         writer
-            .add_tile(z, x, y, &gzip(&tile))
+            .add_tile(z, x, y, &tile)
             .expect("add tile to archive");
     }
     writer.write_to(path).expect("write archive");

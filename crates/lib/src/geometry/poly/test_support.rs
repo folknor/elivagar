@@ -1,4 +1,5 @@
-use super::polygon::Polygon;
+use super::frame::{Space, SpaceTag};
+use super::polygon::{Draft, Fragment, Polygon};
 use super::ring::signed_area_2x;
 use super::{IntPoint, RawPolygonFixture as Shape, RawPolygonFixtures as Shapes};
 use crate::geometry::polygon;
@@ -15,7 +16,7 @@ pub(super) fn square_shape(min: i32, max: i32) -> Shape {
     vec![vec![p(min, min), p(max, min), p(max, max), p(min, max)]]
 }
 
-pub(super) fn assert_winding<St>(shape: &Polygon<St>) {
+pub(super) fn assert_winding<Sp, St>(shape: &Polygon<Sp, St>) {
     for (role, ring) in shape.rings() {
         assert_eq!(
             polygon::ring_orientation(signed_area_2x(ring)),
@@ -64,4 +65,21 @@ pub(super) fn xor_shapes_area(a: &Shapes, b: &Shapes) -> u128 {
             signed_area_2x(&ours).true_area().get()
         })
         .sum()
+}
+
+pub(crate) fn fixture<Sp: SpaceTag>(space: Space<Sp>, raw: Shape) -> Option<Polygon<Sp, Draft>> {
+    Polygon::from_fixture(space, raw)
+}
+
+pub(super) fn fragment_fixture<Sp: SpaceTag>(
+    space: Space<Sp>,
+    raw: Shape,
+) -> Polygon<Sp, Fragment> {
+    let mut rings = raw.into_iter();
+    let mut result =
+        Polygon::from_clipped_outer(space, rings.next().expect("fixture outer"), rings.len());
+    for ring in rings {
+        result.push_clipped_hole(ring);
+    }
+    result
 }

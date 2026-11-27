@@ -17,6 +17,7 @@ use crate::geometry::overlay::port::scan::{KeyExpCollection, KeyExpList, KeyExpT
 use crate::geometry::overlay::port::segment::{BOTH_TOP, SUBJ_TOP, SegmentFill};
 use crate::geometry::overlay::port::segment::{BottomSegment, VSegment};
 use crate::geometry::overlay::port::sort::TwoKeysAndCmpSort;
+use crate::geometry::poly::frame::Unplaced;
 use crate::geometry::poly::polygon::{ContourPool, Extracted, Polygon};
 use crate::geometry::polygon::Area;
 use alloc::vec::Vec;
@@ -687,7 +688,7 @@ pub(crate) trait JoinHoles {
     );
 }
 
-impl JoinHoles for Vec<Polygon<Extracted>> {
+impl JoinHoles for Vec<Polygon<Unplaced, Extracted>> {
     #[inline]
     fn join_sorted_holes(
         &mut self,
@@ -985,7 +986,7 @@ pub struct BooleanExtractionBuffer {
 }
 
 impl BooleanExtractionBuffer {
-    pub(crate) fn recycle_shapes(&mut self, shapes: &mut Vec<Polygon<Extracted>>) {
+    pub(crate) fn recycle_shapes(&mut self, shapes: &mut Vec<Polygon<Unplaced, Extracted>>) {
         for shape in shapes.drain(..) {
             self.pool.recycle(shape.into_storage());
         }
@@ -1001,7 +1002,7 @@ impl BooleanExtractionBuffer {
     pub(crate) fn push_reversed_contour_into(
         &mut self,
         contour: &[IntPoint],
-        out: &mut Vec<Polygon<Extracted>>,
+        out: &mut Vec<Polygon<Unplaced, Extracted>>,
     ) {
         let mut reversed = self.pool.take_contour(contour.len());
         reversed.extend(contour.iter().rev().copied());
@@ -1016,7 +1017,7 @@ impl BooleanExtractionBuffer {
     }
 
     /// Stable cleanup after binding. A collapsed outer takes its holes with it.
-    fn simplify_bound_shapes(&mut self, shapes: &mut Vec<Polygon<Extracted>>) {
+    fn simplify_bound_shapes(&mut self, shapes: &mut Vec<Polygon<Unplaced, Extracted>>) {
         let simplifier = &mut self.simplifier;
         Polygon::compact_bound(shapes, &mut self.pool, |ring| {
             ring.simplify_contour(simplifier);
@@ -1031,7 +1032,7 @@ impl OverlayGraph<'_> {
         &self,
         overlay_rule: OverlayRule,
         buffer: &mut BooleanExtractionBuffer,
-        out: &mut Vec<Polygon<Extracted>>,
+        out: &mut Vec<Polygon<Unplaced, Extracted>>,
     ) {
         self.links
             .filter_by_overlay_into(overlay_rule, &mut buffer.visited);
@@ -1042,7 +1043,7 @@ impl OverlayGraph<'_> {
         &self,
         overlay_rule: OverlayRule,
         buffer: &mut BooleanExtractionBuffer,
-        out: &mut Vec<Polygon<Extracted>>,
+        out: &mut Vec<Polygon<Unplaced, Extracted>>,
     ) {
         let clockwise = self.options.output_direction == ContourDirection::Clockwise;
 
@@ -1601,7 +1602,7 @@ mod deferred_cleanup_tests {
         // Build the input out of pooled shells and contours, so every case
         // reacquires what earlier cases' cleanup recycled, then hand the
         // survivors back: the pool round trip is what production does.
-        let mut actual: Vec<Polygon<Extracted>> = Vec::new();
+        let mut actual: Vec<Polygon<super::Unplaced, Extracted>> = Vec::new();
         for shape in input {
             let mut contours = shape.iter().map(|source| {
                 let mut ring = buffer.pool.take_contour(source.len());

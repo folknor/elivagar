@@ -14,16 +14,6 @@ pub mod simplify;
 pub(crate) mod surface;
 pub mod tiles;
 
-// Compatibility paths for existing pipeline callers and overlay tests.
-pub(crate) mod pyramid {
-    pub(crate) use super::poly::pyramid::RingCapError;
-}
-#[cfg(test)]
-pub(crate) mod int_ocean {
-    pub(crate) use super::poly::boolean::normalize;
-    pub(crate) use super::poly::space::IntRect;
-}
-
 // ---------------------------------------------------------------------------
 // Tests (see geometry_tests.rs)
 // ---------------------------------------------------------------------------

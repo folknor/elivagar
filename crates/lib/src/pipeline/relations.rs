@@ -5,7 +5,7 @@ use crate::emit::{
     EmitCtx, FeatureGeometry, FeatureRecordSink, MultipolygonEmitScratch, PointEmitScratch,
     RecordSink, emit_match, relation_shared_vertex_keys, unwrap_antimeridian_path,
 };
-use crate::geometry::pyramid::RingCapError;
+use crate::geometry::poly::frame::cell::RingCapError;
 use crate::geometry::{self, projection::Point};
 use crate::multipolygon::{self, MemberWay, WayRole};
 use crate::mvt::GeomType;

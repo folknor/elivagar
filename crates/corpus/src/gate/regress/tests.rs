@@ -279,6 +279,50 @@ fn identical_archive_report_passes() {
 }
 
 #[test]
+fn raw_exact_reports_the_first_one_byte_difference_and_missing_tile() {
+    use super::super::corpus::fixture::write_raw_archive;
+    use super::super::eliv::tile_id_to_zxy;
+    use super::engine::raw_exact;
+    use crate::error::DevError;
+
+    let dir = TestDir::new("raw-exact");
+    let current = dir.path.join("current.pmtiles");
+    let baseline = dir.path.join("baseline.pmtiles");
+    let (z, x, y) = tile_id_to_zxy(1);
+    let (mz, mx, my) = tile_id_to_zxy(2);
+    write_raw_archive(
+        &baseline,
+        vec![(z, x, y, vec![1, 2]), (mz, mx, my, vec![1, 2])],
+    );
+    write_raw_archive(
+        &current,
+        vec![(z, x, y, vec![1, 3]), (mz, mx, my, vec![1, 2])],
+    );
+
+    let report = raw_exact(&current, &baseline).expect("read raw blobs");
+    assert_eq!(report.differing_tiles, 1);
+    assert_eq!(report.first_differing, Some((z, x, y)));
+    assert_eq!(report.missing_tiles, 0);
+    assert!(matches!(
+        super::run_raw_exact(&current, &baseline, false),
+        Err(DevError::ExitCode(1))
+    ));
+
+    write_raw_archive(&current, vec![(z, x, y, vec![1, 2])]);
+    for (a, b) in [(&current, &baseline), (&baseline, &current)] {
+        let report = raw_exact(a, b).expect("compare directory spans");
+        assert_eq!(report.differing_tiles, 0);
+        assert_eq!(report.missing_tiles, 1);
+        assert_eq!(report.first_missing, Some((mz, mx, my)));
+        assert!(matches!(
+            super::run_raw_exact(a, b, false),
+            Err(DevError::ExitCode(1))
+        ));
+    }
+    assert!(super::run_raw_exact(&baseline, &baseline, false).is_ok());
+}
+
+#[test]
 fn one_tile_removed_reports_only_in_baseline() {
     let dir = TestDir::new("removed");
     let current = dir.path.join("current.pmtiles");

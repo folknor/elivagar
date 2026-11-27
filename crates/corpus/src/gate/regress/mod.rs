@@ -137,3 +137,30 @@ pub fn run(
         Err(DevError::ExitCode(1))
     }
 }
+
+pub(crate) fn run_raw_exact(current: &Path, comparand: &Path, json: bool) -> Result<(), DevError> {
+    let report = engine::raw_exact(current, comparand)
+        .map_err(|e| failed(&format!("raw-exact regress failed: {e}")))?;
+    let passed = report.passed();
+    if json {
+        output::plain(&serde_json::json!({ "passed": passed, "raw_exact": report }).to_string());
+    } else {
+        output::plain(&format!(
+            "raw-exact differing_tiles={} missing_tiles={}",
+            report.differing_tiles, report.missing_tiles
+        ));
+        for (kind, addr) in [
+            ("differing", report.first_differing),
+            ("missing", report.first_missing),
+        ] {
+            if let Some((z, x, y)) = addr {
+                output::plain(&format!("first {kind} tile: {z}/{x}/{y}"));
+            }
+        }
+    }
+    if passed {
+        Ok(())
+    } else {
+        Err(DevError::ExitCode(1))
+    }
+}

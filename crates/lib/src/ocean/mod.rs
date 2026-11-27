@@ -14,7 +14,7 @@
 
 pub(crate) mod artifact;
 pub(crate) mod band;
-mod emit;
+pub(crate) mod emit;
 mod key;
 pub(crate) mod plan;
 mod policy;

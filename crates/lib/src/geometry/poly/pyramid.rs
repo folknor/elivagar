@@ -5,40 +5,30 @@
 //! each half to its buffered rectangle. [`split_for_parallel`] can prepare
 //! fragments for the cell entry point, [`emit_shape_pyramid_cell`]. Descent
 //! clips fragments to buffered child cells on the base grid. [`emit_cell`]
-//! rescales and emits per-zoom fragments, while [`emit_full_subtree`] handles
-//! a cell and its descendants when the buffered cell is fully covered.
+//! (in `frame::cell`, the only place zoom-space geometry exists) rescales
+//! and emits per-zoom fragments, while [`emit_full_subtree`] handles a cell
+//! and its descendants when the buffered cell is fully covered.
 //!
 //! MapLibre's `classifyRings` clamps each classified polygon at
-//! [`MAX_FEATURE_RINGS`] (500) and silently drops excess rings. Before
-//! encoding, a normalized shape over the cap is partitioned by bisecting its
-//! buffered tile rectangle. The halves share the integer cut coordinate so
+//! [`MAX_FEATURE_RINGS`](crate::tile_model::consumer_limits::MAX_FEATURE_RINGS)
+//! (500) and silently drops excess rings. Before encoding, a normalized
+//! shape over the cap is partitioned by bisecting its buffered tile
+//! rectangle. The halves share the integer cut coordinate so
 //! their pieces abut under NonZero fill. The cut retains small fragments
 //! because area filtering has already run. The ring-cap census measures the
 //! contour limit, and `scripts/validate/earcut-oracle.mjs` gates geometry and
 //! MVT encoding changes on zero deviant polygons and misattached holes in
 //! every polygon layer.
 
-use super::boolean::{intersect_rect_into, normalize_into};
+use super::boolean::normalize_into;
 use super::clip_rect::intersect_shapes_with_rect;
-use super::encode::{ConvexAdmission, Encodable, admit_convex, emit_full_tile, encode_tile_shape};
-use super::polygon::{
-    Fragment, Normalized, PinnedRings, Polygon, PolygonView, into_fragments, retag_empty,
-};
-
-use super::simplify::{
-    build_edge_flags, simplify_pinned_dp, simplify_pinned_vw, thin_window_runs, vw_area_threshold,
-};
-use super::space::{
-    IntRect, PyramidCell, RootRange, buffered_cell_rect_base, buffered_range_rect_base,
-    buffered_tile_rect, grid_shift, rescale, split_rect, tile_cover,
-};
+use super::encode::emit_full_tile;
+use super::frame::Base;
+use super::frame::cell::{CellScratch, RingCapError, emit_cell};
+use super::frame::grid::{Cell, CellRange, Grid};
+use super::polygon::{Fragment, PinSet, Polygon, PolygonView, Rect, into_fragments, retag_empty};
 use super::{IntEmitScratch, IntPoint};
-#[cfg(test)]
-use super::{RawPolygonFixture as Shape, RawPolygonFixtures as Shapes};
-use crate::geometry::polygon::{Area, ExtentUnits, WINDOW_DP_TOL};
-use crate::tile_model::consumer_limits::MAX_FEATURE_RINGS;
-use crate::tiling::MAX_ZOOM;
-use rustc_hash::FxHashSet;
+use crate::geometry::polygon::{Area, ExtentUnits};
 
 // The ocean producer's output from this engine is cached world-wide in the
 // durable ocean artifact (`ocean-build`, keyed by OCEAN_POLICY_VERSION in
@@ -46,50 +36,45 @@ use rustc_hash::FxHashSet;
 // consumers only through a version bump - without it, existing artifacts
 // keep key-validating and every artifact-active run serves the pre-change
 // geometry while all standing gates stay green.
-pub(crate) struct PyramidParams<'a> {
-    pub zooms: PyramidZooms,
+pub(crate) struct PyramidParams<'a, const G: u8> {
+    pub grid: Grid<G>,
+    pub zooms: PyramidZooms<G>,
     pub dp_tol: &'a (dyn Fn(u8) -> ExtentUnits + Sync),
     pub min_area: &'a (dyn Fn(u8) -> Area + Sync),
-    pub pins: Option<&'a FxHashSet<(i32, i32)>>,
+    pub pins: Option<&'a PinSet<Base<G>>>,
     /// Ocean supplies this ownership predicate so artifact-interior cells are
     /// pruned before geometry work. OSM leaves it unset.
-    pub tile_filter: Option<&'a (dyn Fn(PyramidCell) -> bool + Sync)>,
+    pub tile_filter: Option<&'a (dyn Fn(Cell<G>) -> bool + Sync)>,
     pub simplifier: Simplifier,
 }
 
-/// The zooms one pyramid run works over: `grid` is the zoom whose pixel grid
-/// the shape is quantized on, roots are chosen at `top`, and descent stops at
-/// `bottom`, with `top <= bottom <= grid <= MAX_ZOOM`. The constructor is the
-/// only check, so an ordering a caller got wrong is refused where it is built
-/// rather than silently emitting nothing. The grid is bounded by the profile
-/// top so the world spans at most `2^26` base units: that bounds tile sizes,
-/// buffers and shifts, and with in-range cell indices every buffered rect
-/// endpoint (at most `2^(grid+12) + 128 * 2^grid`) sits inside the overlay
-/// engine's `2^30` interval. It does not bound shape coordinates, which are
-/// unclamped and come from the input: quantization checks those itself
-/// (`space::Unrepresentable`), before any `PyramidZooms` exists. A
-/// validated grid-zoom newtype was considered for these `fits i32` sites and
-/// not built: it would type the shift but not the coordinates or the cell
-/// indices the same arithmetic also rests on, so it would claim a totality it
-/// does not deliver; the grid belongs with the typed coordinate spaces.
+/// The zooms one pyramid run works over on the `Grid<G>` base grid: roots
+/// are chosen at `top` and descent stops at `bottom`, with
+/// `top <= bottom <= G`. The constructor is the only check, so an ordering a
+/// caller got wrong is refused where it is built rather than silently
+/// emitting nothing.
+///
+/// The `fits i32` premises of the descent arithmetic each have a home in a
+/// type: the grid bound `G <= MAX_ZOOM` is the post-monomorphization
+/// assertion `Grid::VALID` (the world then spans at most `2^26` base units,
+/// bounding tile sizes, buffers and shifts); in-range cell indices are
+/// `Cell<G>`, minted only by checked constructors, so every buffered rect
+/// endpoint sits inside the overlay engine's `2^30` interval; and shape
+/// coordinates, which are unclamped and come from the input, are checked
+/// by the grid's quantizers (`Unrepresentable`) before any shape exists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PyramidZooms {
-    grid: u8,
+pub(crate) struct PyramidZooms<const G: u8> {
     top: u8,
     bottom: u8,
 }
 
-impl PyramidZooms {
-    pub(crate) const fn new(grid: u8, top: u8, bottom: u8) -> Option<Self> {
-        if top <= bottom && bottom <= grid && grid <= MAX_ZOOM {
-            Some(Self { grid, top, bottom })
+impl<const G: u8> PyramidZooms<G> {
+    pub(crate) const fn new(_: Grid<G>, top: u8, bottom: u8) -> Option<Self> {
+        if top <= bottom && bottom <= G {
+            Some(Self { top, bottom })
         } else {
             None
         }
-    }
-
-    pub(crate) const fn grid(self) -> u8 {
-        self.grid
     }
 
     pub(crate) const fn top(self) -> u8 {
@@ -114,10 +99,17 @@ pub(crate) enum PyramidEmitKind {
 }
 
 /// Receives each emitted tile's encoded geometry. The tile travels as a
-/// [`PyramidCell`] rather than a bare `(z, x, y)` triple so `x` and `y`
+/// [`TileAddr`] rather than a bare `(z, x, y)` triple so `x` and `y`
 /// cannot be swapped at a sink; no wider `TileCoord` type exists because
 /// everything past the sink addresses tiles by `TileId`.
-pub(crate) type PyramidSink<'a> = &'a mut dyn FnMut(PyramidCell, &[u32], PyramidEmitKind);
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TileAddr {
+    pub z: u8,
+    pub tx: u32,
+    pub ty: u32,
+}
+
+pub(crate) type PyramidSink<'a> = &'a mut dyn FnMut(TileAddr, &[u32], PyramidEmitKind);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PyramidStats {
@@ -134,64 +126,53 @@ pub(crate) struct PyramidEmission<T> {
     pub stats: PyramidStats,
 }
 
-/// A shape over [`MAX_FEATURE_RINGS`] reached a clip rect too small to split.
-///
-/// This is an impossible in-memory state, proven at
-/// `partition_shape_to_ring_cap`, so the run boundary classes it as an
-/// internal invariant violation. It is a typed result rather than a panic so
-/// that the failure carries its evidence and a defined exit class instead of
-/// aborting a rayon worker.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct RingCapError {
-    /// The indivisible clip rect, in the shape's global zoom-z coordinates.
-    pub rect: IntRect,
-    /// Contours the piece carried, over [`MAX_FEATURE_RINGS`].
-    pub contours: usize,
-}
-
-impl std::fmt::Display for RingCapError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "ring-cap partition reached an indivisible rect ({}, {})-({}, {}) with {} contours, \
-             over the {MAX_FEATURE_RINGS}-ring cap",
-            self.rect.min_x, self.rect.min_y, self.rect.max_x, self.rect.max_y, self.contours
-        )
-    }
-}
-
-impl std::error::Error for RingCapError {}
-
-pub(crate) struct PyramidScratch {
+pub(crate) struct PyramidScratch<const G: u8> {
     pub int: IntEmitScratch,
-    batch_pool: Vec<Vec<Polygon<Fragment>>>,
+    batch_pool: Vec<Vec<Polygon<Base<G>, Fragment>>>,
     #[cfg(debug_assertions)]
     outstanding_fragments: usize,
-    edge_flags: PinnedRings,
-    flags_z: PinnedRings,
-    source_pins_z: FxHashSet<(i32, i32)>,
+    pub(super) cell_scratch: CellScratch,
 }
 
-impl PyramidScratch {
+impl<const G: u8> PyramidScratch<G> {
     pub(crate) fn new() -> Self {
         Self {
             int: IntEmitScratch::new(),
             batch_pool: Vec::new(),
             #[cfg(debug_assertions)]
             outstanding_fragments: 0,
-            edge_flags: PinnedRings::default(),
-            flags_z: PinnedRings::default(),
-            source_pins_z: FxHashSet::default(),
+            cell_scratch: CellScratch::default(),
         }
     }
 
-    fn take_batch<St>(&mut self) -> Vec<Polygon<St>> {
+    /// Moves every pooled buffer to a scratch for another grid. The pooled
+    /// batches are empty, so only their capacity crosses grids; no element
+    /// changes space. Lets one per-thread pool serve passes on different
+    /// grids instead of each grid keeping its own warm pool alive.
+    pub(crate) fn regrid<const H: u8>(self) -> PyramidScratch<H> {
+        let Self {
+            int,
+            batch_pool,
+            #[cfg(debug_assertions)]
+            outstanding_fragments,
+            cell_scratch,
+        } = self;
+        PyramidScratch {
+            int,
+            batch_pool: batch_pool.into_iter().map(retag_empty).collect(),
+            #[cfg(debug_assertions)]
+            outstanding_fragments,
+            cell_scratch,
+        }
+    }
+
+    fn take_batch<St>(&mut self) -> Vec<Polygon<Base<G>, St>> {
         #[cfg(debug_assertions)]
         self.track_fragment();
         self.batch_pool.pop().map_or_else(Vec::new, retag_empty)
     }
 
-    fn return_batch<St>(&mut self, mut shapes: Vec<Polygon<St>>) {
+    fn return_batch<St>(&mut self, mut shapes: Vec<Polygon<Base<G>, St>>) {
         #[cfg(debug_assertions)]
         {
             self.outstanding_fragments = self
@@ -218,55 +199,12 @@ impl PyramidScratch {
         );
         self.outstanding_fragments = 0;
     }
-
-    fn collect_source_pins_z(
-        &mut self,
-        shape: &Polygon<Fragment>,
-        pins: &FxHashSet<(i32, i32)>,
-        shift: u8,
-    ) {
-        self.source_pins_z.clear();
-        if shift == 0 {
-            self.source_pins_z.extend(
-                shape
-                    .rings()
-                    .flat_map(|(_, ring)| ring)
-                    .map(|p| (p.x, p.y))
-                    .filter(|point| pins.contains(point)),
-            );
-            return;
-        }
-
-        // The first pass has finished with these masks. Project only the
-        // source flags through the same rounding and vertex cleanup.
-        let mut has_source_pin = false;
-        let source = self.edge_flags.fill_for(shape, |_, ring, flags| {
-            flags.extend(ring.iter().map(|p| {
-                let pinned = pins.contains(&(p.x, p.y));
-                has_source_pin |= pinned;
-                pinned
-            }));
-        });
-        if !has_source_pin {
-            return;
-        }
-        if let Some(projected) = rescale(
-            source,
-            shift,
-            self.int.overlay.contour_pool(),
-            &mut self.flags_z,
-        ) {
-            self.source_pins_z
-                .extend(projected.pinned_points().map(|p| (p.x, p.y)));
-            self.int.recycle_polygon(projected.unpin());
-        }
-    }
 }
 
-pub(crate) fn emit_shape_pyramid(
-    shape_base: &impl PolygonView,
-    params: &PyramidParams<'_>,
-    scratch: &mut PyramidScratch,
+pub(crate) fn emit_shape_pyramid<const G: u8>(
+    shape_base: &impl PolygonView<Base<G>>,
+    params: &PyramidParams<'_, G>,
+    scratch: &mut PyramidScratch<G>,
     sink: PyramidSink<'_>,
 ) -> PyramidEmission<()> {
     let mut stats = PyramidStats::default();
@@ -301,15 +239,15 @@ pub(crate) fn emit_shape_pyramid(
     }
 }
 
-pub(crate) struct FrontierItem {
-    cell: PyramidCell,
-    fragments: Vec<Polygon<Fragment>>,
+pub(crate) struct FrontierItem<const G: u8> {
+    cell: Cell<G>,
+    fragments: Vec<Polygon<Base<G>, Fragment>>,
 }
 
-pub(crate) fn emit_shape_pyramid_cell(
-    item: FrontierItem,
-    params: &PyramidParams<'_>,
-    scratch: &mut PyramidScratch,
+pub(crate) fn emit_shape_pyramid_cell<const G: u8>(
+    item: FrontierItem<G>,
+    params: &PyramidParams<'_, G>,
+    scratch: &mut PyramidScratch<G>,
     sink: PyramidSink<'_>,
 ) -> PyramidEmission<()> {
     let FrontierItem {
@@ -320,7 +258,7 @@ pub(crate) fn emit_shape_pyramid_cell(
     // This fragment enters from the parallel frontier and is now ours to recycle.
     #[cfg(debug_assertions)]
     scratch.track_fragment();
-    let result = if cell.z < params.zooms.top() || cell.z > params.zooms.bottom() {
+    let result = if cell.z() < params.zooms.top() || cell.z() > params.zooms.bottom() {
         scratch.return_batch(frag);
         Ok(())
     } else {
@@ -331,13 +269,13 @@ pub(crate) fn emit_shape_pyramid_cell(
     PyramidEmission { result, stats }
 }
 
-pub(crate) fn split_for_parallel(
-    shape_base: &impl PolygonView,
-    params: &PyramidParams<'_>,
+pub(crate) fn split_for_parallel<const G: u8>(
+    shape_base: &impl PolygonView<Base<G>>,
+    params: &PyramidParams<'_, G>,
     target_items: usize,
-    scratch: &mut PyramidScratch,
+    scratch: &mut PyramidScratch<G>,
     sink: PyramidSink<'_>,
-) -> PyramidEmission<Vec<FrontierItem>> {
+) -> PyramidEmission<Vec<FrontierItem<G>>> {
     let mut stats = PyramidStats::default();
     if shape_base.ring_count() == 0 {
         #[cfg(debug_assertions)]
@@ -364,7 +302,7 @@ pub(crate) fn split_for_parallel(
             .iter()
             .enumerate()
             .filter(|(_, (c, frag))| {
-                c.z < params.zooms.bottom()
+                c.z() < params.zooms.bottom()
                     && (need_count || shapes_vertices(frag) > OVERSIZED_FRAGMENT_VERTICES)
             })
             .max_by_key(|(_, (_, frag))| shapes_vertices(frag))
@@ -377,7 +315,7 @@ pub(crate) fn split_for_parallel(
             scratch.return_batch(frag);
             continue;
         }
-        if is_full_buffered_cell(&frag, params.zooms.grid(), cell) {
+        if is_full_buffered_cell(&frag, params.grid, cell) {
             emit_full_subtree(cell, params, scratch, sink);
             scratch.return_batch(frag);
             continue;
@@ -394,12 +332,12 @@ pub(crate) fn split_for_parallel(
                 stats,
             };
         }
-        for child in children(cell) {
+        for child in cell.children().expect("descent stays within the base grid") {
             let mut child_frag = scratch.take_batch();
             intersect_shapes_with_rect(
                 &mut scratch.int,
                 &frag,
-                buffered_cell_rect_base(params.zooms.grid(), child),
+                params.grid.buffered_rect(child),
                 &mut child_frag,
             );
             if child_frag.is_empty() {
@@ -421,11 +359,11 @@ pub(crate) fn split_for_parallel(
     }
 }
 
-fn root_fragments(
-    shape_base: &impl PolygonView,
-    params: &PyramidParams<'_>,
-    scratch: &mut PyramidScratch,
-) -> Vec<(PyramidCell, Vec<Polygon<Fragment>>)> {
+fn root_fragments<const G: u8>(
+    shape_base: &impl PolygonView<Base<G>>,
+    params: &PyramidParams<'_, G>,
+    scratch: &mut PyramidScratch<G>,
+) -> Vec<(Cell<G>, Vec<Polygon<Base<G>, Fragment>>)> {
     let mut normalized = scratch.take_batch();
     let root_shape = Polygon::copy_from_view(shape_base, scratch.int.overlay.contour_pool());
     normalize_into(&mut scratch.int, root_shape, Area::ZERO, &mut normalized);
@@ -435,25 +373,19 @@ fn root_fragments(
         return Vec::new();
     };
     let mut normalized = into_fragments(normalized);
-    let grid = params.zooms.grid();
+    let grid = params.grid;
     let top = params.zooms.top();
     // MapLibre clips unshifted fills at tile edges, so a neighboring root
     // that meets the polygon only in its buffer adds no visible fill.
-    let (tx_min, tx_max, ty_min, ty_max) = tile_cover(bbox, grid, top, 0);
-    let range = RootRange {
-        tx0: tx_min,
-        tx1: tx_max,
-        ty0: ty_min,
-        ty1: ty_max,
-    };
-    if tx_min == tx_max && ty_min == ty_max {
+    let range = grid.cover(bbox, top, 0);
+    if range.singleton().is_some() {
         // Bisection will emit this root without a cut. World-clamped tile
         // indices can hide coordinates beyond the root's buffered bounds.
-        let rect = buffered_range_rect_base(grid, top, range);
-        if bbox.min_x < rect.min_x
-            || bbox.max_x > rect.max_x
-            || bbox.min_y < rect.min_y
-            || bbox.max_y > rect.max_y
+        let rect = grid.buffered_range_rect(range);
+        if bbox.min_x() < rect.min_x()
+            || bbox.max_x() > rect.max_x()
+            || bbox.min_y() < rect.min_y()
+            || bbox.max_y() > rect.max_y()
         {
             let mut clipped = scratch.take_batch();
             intersect_shapes_with_rect(&mut scratch.int, &normalized, rect, &mut clipped);
@@ -472,53 +404,27 @@ fn root_fragments(
 /// whole shape once per root cell. The cut identity holds because a child
 /// range's buffered rect is a subset of its parent's (same buffer, subset
 /// range), same argument as the per-cell descent.
-fn root_bisect(
-    range: RootRange,
-    frag: Vec<Polygon<Fragment>>,
-    params: &PyramidParams<'_>,
-    scratch: &mut PyramidScratch,
-    out: &mut Vec<(PyramidCell, Vec<Polygon<Fragment>>)>,
+fn root_bisect<const G: u8>(
+    range: CellRange<G>,
+    frag: Vec<Polygon<Base<G>, Fragment>>,
+    params: &PyramidParams<'_, G>,
+    scratch: &mut PyramidScratch<G>,
+    out: &mut Vec<(Cell<G>, Vec<Polygon<Base<G>, Fragment>>)>,
 ) {
     if frag.is_empty() {
         scratch.return_batch(frag);
         return;
     }
-    if range.tx0 == range.tx1 && range.ty0 == range.ty1 {
-        out.push((
-            PyramidCell {
-                z: params.zooms.top(),
-                tx: range.tx0,
-                ty: range.ty0,
-            },
-            frag,
-        ));
+    if let Some(cell) = range.singleton() {
+        out.push((cell, frag));
         return;
     }
-    let (a, b) = if range.tx1 - range.tx0 >= range.ty1 - range.ty0 {
-        let mid = range.tx0 + (range.tx1 - range.tx0) / 2;
-        (
-            RootRange { tx1: mid, ..range },
-            RootRange {
-                tx0: mid + 1,
-                ..range
-            },
-        )
-    } else {
-        let mid = range.ty0 + (range.ty1 - range.ty0) / 2;
-        (
-            RootRange { ty1: mid, ..range },
-            RootRange {
-                ty0: mid + 1,
-                ..range
-            },
-        )
-    };
-    for half in [a, b] {
+    for half in range.bisect() {
         let mut half_frag = scratch.take_batch();
         intersect_shapes_with_rect(
             &mut scratch.int,
             &frag,
-            buffered_range_rect_base(params.zooms.grid(), params.zooms.top(), half),
+            params.grid.buffered_range_rect(half),
             &mut half_frag,
         );
         root_bisect(half, half_frag, params, scratch, out);
@@ -526,11 +432,11 @@ fn root_bisect(
     scratch.return_batch(frag);
 }
 
-fn descend(
-    cell: PyramidCell,
-    frag: Vec<Polygon<Fragment>>,
-    params: &PyramidParams<'_>,
-    scratch: &mut PyramidScratch,
+fn descend<const G: u8>(
+    cell: Cell<G>,
+    frag: Vec<Polygon<Base<G>, Fragment>>,
+    params: &PyramidParams<'_, G>,
+    scratch: &mut PyramidScratch<G>,
     sink: PyramidSink<'_>,
     stats: &mut PyramidStats,
 ) -> Result<(), RingCapError> {
@@ -544,20 +450,20 @@ fn descend(
         return Ok(());
     }
 
-    if is_full_buffered_cell(&frag, params.zooms.grid(), cell) {
+    if is_full_buffered_cell(&frag, params.grid, cell) {
         emit_full_subtree(cell, params, scratch, sink);
         scratch.return_batch(frag);
         return Ok(());
     }
 
     let mut result = emit_cell(cell, &frag, params, scratch, sink, stats);
-    if result.is_ok() && cell.z < params.zooms.bottom() {
-        for child in children(cell) {
+    if result.is_ok() && cell.z() < params.zooms.bottom() {
+        for child in cell.children().expect("descent stays within the base grid") {
             let mut child_frag = scratch.take_batch();
             intersect_shapes_with_rect(
                 &mut scratch.int,
                 &frag,
-                buffered_cell_rect_base(params.zooms.grid(), child),
+                params.grid.buffered_rect(child),
                 &mut child_frag,
             );
             result = descend(child, child_frag, params, scratch, sink, stats);
@@ -570,270 +476,23 @@ fn descend(
     result
 }
 
-fn emit_cell(
-    cell: PyramidCell,
-    frag: &[Polygon<Fragment>],
-    params: &PyramidParams<'_>,
-    scratch: &mut PyramidScratch,
-    sink: PyramidSink<'_>,
-    stats: &mut PyramidStats,
-) -> Result<(), RingCapError> {
-    let shift = grid_shift(params.zooms.grid(), cell.z);
-    let dp_tol = (params.dp_tol)(cell.z);
-    let min_area = (params.min_area)(cell.z);
-    for shape in frag {
-        let edges = build_edge_flags(shape, params, cell, &mut scratch.edge_flags);
-        let pool = scratch.int.overlay.contour_pool();
-        let Some(pinned) = rescale(edges, shift, pool, &mut scratch.flags_z) else {
-            continue;
-        };
-        let simplified = match params.simplifier {
-            Simplifier::DouglasPeucker => {
-                simplify_pinned_dp(pinned, dp_tol, pool, &mut scratch.int.dp)
-            }
-            Simplifier::Visvalingam => {
-                simplify_pinned_vw(pinned, vw_area_threshold(dp_tol), pool, &mut scratch.int.vw)
-            }
-        };
-        let Some(simplified) = simplified else {
-            continue;
-        };
-        let mut shape_z = simplified.unpin();
-        // Hard window pins kept full-resolution coastline in every edge
-        // strip, measured as +34-38% coastal layer bytes on norway. Thin the
-        // pinned window runs with a second DP at WINDOW_DP_TOL while
-        // retaining source junctions. Window runs drop to 2-unit fidelity.
-        // Cross-side seam drift is bounded by 2 zoom units (sub-pixel at
-        // render) instead of zero; the seam-window test budget matches. This runs for VW too because dp_tol controls this
-        // supplemental pass, not the selected primary simplifier. The strict
-        // gate stays dp_tol > WINDOW_DP_TOL; seam-deferral layers stay verbatim.
-        if dp_tol > WINDOW_DP_TOL {
-            let source_pins_z = if let Some(pins) = params.pins {
-                scratch.collect_source_pins_z(shape, pins, shift);
-                (!scratch.source_pins_z.is_empty()).then_some(&scratch.source_pins_z)
-            } else {
-                None
-            };
-            let Some(thinned) = thin_window_runs(
-                shape_z,
-                cell,
-                source_pins_z,
-                &mut scratch.edge_flags,
-                scratch.int.overlay.contour_pool(),
-                &mut scratch.int.dp,
-            ) else {
-                continue;
-            };
-            shape_z = thinned;
-        }
-
-        if dp_tol.get() > 0 {
-            match admit_convex(&shape_z, min_area) {
-                ConvexAdmission::Encode(encodable) => {
-                    encode_tile_shape(
-                        encodable,
-                        cell.tx,
-                        cell.ty,
-                        &mut scratch.int,
-                        &mut |tx, ty, geom| {
-                            emit_fragment(sink, cell.z, tx, ty, geom);
-                        },
-                    );
-                    scratch.int.recycle_polygon(shape_z);
-                    continue;
-                }
-                ConvexAdmission::Discard => {
-                    scratch.int.recycle_polygon(shape_z);
-                    continue;
-                }
-                ConvexAdmission::Normalize => {}
-            }
-        }
-
-        let mut normalized = scratch.take_batch();
-        normalize_into(&mut scratch.int, shape_z, min_area, &mut normalized);
-        let result = emit_normalized(cell, &mut normalized, scratch, sink, stats);
-        scratch.return_batch(normalized);
-        result?;
-    }
-    Ok(())
-}
-
-/// Encode one cell's normalized shapes, partitioning any over the ring cap.
-///
-/// Each normalized shape encodes as one polygon geometry, which is one
-/// classified polygon in MapLibre - so the ring cap binds here and nowhere
-/// downstream. Shapes at or under the cap (all but a handful worldwide) take
-/// the plain path untouched.
-fn emit_normalized(
-    cell: PyramidCell,
-    normalized: &mut Vec<Polygon<Normalized>>,
-    scratch: &mut PyramidScratch,
-    sink: PyramidSink<'_>,
-    stats: &mut PyramidStats,
-) -> Result<(), RingCapError> {
-    let encode =
-        |scratch: &mut PyramidScratch, shapes: &[Polygon<Normalized>], sink: PyramidSink<'_>| {
-            for tile_shape in shapes {
-                encode_tile_shape(
-                    Encodable::normalized(tile_shape),
-                    cell.tx,
-                    cell.ty,
-                    &mut scratch.int,
-                    &mut |tx, ty, geom| {
-                        emit_fragment(sink, cell.z, tx, ty, geom);
-                    },
-                );
-            }
-        };
-    if !normalized
-        .iter()
-        .any(|s| s.ring_count() > MAX_FEATURE_RINGS)
-    {
-        encode(scratch, normalized, sink);
-        return Ok(());
-    }
-    let mut capped = scratch.take_batch();
-    let result = enforce_ring_cap(
-        scratch,
-        normalized,
-        buffered_tile_rect(cell.tx, cell.ty),
-        &mut capped,
-        stats,
-    );
-    // Nothing of a failing cell is emitted: the run is about to fail.
-    if result.is_ok() {
-        encode(scratch, &capped, sink);
-    }
-    scratch.return_batch(capped);
-    result
-}
-
-/// Hand one encoded fragment to the sink. `tx`/`ty` are the tile the encoder
-/// reports, kept rather than re-read from the cell being descended.
-fn emit_fragment(sink: PyramidSink<'_>, z: u8, tx: u32, ty: u32, geom: &[u32]) {
-    sink(PyramidCell { z, tx, ty }, geom, PyramidEmitKind::Fragment);
-}
-
-/// Move every shape of `normalized` into `out`, partitioning the ones over
-/// [`MAX_FEATURE_RINGS`] so no emitted shape exceeds the cap. `rect` is the
-/// shapes' clip rect in the same global zoom-z coordinates they are held in.
-/// Count each partition and its pieces once the partition succeeds.
-fn enforce_ring_cap(
-    scratch: &mut PyramidScratch,
-    normalized: &mut Vec<Polygon<Normalized>>,
-    rect: IntRect,
-    out: &mut Vec<Polygon<Normalized>>,
-    stats: &mut PyramidStats,
-) -> Result<(), RingCapError> {
-    let mut pending = normalized.drain(..);
-    let result = pending.try_for_each(|shape| {
-        if shape.ring_count() > MAX_FEATURE_RINGS {
-            let before = out.len();
-            partition_shape_to_ring_cap(scratch, shape, rect, out)?;
-            stats.ring_cap_partitions = stats.ring_cap_partitions.wrapping_add(1);
-            let pieces = u64::try_from(out.len() - before).unwrap_or(u64::MAX);
-            stats.ring_cap_pieces = stats.ring_cap_pieces.wrapping_add(pieces);
-        } else {
-            out.push(shape);
-        }
-        Ok(())
-    });
-    if result.is_err() {
-        for shape in pending {
-            scratch.int.recycle_polygon(shape);
-        }
-    }
-    result
-}
-
-/// Split one over-cap shape into pieces that each carry at most
-/// [`MAX_FEATURE_RINGS`] contours, by recursive bisection of its clip rect.
-///
-/// A shape here is one outer plus N holes, which MapLibre groups into a
-/// single classified polygon and then clamps to the 500 largest rings - so a
-/// 510-hole ocean tile silently loses its smallest islands in every
-/// MapLibre-semantics consumer. Only geometric partition fixes that: no
-/// reordering or re-nesting keeps all the rings in one polygon.
-///
-/// The cut halves are `[min, mid]` and `[mid, max]` on the longer axis (ties
-/// split x), both CLOSED at the shared integer coordinate `mid`, so the two
-/// sides carry bit-identical cut vertices and abut seamlessly under nonzero
-/// fill. Clipping runs at `min_area = 0`: island survival was already decided
-/// by `normalize_into` upstream, and re-deciding it here would drop geometry
-/// the partition is supposed to preserve. Pieces land in `out` in
-/// depth-first, low-half-first order, which keeps two runs byte-identical.
-fn partition_shape_to_ring_cap(
-    scratch: &mut PyramidScratch,
-    shape: Polygon<Normalized>,
-    rect: IntRect,
-    out: &mut Vec<Polygon<Normalized>>,
-) -> Result<(), RingCapError> {
-    // Unreachable, and why. The only external call passes the buffered tile
-    // rect, thousands of units on a side, which always splits. split_rect
-    // fails only for a rect whose longer side is under 2 units, and a
-    // recursive call reaches such a rect only with a piece that
-    // `intersect_rect_into` just produced against it. That clip always runs
-    // the overlay (no single-contour fast path). A clip edge of unit length
-    // carries no integer crossing except its corners, and a corner snaps to
-    // itself, so no subject endpoint outside the rect can win a snap there:
-    // every output vertex is one of the rect's at most 4 corners, leaving at
-    // most 6 distinct segments. The overlay merges coincident segments and
-    // extracts contours by visiting each graph link once, so no segment is
-    // shared by two contours, and each contour needs 3 - at most 2 contours
-    // before collinear cleanup, which never adds one. So a piece over the cap
-    // cannot be here. It is a typed error rather than an expect so the
-    // impossible state carries its evidence to an internal exit class;
-    // emitting the over-cap shape instead would be exactly the silent ring
-    // drop in MapLibre this partition exists to end.
-    let Some((low, high)) = split_rect(rect) else {
-        let contours = shape.ring_count();
-        scratch.int.recycle_polygon(shape);
-        return Err(RingCapError { rect, contours });
-    };
-    let mut result = Ok(());
-    for half in [low, high] {
-        let mut pieces = scratch.take_batch();
-        intersect_rect_into(&mut scratch.int, &shape, half, Area::ZERO, &mut pieces);
-        let mut pending = pieces.drain(..);
-        result = pending.try_for_each(|piece| {
-            if piece.ring_count() > MAX_FEATURE_RINGS {
-                partition_shape_to_ring_cap(scratch, piece, half, out)
-            } else {
-                out.push(piece);
-                Ok(())
-            }
-        });
-        // The drain still owns any pieces left after a recursive error.
-        for piece in pending {
-            scratch.int.recycle_polygon(piece);
-        }
-        scratch.return_batch(pieces);
-        if result.is_err() {
-            break;
-        }
-    }
-    scratch.int.recycle_polygon(shape);
-    result
-}
-
-fn emit_full_subtree(
-    cell: PyramidCell,
-    params: &PyramidParams<'_>,
-    scratch: &mut PyramidScratch,
+fn emit_full_subtree<const G: u8>(
+    cell: Cell<G>,
+    params: &PyramidParams<'_, G>,
+    scratch: &mut PyramidScratch<G>,
     sink: PyramidSink<'_>,
 ) {
     if !cell_is_owned(cell, params) {
         return;
     }
     emit_full_tile(
-        cell.tx,
-        cell.ty,
+        cell.tx(),
+        cell.ty(),
         &mut scratch.int,
         &mut |out_tx, out_ty, geom| {
             sink(
-                PyramidCell {
-                    z: cell.z,
+                TileAddr {
+                    z: cell.z(),
                     tx: out_tx,
                     ty: out_ty,
                 },
@@ -842,63 +501,54 @@ fn emit_full_subtree(
             );
         },
     );
-    if cell.z < params.zooms.bottom() {
-        for child in children(cell) {
+    if cell.z() < params.zooms.bottom() {
+        for child in cell.children().expect("descent stays within the base grid") {
             emit_full_subtree(child, params, scratch, sink);
         }
     }
 }
 
-fn cell_is_owned(cell: PyramidCell, params: &PyramidParams<'_>) -> bool {
+fn cell_is_owned<const G: u8>(cell: Cell<G>, params: &PyramidParams<'_, G>) -> bool {
     match params.tile_filter {
         Some(filter) => filter(cell),
         None => true,
     }
 }
 
-fn children(cell: PyramidCell) -> [PyramidCell; 4] {
-    let z = cell.z + 1;
-    let tx = cell.tx * 2;
-    let ty = cell.ty * 2;
-    [
-        PyramidCell { z, tx, ty },
-        PyramidCell { z, tx: tx + 1, ty },
-        PyramidCell { z, tx, ty: ty + 1 },
-        PyramidCell {
-            z,
-            tx: tx + 1,
-            ty: ty + 1,
-        },
-    ]
-}
-
-fn shapes_vertices(shapes: &[Polygon<Fragment>]) -> usize {
+fn shapes_vertices<const G: u8>(shapes: &[Polygon<Base<G>, Fragment>]) -> usize {
     shapes.iter().map(Polygon::vertex_count).sum()
 }
 
-fn batch_bbox<St>(shapes: &[Polygon<St>]) -> Option<IntRect> {
-    shapes.iter().map(Polygon::bbox).reduce(|a, b| IntRect {
-        min_x: a.min_x.min(b.min_x),
-        min_y: a.min_y.min(b.min_y),
-        max_x: a.max_x.max(b.max_x),
-        max_y: a.max_y.max(b.max_y),
+fn batch_bbox<const G: u8, St>(shapes: &[Polygon<Base<G>, St>]) -> Option<Rect<Base<G>>> {
+    shapes.iter().map(Polygon::bbox).reduce(|a, b| {
+        Rect::new(
+            a.space(),
+            a.min_x().min(b.min_x()),
+            a.min_y().min(b.min_y()),
+            a.max_x().max(b.max_x()),
+            a.max_y().max(b.max_y()),
+        )
     })
 }
 
-fn is_full_buffered_cell(frag: &[Polygon<Fragment>], maxz: u8, cell: PyramidCell) -> bool {
+fn is_full_buffered_cell<const G: u8>(
+    frag: &[Polygon<Base<G>, Fragment>],
+    grid: Grid<G>,
+    cell: Cell<G>,
+) -> bool {
     let [polygon] = frag else {
         return false;
     };
     if !polygon.holes().is_empty() || polygon.outer().len() != 4 {
         return false;
     }
-    let rect = buffered_cell_rect_base(maxz, cell);
+    let rect = grid.buffered_rect(cell);
     let ring = polygon.outer();
     let corners = [
-        IntPoint::new(rect.min_x, rect.min_y),
-        IntPoint::new(rect.max_x, rect.min_y),
-        IntPoint::new(rect.max_x, rect.max_y),
-        IntPoint::new(rect.min_x, rect.max_y),
+        IntPoint::new(rect.min_x(), rect.min_y()),
+        IntPoint::new(rect.max_x(), rect.min_y()),
+        IntPoint::new(rect.max_x(), rect.max_y()),
+        IntPoint::new(rect.min_x(), rect.max_y()),
     ];
     // Both directions: every ring point is a corner AND every corner is
     // present. A degenerate 4-point ring repeating a corner must not
@@ -913,57 +563,35 @@ fn is_full_buffered_cell(frag: &[Polygon<Fragment>], maxz: u8, cell: PyramidCell
 
 #[cfg(test)]
 mod tests {
-    use super::super::encode::encode_tile_shape as encode_typed_shape;
-    use super::super::space::shape_bbox;
+    use super::super::frame::cell::encode_fixture;
+    use super::super::space::{TILE_BUFFER_I32, TILE_EXTENT_I32, point_bbox};
+    use super::super::{RawPolygonFixture as Shape, RawPolygonFixtures as Shapes};
+    use crate::tile_model::consumer_limits::MAX_FEATURE_RINGS;
 
-    fn encode_tile_shape(
-        shape: &Shape,
-        tx: u32,
-        ty: u32,
-        scratch: &mut IntEmitScratch,
-        sink: &mut dyn FnMut(u32, u32, &[u32]),
-    ) {
-        let polygon = Polygon::from_cleaned(shape.clone());
-        encode_typed_shape(Encodable::normalized(&polygon), tx, ty, scratch, sink);
+    fn tile_origin(index: u32) -> i32 {
+        i32::try_from(index).expect("fixture index fits") * TILE_EXTENT_I32
     }
 
-    #[test]
-    fn convex_admission_three_outcomes() {
-        let convex = Polygon::from_legacy(shape(&[(0, 0), (4, 0), (4, 4), (0, 4)], &[]))
-            .expect("convex fixture");
-        assert!(matches!(
-            admit_convex(&convex, Area::from_u64(16)),
-            ConvexAdmission::Encode(_)
-        ));
-        assert!(matches!(
-            admit_convex(&convex, Area::from_u64(17)),
-            ConvexAdmission::Discard
-        ));
-        let concave = Polygon::from_legacy(shape(&[(0, 0), (4, 0), (1, 1), (4, 4), (0, 4)], &[]))
-            .expect("concave fixture");
-        assert!(matches!(
-            admit_convex(&concave, Area::ZERO),
-            ConvexAdmission::Normalize
-        ));
+    fn buffered_tile_rect(tx: u32, ty: u32) -> Rect<Base<0>> {
+        let (x, y) = (tile_origin(tx), tile_origin(ty));
+        Rect::new(
+            Grid::<0>::new().space(),
+            x - TILE_BUFFER_I32,
+            y - TILE_BUFFER_I32,
+            x + TILE_EXTENT_I32 + TILE_BUFFER_I32,
+            y + TILE_EXTENT_I32 + TILE_BUFFER_I32,
+        )
     }
 
-    #[test]
-    fn encoder_outer_failure_emits_nothing() {
-        let malformed = Polygon::from_cleaned(vec![
-            vec![p(0, 0), p(4, 0), p(0, 0)],
-            vec![p(1, 1), p(1, 2), p(2, 1)],
-        ]);
-        encode_typed_shape(
-            Encodable::normalized(&malformed),
-            0,
-            0,
-            &mut IntEmitScratch::new(),
-            &mut |_, _, _| panic!("a malformed outer cannot emit its hole"),
-        );
+    fn shape_bbox(shape: &Shape) -> Option<Rect<Base<0>>> {
+        point_bbox(Grid::<0>::new().space(), shape.iter().flatten())
     }
 
-    fn frontier_fixture(cell: PyramidCell, raw: Shapes) -> FrontierItem {
-        let normalized = raw.into_iter().map(Polygon::from_cleaned).collect();
+    fn frontier_fixture<const G: u8>(cell: Cell<G>, raw: Shapes) -> FrontierItem<G> {
+        let normalized = raw
+            .into_iter()
+            .map(|raw| Polygon::from_cleaned(Grid::<G>::new().space(), raw))
+            .collect();
         FrontierItem {
             cell,
             fragments: into_fragments(normalized),
@@ -972,9 +600,10 @@ mod tests {
 
     use super::super::Contour;
     use super::super::boolean::{intersect_rect, normalize};
+    use super::super::polygon::{Normalized, Pinned, PinnedRings};
     use super::super::ring::{point_in_contour, signed_area_2x};
-    use super::super::space::{rescale_shape, tile_origin};
-    use super::super::test_support::{p, shape, xor_shapes_area};
+    use super::super::space::rescale_shape;
+    use super::super::test_support::{fixture, p, shape, xor_shapes_area};
     use super::*;
     use crate::geometry::polygon::{self, RingOrientation};
     use crate::geometry::projection::Point;
@@ -982,9 +611,11 @@ mod tests {
     use crate::test_support::next_random;
     use std::collections::BTreeMap;
 
-    fn params<const TOL: i64>(maxz: u8, z_top: u8, z_bottom: u8) -> PyramidParams<'static> {
+    fn params<const TOL: i64, const G: u8>(z_top: u8, z_bottom: u8) -> PyramidParams<'static, G> {
+        let grid = Grid::new();
         PyramidParams {
-            zooms: PyramidZooms::new(maxz, z_top, z_bottom).expect("test pyramid zooms"),
+            grid,
+            zooms: PyramidZooms::new(grid, z_top, z_bottom).expect("test pyramid zooms"),
             dp_tol: &|_| ExtentUnits::new(TOL),
             min_area: &|_| Area::ZERO,
             pins: None,
@@ -1070,7 +701,8 @@ mod tests {
             ));
         }
 
-        super::super::space::quantize_polygon(&outer, &holes, PROPERTY_GRID)
+        Grid::<PROPERTY_GRID>::new()
+            .quantize_ocean(&outer, &holes)
             .expect("valid property polygon")
             .into_storage()
     }
@@ -1113,7 +745,8 @@ mod tests {
             let dp_tol = move |_: u8| ExtentUnits::new(tol);
             let min_area = move |_: u8| Area::from_u64(area);
             let params = PyramidParams {
-                zooms: PyramidZooms::new(PROPERTY_GRID, 0, PROPERTY_GRID)
+                grid: Grid::<PROPERTY_GRID>::new(),
+                zooms: PyramidZooms::new(Grid::new(), 0, PROPERTY_GRID)
                     .expect("test pyramid zooms"),
                 dp_tol: &dp_tol,
                 min_area: &min_area,
@@ -1148,6 +781,7 @@ mod tests {
 
             let mut scratch = PyramidScratch::new();
             let mut emitted = Vec::new();
+            let shape_base = fixture(params.grid.space(), shape_base).expect("generated outer");
             emit_shape_pyramid(&shape_base, &params, &mut scratch, &mut |cell, geom, _| {
                 emitted.push((cell, geom.to_vec()));
             })
@@ -1233,7 +867,7 @@ mod tests {
                 .all(|point| point_in_contour(point.x, point.y, &shape[0]))
         );
 
-        let emitted = collect_pyramid(&shape, &params::<0>(PROPERTY_GRID, 0, PROPERTY_GRID));
+        let emitted = collect_pyramid(&shape, &params::<0, PROPERTY_GRID>(0, PROPERTY_GRID));
         assert!(
             emitted.keys().all(|&(z, _, _)| z > 2),
             "a collapsed outer emits nothing at or above z2"
@@ -1244,17 +878,20 @@ mod tests {
         );
     }
 
-    fn collect_pyramid(
+    fn collect_pyramid<const G: u8>(
         shape: &Shape,
-        params: &PyramidParams<'_>,
+        params: &PyramidParams<'_, G>,
     ) -> BTreeMap<(u8, u32, u32), Vec<u32>> {
+        let Some(shape) = fixture(params.grid.space(), shape.clone()) else {
+            return BTreeMap::new();
+        };
         let mut scratch = PyramidScratch::new();
         let mut out = BTreeMap::new();
         emit_shape_pyramid(
-            shape,
+            &shape,
             params,
             &mut scratch,
-            &mut |PyramidCell { z, tx, ty }, geom, _kind| {
+            &mut |TileAddr { z, tx, ty }, geom, _kind| {
                 out.entry((z, tx, ty))
                     .or_insert_with(Vec::new)
                     .extend_from_slice(geom);
@@ -1272,11 +909,17 @@ mod tests {
             &[(128, 512), (2048, 512), (2048, 2048), junction, (128, 2048)],
             &[],
         );
-        let pins = [junction].into_iter().collect::<FxHashSet<_>>();
+        let mut pins = PinSet::default();
+        let mut masks = PinnedRings::default();
+        let typed = fixture(Grid::<1>::new().space(), source.clone()).expect("outer");
+        let pinned = Pinned::fill(typed, &mut masks, |_, ring, flags| {
+            flags.extend(ring.iter().map(|p| (p.x, p.y) == junction));
+        });
+        pins.extend_from_pinned(&pinned);
 
         for (z, expected) in [(0, (513, 1025)), (1, junction)] {
             let key = (z, 0, 0);
-            let unpinned = params::<16>(1, z, z);
+            let unpinned = params::<16, 1>(z, z);
             let plain = collect_pyramid(&source, &unpinned);
             assert!(!polygon_rings(&plain[&key])[0].contains(&expected));
 
@@ -1289,23 +932,33 @@ mod tests {
         }
     }
 
-    fn collect_direct(
+    fn collect_direct<const G: u8>(
         shape_base: &Shape,
-        params: &PyramidParams<'_>,
+        params: &PyramidParams<'_, G>,
     ) -> BTreeMap<(u8, u32, u32), Vec<u32>> {
         let mut scratch = IntEmitScratch::new();
         let mut out = BTreeMap::new();
         for z in params.zooms.top()..=params.zooms.bottom() {
-            let shift = grid_shift(params.zooms.grid(), z);
+            let shift = params.grid.shift(z);
             let Some(shape_z) = rescale_shape(shape_base, shift) else {
                 continue;
             };
-            let normalized = normalize(shape_z.into_storage(), (params.min_area)(z));
+            let normalized = normalize(shape_z, (params.min_area)(z));
             for shape in &normalized {
                 let Some(bb) = shape_bbox(shape) else {
                     continue;
                 };
-                let (tx_min, tx_max, ty_min, ty_max) = tile_cover(bb, z, z, 0);
+                let index = |coordinate: i32| {
+                    u32::try_from(coordinate.div_euclid(TILE_EXTENT_I32).max(0))
+                        .expect("nonnegative")
+                        .min((1 << z) - 1)
+                };
+                let (tx_min, tx_max, ty_min, ty_max) = (
+                    index(bb.min_x()),
+                    index(bb.max_x()),
+                    index(bb.min_y()),
+                    index(bb.max_y()),
+                );
                 for ty in ty_min..=ty_max {
                     for tx in tx_min..=tx_max {
                         let clipped = intersect_rect(shape, buffered_tile_rect(tx, ty), Area::ZERO);
@@ -1322,7 +975,7 @@ mod tests {
                                     },
                                 );
                             } else {
-                                encode_tile_shape(
+                                encode_fixture(
                                     &tile_shape,
                                     tx,
                                     ty,
@@ -1348,73 +1001,12 @@ mod tests {
         }
         let rect = buffered_tile_rect(tx, ty);
         let corners = [
-            p(rect.min_x, rect.min_y),
-            p(rect.max_x, rect.min_y),
-            p(rect.max_x, rect.max_y),
-            p(rect.min_x, rect.max_y),
+            p(rect.min_x(), rect.min_y()),
+            p(rect.max_x(), rect.min_y()),
+            p(rect.max_x(), rect.max_y()),
+            p(rect.min_x(), rect.max_y()),
         ];
         shape[0].iter().all(|point| corners.contains(point))
-    }
-
-    fn decoded_cycles(bufs: &[Vec<u32>]) -> Vec<Vec<(i32, i32)>> {
-        let mut out = Vec::new();
-        for b in bufs {
-            for ring in polygon_rings(b) {
-                let mut v = ring;
-                v.pop();
-                let n = v.len();
-                let m = (0..n).min_by_key(|&i| v[i]).unwrap_or(0);
-                let mut rot: Vec<(i32, i32)> = (0..n).map(|i| v[(m + i) % n]).collect();
-                let mut rev = rot.clone();
-                rev.reverse();
-                let n = rev.len();
-                let m = (0..n).min_by_key(|&i| rev[i]).unwrap_or(0);
-                let rev: Vec<(i32, i32)> = (0..n).map(|i| rev[(m + i) % n]).collect();
-                if rev < rot {
-                    rot = rev;
-                }
-                out.push(rot);
-            }
-        }
-        out.sort();
-        out
-    }
-
-    #[test]
-    fn convexity_early_out_vs_normalize_equivalence() {
-        let quads = [
-            shape(&[(100, 100), (900, 140), (870, 800), (120, 760)], &[]),
-            shape(&[(40, 300), (500, 60), (980, 360), (680, 900)], &[]),
-            shape(&[(200, 100), (850, 100), (980, 700), (260, 920)], &[]),
-            shape(&[(80, 80), (960, 180), (820, 960), (140, 840)], &[]),
-        ];
-        let mut scratch = IntEmitScratch::new();
-        for quad in quads {
-            let draft = Polygon::from_legacy(quad).expect("quad fixture outer");
-            let ConvexAdmission::Encode(encodable) = admit_convex(&draft, Area::ZERO) else {
-                panic!("convex fixture must take the encoder bypass");
-            };
-            let mut fast = Vec::new();
-            encode_typed_shape(encodable, 0, 0, &mut scratch, &mut |_, _, geom| {
-                fast.push(geom.to_vec());
-            });
-
-            let mut normalized = Vec::new();
-            normalize_into(&mut scratch, draft, Area::ZERO, &mut normalized);
-            let mut normal = Vec::new();
-            for shape in &normalized {
-                encode_typed_shape(
-                    Encodable::normalized(shape),
-                    0,
-                    0,
-                    &mut scratch,
-                    &mut |_, _, geom| {
-                        normal.push(geom.to_vec());
-                    },
-                );
-            }
-            assert_eq!(decoded_cycles(&fast), decoded_cycles(&normal));
-        }
     }
 
     #[test]
@@ -1428,7 +1020,7 @@ mod tests {
         let outer = [(900, 900), (13500, 900), (13500, 13200), (900, 13200)];
         let inner = [(5200, 5200), (5200, 7200), (7200, 7200), (7200, 5200)];
         let shape = shape(&outer, &[&inner]);
-        let params = params::<0>(2, 0, 2);
+        let params = params::<0, 2>(0, 2);
         let got = collect_pyramid(&shape, &params);
         let expected = collect_direct(&shape, &params);
         assert_eq!(
@@ -1438,12 +1030,13 @@ mod tests {
         );
         let mut scratch = IntEmitScratch::new();
         for (key, got_geom) in &got {
-            let window = IntRect {
-                min_x: i32::MIN / 4,
-                min_y: i32::MIN / 4,
-                max_x: i32::MAX / 4,
-                max_y: i32::MAX / 4,
-            };
+            let window = Rect::new(
+                Grid::<0>::new().space(),
+                i32::MIN / 4,
+                i32::MIN / 4,
+                i32::MAX / 4,
+                i32::MAX / 4,
+            );
             let one_got: BTreeMap<(u8, u32, u32), Vec<u32>> =
                 BTreeMap::from([(*key, got_geom.clone())]);
             let one_exp: BTreeMap<(u8, u32, u32), Vec<u32>> =
@@ -1459,13 +1052,13 @@ mod tests {
 
     #[test]
     fn full_subtree_shortcut_emits_full_tile_record_set() {
-        let params = params::<0>(2, 0, 2);
-        let rect = buffered_cell_rect_base(2, PyramidCell { z: 0, tx: 0, ty: 0 });
+        let params = params::<0, 2>(0, 2);
+        let rect = Grid::<2>::new().buffered_rect(Grid::new().cell(0, 0, 0).expect("fixture cell"));
         let full: Shape = vec![vec![
-            p(rect.min_x, rect.min_y),
-            p(rect.max_x, rect.min_y),
-            p(rect.max_x, rect.max_y),
-            p(rect.min_x, rect.max_y),
+            p(rect.min_x(), rect.min_y()),
+            p(rect.max_x(), rect.min_y()),
+            p(rect.max_x(), rect.max_y()),
+            p(rect.min_x(), rect.max_y()),
         ]];
 
         let got = collect_pyramid(&full, &params);
@@ -1486,7 +1079,7 @@ mod tests {
 
     #[test]
     fn seam_window_dp_tol_16_xor_empty_for_shared_window() {
-        let params = params::<16>(1, 1, 1);
+        let params = params::<16, 1>(1, 1);
         let source = shape(
             &[
                 (3300, 600),
@@ -1502,12 +1095,12 @@ mod tests {
         let mut int = IntEmitScratch::new();
         let left_frag = intersect_rect(
             &source,
-            buffered_cell_rect_base(1, PyramidCell { z: 1, tx: 0, ty: 0 }),
+            Grid::<1>::new().buffered_rect(Grid::new().cell(1, 0, 0).expect("fixture cell")),
             Area::ZERO,
         );
         let right_frag = intersect_rect(
             &source,
-            buffered_cell_rect_base(1, PyramidCell { z: 1, tx: 1, ty: 0 }),
+            Grid::<1>::new().buffered_rect(Grid::new().cell(1, 1, 0).expect("fixture cell")),
             Area::ZERO,
         );
 
@@ -1515,38 +1108,46 @@ mod tests {
         let mut right = BTreeMap::new();
         let mut ps = PyramidScratch::new();
         emit_shape_pyramid_cell(
-            frontier_fixture(PyramidCell { z: 1, tx: 0, ty: 0 }, left_frag),
+            frontier_fixture(
+                Grid::<1>::new().cell(1, 0, 0).expect("fixture cell"),
+                left_frag,
+            ),
             &params,
             &mut ps,
-            &mut |PyramidCell { z, tx, ty }, geom, _kind| {
+            &mut |TileAddr { z, tx, ty }, geom, _kind| {
                 left.insert((z, tx, ty), geom.to_vec());
             },
         )
         .result
         .expect("emission succeeds");
         emit_shape_pyramid_cell(
-            frontier_fixture(PyramidCell { z: 1, tx: 1, ty: 0 }, right_frag),
+            frontier_fixture(
+                Grid::<1>::new().cell(1, 1, 0).expect("fixture cell"),
+                right_frag,
+            ),
             &params,
             &mut ps,
-            &mut |PyramidCell { z, tx, ty }, geom, _kind| {
+            &mut |TileAddr { z, tx, ty }, geom, _kind| {
                 right.insert((z, tx, ty), geom.to_vec());
             },
         )
         .result
         .expect("emission succeeds");
 
-        let window = IntRect {
-            min_x: 4096 - 128,
-            min_y: -128,
-            max_x: 4096 + 128,
-            max_y: 4096 + 128,
-        };
+        let window = Rect::new(
+            Grid::<0>::new().space(),
+            4096 - 128,
+            -128,
+            4096 + 128,
+            4096 + 128,
+        );
         let left_shapes = commands_to_window_shapes(&left, window, &mut int);
         let right_shapes = commands_to_window_shapes(&right, window, &mut int);
         // Window thinning bounds cross-side seam drift to the 2-unit strip
         // tolerance instead of zero: budget the XOR at 2 units times the
         // window height per side.
-        let budget = 2 * 2 * u128::try_from(window.max_y - window.min_y).expect("window height");
+        let budget =
+            2 * 2 * u128::try_from(window.max_y() - window.min_y()).expect("window height");
         let xor_area = xor_shapes_area(&left_shapes, &right_shapes);
         assert!(
             xor_area <= budget,
@@ -1561,7 +1162,7 @@ mod tests {
         // shared seam vertices are identical on both sides and the tol-2
         // window thinning applies equally. Cross-side drift stays inside the
         // same 2-unit-per-side budget.
-        let mut params = params::<16>(1, 1, 1);
+        let mut params = params::<16, 1>(1, 1);
         params.simplifier = Simplifier::Visvalingam;
         let source = shape(
             &[
@@ -1578,12 +1179,12 @@ mod tests {
         let mut int = IntEmitScratch::new();
         let left_frag = intersect_rect(
             &source,
-            buffered_cell_rect_base(1, PyramidCell { z: 1, tx: 0, ty: 0 }),
+            Grid::<1>::new().buffered_rect(Grid::new().cell(1, 0, 0).expect("fixture cell")),
             Area::ZERO,
         );
         let right_frag = intersect_rect(
             &source,
-            buffered_cell_rect_base(1, PyramidCell { z: 1, tx: 1, ty: 0 }),
+            Grid::<1>::new().buffered_rect(Grid::new().cell(1, 1, 0).expect("fixture cell")),
             Area::ZERO,
         );
 
@@ -1591,35 +1192,43 @@ mod tests {
         let mut right = BTreeMap::new();
         let mut ps = PyramidScratch::new();
         emit_shape_pyramid_cell(
-            frontier_fixture(PyramidCell { z: 1, tx: 0, ty: 0 }, left_frag),
+            frontier_fixture(
+                Grid::<1>::new().cell(1, 0, 0).expect("fixture cell"),
+                left_frag,
+            ),
             &params,
             &mut ps,
-            &mut |PyramidCell { z, tx, ty }, geom, _kind| {
+            &mut |TileAddr { z, tx, ty }, geom, _kind| {
                 left.insert((z, tx, ty), geom.to_vec());
             },
         )
         .result
         .expect("emission succeeds");
         emit_shape_pyramid_cell(
-            frontier_fixture(PyramidCell { z: 1, tx: 1, ty: 0 }, right_frag),
+            frontier_fixture(
+                Grid::<1>::new().cell(1, 1, 0).expect("fixture cell"),
+                right_frag,
+            ),
             &params,
             &mut ps,
-            &mut |PyramidCell { z, tx, ty }, geom, _kind| {
+            &mut |TileAddr { z, tx, ty }, geom, _kind| {
                 right.insert((z, tx, ty), geom.to_vec());
             },
         )
         .result
         .expect("emission succeeds");
 
-        let window = IntRect {
-            min_x: 4096 - 128,
-            min_y: -128,
-            max_x: 4096 + 128,
-            max_y: 4096 + 128,
-        };
+        let window = Rect::new(
+            Grid::<0>::new().space(),
+            4096 - 128,
+            -128,
+            4096 + 128,
+            4096 + 128,
+        );
         let left_shapes = commands_to_window_shapes(&left, window, &mut int);
         let right_shapes = commands_to_window_shapes(&right, window, &mut int);
-        let budget = 2 * 2 * u128::try_from(window.max_y - window.min_y).expect("window height");
+        let budget =
+            2 * 2 * u128::try_from(window.max_y() - window.min_y()).expect("window height");
         let xor_area = xor_shapes_area(&left_shapes, &right_shapes);
         assert!(
             xor_area <= budget,
@@ -1627,157 +1236,13 @@ mod tests {
         );
     }
 
-    /// One tile-sized outer with `holes` square holes on a grid, normalized
-    /// exactly as emission would hand it to the ring cap. Confined to tile
-    /// (0, 0) at the test zoom per the single-tile test convention.
-    fn holed_tile_shape(holes: usize) -> Polygon<Normalized> {
-        let outer = [(0, 0), (4096, 0), (4096, 4096), (0, 4096)];
-        let mut rings: Vec<Vec<(i32, i32)>> = Vec::with_capacity(holes);
-        for k in 0..holes {
-            let col = i32::try_from(k % 25).expect("column fits i32");
-            let row = i32::try_from(k / 25).expect("row fits i32");
-            let x = 100 + col * 160;
-            let y = 100 + row * 160;
-            rings.push(vec![(x, y), (x, y + 40), (x + 40, y + 40), (x + 40, y)]);
-        }
-        let refs: Vec<&[(i32, i32)]> = rings.iter().map(Vec::as_slice).collect();
-        let raw = shape(&outer, &refs);
-
-        let mut int = IntEmitScratch::new();
-        let mut normalized = Vec::new();
-        super::super::boolean::normalize_legacy_into(&mut int, raw, Area::ZERO, &mut normalized);
-        assert_eq!(normalized.len(), 1, "fixture must normalize to one shape");
-        assert_eq!(
-            normalized[0].ring_count(),
-            holes + 1,
-            "fixture must keep every hole"
-        );
-        normalized.remove(0)
-    }
-
-    /// Pieces, plus whether the shape was partitioned (more than one piece).
-    fn cap_pieces(input: Polygon<Normalized>, rect: IntRect) -> (Vec<Polygon<Normalized>>, bool) {
-        let mut scratch = PyramidScratch::new();
-        let mut normalized = vec![input];
-        let mut out = Vec::new();
-        enforce_ring_cap(
-            &mut scratch,
-            &mut normalized,
-            rect,
-            &mut out,
-            &mut PyramidStats::default(),
-        )
-        .expect("a tile rect always splits");
-        let partitioned = out.len() > 1;
-        (out, partitioned)
-    }
-
-    #[test]
-    fn ring_cap_indivisible_rect_is_a_typed_error() {
-        // The state is unreachable from emission (see the proof at
-        // partition_shape_to_ring_cap), so it is constructed directly: an
-        // over-cap shape handed a rect with no room to split must fail with
-        // its evidence, never emit the over-cap shape or drop it.
-        let over_cap = holed_tile_shape(MAX_FEATURE_RINGS);
-        let contours = over_cap.ring_count();
-        let rect = IntRect {
-            min_x: 7,
-            min_y: 9,
-            max_x: 8,
-            max_y: 10,
-        };
-        let mut scratch = PyramidScratch::new();
-        let mut out = Vec::new();
-        let err = partition_shape_to_ring_cap(&mut scratch, over_cap, rect, &mut out)
-            .expect_err("an indivisible rect must refuse");
-        assert_eq!(err, RingCapError { rect, contours });
-        assert!(
-            out.is_empty(),
-            "nothing may be emitted for the failing piece"
-        );
-    }
-
-    #[test]
-    fn ring_cap_error_recycles_pending_shapes() {
-        let mut scratch = PyramidScratch::new();
-        let pending = holed_tile_shape(0);
-        let shape_storage = pending.encoding_rings().as_ptr();
-        let contour_storage = pending.outer().as_ptr();
-        let mut normalized = vec![holed_tile_shape(MAX_FEATURE_RINGS), pending];
-        let rect = IntRect {
-            min_x: 7,
-            min_y: 9,
-            max_x: 8,
-            max_y: 10,
-        };
-        let mut out = Vec::new();
-        let mut stats = PyramidStats::default();
-
-        enforce_ring_cap(&mut scratch, &mut normalized, rect, &mut out, &mut stats)
-            .expect_err("an indivisible rect must refuse");
-
-        assert_eq!(stats, PyramidStats::default());
-        assert!(normalized.is_empty());
-        assert!(out.is_empty());
-        let recycled = scratch.int.take_shape(1);
-        assert_eq!(recycled.as_ptr(), shape_storage);
-        assert_eq!(recycled[0].as_ptr(), contour_storage);
-        scratch.int.overlay.contour_pool().recycle(recycled);
-    }
-
-    #[test]
-    fn ring_cap_partition_bounds_every_piece() {
-        let original = holed_tile_shape(600);
-        let (pieces, partitioned) = cap_pieces(original.clone(), buffered_tile_rect(0, 0));
-        assert!(partitioned, "601-contour shape must partition");
-        assert!(pieces.len() >= 2, "partition must produce several pieces");
-        for piece in &pieces {
-            assert!(
-                piece.ring_count() <= MAX_FEATURE_RINGS,
-                "piece carries {} contours, over the {MAX_FEATURE_RINGS} cap",
-                piece.ring_count()
-            );
-        }
-    }
-
-    #[test]
-    fn ring_cap_partition_preserves_coverage() {
-        // The referee is the i_overlay dev-dependency, not the in-tree engine
-        // doing the partition: a fix that DELETED holes instead of splitting
-        // the shape would clear the ring census just as well, and only an
-        // independent XOR can tell the two apart.
-        let original = holed_tile_shape(600);
-        let (pieces, _) = cap_pieces(original.clone(), buffered_tile_rect(0, 0));
-        let whole: Shapes = vec![original.into_storage()];
-        let pieces: Shapes = pieces.into_iter().map(Polygon::into_storage).collect();
-        assert_eq!(
-            xor_shapes_area(&pieces, &whole),
-            0,
-            "partition changed the covered area"
-        );
-    }
-
-    #[test]
-    fn ring_cap_leaves_a_shape_at_the_cap_alone() {
-        let at_cap = holed_tile_shape(MAX_FEATURE_RINGS - 1);
-        assert_eq!(at_cap.ring_count(), MAX_FEATURE_RINGS);
-        let (pieces, partitioned) = cap_pieces(at_cap.clone(), buffered_tile_rect(0, 0));
-        assert!(!partitioned, "a shape exactly at the cap must not split");
-        assert_eq!(pieces, vec![at_cap], "shape must pass through verbatim");
-    }
-
-    #[test]
-    fn ring_cap_partition_is_deterministic() {
-        let original = holed_tile_shape(600);
-        let (first, _) = cap_pieces(original.clone(), buffered_tile_rect(0, 0));
-        let (second, _) = cap_pieces(original, buffered_tile_rect(0, 0));
-        assert_eq!(first, second, "piece stream differs between runs");
-    }
-
     #[test]
     fn ring_cap_stats_match_whole_and_split_traversals() {
-        let source = holed_tile_shape(600);
-        let params = params::<0>(1, 0, 1);
+        let source = Polygon::<Base<1>, Normalized>::from_cleaned(
+            Grid::<1>::new().space(),
+            super::super::frame::cell::holed_fixture(600),
+        );
+        let params = params::<0, 1>(0, 1);
         let mut scratch = PyramidScratch::new();
         let mut sink = |_, _: &[u32], _| {};
         let whole = emit_shape_pyramid(&source, &params, &mut scratch, &mut sink);
@@ -1804,7 +1269,7 @@ mod tests {
 
     #[test]
     fn empty_pruning_emits_nothing() {
-        let params = params::<0>(2, 0, 2);
+        let params = params::<0, 2>(0, 2);
         let got = collect_pyramid(&Vec::new(), &params);
         assert!(got.is_empty());
     }
@@ -1812,13 +1277,14 @@ mod tests {
     #[test]
     fn parallel_frontier_can_return_fragments_to_another_scratch() {
         let source = shape(&[(600, 600), (1200, 600), (1200, 1200), (600, 1200)], &[]);
-        let params = params::<0>(1, 0, 1);
+        let params = params::<0, 1>(0, 1);
         let mut emitted = BTreeMap::new();
-        let mut sink = |cell: PyramidCell, geom: &[u32], _| {
+        let mut sink = |cell: TileAddr, geom: &[u32], _| {
             emitted.insert((cell.z, cell.tx, cell.ty), geom.to_vec());
         };
         let mut prep_scratch = PyramidScratch::new();
-        let frontier = split_for_parallel(&source, &params, 2, &mut prep_scratch, &mut sink)
+        let typed = fixture(params.grid.space(), source.clone()).expect("outer");
+        let frontier = split_for_parallel(&typed, &params, 2, &mut prep_scratch, &mut sink)
             .result
             .expect("frontier preparation succeeds");
         assert_eq!(frontier.len(), 1);
@@ -1836,18 +1302,13 @@ mod tests {
     #[test]
     fn singleton_world_edge_root_clips_before_emission() {
         let source = shape(&[(-600, 500), (700, 500), (700, 1400), (-600, 1400)], &[]);
-        let emitted = collect_pyramid(&source, &params::<0>(2, 1, 1));
+        let emitted = collect_pyramid(&source, &params::<0, 2>(1, 1));
         assert_eq!(emitted.len(), 1);
         let rings = polygon_rings(&emitted[&(1, 0, 0)]);
         assert_eq!(rings.len(), 1);
         assert_eq!(
             shape_bbox(&vec![decoded_contour(&rings[0])]),
-            Some(IntRect {
-                min_x: -128,
-                min_y: 250,
-                max_x: 350,
-                max_y: 700,
-            }),
+            Some(Rect::new(Grid::<0>::new().space(), -128, 250, 350, 700)),
         );
     }
 
@@ -1856,15 +1317,16 @@ mod tests {
         // The next root's buffer reaches the polygon, but its tile does not.
         let source = shape(&[(7800, 500), (8100, 500), (8100, 1400), (7800, 1400)], &[]);
         let mut scratch = PyramidScratch::new();
-        let roots = root_fragments(&source, &params::<0>(2, 1, 1), &mut scratch);
+        let typed = fixture(Grid::<2>::new().space(), source.clone()).expect("outer");
+        let roots = root_fragments(&typed, &params::<0, 2>(1, 1), &mut scratch);
         assert_eq!(
             roots,
             vec![(
-                PyramidCell { z: 1, tx: 0, ty: 0 },
+                Grid::<2>::new().cell(1, 0, 0).expect("fixture cell"),
                 into_fragments(
                     normalize(source, Area::ZERO)
                         .into_iter()
-                        .map(Polygon::from_cleaned)
+                        .map(|raw| Polygon::from_cleaned(Grid::<2>::new().space(), raw))
                         .collect()
                 ),
             )],
@@ -1878,15 +1340,16 @@ mod tests {
 
     #[test]
     fn world_edge_cell_rects_extend_and_clamp_edge_cells() {
-        let rect = buffered_cell_rect_base(2, PyramidCell { z: 1, tx: 0, ty: 0 });
-        assert!(rect.min_x < 0);
-        assert!(rect.min_y < 0);
-        let max_rect = buffered_cell_rect_base(2, PyramidCell { z: 1, tx: 1, ty: 1 });
-        assert!(max_rect.max_x > 1_i32 << 14);
-        assert!(max_rect.max_y > 1_i32 << 14);
+        let rect = Grid::<2>::new().buffered_rect(Grid::new().cell(1, 0, 0).expect("fixture cell"));
+        assert!(rect.min_x() < 0);
+        assert!(rect.min_y() < 0);
+        let max_rect =
+            Grid::<2>::new().buffered_rect(Grid::new().cell(1, 1, 1).expect("fixture cell"));
+        assert!(max_rect.max_x() > 1_i32 << 14);
+        assert!(max_rect.max_y() > 1_i32 << 14);
 
         let source = shape(&[(-80, 500), (700, 500), (700, 1400), (-80, 1400)], &[]);
-        let params = params::<0>(2, 1, 1);
+        let params = params::<0, 2>(1, 1);
         let got = collect_pyramid(&source, &params);
         assert!(!got.is_empty());
         assert!(got.keys().all(|&(_, tx, ty)| tx == 0 && ty == 0));
@@ -1894,7 +1357,7 @@ mod tests {
 
     fn commands_to_window_shapes(
         records: &BTreeMap<(u8, u32, u32), Vec<u32>>,
-        window: IntRect,
+        window: Rect<Base<0>>,
         scratch: &mut IntEmitScratch,
     ) -> Shapes {
         let mut out = Vec::new();
@@ -1916,7 +1379,14 @@ mod tests {
             }
             for normalized in normalize(tile_shape, Area::ZERO) {
                 let mut clipped = Vec::new();
-                intersect_rect_into(scratch, &normalized, window, Area::ZERO, &mut clipped);
+                let normalized = fixture(window.space(), normalized).expect("normalized outer");
+                super::super::boolean::intersect_rect_into(
+                    scratch,
+                    &normalized,
+                    window,
+                    Area::ZERO,
+                    &mut clipped,
+                );
                 out.extend(clipped.into_iter().map(Polygon::into_storage));
             }
         }

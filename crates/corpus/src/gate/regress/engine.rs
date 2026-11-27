@@ -192,14 +192,7 @@ pub fn regress(
 
     // Pass 1: raw bytes.
     let raw_start = Instant::now();
-    states
-        .par_iter_mut()
-        .try_for_each(|state| -> io::Result<()> {
-            let cur = current.raw_blob(state.work.pair.current)?;
-            let bl = baseline.raw_blob(state.work.pair.baseline)?;
-            state.raw_equal = raw_equal(&cur, &bl);
-            Ok(())
-        })?;
+    compare_raw(&current, &baseline, &mut states)?;
     report.counters.raw_pass_ms = crate::support::duration_ms(raw_start.elapsed());
 
     // Pass 2: the canonical semantic hash, memoized per blob rather than per
@@ -271,6 +264,58 @@ pub fn regress(
     report.examples = examples.finish();
     report.counters.peak_rss_kb = crate::support::self_peak_rss_kb().unwrap_or(0);
     Ok(report)
+}
+
+fn compare_raw(
+    current: &ArchiveView,
+    baseline: &ArchiveView,
+    states: &mut [PairState],
+) -> io::Result<()> {
+    states
+        .par_iter_mut()
+        .try_for_each(|state| -> io::Result<()> {
+            let cur = current.raw_blob(state.work.pair.current)?;
+            let bl = baseline.raw_blob(state.work.pair.baseline)?;
+            state.raw_equal = raw_equal(&cur, &bl);
+            Ok(())
+        })
+}
+
+#[derive(Debug, Default, serde::Serialize)]
+pub(super) struct RawExactReport {
+    pub(super) differing_tiles: u64,
+    pub(super) missing_tiles: u64,
+    pub(super) first_differing: Option<(u8, u32, u32)>,
+    pub(super) first_missing: Option<(u8, u32, u32)>,
+}
+
+impl RawExactReport {
+    pub(super) fn passed(&self) -> bool {
+        self.differing_tiles == 0 && self.missing_tiles == 0
+    }
+}
+
+pub(super) fn raw_exact(current: &Path, baseline: &Path) -> io::Result<RawExactReport> {
+    let current = ArchiveView::open(current)?;
+    let baseline = ArchiveView::open(baseline)?;
+    let spans = merge_runs(&archive_runs(&current)?, &archive_runs(&baseline)?);
+    let (mut states, missing) = group_pair_spans(spans);
+    compare_raw(&current, &baseline, &mut states)?;
+    let differing = states.iter().filter(|state| !state.raw_equal);
+    Ok(RawExactReport {
+        differing_tiles: differing.clone().map(|state| state.work.tiles()).sum(),
+        missing_tiles: missing.iter().map(|span| span.tiles()).sum(),
+        first_differing: differing
+            .flat_map(|state| &state.work.spans)
+            .map(|span| span.start)
+            .min()
+            .map(tile_id_to_zxy),
+        first_missing: missing
+            .iter()
+            .map(|span| span.start)
+            .min()
+            .map(tile_id_to_zxy),
+    })
 }
 
 // ---------------------------------------------------------------------------

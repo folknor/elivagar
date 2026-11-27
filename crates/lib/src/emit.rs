@@ -6,20 +6,17 @@ use std::num::NonZeroU32;
 use std::sync::atomic::Ordering;
 
 use crate::debug::RING_CAP;
+use crate::geometry::poly::frame::{Base, cell::RingCapError, grid::Grid};
 use crate::geometry::poly::polygon::PinnedRings;
-use crate::geometry::poly::polygon::{ContourPool, Draft, Pinned, Polygon};
+use crate::geometry::poly::polygon::{ContourPool, Draft, PinSet, Polygon, Rect};
 use crate::geometry::poly::pyramid::{
-    PyramidParams, PyramidScratch, PyramidStats, PyramidZooms, RingCapError, Simplifier,
+    PyramidParams, PyramidScratch, PyramidStats, PyramidZooms, Simplifier, TileAddr,
     emit_shape_pyramid,
 };
-use crate::geometry::poly::space::{
-    IntRect, PyramidCell, TILE_BUFFER_I32, quantize_polygon_into, quantize_polygon_pinned_into,
-    tile_cover,
-};
+use crate::geometry::poly::space::TILE_BUFFER_I32;
 use crate::geometry::polygon::{Area, ExtentUnits, MIN_POLY_AREA_AREA, RENDER_PX};
 use crate::geometry::{
-    self,
-    clip::{self, ClipRect},
+    self, clip,
     projection::{MercBbox, Point},
     simplify::least_rotation,
     tiles::{BUFFER_FRACTION, merc_bbox},
@@ -251,10 +248,10 @@ impl LineEmitScratch {
 }
 
 pub(crate) struct PolygonEmitScratch {
-    pyramid: PyramidScratch,
+    pyramid: PyramidScratch<MAX_ZOOM>,
     attrs_by_zoom: [Option<Vec<u8>>; ZOOM_COUNT],
     pin_keys: FxHashSet<(i64, i64)>,
-    base_pins: FxHashSet<(i32, i32)>,
+    base_pins: PinSet<Base<MAX_ZOOM>>,
     cap_events: Vec<CapEvent>,
     /// Quantized base polygon storage, recycled across features
     /// (H6: one fresh base polygon per feature was 5.2 GB per denmark build).
@@ -268,7 +265,7 @@ impl PolygonEmitScratch {
             pyramid: PyramidScratch::new(),
             attrs_by_zoom: std::array::from_fn(|_| None),
             pin_keys: FxHashSet::default(),
-            base_pins: FxHashSet::default(),
+            base_pins: PinSet::default(),
             cap_events: Vec::new(),
             base_pool: ContourPool::default(),
             flags_base: PinnedRings::default(),
@@ -277,9 +274,9 @@ impl PolygonEmitScratch {
 }
 
 pub(crate) struct MultipolygonEmitScratch {
-    pyramid: PyramidScratch,
+    pyramid: PyramidScratch<MAX_ZOOM>,
     attrs_by_zoom: [Option<Vec<u8>>; ZOOM_COUNT],
-    base_pins: FxHashSet<(i32, i32)>,
+    base_pins: PinSet<Base<MAX_ZOOM>>,
     cap_events: Vec<CapEvent>,
     /// See `PolygonEmitScratch::base_pool`.
     base_pool: ContourPool,
@@ -291,7 +288,7 @@ impl MultipolygonEmitScratch {
         Self {
             pyramid: PyramidScratch::new(),
             attrs_by_zoom: std::array::from_fn(|_| None),
-            base_pins: FxHashSet::default(),
+            base_pins: PinSet::default(),
             cap_events: Vec::new(),
             base_pool: ContourPool::default(),
             flags_base: PinnedRings::default(),
@@ -474,10 +471,10 @@ fn push_sort_record<T: FeatureRecordSink + ?Sized>(
 
 /// OSM polygons quantize on the profile's top-zoom grid whatever the run's
 /// zoom window, so a narrowed archive's polygons match a full build's.
-const OSM_POLYGON_MAX_Z: u8 = MAX_ZOOM;
+const OSM_GRID: Grid<MAX_ZOOM> = Grid::new();
 
 fn polygon_min_area(z: u8, layer: Layer) -> Area {
-    if z >= OSM_POLYGON_MAX_Z || layer == Layer::StreetPolygons || layer == Layer::Bridges {
+    if z >= MAX_ZOOM || layer == Layer::StreetPolygons || layer == Layer::Bridges {
         Area::ZERO
     } else {
         MIN_POLY_AREA_AREA
@@ -487,7 +484,7 @@ fn polygon_min_area(z: u8, layer: Layer) -> Area {
 const OSM_DP_TOL_PX: i64 = RENDER_PX.get();
 
 fn polygon_dp_tol(z: u8, tol_scale: f64) -> ExtentUnits {
-    if z >= OSM_POLYGON_MAX_Z {
+    if z >= MAX_ZOOM {
         ExtentUnits::new(0)
     } else {
         #[allow(clippy::cast_possible_truncation)]
@@ -509,23 +506,16 @@ fn fill_pin_keys_from_mask(
     }
 }
 
-fn fill_base_pins(pinned: Pinned<'_, Draft>, out: &mut FxHashSet<(i32, i32)>) -> Polygon<Draft> {
-    out.extend(pinned.pinned_points().map(|p| (p.x, p.y)));
-    pinned.unpin()
-}
-
 fn polygon_z_start(merc: &[Point], z_lo: u8, z_hi: u8) -> Option<u8> {
-    (z_lo..=z_hi)
-        .find(|&z| z == OSM_POLYGON_MAX_Z || !geometry::simplify::merc_bbox_is_subpixel(merc, z))
+    (z_lo..=z_hi).find(|&z| z == MAX_ZOOM || !geometry::simplify::merc_bbox_is_subpixel(merc, z))
 }
 
-fn tile_count_for_base_rect(rect: IntRect, maxz: u8, z: u8) -> u64 {
-    let (tx_min, tx_max, ty_min, ty_max) = tile_cover(rect, maxz, z, TILE_BUFFER_I32);
-    u64::from(tx_max - tx_min + 1) * u64::from(ty_max - ty_min + 1)
+fn tile_count_for_base_rect(rect: Rect<Base<MAX_ZOOM>>, z: u8) -> u64 {
+    OSM_GRID.cover(rect, z, TILE_BUFFER_I32).count()
 }
 
 fn polygon_z_bottom_after_caps(
-    shape_base: &Polygon<Draft>,
+    shape_base: &Polygon<Base<MAX_ZOOM>, Draft>,
     z_start: u8,
     z_hi: u8,
     layer: Layer,
@@ -544,7 +534,7 @@ fn polygon_z_bottom_after_caps(
         osm_id,
     };
     for z in z_start..=z_hi {
-        let bbox_tiles = tile_count_for_base_rect(bbox, OSM_POLYGON_MAX_Z, z);
+        let bbox_tiles = tile_count_for_base_rect(bbox, z);
         if bbox_tiles > u64::from(fanout_cap.get()) {
             cap_events.push(event(z, bbox_tiles));
             if z == z_start {
@@ -552,7 +542,7 @@ fn polygon_z_bottom_after_caps(
             }
             z_bottom = z - 1;
             for capped_z in z + 1..=z_hi {
-                let capped_tiles = tile_count_for_base_rect(bbox, OSM_POLYGON_MAX_Z, capped_z);
+                let capped_tiles = tile_count_for_base_rect(bbox, capped_z);
                 cap_events.push(event(capped_z, capped_tiles));
             }
             break;
@@ -574,7 +564,7 @@ fn polygon_z_bottom_after_caps(
 /// the window are kept.
 #[allow(clippy::too_many_arguments)]
 fn polygon_zoom_plan(
-    shape_base: &Polygon<Draft>,
+    shape_base: &Polygon<Base<MAX_ZOOM>, Draft>,
     merc: &[Point],
     m: &LayerMatch,
     z_lo: u8,
@@ -706,17 +696,9 @@ pub(crate) fn emit_match(
                     }
                     count
                 }
-                FeatureGeometry::Way { coords, .. } => emit_point_or_centroid(
-                    osm_id,
-                    coords,
-                    None,
-                    &merc_bbox(coords),
-                    m,
-                    z_lo,
-                    z_hi,
-                    &mut records,
-                    point,
-                ),
+                FeatureGeometry::Way { coords, .. } => {
+                    emit_point_or_centroid(osm_id, coords, None, m, z_lo, z_hi, &mut records, point)
+                }
                 FeatureGeometry::Area { outer, inners, .. } => {
                     if m.geom_expect == GeomExpect::Point {
                         // The profile's plain point rules describe OSM nodes,
@@ -728,7 +710,6 @@ pub(crate) fn emit_match(
                         osm_id,
                         outer,
                         Some(inners),
-                        &merc_bbox(outer),
                         m,
                         z_lo,
                         z_hi,
@@ -884,7 +865,6 @@ fn emit_point_or_centroid(
     osm_id: u64,
     coords: &[Point],
     inners: Option<&[Vec<Point>]>,
-    _bbox: &MercBbox,
     m: &LayerMatch,
     z_lo: u8,
     z_hi: u8,
@@ -1027,7 +1007,7 @@ fn emit_line_feature(
                 );
                 count += 1;
             } else {
-                let clip = ClipRect::for_tile(tx, ty, z, BUFFER_FRACTION);
+                let clip = MercBbox::buffered_tile(tx, ty, z, BUFFER_FRACTION);
                 clip::for_each_clipped_segment(simplified, &clip, |segment| {
                     if segment.len() < 2 {
                         return;
@@ -1095,7 +1075,7 @@ fn emit_line_feature(
 }
 
 /// A polygon copy whose coordinates the integer engine cannot represent emits
-/// nothing and is counted; see `poly::space::Unrepresentable` for why that is a
+/// nothing and is counted; see `poly::frame::grid::Unrepresentable` for why that is a
 /// property of the input rather than of the z14 grid.
 fn count_unrepresentable_copy() {
     crate::telemetry::OSM_POLYGON
@@ -1135,18 +1115,23 @@ fn emit_polygon_feature(
     fill_pin_keys_from_mask(merc, preserve_vertex_mask, &mut scratch.pin_keys);
     scratch.base_pins.clear();
     let quantized = if scratch.pin_keys.is_empty() {
-        quantize_polygon_into(merc, &[], OSM_POLYGON_MAX_Z, &mut scratch.base_pool)
+        OSM_GRID.quantize_into(merc, &[], &mut scratch.base_pool)
     } else {
         let pin_keys = &scratch.pin_keys;
-        quantize_polygon_pinned_into(
-            merc,
-            &[],
-            OSM_POLYGON_MAX_Z,
-            |p| pin_keys.contains(&merc_point_key(p)),
-            &mut scratch.base_pool,
-            &mut scratch.flags_base,
-        )
-        .map(|pinned| pinned.map(|p| fill_base_pins(p, &mut scratch.base_pins)))
+        OSM_GRID
+            .quantize_pinned_into(
+                merc,
+                &[],
+                |p| pin_keys.contains(&merc_point_key(p)),
+                &mut scratch.base_pool,
+                &mut scratch.flags_base,
+            )
+            .map(|pinned| {
+                pinned.map(|p| {
+                    scratch.base_pins.extend_from_pinned(&p);
+                    p.unpin()
+                })
+            })
     };
     let shape_base = match quantized {
         Ok(Some(shape)) => shape,
@@ -1176,7 +1161,8 @@ fn emit_polygon_feature(
     let dp_tol = |z| polygon_dp_tol(z, tol_scale);
     let min_area = |z| polygon_min_area(z, m.layer);
     let params = PyramidParams {
-        zooms: PyramidZooms::new(OSM_POLYGON_MAX_Z, z_start, z_bottom)
+        grid: OSM_GRID,
+        zooms: PyramidZooms::new(OSM_GRID, z_start, z_bottom)
             .expect("a polygon zoom plan lies inside the profile grid"),
         dp_tol: &dp_tol,
         min_area: &min_area,
@@ -1187,7 +1173,7 @@ fn emit_polygon_feature(
     let mut count: u64 = 0;
     let attrs_by_zoom = &mut scratch.attrs_by_zoom;
     let pyramid = &mut scratch.pyramid;
-    let mut sink = |PyramidCell { z, tx, ty }, geom: &[u32], _kind| {
+    let mut sink = |TileAddr { z, tx, ty }, geom: &[u32], _kind| {
         // Zooms above the window are constructed (see `polygon_zoom_plan`)
         // but not emitted.
         if z < z_lo {
@@ -1239,22 +1225,22 @@ fn emit_multipolygon_feature(
     emit_scratch.cap_events.clear();
     emit_scratch.base_pins.clear();
     let quantized = if let Some(keys) = preserve_vertex_keys.filter(|k| !k.is_empty()) {
-        quantize_polygon_pinned_into(
-            outer,
-            inners,
-            OSM_POLYGON_MAX_Z,
-            |p| relation_vertex_is_pinned(keys, p),
-            &mut emit_scratch.base_pool,
-            &mut emit_scratch.flags_base,
-        )
-        .map(|pinned| pinned.map(|p| fill_base_pins(p, &mut emit_scratch.base_pins)))
+        OSM_GRID
+            .quantize_pinned_into(
+                outer,
+                inners,
+                |p| relation_vertex_is_pinned(keys, p),
+                &mut emit_scratch.base_pool,
+                &mut emit_scratch.flags_base,
+            )
+            .map(|pinned| {
+                pinned.map(|p| {
+                    emit_scratch.base_pins.extend_from_pinned(&p);
+                    p.unpin()
+                })
+            })
     } else {
-        quantize_polygon_into(
-            outer,
-            inners,
-            OSM_POLYGON_MAX_Z,
-            &mut emit_scratch.base_pool,
-        )
+        OSM_GRID.quantize_into(outer, inners, &mut emit_scratch.base_pool)
     };
     let shape_base = match quantized {
         Ok(Some(shape)) => shape,
@@ -1284,7 +1270,8 @@ fn emit_multipolygon_feature(
     let dp_tol = |z| polygon_dp_tol(z, tol_scale);
     let min_area = |z| polygon_min_area(z, m.layer);
     let params = PyramidParams {
-        zooms: PyramidZooms::new(OSM_POLYGON_MAX_Z, z_start, z_bottom)
+        grid: OSM_GRID,
+        zooms: PyramidZooms::new(OSM_GRID, z_start, z_bottom)
             .expect("a polygon zoom plan lies inside the profile grid"),
         dp_tol: &dp_tol,
         min_area: &min_area,
@@ -1295,7 +1282,7 @@ fn emit_multipolygon_feature(
     let mut count: u64 = 0;
     let attrs_by_zoom = &mut emit_scratch.attrs_by_zoom;
     let pyramid = &mut emit_scratch.pyramid;
-    let mut sink = |PyramidCell { z, tx, ty }, geom: &[u32], _kind| {
+    let mut sink = |TileAddr { z, tx, ty }, geom: &[u32], _kind| {
         // Zooms above the window are constructed (see `polygon_zoom_plan`)
         // but not emitted.
         if z < z_lo {

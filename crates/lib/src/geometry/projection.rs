@@ -10,7 +10,9 @@ pub(super) const EARTH_CIRCUMFERENCE: f64 = 40_075_016.686;
 #[cfg(test)]
 pub(super) const MAX_LATITUDE: f64 = 85.051_129;
 
-/// A 2D point in Mercator [0,1] space.
+/// Normalized Mercator, with x increasing east and y increasing south.
+/// Unwrapped paths and their shifted copies can have x outside [0, 1].
+/// Ocean shapefile points can lie in [-1, 2]. Only point emission wraps x.
 #[derive(Clone, Copy, Debug)]
 pub struct Point {
     pub x: f64,
@@ -25,7 +27,7 @@ impl Point {
     }
 }
 
-/// Axis-aligned bounding rectangle in Mercator [0,1] space.
+/// Axis-aligned rectangle in normalized Mercator coordinates.
 #[derive(Clone, Copy, Debug)]
 pub struct MercBbox {
     pub min_x: f64,
@@ -33,6 +35,34 @@ pub struct MercBbox {
     pub max_x: f64,
     pub max_y: f64,
 }
+
+impl MercBbox {
+    pub fn new(min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Self {
+        Self {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+        }
+    }
+
+    /// Create a clip rect for a tile with optional buffer (in fraction of tile size).
+    pub fn buffered_tile(tile_x: u32, tile_y: u32, zoom: u8, buffer_fraction: f64) -> Self {
+        let z_scale = f64::from(1u32 << zoom);
+        let inv_z = 1.0 / z_scale;
+        let x0 = f64::from(tile_x) * inv_z;
+        let y0 = f64::from(tile_y) * inv_z;
+        let buf = buffer_fraction * inv_z;
+        Self::new(x0 - buf, y0 - buf, x0 + inv_z + buf, y0 + inv_z + buf)
+    }
+}
+
+/// How far outside the unit world a bbox may lie and still be enumerated.
+/// The projection clamps latitude to the Web Mercator limit, whose projected
+/// y overshoots `[0, 1]` by about `7.1e-9`; a polar node or line sits in that
+/// sliver and must still land on the edge tile. At z14 the slack is under
+/// one MVT extent unit.
+pub(crate) const WORLD_EDGE_SLACK: f64 = 1e-8;
 
 // Latitude LUT for project_e7: 2^18 + 1 entries, ~2 MB. Linear interpolation
 // gives ~0.00032° error = 0.03 pixels at z14 (imperceptible). Eliminates
@@ -88,6 +118,7 @@ pub fn project_e7(lat_e7: i32, lon_e7: i32) -> Point {
     } else {
         lut[idx]
     };
+    debug_assert!((-WORLD_EDGE_SLACK..=1.0 + WORLD_EDGE_SLACK).contains(&y));
     Point::new(x, y)
 }
 

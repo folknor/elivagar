@@ -6,8 +6,8 @@
 //! shapefile projection and ring grouping, band rounding, the low-zoom
 //! union, feature ordering, pyramid descent, overlay and MVT encoding.
 
+use crate::geometry::poly::frame::grid::{Cell, Grid};
 use crate::geometry::poly::pyramid::{PyramidParams, PyramidZooms, Simplifier};
-use crate::geometry::poly::space::PyramidCell;
 use crate::geometry::polygon::{Area, Area2x, ExtentUnits, MIN_POLY_AREA_AREA, RENDER_PX};
 
 /// Bump whenever a change affects durable ocean tile bytes.
@@ -92,11 +92,13 @@ pub(super) const FULL_FILL_FEATURE_ID: u64 = u64::MAX;
 /// the bump every existing artifact keeps key-validating and silently serves
 /// the pre-change geometry. The VW simplifier switch shipped exactly that way
 /// and served DP-era coastline spikes world-wide for three days.
-pub(super) fn ocean_params<'a>(
-    zooms: PyramidZooms,
-    tile_filter: Option<&'a (dyn Fn(PyramidCell) -> bool + Sync)>,
-) -> PyramidParams<'a> {
+pub(super) fn ocean_params<'a, const G: u8>(
+    grid: Grid<G>,
+    zooms: PyramidZooms<G>,
+    tile_filter: Option<&'a (dyn Fn(Cell<G>) -> bool + Sync)>,
+) -> PyramidParams<'a, G> {
     PyramidParams {
+        grid,
         zooms,
         dp_tol: &ocean_dp_tol,
         min_area: &ocean_min_area,

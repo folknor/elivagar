@@ -201,6 +201,9 @@ variants or configs reports a six-figure diff on two correct builds.",
         /// alongside is refused: the path is used as given)
         #[arg(long, conflicts_with = "against_variant")]
         against: Option<String>,
+        /// Require identical stored bytes at every tile address
+        #[arg(long, conflicts_with_all = ["tol", "max_moved", "overlay", "overlay_max"])]
+        raw_exact: bool,
         /// Geometry tolerance in the layer's extent units (default 0)
         #[arg(long, default_value_t = 0)]
         tol: i32,
@@ -295,6 +298,7 @@ fn regress(host: Option<&str>, cmd: &Command) -> Result<(), DevError> {
         against_variant,
         against_commit,
         against,
+        raw_exact,
         tol,
         max_moved,
         max_examples,
@@ -341,6 +345,9 @@ fn regress(host: Option<&str>, cmd: &Command) -> Result<(), DevError> {
             &paths.root,
         )?,
     };
+    if *raw_exact {
+        return gate::regress::run_raw_exact(&current, &comparand, *json);
+    }
     gate::regress::run(
         &current,
         &comparand,

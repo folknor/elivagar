@@ -98,7 +98,7 @@ longer exists - the integer-engine rewrite deleted the LandMask, the DDA
 rasterization, and the S-H clipping path it audited, and the ocean phase
 was rebuilt twice since. The structural conclusions survive: the Mercator
 projection math, the square-grid Hilbert addressing in the PMTiles
-writer, and the per-zoom quantization space (`OSM_POLYGON_MAX_Z` pixel
+writer, and the per-zoom quantization space (`OSM_GRID`, the z14 base pixel
 grid) remain deeply load-bearing, and early quantization has, if
 anything, coupled the geometry engine to the z14 grid more tightly than
 in March. Re-inventory against the current tree before any design work;

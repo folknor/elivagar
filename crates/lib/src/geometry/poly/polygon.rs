@@ -3,8 +3,9 @@
 use std::marker::PhantomData;
 
 use super::Contour;
+use super::frame::{Space, SpaceTag, Unplaced};
 use super::ring::orient_ring;
-use super::space::IntRect;
+use super::space::point_bbox;
 use crate::geometry::polygon::RingOrientation;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,11 +34,6 @@ impl RingRole {
 /// verbatim copy of any other state into a draft is sound.
 pub(crate) struct Draft;
 
-/// States `Polygon<Normalized>::clean` may certify.
-pub(super) trait NormalizationInput {}
-impl NormalizationInput for Draft {}
-impl NormalizationInput for Extracted {}
-
 /// Overlay output after the adapter cleanup in `boolean.rs`, the only place
 /// it is minted. Not "simple rings": an outer may revisit a vertex where the
 /// extractor walked a touching pocket.
@@ -53,12 +49,77 @@ pub(crate) struct Fragment;
 pub(in crate::geometry) struct Extracted;
 
 #[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq))]
-pub(crate) struct Polygon<St> {
+pub(crate) struct Polygon<Sp, St> {
     rings: Vec<Contour>,
-    state: PhantomData<St>,
+    state: PhantomData<(Sp, St)>,
 }
 
-impl<St> Polygon<St> {
+impl<Sp: SpaceTag, St> Polygon<Sp, St> {
+    pub(crate) fn space(&self) -> Space<Sp> {
+        Space::of_polygon(self)
+    }
+
+    /// Bounds of every ring, holes included: a draft's hole is not
+    /// guaranteed to lie inside its outer (OSM multipolygons, shapefile
+    /// records), and the ocean containment skip and the OSM fanout count
+    /// read this bbox before any normalization.
+    pub(crate) fn bbox(&self) -> Rect<Sp> {
+        point_bbox(self.space(), self.rings().flat_map(|(_, ring)| ring))
+            .expect("a polygon has points in its outer")
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Rect<Sp> {
+    min_x: i32,
+    min_y: i32,
+    max_x: i32,
+    max_y: i32,
+    space: PhantomData<Sp>,
+}
+
+impl<Sp: SpaceTag> Rect<Sp> {
+    pub(crate) const fn new(_: Space<Sp>, min_x: i32, min_y: i32, max_x: i32, max_y: i32) -> Self {
+        Self {
+            min_x,
+            min_y,
+            max_x,
+            max_y,
+            space: PhantomData,
+        }
+    }
+
+    pub(crate) fn space(&self) -> Space<Sp> {
+        Space::of_rect(self)
+    }
+
+    pub(crate) fn intersection(self, other: Self) -> Self {
+        Self::new(
+            self.space(),
+            self.min_x.max(other.min_x),
+            self.min_y.max(other.min_y),
+            self.max_x.min(other.max_x),
+            self.max_y.min(other.max_y),
+        )
+    }
+
+    pub(crate) const fn min_x(self) -> i32 {
+        self.min_x
+    }
+    pub(crate) const fn min_y(self) -> i32 {
+        self.min_y
+    }
+    pub(crate) const fn max_x(self) -> i32 {
+        self.max_x
+    }
+    pub(crate) const fn max_y(self) -> i32 {
+        self.max_y
+    }
+}
+
+pub(crate) use super::frame::PinSet;
+
+impl<Sp, St> Polygon<Sp, St> {
     pub(crate) fn outer(&self) -> &Contour {
         &self.rings[0]
     }
@@ -70,11 +131,6 @@ impl<St> Polygon<St> {
     pub(crate) fn rings(&self) -> impl Iterator<Item = (RingRole, &Contour)> {
         std::iter::once((RingRole::Outer, self.outer()))
             .chain(self.holes().iter().map(|hole| (RingRole::Hole, hole)))
-    }
-
-    pub(crate) fn bbox(&self) -> IntRect {
-        super::space::point_bbox(self.rings().flat_map(|(_, ring)| ring))
-            .expect("a polygon has points in its outer")
     }
 
     pub(super) fn encoding_rings(&self) -> &[Contour] {
@@ -133,23 +189,32 @@ fn take_vec_with_capacity<T>(pool: &mut Vec<Vec<T>>, needed: usize) -> Vec<T> {
     index.map_or_else(Vec::new, |index| pool.swap_remove(index))
 }
 
-pub(crate) struct PolygonBuilder<'p> {
+pub(crate) struct PolygonBuilder<'p, Sp> {
+    space: PhantomData<Sp>,
     pool: &'p mut ContourPool,
     shell: Vec<Contour>,
 }
 
-pub(crate) struct HoleBuilder<'p>(PolygonBuilder<'p>);
+pub(crate) struct HoleBuilder<'p, Sp>(PolygonBuilder<'p, Sp>);
 
-impl<'p> PolygonBuilder<'p> {
-    pub(crate) fn new(pool: &'p mut ContourPool, ring_hint: usize) -> Self {
+impl<'p, Sp: SpaceTag> PolygonBuilder<'p, Sp> {
+    pub(in crate::geometry::poly) fn new(
+        _: Space<Sp>,
+        pool: &'p mut ContourPool,
+        ring_hint: usize,
+    ) -> Self {
         let shell = pool.take_shell(ring_hint);
-        Self { pool, shell }
+        Self {
+            pool,
+            shell,
+            space: PhantomData,
+        }
     }
 
     pub(crate) fn push_outer(
         mut self,
         fill: impl FnOnce(&mut Contour) -> bool,
-    ) -> Option<HoleBuilder<'p>> {
+    ) -> Option<HoleBuilder<'p, Sp>> {
         if self.push(RingRole::Outer, fill) {
             Some(HoleBuilder(self))
         } else {
@@ -172,12 +237,12 @@ impl<'p> PolygonBuilder<'p> {
     }
 }
 
-impl HoleBuilder<'_> {
+impl<Sp: SpaceTag> HoleBuilder<'_, Sp> {
     pub(crate) fn push_hole(&mut self, fill: impl FnOnce(&mut Contour) -> bool) {
         self.0.push(RingRole::Hole, fill);
     }
 
-    pub(crate) fn finish(self) -> Polygon<Draft> {
+    pub(crate) fn finish(self) -> Polygon<Sp, Draft> {
         Polygon {
             rings: self.0.shell,
             state: PhantomData,
@@ -196,11 +261,11 @@ impl PinnedRings {
         self.rings.clear();
     }
 
-    pub(crate) fn fill_for<'a, St>(
+    pub(crate) fn fill_for<'a, Sp, St>(
         &'a mut self,
-        polygon: &'a Polygon<St>,
+        polygon: &'a Polygon<Sp, St>,
         fill: impl FnMut(RingRole, &Contour, &mut Vec<bool>),
-    ) -> PinnedRef<'a, St> {
+    ) -> PinnedRef<'a, Sp, St> {
         self.fill(polygon, fill);
         PinnedRef {
             polygon,
@@ -208,9 +273,9 @@ impl PinnedRings {
         }
     }
 
-    fn fill<St>(
+    fn fill<Sp, St>(
         &mut self,
-        polygon: &Polygon<St>,
+        polygon: &Polygon<Sp, St>,
         mut fill: impl FnMut(RingRole, &Contour, &mut Vec<bool>),
     ) {
         self.rings.resize_with(polygon.ring_count(), Vec::new);
@@ -221,7 +286,7 @@ impl PinnedRings {
         self.validate(polygon);
     }
 
-    fn validate<St>(&self, polygon: &Polygon<St>) {
+    fn validate<Sp, St>(&self, polygon: &Polygon<Sp, St>) {
         debug_assert_eq!(
             self.rings.len(),
             polygon.ring_count(),
@@ -260,7 +325,10 @@ impl PinnedRings {
     }
 
     #[cfg(test)]
-    pub(super) fn pair_fixture(&mut self, polygon: Polygon<Draft>) -> Pinned<'_, Draft> {
+    pub(super) fn pair_fixture<Sp>(
+        &mut self,
+        polygon: Polygon<Sp, Draft>,
+    ) -> Pinned<'_, Sp, Draft> {
         self.validate(&polygon);
         Pinned {
             polygon,
@@ -269,23 +337,23 @@ impl PinnedRings {
     }
 }
 
-pub(crate) struct Pinned<'m, St> {
-    polygon: Polygon<St>,
+pub(crate) struct Pinned<'m, Sp, St> {
+    polygon: Polygon<Sp, St>,
     masks: &'m mut PinnedRings,
 }
 
-impl Pinned<'_, Draft> {
+impl<Sp: SpaceTag> Pinned<'_, Sp, Draft> {
     pub(crate) fn pinned_points(&self) -> impl Iterator<Item = super::IntPoint> + '_ {
         pinned_points(&self.polygon, &self.masks.rings)
     }
 
-    pub(crate) fn unpin(self) -> Polygon<Draft> {
+    pub(crate) fn unpin(self) -> Polygon<Sp, Draft> {
         self.polygon
     }
 }
 
-fn pinned_points<'a, St>(
-    polygon: &'a Polygon<St>,
+fn pinned_points<'a, Sp, St>(
+    polygon: &'a Polygon<Sp, St>,
     masks: &'a [Vec<bool>],
 ) -> impl Iterator<Item = super::IntPoint> + 'a {
     polygon.rings().zip(masks).flat_map(|((_, ring), flags)| {
@@ -296,21 +364,22 @@ fn pinned_points<'a, St>(
     })
 }
 
-pub(crate) struct PinnedPolygonBuilder<'p, 'm> {
-    storage: PolygonBuilder<'p>,
+pub(crate) struct PinnedPolygonBuilder<'p, 'm, Sp> {
+    storage: PolygonBuilder<'p, Sp>,
     masks: &'m mut PinnedRings,
 }
 
-pub(crate) struct PinnedHoleBuilder<'p, 'm>(PinnedPolygonBuilder<'p, 'm>);
+pub(crate) struct PinnedHoleBuilder<'p, 'm, Sp>(PinnedPolygonBuilder<'p, 'm, Sp>);
 
-impl<'p, 'm> PinnedPolygonBuilder<'p, 'm> {
-    pub(crate) fn new(
+impl<'p, 'm, Sp: SpaceTag> PinnedPolygonBuilder<'p, 'm, Sp> {
+    pub(in crate::geometry::poly) fn new(
+        space: Space<Sp>,
         pool: &'p mut ContourPool,
         masks: &'m mut PinnedRings,
         ring_hint: usize,
     ) -> Self {
         Self {
-            storage: PolygonBuilder::new(pool, ring_hint),
+            storage: PolygonBuilder::new(space, pool, ring_hint),
             masks,
         }
     }
@@ -318,7 +387,7 @@ impl<'p, 'm> PinnedPolygonBuilder<'p, 'm> {
     pub(crate) fn push_outer(
         mut self,
         fill: impl FnOnce(&mut super::ring::PinnedRingMut<'_>) -> bool,
-    ) -> Option<PinnedHoleBuilder<'p, 'm>> {
+    ) -> Option<PinnedHoleBuilder<'p, 'm, Sp>> {
         if self.push(RingRole::Outer, fill) {
             Some(PinnedHoleBuilder(self))
         } else {
@@ -353,7 +422,7 @@ impl<'p, 'm> PinnedPolygonBuilder<'p, 'm> {
     }
 }
 
-impl<'m> PinnedHoleBuilder<'_, 'm> {
+impl<'m, Sp: SpaceTag> PinnedHoleBuilder<'_, 'm, Sp> {
     pub(crate) fn push_hole(
         &mut self,
         fill: impl FnOnce(&mut super::ring::PinnedRingMut<'_>) -> bool,
@@ -361,7 +430,7 @@ impl<'m> PinnedHoleBuilder<'_, 'm> {
         self.0.push(RingRole::Hole, fill);
     }
 
-    pub(crate) fn finish(self) -> Pinned<'m, Draft> {
+    pub(crate) fn finish(self) -> Pinned<'m, Sp, Draft> {
         let PinnedPolygonBuilder { storage, masks } = self.0;
         let polygon = HoleBuilder(storage).finish();
         masks.rings.truncate(polygon.rings.len());
@@ -370,40 +439,37 @@ impl<'m> PinnedHoleBuilder<'_, 'm> {
     }
 }
 
-pub(crate) trait PolygonView {
+mod view_sealed {
+    pub trait Sealed {}
+
+    impl<Sp, St> Sealed for super::Polygon<Sp, St> {}
+    impl<const G: u8> Sealed for crate::ocean::emit::OceanSource<G> {}
+}
+
+pub(crate) trait PolygonView<Sp: SpaceTag>: view_sealed::Sealed {
+    fn space(&self) -> Space<Sp>;
     fn rings(&self) -> impl Iterator<Item = (RingRole, &Contour)>;
     fn ring_count(&self) -> usize;
 }
 
-impl<St> PolygonView for Polygon<St> {
+impl<Sp: SpaceTag, St> PolygonView<Sp> for Polygon<Sp, St> {
+    fn space(&self) -> Space<Sp> {
+        self.space()
+    }
     fn rings(&self) -> impl Iterator<Item = (RingRole, &Contour)> {
         self.rings()
     }
-
     fn ring_count(&self) -> usize {
-        self.rings.len()
+        self.ring_count()
     }
 }
 
-#[cfg(test)]
-impl PolygonView for Vec<Contour> {
-    fn rings(&self) -> impl Iterator<Item = (RingRole, &Contour)> {
-        self.iter()
-            .enumerate()
-            .map(|(i, ring)| (RingRole::at(i), ring))
-    }
-
-    fn ring_count(&self) -> usize {
-        self.len()
-    }
-}
-
-pub(crate) struct PinnedRef<'a, St> {
-    polygon: &'a Polygon<St>,
+pub(crate) struct PinnedRef<'a, Sp, St> {
+    polygon: &'a Polygon<Sp, St>,
     masks: &'a PinnedRings,
 }
 
-impl<St> PinnedRef<'_, St> {
+impl<Sp, St> PinnedRef<'_, Sp, St> {
     pub(super) fn rings(&self) -> impl Iterator<Item = (RingRole, &Contour, &[bool])> {
         self.polygon
             .rings()
@@ -416,9 +482,9 @@ impl<St> PinnedRef<'_, St> {
     }
 }
 
-impl Polygon<Draft> {
+impl<Sp: SpaceTag> Polygon<Sp, Draft> {
     #[cfg(test)]
-    pub(crate) fn from_legacy(rings: Vec<Contour>) -> Option<Self> {
+    pub(crate) fn from_fixture(_: Space<Sp>, rings: Vec<Contour>) -> Option<Self> {
         (!rings.is_empty()).then_some(Self {
             rings,
             state: PhantomData,
@@ -433,7 +499,7 @@ impl Polygon<Draft> {
         self.compact_polygon(pool, keep)
     }
 
-    pub(super) fn copy_from_view(view: &impl PolygonView, pool: &mut ContourPool) -> Self {
+    pub(super) fn copy_from_view(view: &impl PolygonView<Sp>, pool: &mut ContourPool) -> Self {
         debug_assert!(view.ring_count() > 0);
         let mut rings = pool.take_shell(view.ring_count());
         for (_, source) in view.rings() {
@@ -448,7 +514,7 @@ impl Polygon<Draft> {
     }
 }
 
-impl<St> Polygon<St> {
+impl<Sp, St> Polygon<Sp, St> {
     fn compact_polygon(
         mut self,
         pool: &mut ContourPool,
@@ -482,19 +548,30 @@ impl<St> Polygon<St> {
     }
 }
 
-impl<'m> Pinned<'m, Draft> {
-    #[allow(clippy::needless_pass_by_value)] // Consume the source mask pairing.
-    pub(super) fn copy_from_ref(
-        src: PinnedRef<'_, Fragment>,
+impl<'m, Sp: SpaceTag> Pinned<'m, Sp, Draft> {
+    /// Verbatim copy of raw rings and masks into `Sp`. The one caller is the
+    /// shift-zero branch of `frame::cell::rescale`, where the base and zoom
+    /// coordinates coincide; the witness is the cell frame's.
+    pub(super) fn copy_raw_pinned<'src>(
+        _: Space<Sp>,
+        ring_count: usize,
+        source: impl Iterator<Item = (&'src Contour, &'src [bool])>,
         pool: &mut ContourPool,
         masks: &'m mut PinnedRings,
     ) -> Self {
-        let polygon = Polygon::copy_from_view(src.polygon, pool);
-        masks.rings.resize_with(src.ring_count(), Vec::new);
-        for (dst, src) in masks.rings.iter_mut().zip(&src.masks.rings) {
-            dst.clear();
-            dst.extend_from_slice(src);
+        let mut rings = pool.take_shell(ring_count);
+        masks.rings.resize_with(ring_count, Vec::new);
+        for ((points, pins), flags) in source.zip(&mut masks.rings) {
+            let mut contour = pool.take_contour(0);
+            contour.extend_from_slice(points);
+            rings.push(contour);
+            flags.clear();
+            flags.extend_from_slice(pins);
         }
+        let polygon = Polygon {
+            rings,
+            state: PhantomData,
+        };
         masks.validate(&polygon);
         Self { polygon, masks }
     }
@@ -525,7 +602,7 @@ impl<'m> Pinned<'m, Draft> {
     }
 
     pub(super) fn fill(
-        polygon: Polygon<Draft>,
+        polygon: Polygon<Sp, Draft>,
         masks: &'m mut PinnedRings,
         fill: impl FnMut(RingRole, &Contour, &mut Vec<bool>),
     ) -> Self {
@@ -534,9 +611,9 @@ impl<'m> Pinned<'m, Draft> {
     }
 }
 
-impl Polygon<Normalized> {
+impl<Sp: SpaceTag> Polygon<Sp, Normalized> {
     #[cfg(test)]
-    pub(super) fn from_cleaned(rings: Vec<Contour>) -> Self {
+    pub(super) fn from_cleaned(_: Space<Sp>, rings: Vec<Contour>) -> Self {
         debug_assert!(rings.first().is_some_and(|outer| outer.len() >= 3));
         Self {
             rings,
@@ -544,12 +621,27 @@ impl Polygon<Normalized> {
         }
     }
 
-    /// Certify overlay output, or an unchanged singleton draft the port
-    /// reported as already simple, after the adapter's ring cleanup.
-    /// Fragments and normalized polygons are not inputs: a fragment is not
-    /// overlay-certified, and retagging one would skip normalization.
-    pub(super) fn clean<St: NormalizationInput>(
-        polygon: Polygon<St>,
+    /// Certify an unchanged singleton draft the port reported as already
+    /// simple, after the adapter's ring cleanup. The draft keeps its own
+    /// space. Fragments and normalized polygons are not inputs: a fragment
+    /// is not overlay-certified, and retagging one would skip normalization.
+    pub(super) fn clean_draft(
+        polygon: Polygon<Sp, Draft>,
+        pool: &mut ContourPool,
+        keep: impl FnMut(RingRole, &mut Contour) -> bool,
+    ) -> Option<Self> {
+        polygon.compact_polygon(pool, keep).map(|p| Self {
+            rings: p.rings,
+            state: PhantomData,
+        })
+    }
+
+    /// Certify overlay output after the adapter's ring cleanup, attaching
+    /// the witness of the overlay's input. This is the only way out of
+    /// `Unplaced`.
+    pub(super) fn clean(
+        _: Space<Sp>,
+        polygon: Polygon<Unplaced, Extracted>,
         pool: &mut ContourPool,
         keep: impl FnMut(RingRole, &mut Contour) -> bool,
     ) -> Option<Self> {
@@ -560,7 +652,7 @@ impl Polygon<Normalized> {
     }
 }
 
-impl Polygon<Extracted> {
+impl Polygon<Unplaced, Extracted> {
     pub(in crate::geometry) fn from_extracted_outer(
         outer: Contour,
         pool: &mut ContourPool,
@@ -606,8 +698,8 @@ impl Polygon<Extracted> {
     }
 }
 
-impl Polygon<Fragment> {
-    pub(super) fn from_clipped_outer(outer: Contour, hole_hint: usize) -> Self {
+impl<Sp: SpaceTag> Polygon<Sp, Fragment> {
+    pub(super) fn from_clipped_outer(_: Space<Sp>, outer: Contour, hole_hint: usize) -> Self {
         debug_assert!(outer.len() >= 3);
         let mut rings = Vec::with_capacity(hole_hint + 1);
         rings.push(outer);
@@ -631,7 +723,7 @@ impl Polygon<Fragment> {
     }
 }
 
-impl<St> Polygon<St> {
+impl<Sp, St> Polygon<Sp, St> {
     pub(crate) fn ring_count(&self) -> usize {
         self.rings.len()
     }
@@ -641,8 +733,11 @@ impl<St> Polygon<St> {
     }
 }
 
-pub(super) fn into_fragments(batch: Vec<Polygon<Normalized>>) -> Vec<Polygon<Fragment>> {
-    let ptr = batch.as_ptr().cast::<Polygon<Fragment>>();
+pub(super) fn into_fragments<Sp>(
+    batch: Vec<Polygon<Sp, Normalized>>,
+) -> Vec<Polygon<Sp, Fragment>> {
+    assert_layout::<Sp, Normalized, Sp, Fragment>();
+    let ptr = batch.as_ptr().cast::<Polygon<Sp, Fragment>>();
     let capacity = batch.capacity();
     let fragments: Vec<_> = batch
         .into_iter()
@@ -656,9 +751,10 @@ pub(super) fn into_fragments(batch: Vec<Polygon<Normalized>>) -> Vec<Polygon<Fra
     fragments
 }
 
-pub(super) fn retag_empty<A, B>(batch: Vec<Polygon<A>>) -> Vec<Polygon<B>> {
-    debug_assert!(batch.is_empty());
-    let ptr = batch.as_ptr().cast::<Polygon<B>>();
+pub(super) fn retag_empty<SA, A, SB, B>(batch: Vec<Polygon<SA, A>>) -> Vec<Polygon<SB, B>> {
+    assert!(batch.is_empty(), "retag_empty takes an empty batch only");
+    assert_layout::<SA, A, SB, B>();
+    let ptr = batch.as_ptr().cast::<Polygon<SB, B>>();
     let capacity = batch.capacity();
     let retagged: Vec<_> = batch
         .into_iter()
@@ -672,11 +768,21 @@ pub(super) fn retag_empty<A, B>(batch: Vec<Polygon<A>>) -> Vec<Polygon<B>> {
     retagged
 }
 
+fn assert_layout<SA, A, SB, B>() {
+    const {
+        assert!(std::mem::size_of::<Polygon<SA, A>>() == std::mem::size_of::<Polygon<SB, B>>());
+        assert!(std::mem::align_of::<Polygon<SA, A>>() == std::mem::align_of::<Polygon<SB, B>>());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::geometry::poly::IntPoint;
     use crate::geometry::poly::ring::ring_has_noncollinear_points;
+    use crate::geometry::poly::{frame::grid::Grid, test_support::fixture};
+
+    const GRID: Grid<0> = Grid::new();
 
     #[test]
     fn builder_rejected_outer_recycles_shell_and_yields_nothing() {
@@ -685,7 +791,7 @@ mod tests {
         let allocation = shell.as_ptr();
         pool.recycle(shell);
         assert!(
-            PolygonBuilder::new(&mut pool, 2)
+            PolygonBuilder::new(GRID.space(), &mut pool, 2)
                 .push_outer(|outer| {
                     outer.push(IntPoint::new(0, 0));
                     false
@@ -699,7 +805,7 @@ mod tests {
         pool.recycle(reused);
         let mut masks = PinnedRings::default();
         assert!(
-            PinnedPolygonBuilder::new(&mut pool, &mut masks, 2)
+            PinnedPolygonBuilder::new(GRID.space(), &mut pool, &mut masks, 2)
                 .push_outer(|ring| {
                     ring.push_nonduplicate(IntPoint::new(1, 1), true);
                     false
@@ -721,7 +827,7 @@ mod tests {
     #[test]
     fn compact_rejected_outer_consumes_polygon() {
         let mut pool = ContourPool::default();
-        let polygon = Polygon::from_legacy(vec![square(0, 12), square(1, 3)]).expect("outer");
+        let polygon = fixture(GRID.space(), vec![square(0, 12), square(1, 3)]).expect("outer");
         assert!(
             polygon
                 .compact(&mut pool, |role, _| {
@@ -733,7 +839,7 @@ mod tests {
         assert_eq!(pool.contours.len(), 2);
 
         let mut masks = PinnedRings::default();
-        let polygon = Polygon::from_legacy(vec![square(0, 12), square(1, 3)]).expect("outer");
+        let polygon = fixture(GRID.space(), vec![square(0, 12), square(1, 3)]).expect("outer");
         let pinned = Pinned::fill(polygon, &mut masks, |_, ring, flags| {
             flags.resize(ring.len(), true);
         });
@@ -751,12 +857,15 @@ mod tests {
     #[test]
     fn compact_keeps_hole_order() {
         let holes = [square(1, 3), square(4, 6), square(7, 9)];
-        let polygon = Polygon::from_legacy(vec![
-            square(0, 12),
-            holes[0].clone(),
-            holes[1].clone(),
-            holes[2].clone(),
-        ])
+        let polygon = fixture(
+            GRID.space(),
+            vec![
+                square(0, 12),
+                holes[0].clone(),
+                holes[1].clone(),
+                holes[2].clone(),
+            ],
+        )
         .expect("outer");
         let mut pool = ContourPool::default();
         let compacted = polygon
@@ -769,7 +878,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "pinned ring count does not match shape ring count")]
     fn pinned_point_iteration_rejects_missing_ring_masks() {
-        let polygon = Polygon::from_legacy(vec![square(0, 8)]).expect("outer");
+        let polygon = fixture(GRID.space(), vec![square(0, 8)]).expect("outer");
         let mut masks = PinnedRings::default();
         let pinned = masks.pair_fixture(polygon);
         assert_eq!(pinned.pinned_points().count(), 0);
@@ -779,8 +888,11 @@ mod tests {
     fn pins_follow_ring_ordinal_not_length() {
         let removed = square(1, 3);
         let kept = square(4, 6);
-        let polygon =
-            Polygon::from_legacy(vec![square(0, 8), removed.clone(), kept.clone()]).expect("outer");
+        let polygon = fixture(
+            GRID.space(),
+            vec![square(0, 8), removed.clone(), kept.clone()],
+        )
+        .expect("outer");
         let mut masks = PinnedRings::default();
         let mut pool = ContourPool::default();
         let pinned = Pinned::fill(polygon, &mut masks, |_, ring, flags| {
@@ -802,7 +914,7 @@ mod tests {
     #[test]
     #[should_panic(expected = "pinned ring point count does not match pin flag count")]
     fn pinned_ref_lengths_checked_per_ring() {
-        let polygon = Polygon::from_legacy(vec![square(0, 8), square(1, 3)]).expect("outer");
+        let polygon = fixture(GRID.space(), vec![square(0, 8), square(1, 3)]).expect("outer");
         let mut masks = PinnedRings::default();
         masks.fill_for(&polygon, |role, ring, flags| {
             flags.resize(ring.len() - usize::from(role == RingRole::Hole), false);
@@ -810,31 +922,12 @@ mod tests {
     }
 
     #[test]
-    fn rescale_shift_zero_copies_verbatim() {
-        let points = vec![
-            IntPoint::new(1, 1),
-            IntPoint::new(3, 3),
-            IntPoint::new(1, 3),
-            IntPoint::new(3, 1),
-        ];
-        let source = Polygon::from_clipped_outer(points.clone(), 0);
-        let mut input_masks = PinnedRings::default();
-        let source = input_masks.fill_for(&source, |_, _, flags| {
-            flags.extend([false, true, false, true]);
-        });
-        let mut output_masks = PinnedRings::default();
-        let mut pool = ContourPool::default();
-        let copy = super::super::space::rescale(source, 0, &mut pool, &mut output_masks)
-            .expect("zero shift preserves the crossing");
-        assert!(copy.pinned_points().eq([points[1], points[3]]));
-        assert_eq!(copy.unpin().outer(), &points);
-    }
-
-    #[test]
     fn into_fragments_reuses_allocation() {
         let mut batch = Vec::with_capacity(8);
-        batch.push(Polygon::from_cleaned(vec![square(0, 8)]));
-        let ptr = batch.as_ptr().cast::<Polygon<Fragment>>();
+        batch.push(Polygon::from_cleaned(GRID.space(), vec![square(0, 8)]));
+        let ptr = batch
+            .as_ptr()
+            .cast::<Polygon<super::super::frame::Base<0>, Fragment>>();
         let capacity = batch.capacity();
         let fragments = into_fragments(batch);
         assert_eq!(fragments.as_ptr(), ptr);
@@ -850,7 +943,7 @@ mod tests {
             IntPoint::new(2048, 1024),
         ];
         let mut pool = ContourPool::default();
-        let polygon = PolygonBuilder::new(&mut pool, 1)
+        let polygon = PolygonBuilder::new(GRID.space(), &mut pool, 1)
             .push_outer(|ring| {
                 ring.extend_from_slice(&points);
                 ring_has_noncollinear_points(ring)
@@ -858,5 +951,12 @@ mod tests {
             .expect("crossing ring encloses fill")
             .finish();
         assert_eq!(polygon.outer().as_slice(), &points);
+    }
+
+    #[test]
+    #[should_panic(expected = "retag_empty takes an empty batch only")]
+    fn retag_empty_panics_on_nonempty_batch() {
+        let shape = fixture(GRID.space(), vec![square(0, 8)]).expect("outer");
+        let _: Vec<Polygon<Unplaced, Extracted>> = retag_empty(vec![shape]);
     }
 }

@@ -34,6 +34,7 @@ use crate::geometry::overlay::port::segment::BuildSegments;
 use crate::geometry::overlay::port::segment::Segment;
 use crate::geometry::overlay::port::segment::ShapeCountBoolean;
 use crate::geometry::overlay::port::split::SplitSolver;
+use crate::geometry::poly::frame::Unplaced;
 use crate::geometry::poly::polygon::{Extracted, Polygon};
 
 /// Configuration options for polygon Boolean operations using [`Overlay`].
@@ -137,7 +138,7 @@ impl Overlay {
         self.segments.clear();
     }
 
-    pub fn recycle_shapes(&mut self, shapes: &mut Vec<Polygon<Extracted>>) {
+    pub fn recycle_shapes(&mut self, shapes: &mut Vec<Polygon<Unplaced, Extracted>>) {
         let mut buffer = self.boolean_buffer.take().unwrap_or_default();
         buffer.recycle_shapes(shapes);
         self.boolean_buffer = Some(buffer);
@@ -163,7 +164,7 @@ impl Overlay {
     /// - `overlay_rule`: The boolean operation rule to apply, determining how shapes are combined or subtracted.
     /// - `fill_rule`: Specifies the rule for determining filled areas within the shapes, influencing how the resulting graph represents intersections and unions.
     ///
-    /// Each output `Polygon<Extracted>` carries one outer and its bound
+    /// Each output `Polygon<Unplaced, Extracted>` carries one outer and its bound
     /// holes. Rings keep the configured winding and omit a closing duplicate.
     ///
     /// Allocating convenience wrapper over `overlay_into_nested`; production
@@ -174,7 +175,7 @@ impl Overlay {
         &mut self,
         overlay_rule: OverlayRule,
         fill_rule: FillRule,
-    ) -> Vec<Polygon<Extracted>> {
+    ) -> Vec<Polygon<Unplaced, Extracted>> {
         let mut out = Vec::new();
         self.overlay_into_nested(overlay_rule, fill_rule, &mut out);
         out
@@ -191,7 +192,7 @@ impl Overlay {
         &mut self,
         overlay_rule: OverlayRule,
         fill_rule: FillRule,
-        out: &mut Vec<Polygon<Extracted>>,
+        out: &mut Vec<Polygon<Unplaced, Extracted>>,
     ) {
         self.recycle_shapes(out);
         self.split_solver

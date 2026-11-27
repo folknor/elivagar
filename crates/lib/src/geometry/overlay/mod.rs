@@ -17,6 +17,7 @@
 
 mod port;
 
+use crate::geometry::poly::frame::Unplaced;
 use crate::geometry::poly::polygon::{ContourPool, Extracted, Polygon};
 use crate::geometry::polygon::Area;
 use port::FillRule;
@@ -69,7 +70,7 @@ impl BoolOverlay {
     pub(in crate::geometry) fn overlay_nested(
         &mut self,
         rule: BoolRule,
-        out: &mut Vec<Polygon<Extracted>>,
+        out: &mut Vec<Polygon<Unplaced, Extracted>>,
     ) {
         self.sync_options();
         self.inner
@@ -79,7 +80,7 @@ impl BoolOverlay {
     pub(in crate::geometry) fn simplify_contour_into(
         &mut self,
         contour: &[IntPoint],
-        out: &mut Vec<Polygon<Extracted>>,
+        out: &mut Vec<Polygon<Unplaced, Extracted>>,
     ) -> bool {
         self.sync_options();
         self.inner
@@ -87,7 +88,7 @@ impl BoolOverlay {
     }
 
     #[cfg(test)]
-    pub(in crate::geometry) fn recycle(&mut self, shapes: &mut Vec<Polygon<Extracted>>) {
+    pub(in crate::geometry) fn recycle(&mut self, shapes: &mut Vec<Polygon<Unplaced, Extracted>>) {
         self.inner.recycle_shapes(shapes);
     }
 
@@ -136,14 +137,14 @@ fn overlay_options(min_area: Area) -> IntOverlayOptions {
 mod tests {
     use crate::geometry::poly::{RawPolygonFixture as Shape, RawPolygonFixtures as Shapes};
 
-    fn project(batch: &[Polygon<Extracted>]) -> Shapes {
+    fn project(batch: &[Polygon<Unplaced, Extracted>]) -> Shapes {
         batch
             .iter()
             .map(|p| p.rings().map(|(_, r)| r.clone()).collect())
             .collect()
     }
 
-    fn extracted_fixture(rings: Shape) -> Polygon<Extracted> {
+    fn extracted_fixture(rings: Shape) -> Polygon<Unplaced, Extracted> {
         let mut rings = rings.into_iter();
         let mut component = Polygon::from_extracted_outer(
             rings.next().expect("fixture outer"),
@@ -479,7 +480,11 @@ mod tests {
         ring
     }
 
-    fn assert_hole_owner(shapes: &[Polygon<Extracted>], hole: &[(i32, i32)], outer: &[(i32, i32)]) {
+    fn assert_hole_owner(
+        shapes: &[Polygon<Unplaced, Extracted>],
+        hole: &[(i32, i32)],
+        outer: &[(i32, i32)],
+    ) {
         let hole = canonical(&contour(hole));
         let owners: Vec<_> = shapes
             .iter()
@@ -495,7 +500,11 @@ mod tests {
         assert_eq!(hole_count, 1);
     }
 
-    fn subject_union(engine: &mut BoolOverlay, shape: &Shape, out: &mut Vec<Polygon<Extracted>>) {
+    fn subject_union(
+        engine: &mut BoolOverlay,
+        shape: &Shape,
+        out: &mut Vec<Polygon<Unplaced, Extracted>>,
+    ) {
         engine.clear();
         engine.add_shape(shape, ShapeType::Subject);
         engine.overlay_nested(BoolRule::Subject, out);
@@ -598,7 +607,7 @@ mod tests {
         engine: &mut BoolOverlay,
         shape: &Shape,
         clip: Option<&Contour>,
-        out: &mut Vec<Polygon<Extracted>>,
+        out: &mut Vec<Polygon<Unplaced, Extracted>>,
     ) {
         engine.clear();
         engine.add_shape(shape, ShapeType::Subject);
@@ -647,7 +656,7 @@ mod tests {
         cw.reverse();
         for ring in [ccw, cw] {
             for (min_area, survives) in [(15, true), (16, true), (17, false)] {
-                let out = crate::geometry::int_ocean::normalize(
+                let out = crate::geometry::poly::boolean::normalize(
                     vec![ring.clone()],
                     Area::from_u64(min_area),
                 );
@@ -660,7 +669,7 @@ mod tests {
     fn engine_output_replaces_a_dirty_buffer() {
         // Every entry point must replace `out`, never append to it: hole
         // binding scans all of `out`, so a stale shape could steal a hole.
-        let dirty = || -> Vec<Polygon<Extracted>> {
+        let dirty = || -> Vec<Polygon<Unplaced, Extracted>> {
             let mut shapes = padded(PANIC_INPUT, 31)
                 .into_iter()
                 .map(|ring| extracted_fixture(vec![ring]))

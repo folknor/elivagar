@@ -376,6 +376,13 @@ the git root). The baseline state stays committed in elivagar's repo -
 rotation atomicity and review prominence require it - with
 `elivagar-corpus` as its sole reader and writer.
 
+Use `regress --raw-exact` to verify a byte-preserving change. It compares
+the stored blob at every tile address present in either archive, using
+run spans to share work. It skips semantic hashing and decoding and compares
+neither metadata nor directory layout. Exit 0 means every address has identical
+stored bytes. Exit 1 reports the counts and the first differing and missing
+tile addresses when present. Exit 3 means the comparison could not complete.
+
 ## History
 
 Designed and landed 2026-07-15, the same day the stale-ocean-artifact

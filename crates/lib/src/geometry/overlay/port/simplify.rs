@@ -9,6 +9,7 @@ use crate::geometry::overlay::port::extract::OverlayRule;
 use crate::geometry::overlay::port::point::IntPoint;
 use crate::geometry::overlay::port::segment::BuildSegments;
 use crate::geometry::overlay::port::{Overlay, ShapeType};
+use crate::geometry::poly::frame::Unplaced;
 use crate::geometry::poly::polygon::{Extracted, Polygon};
 
 enum ContourFillDirection {
@@ -31,7 +32,7 @@ impl Overlay {
         &mut self,
         contour: &[IntPoint],
         fill_rule: FillRule,
-        out: &mut Vec<Polygon<Extracted>>,
+        out: &mut Vec<Polygon<Unplaced, Extracted>>,
     ) -> bool {
         self.simplify_contour_into_slow(contour, fill_rule, out)
     }
@@ -44,7 +45,7 @@ impl Overlay {
         &mut self,
         contour: &[IntPoint],
         fill_rule: FillRule,
-        out: &mut Vec<Polygon<Extracted>>,
+        out: &mut Vec<Polygon<Unplaced, Extracted>>,
     ) -> bool {
         self.recycle_shapes(out);
         self.clear();

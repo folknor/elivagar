@@ -18,6 +18,12 @@ Shortbread vector tile generator. Reads OSM PBF files and produces PMTiles v3 ar
 
 - Never read or write from `/tmp`. All data lives in the project.
 - Never run raw `cargo`, `curl`, `pkill`. Use `brokkr`.
+- Never run a built binary directly (`elivagar`, `elivagar-corpus`,
+  `elivagar-devkit`, `elivagar-datasets`, `elivagar-tools`, or any other
+  binary), even where a sandbox or allowlist permits it.
+  Every run goes through `brokkr run` or `brokkr bench`: brokkr's machine-wide
+  lock is what keeps a run from competing with builds and benches from other
+  projects on this host.
 
 ## Brokkr tool
 
@@ -92,7 +98,7 @@ brokkr run elivagar-corpus -- check|bless|render|render-manifest|rings|mutate
 brokkr run elivagar-corpus -- regress [--dataset D] [--variant V]
            [--commit H | --file P]
            (--against PATH | --against-commit H) [--against-variant V]
-           [--tol N --max-moved M ...] [--json]
+           [--raw-exact | --tol N --max-moved M ...] [--json]
 brokkr run elivagar-corpus -- stats [--dataset D] [--variant V]
            [--commit H | --file P]       # per-zoom tiles, distinct payloads, sizes
 brokkr run elivagar-corpus -- compare-tiles <file_a> <file_b> [--sample N]
@@ -462,6 +468,11 @@ hole-containment changes). Ocean features match geometrically (their ids
 are synthetic). Exit 0 only if nothing structural; the report prints
 per-zoom/layer counters and displacement percentiles. Design and gates
 settled in the spec-5 output-regression landing (see git history).
+
+For output-neutral changes, `--raw-exact` compares stored tile blobs at
+every address in either archive. It skips semantic decoding and ignores
+metadata, directory layout and provenance. Exit 1 reports the first
+differing and missing tile addresses when present.
 
 Comparing a locations archive against a raw build reports a six-figure
 structural diff for two correct builds, as 2026-07-09 and 2026-07-14 showed.

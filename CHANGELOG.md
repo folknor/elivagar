@@ -62,6 +62,9 @@
   told apart. Readers that ignore unknown `build` members, as 0.2.0 does,
   are unaffected.
 
+- Internally, polygon geometry, clip rectangles and pins carry their base
+  grid types, and per-cell zoom coordinates stay inside cell emission.
+
 ## 0.2.0 - 2026-11-15
 
 - Archives built from a published crate now stamp the commit recorded in

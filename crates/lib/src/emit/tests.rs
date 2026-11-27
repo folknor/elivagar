@@ -444,15 +444,9 @@ fn assert_simple_record_rings(records: &[SortRecord]) {
 #[test]
 fn point_emits_nothing_for_empty_coords() {
     let m = test_layer_match(Layer::Pois, GeomExpect::Point);
-    let bbox = MercBbox {
-        min_x: 0.0,
-        min_y: 0.0,
-        max_x: 1.0,
-        max_y: 1.0,
-    };
     let mut records = Vec::new();
     let mut scratch = PointEmitScratch::new();
-    let count = emit_point_or_centroid(1, &[], None, &bbox, &m, 0, 0, &mut records, &mut scratch);
+    let count = emit_point_or_centroid(1, &[], None, &m, 0, 0, &mut records, &mut scratch);
     assert_eq!(count, 0);
     assert!(records.is_empty());
 }
@@ -461,25 +455,9 @@ fn point_emits_nothing_for_empty_coords() {
 fn point_record_preserves_id_geometry_and_tags() {
     let m = test_layer_match(Layer::Pois, GeomExpect::Point);
     let coords = [Point { x: 0.5, y: 0.5 }];
-    let bbox = MercBbox {
-        min_x: 0.0,
-        min_y: 0.0,
-        max_x: 1.0,
-        max_y: 1.0,
-    };
     let mut records = Vec::new();
     let mut scratch = PointEmitScratch::new();
-    emit_point_or_centroid(
-        42,
-        &coords,
-        None,
-        &bbox,
-        &m,
-        0,
-        0,
-        &mut records,
-        &mut scratch,
-    );
+    emit_point_or_centroid(42, &coords, None, &m, 0, 0, &mut records, &mut scratch);
     assert_eq!(records.len(), 1);
 
     let rec = &records[0];
@@ -550,17 +528,7 @@ fn addresses_use_centroid_only_for_convex_polygons_without_holes() {
     ] {
         let mut records = Vec::new();
         let mut scratch = PointEmitScratch::new();
-        emit_point_or_centroid(
-            42,
-            ring,
-            Some(&holes),
-            &merc_bbox(ring),
-            &m,
-            0,
-            0,
-            &mut records,
-            &mut scratch,
-        );
+        emit_point_or_centroid(42, ring, Some(&holes), &m, 0, 0, &mut records, &mut scratch);
         assert_eq!(records.len(), 1);
         let layer = decode_to_layer(&records[0].data);
         let points = decode_commands_to_abs_coords(&layer.features()[0].geometry);
@@ -619,7 +587,6 @@ fn water_label_centroid_subtracts_holes_and_ignores_vertex_density() {
             42,
             &ring,
             Some(&[hole]),
-            &merc_bbox(&ring),
             &m,
             0,
             0,
@@ -713,25 +680,9 @@ fn emit_point_multi_zoom_tile_ids_differ() {
     let m = test_layer_match(Layer::Pois, GeomExpect::Point);
     // Use a point clearly inside one z1 tile (not on a boundary)
     let coords = [Point { x: 0.25, y: 0.25 }];
-    let bbox = MercBbox {
-        min_x: 0.25,
-        min_y: 0.25,
-        max_x: 0.25,
-        max_y: 0.25,
-    };
     let mut records = Vec::new();
     let mut scratch = PointEmitScratch::new();
-    emit_point_or_centroid(
-        7,
-        &coords,
-        None,
-        &bbox,
-        &m,
-        0,
-        1,
-        &mut records,
-        &mut scratch,
-    );
+    emit_point_or_centroid(7, &coords, None, &m, 0, 1, &mut records, &mut scratch);
 
     // Should get 1 record at z=0 and 1 record at z=1 = 2 total
     assert_eq!(records.len(), 2);
@@ -2541,20 +2492,16 @@ fn relation_pins_survive_world_translation() {
 fn fanout_count_includes_buffer_neighbours() {
     // The bbox fits entirely inside one tile, but all four buffered
     // cells at this corner can receive its polygon.
-    let rect = IntRect {
-        min_x: 4100,
-        min_y: 4100,
-        max_x: 4200,
-        max_y: 4200,
-    };
-    assert_eq!(tile_count_for_base_rect(rect, 2, 2), 4);
-    let rect_base = IntRect {
-        min_x: rect.min_x << 12,
-        min_y: rect.min_y << 12,
-        max_x: rect.max_x << 12,
-        max_y: rect.max_y << 12,
-    };
-    assert_eq!(tile_count_for_base_rect(rect_base, 14, 2), 4);
+    let rect = Rect::new(Grid::<2>::new().space(), 4100, 4100, 4200, 4200);
+    assert_eq!(Grid::<2>::new().cover(rect, 2, TILE_BUFFER_I32).count(), 4);
+    let rect_base = Rect::new(
+        OSM_GRID.space(),
+        rect.min_x() << 12,
+        rect.min_y() << 12,
+        rect.max_x() << 12,
+        rect.max_y() << 12,
+    );
+    assert_eq!(tile_count_for_base_rect(rect_base, 2), 4);
 }
 
 fn pt(x: f64, y: f64) -> Point {
@@ -2574,7 +2521,7 @@ fn square(min: f64, max: f64) -> Vec<Point> {
 fn brute_force_zoom_set(merc: &[Point], z_lo: u8, z_hi: u8) -> Vec<u8> {
     let mut out = Vec::new();
     for z in (z_lo..=z_hi).rev() {
-        if z < OSM_POLYGON_MAX_Z && geometry::simplify::merc_bbox_is_subpixel(merc, z) {
+        if z < MAX_ZOOM && geometry::simplify::merc_bbox_is_subpixel(merc, z) {
             break;
         }
         out.push(z);
@@ -2613,7 +2560,8 @@ fn zoom_set_parity_bruteforce() {
 #[test]
 fn cap_suffix_property() {
     let mut pool = ContourPool::default();
-    let shape = quantize_polygon_into(&square(0.1, 0.9), &[], OSM_POLYGON_MAX_Z, &mut pool)
+    let shape = OSM_GRID
+        .quantize_into(&square(0.1, 0.9), &[], &mut pool)
         .expect("an in-world square is representable")
         .expect("a square survives quantization");
     let mut cap_events = Vec::new();

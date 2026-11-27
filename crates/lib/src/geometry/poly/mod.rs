@@ -2,8 +2,7 @@
 //!
 //! OSM and ocean inputs use the same [`pyramid`] for polygon emission.
 //! [`polygon::Polygon`] carries the ring roles and pipeline state.
-//! [`space`] quantizes once on the chosen base grid in MVT extent units and
-//! rescales to lower zooms. [`ring`] handles ring cleanup, orientation, area
+//! [`frame`] quantizes on the base grid and confines zoom coordinates to cell emission. [`ring`] handles ring cleanup, orientation, area
 //! and pin masks. [`simplify`] provides integer simplification and thinning.
 //! [`boolean`] wraps the in-tree [`super::overlay`] engine for Simplify and
 //! Intersect with NonZero fill. [`clip_rect`] supplies a rectangle fast path,
@@ -12,6 +11,7 @@
 pub(crate) mod boolean;
 mod clip_rect;
 mod encode;
+pub(crate) mod frame;
 pub(crate) mod polygon;
 pub(crate) mod pyramid;
 pub(crate) mod ring;
@@ -30,7 +30,7 @@ use simplify::{DpScratch, VwScratch};
 use std::ops::Range;
 
 #[cfg(test)]
-mod test_support;
+pub(crate) mod test_support;
 
 pub(crate) struct IntEmitScratch {
     tile_points: Vec<(i32, i32)>,
@@ -55,7 +55,7 @@ impl IntEmitScratch {
         }
     }
 
-    fn recycle_batch<St>(&mut self, batch: &mut Vec<polygon::Polygon<St>>) {
+    fn recycle_batch<Sp, St>(&mut self, batch: &mut Vec<polygon::Polygon<Sp, St>>) {
         let pool = self.overlay.contour_pool();
         for polygon in batch.drain(..) {
             pool.recycle(polygon.into_storage());
@@ -72,7 +72,7 @@ impl IntEmitScratch {
         shell
     }
 
-    fn recycle_polygon<St>(&mut self, polygon: polygon::Polygon<St>) {
+    fn recycle_polygon<Sp, St>(&mut self, polygon: polygon::Polygon<Sp, St>) {
         self.overlay.contour_pool().recycle(polygon.into_storage());
     }
 }

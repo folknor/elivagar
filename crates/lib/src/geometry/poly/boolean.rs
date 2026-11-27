@@ -1,19 +1,20 @@
 //! NonZero polygon normalization and intersection through the in-tree
 //! overlay engine. Normalization uses its Subject operation (Simplify).
 
+use super::frame::{Space, SpaceTag, Unplaced};
+use super::polygon::Rect;
 use super::polygon::{Draft, Extracted, Normalized, Polygon, PolygonView, RingRole, retag_empty};
 use super::ring::{clean_contour_in_place, orient_ring, ring_is_valid, true_area};
-use super::space::IntRect;
 use super::{Contour, IntEmitScratch, IntPoint};
 #[cfg(test)]
 use super::{RawPolygonFixture as Shape, RawPolygonFixtures as Shapes};
 use crate::geometry::overlay::{BoolRule, ShapeType};
 use crate::geometry::polygon::Area;
 
-fn begin_output(
+fn begin_output<Sp: SpaceTag>(
     scratch: &mut IntEmitScratch,
-    out: &mut Vec<Polygon<Normalized>>,
-) -> Vec<Polygon<Extracted>> {
+    out: &mut Vec<Polygon<Sp, Normalized>>,
+) -> Vec<Polygon<Unplaced, Extracted>> {
     scratch.recycle_batch(out);
     retag_empty(std::mem::take(out))
 }
@@ -27,17 +28,20 @@ pub(super) fn clean_ring(role: RingRole, ring: &mut Contour, min_area: Area) -> 
     true
 }
 
-fn finish_output(
+fn finish_output<Sp: SpaceTag>(
+    space: Space<Sp>,
     scratch: &mut IntEmitScratch,
-    raw: Vec<Polygon<Extracted>>,
+    raw: Vec<Polygon<Unplaced, Extracted>>,
     min_area: Area,
-    out: &mut Vec<Polygon<Normalized>>,
+    out: &mut Vec<Polygon<Sp, Normalized>>,
 ) {
     let pool = scratch.overlay.contour_pool();
     *out = raw
         .into_iter()
         .filter_map(|polygon| {
-            Polygon::clean(polygon, pool, |role, ring| clean_ring(role, ring, min_area))
+            Polygon::clean(space, polygon, pool, |role, ring| {
+                clean_ring(role, ring, min_area)
+            })
         })
         .collect();
 }
@@ -47,18 +51,25 @@ fn finish_output(
 pub(crate) fn normalize(shape: Shape, min_area: Area) -> Shapes {
     let mut scratch = IntEmitScratch::new();
     let mut out = Vec::new();
-    normalize_legacy_into(&mut scratch, shape, min_area, &mut out);
+    normalize_legacy_into(
+        super::frame::grid::Grid::<0>::new().space(),
+        &mut scratch,
+        shape,
+        min_area,
+        &mut out,
+    );
     out.into_iter().map(Polygon::into_storage).collect()
 }
 
 #[cfg(test)]
-pub(super) fn normalize_legacy_into(
+pub(super) fn normalize_legacy_into<Sp: SpaceTag>(
+    space: Space<Sp>,
     scratch: &mut IntEmitScratch,
     shape: Shape,
     min_area: Area,
-    out: &mut Vec<Polygon<Normalized>>,
+    out: &mut Vec<Polygon<Sp, Normalized>>,
 ) {
-    if let Some(polygon) = Polygon::from_legacy(shape) {
+    if let Some(polygon) = super::test_support::fixture(space, shape) {
         normalize_into(scratch, polygon, min_area, out);
     } else {
         scratch.recycle_batch(out);
@@ -66,12 +77,13 @@ pub(super) fn normalize_legacy_into(
 }
 
 #[hotpath::measure]
-pub(crate) fn normalize_into(
+pub(crate) fn normalize_into<Sp: SpaceTag>(
     scratch: &mut IntEmitScratch,
-    shape: Polygon<Draft>,
+    shape: Polygon<Sp, Draft>,
     min_area: Area,
-    out: &mut Vec<Polygon<Normalized>>,
+    out: &mut Vec<Polygon<Sp, Normalized>>,
 ) {
+    let space = shape.space();
     let mut raw = begin_output(scratch, out);
     scratch.overlay.min_output_area = min_area;
     if shape.holes().is_empty() {
@@ -82,13 +94,15 @@ pub(crate) fn normalize_into(
             .simplify_contour_into(shape.outer(), &mut raw)
         {
             scratch.recycle_polygon(shape);
-            finish_output(scratch, raw, min_area, out);
+            finish_output(space, scratch, raw, min_area, out);
             return;
         }
         *out = retag_empty(raw);
-        if let Some(clean) = Polygon::clean(shape, scratch.overlay.contour_pool(), |role, ring| {
-            clean_ring(role, ring, min_area)
-        }) {
+        if let Some(clean) =
+            Polygon::clean_draft(shape, scratch.overlay.contour_pool(), |role, ring| {
+                clean_ring(role, ring, min_area)
+            })
+        {
             out.push(clean);
         }
         return;
@@ -100,44 +114,56 @@ pub(crate) fn normalize_into(
     }
     scratch.recycle_polygon(shape);
     scratch.overlay.overlay_nested(BoolRule::Subject, &mut raw);
-    finish_output(scratch, raw, min_area, out);
+    finish_output(space, scratch, raw, min_area, out);
 }
 
-/// Normalize a contour stream using each contour's original winding.
-pub(crate) fn normalize_contours_into<'a>(
+/// Normalize pieces in stored ring order using their original winding.
+pub(crate) fn normalize_pieces_into<Sp: SpaceTag>(
     scratch: &mut IntEmitScratch,
-    contours: impl Iterator<Item = &'a Contour>,
+    pieces: &[impl PolygonView<Sp>],
     min_area: Area,
-    out: &mut Vec<Polygon<Normalized>>,
+    out: &mut Vec<Polygon<Sp, Normalized>>,
 ) {
+    let Some(first) = pieces.first() else {
+        scratch.recycle_batch(out);
+        return;
+    };
+    let space = first.space();
     let mut raw = begin_output(scratch, out);
     scratch.overlay.min_output_area = min_area;
     scratch.overlay.clear();
-    for contour in contours {
+    for (_, contour) in pieces.iter().flat_map(PolygonView::rings) {
         scratch.overlay.add_contour(contour, ShapeType::Subject);
     }
     scratch.overlay.overlay_nested(BoolRule::Subject, &mut raw);
-    finish_output(scratch, raw, min_area, out);
+    finish_output(space, scratch, raw, min_area, out);
 }
 
 #[cfg(test)]
-pub(super) fn intersect_rect(shape: &Shape, rect: IntRect, min_area: Area) -> Shapes {
+pub(super) fn intersect_rect<Sp: SpaceTag>(
+    shape: &Shape,
+    rect: Rect<Sp>,
+    min_area: Area,
+) -> Shapes {
     let mut scratch = IntEmitScratch::new();
     let mut out = Vec::new();
-    intersect_rect_into(&mut scratch, shape, rect, min_area, &mut out);
+    if let Some(shape) = super::test_support::fixture(rect.space(), shape.clone()) {
+        intersect_rect_into(&mut scratch, &shape, rect, min_area, &mut out);
+    }
     out.into_iter().map(Polygon::into_storage).collect()
 }
 
 #[hotpath::measure]
-pub(crate) fn intersect_rect_into(
+pub(crate) fn intersect_rect_into<Sp: SpaceTag>(
     scratch: &mut IntEmitScratch,
-    shape: &impl PolygonView,
-    rect: IntRect,
+    shape: &impl PolygonView<Sp>,
+    rect: Rect<Sp>,
     min_area: Area,
-    out: &mut Vec<Polygon<Normalized>>,
+    out: &mut Vec<Polygon<Sp, Normalized>>,
 ) {
+    let space = shape.space();
     let mut raw = begin_output(scratch, out);
-    if shape.ring_count() == 0 || rect.min_x >= rect.max_x || rect.min_y >= rect.max_y {
+    if shape.ring_count() == 0 || rect.min_x() >= rect.max_x() || rect.min_y() >= rect.max_y() {
         *out = retag_empty(raw);
         return;
     }
@@ -154,18 +180,18 @@ pub(crate) fn intersect_rect_into(
     scratch
         .overlay
         .overlay_nested(BoolRule::Intersect, &mut raw);
-    finish_output(scratch, raw, min_area, out);
+    finish_output(space, scratch, raw, min_area, out);
 }
 
 /// Shape-vs-shape Intersect. Production clipping is rect-vs-shape
 /// (`intersect_rect_into` and friends); this general form survives only for
 /// the coverage arithmetic in the simplifier property tests.
 #[cfg(test)]
-pub(super) fn intersect_shapes_into(
+pub(super) fn intersect_shapes_into<Sp: SpaceTag>(
     scratch: &mut IntEmitScratch,
-    subject: &impl PolygonView,
-    clip: &impl PolygonView,
-    out: &mut Vec<Polygon<Normalized>>,
+    subject: &impl PolygonView<Sp>,
+    clip: &impl PolygonView<Sp>,
+    out: &mut Vec<Polygon<Sp, Normalized>>,
 ) {
     let mut raw = begin_output(scratch, out);
     if subject.ring_count() == 0 || clip.ring_count() == 0 {
@@ -183,22 +209,24 @@ pub(super) fn intersect_shapes_into(
     scratch
         .overlay
         .overlay_nested(BoolRule::Intersect, &mut raw);
-    finish_output(scratch, raw, Area::ZERO, out);
+    finish_output(subject.space(), scratch, raw, Area::ZERO, out);
 }
 
-fn fill_rect_contour(out: &mut Contour, rect: IntRect) {
+fn fill_rect_contour<Sp: SpaceTag>(out: &mut Contour, rect: Rect<Sp>) {
     out.clear();
-    out.push(IntPoint::new(rect.min_x, rect.min_y));
-    out.push(IntPoint::new(rect.max_x, rect.min_y));
-    out.push(IntPoint::new(rect.max_x, rect.max_y));
-    out.push(IntPoint::new(rect.min_x, rect.max_y));
+    out.push(IntPoint::new(rect.min_x(), rect.min_y()));
+    out.push(IntPoint::new(rect.max_x(), rect.min_y()));
+    out.push(IntPoint::new(rect.max_x(), rect.max_y()));
+    out.push(IntPoint::new(rect.min_x(), rect.max_y()));
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::ring::point_in_contour;
     use super::super::test_support::{assert_winding, p, square_shape};
+    use super::super::{frame::grid::Grid, test_support::fixture};
     use super::*;
+    const GRID: Grid<0> = Grid::new();
 
     #[test]
     fn normalize_figure_8_input_to_two_simple_polygons() {
@@ -206,7 +234,7 @@ mod tests {
         let shapes = normalize(shape, Area::ZERO);
         assert_eq!(shapes.len(), 2);
         for shape in &shapes {
-            assert_winding(&Polygon::from_legacy(shape.clone()).expect("normalized polygon"));
+            assert_winding(&fixture(GRID.space(), shape.clone()).expect("normalized polygon"));
         }
     }
 
@@ -228,16 +256,7 @@ mod tests {
             p(10, 10),
             p(0, 10),
         ]];
-        let out = intersect_rect(
-            &shape,
-            IntRect {
-                min_x: 5,
-                min_y: 0,
-                max_x: 12,
-                max_y: 10,
-            },
-            Area::ZERO,
-        );
+        let out = intersect_rect(&shape, Rect::new(GRID.space(), 5, 0, 12, 10), Area::ZERO);
         assert_eq!(out.len(), 2);
     }
 
@@ -247,19 +266,10 @@ mod tests {
             vec![p(0, 0), p(10, 0), p(10, 10), p(0, 10)],
             vec![p(3, 3), p(3, 7), p(7, 7), p(7, 3)],
         ];
-        let out = intersect_rect(
-            &shape,
-            IntRect {
-                min_x: 0,
-                min_y: 0,
-                max_x: 10,
-                max_y: 10,
-            },
-            Area::ZERO,
-        );
+        let out = intersect_rect(&shape, Rect::new(GRID.space(), 0, 0, 10, 10), Area::ZERO);
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].len(), 2);
-        assert_winding(&Polygon::from_legacy(out[0].clone()).expect("normalized polygon"));
+        assert_winding(&fixture(GRID.space(), out[0].clone()).expect("normalized polygon"));
     }
 
     #[test]
@@ -268,16 +278,7 @@ mod tests {
             vec![p(0, 0), p(10, 0), p(10, 10), p(0, 10)],
             vec![p(4, -2), p(4, 5), p(6, 5), p(6, -2)],
         ];
-        let out = intersect_rect(
-            &shape,
-            IntRect {
-                min_x: 0,
-                min_y: 0,
-                max_x: 10,
-                max_y: 10,
-            },
-            Area::ZERO,
-        );
+        let out = intersect_rect(&shape, Rect::new(GRID.space(), 0, 0, 10, 10), Area::ZERO);
         assert!(!out.is_empty());
         assert!(out.iter().all(|shape| {
             !point_in_contour(5, 2, &shape[0])
@@ -288,18 +289,9 @@ mod tests {
     #[test]
     fn intersect_rect_output_winding_satisfies_invariant() {
         let shape = square_shape(0, 10);
-        let out = intersect_rect(
-            &shape,
-            IntRect {
-                min_x: 2,
-                min_y: 2,
-                max_x: 8,
-                max_y: 8,
-            },
-            Area::ZERO,
-        );
+        let out = intersect_rect(&shape, Rect::new(GRID.space(), 2, 2, 8, 8), Area::ZERO);
         assert_eq!(out.len(), 1);
-        assert_winding(&Polygon::from_legacy(out[0].clone()).expect("normalized polygon"));
+        assert_winding(&fixture(GRID.space(), out[0].clone()).expect("normalized polygon"));
     }
 
     #[test]
@@ -307,15 +299,10 @@ mod tests {
         // A shape whose ring rotation i_overlay would canonicalize: if the
         // containment fast path is taken, the ring comes back VERBATIM.
         let ring: Contour = vec![p(500, 500), p(900, 500), p(900, 900), p(500, 900)];
-        let shape = Polygon::from_legacy(vec![ring.clone()]).expect("fixture outer");
+        let shape = fixture(GRID.space(), vec![ring.clone()]).expect("fixture outer");
         let bb = shape.bbox();
-        let data = IntRect {
-            min_x: 0,
-            min_y: 0,
-            max_x: 4096,
-            max_y: 4096,
-        };
-        assert!(bb.min_x >= data.min_x && bb.max_x <= data.max_x);
+        let data = Rect::new(GRID.space(), 0, 0, 4096, 4096);
+        assert!(bb.min_x() >= data.min_x() && bb.max_x() <= data.max_x());
         // The skip is in ocean/emit.rs push_quantized_pieces; its observable
         // contract is verbatim passthrough - assert the geometric identity
         // the skip relies on: intersect of a contained shape equals itself

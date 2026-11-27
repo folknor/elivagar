@@ -379,8 +379,8 @@ impl From<crate::ocean::ShapefileError> for PipelineError {
 
 /// The ring-cap partition's indivisible-rect state is proven unreachable at
 /// its producer, so reaching it is an internal invariant violation.
-impl From<crate::geometry::pyramid::RingCapError> for PipelineError {
-    fn from(error: crate::geometry::pyramid::RingCapError) -> Self {
+impl From<crate::geometry::poly::frame::cell::RingCapError> for PipelineError {
+    fn from(error: crate::geometry::poly::frame::cell::RingCapError) -> Self {
         Self::internal("polygon emission").with_cause(error)
     }
 }
@@ -405,16 +405,13 @@ mod tests {
 
     #[test]
     fn ring_cap_and_node_store_errors_keep_their_class_and_cause() {
-        use crate::geometry::int_ocean::IntRect;
-        use crate::geometry::pyramid::RingCapError;
+        use crate::geometry::poly::frame::cell::RingCapError;
         use crate::node_index::NodeStoreError;
         let ring_cap = RingCapError {
-            rect: IntRect {
-                min_x: 0,
-                min_y: 0,
-                max_x: 1,
-                max_y: 1,
-            },
+            min_x: 0,
+            min_y: 0,
+            max_x: 1,
+            max_y: 1,
             contours: 501,
         };
         let err = PipelineError::from(ring_cap);

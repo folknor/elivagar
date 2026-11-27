@@ -1,29 +1,31 @@
-//! Integer polygon simplification and tile-window edge thinning.
+//! Integer polygon simplification, generic over the coordinate space.
 //!
 //! Douglas-Peucker chooses anchors by coordinate and distance, so rotating
 //! a ring's starting point does not change the choice for a simple ring.
 //! It simplifies the two chains between the anchors while preserving pins.
-//! Visvalingam-Whyatt and window thinning provide the other reduction steps.
+//! Visvalingam-Whyatt is the other primary simplifier. The edge-flag and
+//! tile-window thinning passes live with cell emission in `frame::cell`.
 
 #[cfg(test)]
-use super::IntEmitScratch;
-#[cfg(test)]
 use super::RawPolygonFixture as Shape;
-use super::polygon::{
-    ContourPool, Draft, Fragment, Pinned, PinnedRef, PinnedRings, Polygon, RingRole,
-};
-use super::pyramid::PyramidParams;
+use super::frame::SpaceTag;
+use super::polygon::{ContourPool, Draft, Pinned, RingRole};
 use super::ring::{
     PinnedRing, PinnedRingMut, orient_ring, push_nonduplicate, remove_closing_duplicate,
     ring_is_valid,
 };
-use super::space::{
-    PyramidCell, TILE_BUFFER_I32, TILE_EXTENT_I32, cell_tile_size_base, grid_shift,
+#[cfg(test)]
+use super::{
+    IntEmitScratch,
+    frame::grid::Grid,
+    polygon::{PinnedRings, Polygon},
+    test_support::fixture,
 };
+
 use super::{Contour, IntPoint};
-use crate::geometry::polygon::{self, Area2x, ExtentUnits, WINDOW_DP_TOL};
+use crate::geometry::polygon::{self, Area2x, ExtentUnits};
 use crate::ocean::OCEAN_VW_AREA_2X;
-use rustc_hash::FxHashSet;
+
 use std::{cmp::Reverse, collections::BinaryHeap};
 
 #[derive(Default)]
@@ -77,12 +79,12 @@ pub(super) struct DpScratch {
 }
 
 #[hotpath::measure]
-pub(super) fn simplify_pinned_dp<'m>(
-    shape: Pinned<'m, Draft>,
+pub(super) fn simplify_pinned_dp<'m, Sp: SpaceTag>(
+    shape: Pinned<'m, Sp, Draft>,
     tol: ExtentUnits,
     pool: &mut ContourPool,
     dp: &mut DpScratch,
-) -> Option<Pinned<'m, Draft>> {
+) -> Option<Pinned<'m, Sp, Draft>> {
     if tol.get() <= 0 {
         return Some(shape);
     }
@@ -94,12 +96,12 @@ pub(super) fn simplify_pinned_dp<'m>(
 }
 
 #[hotpath::measure]
-pub(super) fn simplify_pinned_vw<'m>(
-    shape: Pinned<'m, Draft>,
+pub(super) fn simplify_pinned_vw<'m, Sp: SpaceTag>(
+    shape: Pinned<'m, Sp, Draft>,
     threshold: Area2x,
     pool: &mut ContourPool,
     vw: &mut VwScratch,
-) -> Option<Pinned<'m, Draft>> {
+) -> Option<Pinned<'m, Sp, Draft>> {
     if threshold <= Area2x::ZERO {
         return Some(shape);
     }
@@ -117,7 +119,7 @@ fn simplify_shape_dp(
     tol: ExtentUnits,
     pins: Option<&mut PinnedRings>,
 ) {
-    let Some(polygon) = Polygon::from_legacy(std::mem::take(shape)) else {
+    let Some(polygon) = fixture(Grid::<0>::new().space(), std::mem::take(shape)) else {
         return;
     };
     let pool = scratch.overlay.contour_pool();
@@ -141,7 +143,7 @@ fn simplify_shape_vw(
     threshold: Area2x,
     pins: Option<&mut PinnedRings>,
 ) {
-    let Some(polygon) = Polygon::from_legacy(std::mem::take(shape)) else {
+    let Some(polygon) = fixture(Grid::<0>::new().space(), std::mem::take(shape)) else {
         return;
     };
     let pool = scratch.overlay.contour_pool();
@@ -472,117 +474,6 @@ fn farthest_from_segment(chain: &Contour, start: usize, end: usize) -> Option<(u
     best.map(|(idx, num, _, _)| (idx, num, den))
 }
 
-/// Second simplification pass over a zoom-scale shape at WINDOW_DP_TOL.
-/// Source junctions, supplied in zoom coordinates, and the endpoints of
-/// maximal in-window vertex runs stay pinned. The window is the 128-unit
-/// buffer of the cell's tile edge lines. Run endpoints include the cut
-/// vertices on clip lines, so fragment bounds survive while unpinned run
-/// interiors thin to WINDOW_DP_TOL fidelity.
-///
-/// Window membership uses the rounded coordinates. `build_edge_flags` checks
-/// the initial edge strips in base coordinates. With a two-bit downshift, x=513
-/// rounds to 128: outside the base strip of width 512, inside this strip.
-/// Sharing a post-rescale window would change first-pass pins, not just
-/// remove duplicate arithmetic. Preserve this distinction unless changing
-/// polygon output and rotating the durable ocean artifact is intended.
-pub(super) fn thin_window_runs(
-    shape_z: Polygon<Draft>,
-    cell: PyramidCell,
-    source_pins_z: Option<&FxHashSet<(i32, i32)>>,
-    flags_buf: &mut PinnedRings,
-    pool: &mut ContourPool,
-    dp: &mut DpScratch,
-) -> Option<Polygon<Draft>> {
-    let left = i64::from(cell.tx) * i64::from(TILE_EXTENT_I32);
-    let right = (i64::from(cell.tx) + 1) * i64::from(TILE_EXTENT_I32);
-    let top = i64::from(cell.ty) * i64::from(TILE_EXTENT_I32);
-    let bottom = (i64::from(cell.ty) + 1) * i64::from(TILE_EXTENT_I32);
-    let buffer = i64::from(TILE_BUFFER_I32);
-
-    let mut any_window = false;
-    let pinned = Pinned::fill(shape_z, flags_buf, |_, ring, flags| {
-        let n = ring.len();
-        let in_window = |p: IntPoint| {
-            near_line(i64::from(p.x), left, buffer)
-                || near_line(i64::from(p.x), right, buffer)
-                || near_line(i64::from(p.y), top, buffer)
-                || near_line(i64::from(p.y), bottom, buffer)
-        };
-        if let Some(pins) = source_pins_z {
-            flags.extend(ring.iter().map(|p| pins.contains(&(p.x, p.y))));
-        } else {
-            flags.resize(n, false);
-        }
-        for i in 0..n {
-            if !in_window(ring[i]) {
-                continue;
-            }
-            any_window = true;
-            let prev = ring[if i == 0 { n - 1 } else { i - 1 }];
-            let next = ring[if i + 1 < n { i + 1 } else { 0 }];
-            if !in_window(prev) || !in_window(next) {
-                flags[i] = true;
-            }
-        }
-    });
-    if any_window {
-        simplify_pinned_dp(pinned, WINDOW_DP_TOL, pool, dp).map(Pinned::unpin)
-    } else {
-        Some(pinned.unpin())
-    }
-}
-
-// Classify before rescale, retaining source junctions and segment crossings.
-// Do not replace this with the rounded window in `thin_window_runs`: at
-// maxz=2, z=0, tx=ty=0, (513, 8192) is outside every base edge strip but
-// rounds to (128, 2048), inside the left zoom-space strip. Both points fit
-// within that one tile. Rescale carries these flags forward (OR-ing flags
-// on collapsed vertices); rounding must not silently introduce new pins.
-pub(super) fn build_edge_flags<'a>(
-    shape: &'a Polygon<Fragment>,
-    params: &PyramidParams<'_>,
-    cell: PyramidCell,
-    out: &'a mut PinnedRings,
-) -> PinnedRef<'a, Fragment> {
-    let tile_size = cell_tile_size_base(params.zooms.grid(), cell.z);
-    let buffer = i64::from(TILE_BUFFER_I32) << grid_shift(params.zooms.grid(), cell.z);
-    let left = i64::from(cell.tx) * tile_size;
-    let right = i64::from(cell.tx + 1) * tile_size;
-    let top = i64::from(cell.ty) * tile_size;
-    let bottom = i64::from(cell.ty + 1) * tile_size;
-    out.fill_for(shape, |_, ring, flags| {
-        for p in ring {
-            let junction = params.pins.is_some_and(|pins| pins.contains(&(p.x, p.y)));
-            let edge_window = near_line(i64::from(p.x), left, buffer)
-                || near_line(i64::from(p.x), right, buffer)
-                || near_line(i64::from(p.y), top, buffer)
-                || near_line(i64::from(p.y), bottom, buffer);
-            flags.push(junction || edge_window);
-        }
-        if ring.len() >= 2 {
-            for i in 0..ring.len() {
-                let j = if i + 1 < ring.len() { i + 1 } else { 0 };
-                if segment_crosses_line(i64::from(ring[i].x), i64::from(ring[j].x), left)
-                    || segment_crosses_line(i64::from(ring[i].x), i64::from(ring[j].x), right)
-                    || segment_crosses_line(i64::from(ring[i].y), i64::from(ring[j].y), top)
-                    || segment_crosses_line(i64::from(ring[i].y), i64::from(ring[j].y), bottom)
-                {
-                    flags[i] = true;
-                    flags[j] = true;
-                }
-            }
-        }
-    })
-}
-
-fn near_line(v: i64, line: i64, buffer: i64) -> bool {
-    (v - line).abs() <= buffer
-}
-
-fn segment_crosses_line(a: i64, b: i64, line: i64) -> bool {
-    a.min(b) <= line && a.max(b) >= line && a != b
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::boolean::intersect_shapes_into;
@@ -603,68 +494,6 @@ mod tests {
         let mut pts: Vec<(i32, i32)> = ring.iter().map(|p| (p.x, p.y)).collect();
         pts.sort_unstable();
         pts
-    }
-
-    const WINDOW_CELL: PyramidCell = PyramidCell { z: 0, tx: 0, ty: 0 };
-    const INTERIOR_JUNCTION: IntPoint = IntPoint { x: 512, y: 1023 };
-
-    fn window_thinning_fixture() -> Shape {
-        vec![vec![
-            p(64, 256),
-            p(128, 256), // Collinear window-run endpoint.
-            p(1024, 256),
-            p(1024, 1024),
-            INTERIOR_JUNCTION, // One unit off the edge, outside the window.
-            p(64, 1024),
-            p(65, 640), // Unpinned detail inside the window run.
-        ]]
-    }
-
-    fn thin_window_fixture(shape: &Shape, pins: Option<&FxHashSet<(i32, i32)>>) -> Shape {
-        let mut pool = ContourPool::default();
-        let shape = Polygon::copy_from_view(shape, &mut pool);
-        thin_window_runs(
-            shape,
-            WINDOW_CELL,
-            pins,
-            &mut PinnedRings::default(),
-            &mut pool,
-            &mut DpScratch::default(),
-        )
-        .expect("window shape survives")
-        .into_storage()
-    }
-
-    #[test]
-    fn thin_window_runs_keeps_an_interior_source_junction_and_run_endpoints() {
-        let shape = window_thinning_fixture();
-        let pins = [(INTERIOR_JUNCTION.x, INTERIOR_JUNCTION.y)]
-            .into_iter()
-            .collect::<FxHashSet<_>>();
-
-        let shape = thin_window_fixture(&shape, Some(&pins));
-
-        let mut expected = window_thinning_fixture();
-        expected[0].truncate(6);
-        assert_eq!(shape, expected);
-    }
-
-    #[test]
-    fn thin_window_runs_without_source_pins_keeps_the_existing_output() {
-        let shape = window_thinning_fixture();
-
-        let shape = thin_window_fixture(&shape, None);
-
-        assert_eq!(
-            shape,
-            vec![vec![
-                p(64, 256),
-                p(128, 256),
-                p(1024, 256),
-                p(1024, 1024),
-                p(64, 1024),
-            ]]
-        );
     }
 
     #[test]
@@ -834,7 +663,10 @@ mod tests {
         let source_shape = vec![source.clone()];
         let mut scratch = IntEmitScratch::new();
         let mut inter = Vec::new();
-        intersect_shapes_into(&mut scratch, &source_shape, result, &mut inter);
+        let space = Grid::<0>::new().space();
+        let source = fixture(space, source_shape.clone()).expect("source outer");
+        let result = fixture(space, result.clone()).expect("result outer");
+        intersect_shapes_into(&mut scratch, &source, &result, &mut inter);
         let inter_area: i128 = inter
             .iter()
             .map(|s| {

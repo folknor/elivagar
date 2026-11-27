@@ -15,6 +15,7 @@
 use std::path::{Path, PathBuf};
 
 use super::{OceanArtifactKey, OceanShapefileHashes, OceanSourceKey, ShapefilePair};
+use crate::geometry::poly::frame::grid::Grid;
 use crate::provenance::ActiveLowZoomSource;
 use crate::tiling::{MAX_ZOOM, ZoomRange};
 
@@ -52,7 +53,20 @@ impl OceanPass {
         }
     }
 
+    pub(super) fn with_grid<C, R>(
+        self,
+        context: C,
+        low: impl FnOnce(Grid<LOW_PASS_LAST_ZOOM>, C) -> R,
+        high: impl FnOnce(Grid<MAX_ZOOM>, C) -> R,
+    ) -> R {
+        match self {
+            Self::Low => low(Grid::new(), context),
+            Self::High => high(Grid::new(), context),
+        }
+    }
+
     /// The zoom whose pixel grid this pass quantizes and descends on.
+    #[cfg(test)]
     pub(crate) const fn grid_zoom(self) -> u8 {
         self.last_zoom()
     }
@@ -84,7 +98,7 @@ impl OceanPass {
 }
 
 /// One pass restricted to the zooms a run emits. Construction still starts at
-/// `pass.first_zoom()` on `pass.grid_zoom()`; `zooms` only says which of the
+/// `pass.first_zoom()` on the pass grid; `zooms` only says which of the
 /// constructed zooms are written. Built only by [`OceanPass::emission`], so
 /// the range always lies inside the pass.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

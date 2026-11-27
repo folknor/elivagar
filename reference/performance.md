@@ -1232,13 +1232,46 @@ uncommitted snapshots identified by their Brokkr run IDs.
 | Draft producers and editors | `04d8eec2` | 11310.002 | 2081208 | `e433ca3b` | 24.5 GB | `c1ae83ca` | 136652472 |
 | Typed descent and encoding | `89affe6b` | 11198.226 | 2068292 | `c4c7ed85` | 24.5 GB | `bc2f685d` | 136650600 |
 | Typed extraction and sweep | `9bf3070f` | 11152.091 | 2103636 | `41c7f62d` | 24.5 GB | `cf476daa` | 136650898 |
+| `394cbf3` landed, clean tree | `f3b6804c` | 11903.484 | 2182396 | `47dc19a4` | 24.8 GB | `3404f6d6` | 136651436 |
 
 The first draft timing run `f0a671ee` peaked at 2266260 KiB (8.0% above
 the first baseline). The first descent timing run `33e39b33` peaked at
 2235128 KiB (6.5% above). Both repeats fell within the 5% limit against
-both baseline runs. The first baseline exercised the ocean union with
+both baseline runs. The landed row is the whole change measured as one
+commit under the unmodified host config; against the first baseline it
+is 1.4% slower, 4.0% higher in peak RSS, 1.2% higher in allocated bytes
+and 0.6% higher in allocation count, each inside the 5% limit. The
+first baseline exercised the ocean union with
 430 inputs and recorded no ring-cap partitions.
 
 Timing artifact hashes are `eb6e16533a99ac3298fb1ea0bdec8286` for the
 draft stage, `d2759bfa2ba9b68b627f7eaed222a8d6` for typed descent, and
 `4084af78db14623d4b6ca6b9970fa84e` for typed extraction.
+
+## Coordinate space typing (2026-11-27, plantasjen)
+
+Denmark locations with the default, artifact-active tilegen block. Wall time
+and sampled peak RSS are from the fastest of three iterations. The integer
+change was measured as an uncommitted worktree based on `394cbf3`. The
+baseline repeat and integer run used the same writable scratch directory.
+
+| source | timing run | wall ms | peak RSS KiB |
+|---|---|---:|---:|
+| `394cbf3` baseline | `f3b6804c` | 11903.484 | 2182396 |
+| `394cbf3` repeat | `5682642d` | 11116.380 | 2221488 |
+| Integer coordinate spaces | `6d6a619e` | 11358.086 | 2273504 |
+
+The integer run was 4.6% faster than the original baseline and 2.2% slower
+than the repeat. Peak RSS rose 4.2% and 2.3%, respectively. Both metrics
+are within the 5% bound against both baselines.
+
+The allocation-count run `44a3adf9` recorded 136,673,946 allocations with
+`HOTPATH_ALLOC_METRIC=count`, up 0.016% from `394cbf3` run `3404f6d6`
+(136,651,436 allocations) and within the 1% bound. The byte-mode run
+`0152271e` allocated 24.5 GB, compared with 24.8 GB in baseline run
+`47dc19a4`.
+
+The world ocean build took 5m28s at `394cbf3` (Brokkr history 99475)
+and 5m21s with the integer change (99487). These are single builds with
+the same two shapefiles. Raw comparison found identical stored payloads
+at all 212,393,398 tile addresses.

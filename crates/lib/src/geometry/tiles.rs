@@ -1,3 +1,4 @@
+use super::projection::WORLD_EDGE_SLACK;
 use super::projection::{MercBbox, Point};
 
 /// Integer tile grid shared by geometry, encoders and decoder defaults.
@@ -25,13 +26,6 @@ pub fn tiles_for_bbox(bbox: &MercBbox, zoom: u8) -> Vec<(u32, u32)> {
     for_each_tile_in_bbox(bbox, zoom, |tx, ty| tiles.push((tx, ty)));
     tiles
 }
-
-/// How far outside the unit world a bbox may lie and still be enumerated.
-/// The projection clamps latitude to the Web Mercator limit, whose projected
-/// y overshoots `[0, 1]` by about `7.1e-9`; a polar node or line sits in that
-/// sliver and must still land on the edge tile. At z14 the slack is under
-/// one MVT extent unit.
-const WORLD_EDGE_SLACK: f64 = 1e-8;
 
 /// The inclusive tile index range `(tx_min, tx_max, ty_min, ty_max)` a bbox
 /// covers at `zoom`, or `None` when the bbox misses the world.

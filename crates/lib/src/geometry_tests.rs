@@ -1,5 +1,5 @@
 use super::{
-    clip::{ClipRect, clip_linestring},
+    clip::clip_linestring,
     polygon::{area_sq_meters, point_in_polygon, signed_area},
     projection::{
         MAX_LATITUDE, MercBbox, Point, merc_to_tile_px, merc_y_to_lat, project, project_bbox,
@@ -207,7 +207,7 @@ fn test_simplify_with_required_ignores_out_of_range_indices() {
 
 #[test]
 fn test_clip_line_crossing() {
-    let rect = ClipRect::new(0.0, 0.0, 1.0, 1.0);
+    let rect = MercBbox::new(0.0, 0.0, 1.0, 1.0);
     let line = vec![Point::new(-0.5, 0.5), Point::new(1.5, 0.5)];
     let clipped = clip_linestring(&line, &rect);
     assert_eq!(clipped.len(), 1, "should produce one sub-line");
@@ -227,7 +227,7 @@ fn test_clip_line_crossing() {
 
 #[test]
 fn test_clip_line_fully_inside() {
-    let rect = ClipRect::new(0.0, 0.0, 1.0, 1.0);
+    let rect = MercBbox::new(0.0, 0.0, 1.0, 1.0);
     let line = vec![Point::new(0.2, 0.2), Point::new(0.8, 0.8)];
     let clipped = clip_linestring(&line, &rect);
     assert_eq!(clipped.len(), 1);
@@ -236,7 +236,7 @@ fn test_clip_line_fully_inside() {
 
 #[test]
 fn test_clip_line_fully_outside() {
-    let rect = ClipRect::new(0.0, 0.0, 1.0, 1.0);
+    let rect = MercBbox::new(0.0, 0.0, 1.0, 1.0);
     let line = vec![Point::new(2.0, 2.0), Point::new(3.0, 3.0)];
     let clipped = clip_linestring(&line, &rect);
     assert!(
@@ -248,7 +248,7 @@ fn test_clip_line_fully_outside() {
 #[test]
 fn test_clip_line_multiple_crossings() {
     // Line enters, exits, re-enters the box
-    let rect = ClipRect::new(0.0, 0.0, 1.0, 1.0);
+    let rect = MercBbox::new(0.0, 0.0, 1.0, 1.0);
     let line = vec![
         Point::new(-0.5, 0.5),
         Point::new(0.5, 0.5),
@@ -569,11 +569,11 @@ fn test_point_on_surface_with_holes_fallback_inside_hole_returns_none() {
     assert!(point_on_surface_with_holes(&outer, &inners).is_none());
 }
 
-// --- ClipRect for tile ---
+// --- Buffered tile rectangle ---
 
 #[test]
 fn test_clip_rect_for_tile() {
-    let rect = ClipRect::for_tile(0, 0, 1, 0.0);
+    let rect = MercBbox::buffered_tile(0, 0, 1, 0.0);
     assert!(approx_eq(rect.min_x, 0.0), "min_x={}", rect.min_x);
     assert!(approx_eq(rect.min_y, 0.0), "min_y={}", rect.min_y);
     assert!(approx_eq(rect.max_x, 0.5), "max_x={}", rect.max_x);
@@ -582,7 +582,7 @@ fn test_clip_rect_for_tile() {
 
 #[test]
 fn test_clip_rect_for_tile_with_buffer() {
-    let rect = ClipRect::for_tile(0, 0, 1, 0.1);
+    let rect = MercBbox::buffered_tile(0, 0, 1, 0.1);
     // Buffer extends by 0.1 * 0.5 = 0.05 on each side
     assert!(
         rect.min_x < 0.0,
@@ -658,7 +658,7 @@ fn buffer_fraction_produces_128_extent_unit_buffer() {
 fn clip_rect_for_tile_extends_by_buffer() {
     // At z=1, each tile spans 0.5 in Mercator space.
     // Buffer = BUFFER_FRACTION / 2^1 = 0.03125 / 2 = 0.015625.
-    let clip = ClipRect::for_tile(0, 0, 1, BUFFER_FRACTION);
+    let clip = MercBbox::buffered_tile(0, 0, 1, BUFFER_FRACTION);
     let buf = BUFFER_FRACTION / 2.0;
     let eps = 1e-12;
     assert!((clip.min_x - (-buf)).abs() < eps);

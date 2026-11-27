@@ -12,8 +12,8 @@ pixel is 16 extent units.
 | Geographic e7 | Signed integer latitude and longitude, degrees multiplied by 10,000,000 | The fixed-point coordinates read from OSM data. |
 | Geographic degrees | Floating-point latitude and longitude | The input to the exact projection helper and the degree values represented by e7 coordinates. |
 | EPSG:3857 | Floating-point metres | Web Mercator metres, centered on the world origin. |
-| Normalized Mercator, wrapped | `Point { x, y }` floats | World coordinates where x runs west to east from 0 to 1 and y runs north to south from 0 to 1. Wrapped x is reduced modulo 1. |
-| Normalized Mercator, unwrapped | `Point { x, y }` floats | The same projected coordinates with x allowed outside 0 to 1 so a path crossing the antimeridian can take the short route. |
+| Normalized Mercator, wrapped | `Point { x, y }` floats | Normalized Mercator runs west to east in x and north to south in y. Point emission reduces x modulo 1. The projected latitude clamp permits y within 1e-8 of the world boundary. |
+| Normalized Mercator, unwrapped | `Point { x, y }` floats | The same projected coordinates with x allowed outside [0, 1] for antimeridian paths and their shifted copies. Ocean shapefile points can lie in [-1, 2]. |
 | Base pixel grid, or base integer grid | Signed integer x and y | Normalized Mercator quantized at the grid's maximum zoom, in MVT extent units at that zoom: the profile's top zoom for OSM polygons, the pass maximum for ocean. These units are not 256-pixel rendered pixels. |
 | Zoom pixel grid, or zoom integer grid | Signed integer x and y | Base integer coordinates rescaled to zoom z. A tile spans 4096 units on each axis. |
 | Tile-local MVT coordinates | Signed integer x and y | Zoom-grid coordinates minus the selected tile origin. Buffered geometry may lie outside the usual 0 to 4096 tile square. |
@@ -203,6 +203,11 @@ uses integer base-grid coordinate pairs. These keys are equality lookup
 coordinates, not persistent feature identifiers or archive hashes.
 
 The implementation for these conversions lives in `geometry/projection.rs`,
-`geometry/tiles.rs`, `geometry/poly/` (`space.rs` and `pyramid.rs`),
+`geometry/tiles.rs`, `geometry/poly/frame/` (`grid.rs` and `cell.rs`),
 `emit.rs`, `tiling.rs` (zoom domains, tile ids and the Hilbert
 curve), and `sort/key.rs`.
+
+The integer polygon path tags base polygons, rectangles and vertex pins with
+their grid zoom. Quantization checks representability, and cells validate their
+zoom and indices before descent. Each cell rescales its base fragments to
+zoom coordinates and localizes them before emitting tile commands.

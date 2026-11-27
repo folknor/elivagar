@@ -295,8 +295,9 @@ mod tests {
     use super::*;
     fn clean_fixture(shape: Shape, area: Area) -> Option<Shape> {
         use super::super::polygon::{ContourPool, Polygon};
-        let polygon = Polygon::from_legacy(shape)?;
-        Polygon::clean(polygon, &mut ContourPool::default(), |role, ring| {
+        let grid = super::super::frame::grid::Grid::<0>::new();
+        let polygon = super::super::test_support::fixture(grid.space(), shape)?;
+        Polygon::clean_draft(polygon, &mut ContourPool::default(), |role, ring| {
             super::super::boolean::clean_ring(role, ring, area)
         })
         .map(Polygon::into_storage)

@@ -34,46 +34,12 @@ encoding and Shortbread hunts.
 
 # Geometry and coordinates
 
-## STR-010 - Type the coordinate spaces
-
-`IntPoint`, `Contour`, `Polygon<St>` and `IntRect` are used unchanged in
-base space (global pixels at `maxz`: `quantize_polygon*`, pyramid fragments,
-`buffered_cell_rect_base`, `PyramidParams::pins`), zoom space (2^(z+12):
-`rescale` output, `buffered_tile_rect`, `thin_window_runs`,
-`enforce_ring_cap`'s rect) and tile-local space (`(i32, i32)` after
-`append_translated_ring` subtracts `tile_origin`). The only marker is the
-`_base` suffix on some function names. Passing a base rect where a zoom rect
-belongs type-checks and goes wrong only below `maxz`, where test geometry is
-thinnest; `emit_cell` gets it right by hand. The descent "cut identity" holds
-only because 4096 and 128 are exact under every shift - an invariant held by
-hand. `maxz` travels as a bare `u8` beside each shape (a z7 and a z14 shape
-can meet in one `intersect_shapes_into`). The float side has the same gap:
-`Point` is "Mercator [0,1]" but `unwrap_antimeridian_path` and the
-antimeridian shifts deliberately produce x outside [0,1] while ocean clamps
-to `[0, scale]`; `ClipRect` and `MercBbox` are two float rects for one space;
-`from_epsg3857`, `project_e7` and test-only `project` all mint `Point`.
-
-Proposed: a `Grid { maxz }` value handing out typed `BaseRect`/`BaseShape`,
-`ZoomRect { z }`/`ZoomShape`, `TileShape` (a const generic is awkward because
-ocean uses maxz 7 and 14), with `quantize: Merc -> Base`,
-`rescale(shift): Base -> Zoom`, `localize(tile): Zoom -> TileLocal` the only
-tag-changing functions; the overlay engine stays generic. `UnwrappedMerc` vs
-`Merc`, or at least a debug assertion at the `project_e7` boundary.
-
-A grid-zoom newtype on its own was refused (reasons at `PyramidZooms`): the
-`fits i32` arithmetic rests on three premises - grid at most z14, in-range
-cell indices, and input coordinates - and a zoom type states only the first.
-Coordinate representability is now checked at quantization against the
-overlay engine's `2^30` interval (`int_ocean::Unrepresentable`), so the
-`Grid` here is the place the remaining two premises would become types.
-
-Reported by the polygon-engine, coordinate-spaces and ocean hunts.
-
 ## STR-013 - Typed tile-local geometry instead of MVT command streams as the internal representation
 
-The engine's output is an MVT command stream: `PyramidSink` is
-`FnMut(u8, u32, u32, &[u32], PyramidEmitKind)` and the engine calls
-`mvt::encode_polygon_ranges` itself (`encode_tile_shape`, `emit_full_tile`).
+The engine's output is an MVT command stream. In
+`geometry/poly/frame/cell.rs`, `localize` writes tile-local rings into the
+scratch buffers and encodes them with `mvt::encode_polygon_ranges`.
+`emit_full_tile` synthesizes the full buffered square directly.
 The real intermediate representation of the pipeline is therefore "a
 `Vec<u32>` command stream plus a per-layer interning table", chosen at
 emission, carried through the sort as raw bytes, decoded into
@@ -89,8 +55,8 @@ reconstructed with a different classifier; the line merger infers
 "clip-created endpoint" from position.
 
 Proposed (polygon-engine and encoding hunts converge): the engine emits a
-`TilePolygon` with roles in tile-local space from `Polygon<St>`. The tile
-model is a typed `TileGeom { kind, points: Vec<IPoint>, parts: Vec<Range> }`
+`TilePolygon` with roles in tile-local space at the `localize` handoff. The
+tile model is a typed `TileGeom { kind, points: Vec<IPoint>, parts: Vec<Range> }`
 with polygon parts tagged outer/hole and clip-created endpoints marked; MVT
 delta/zigzag becomes a pure encoder concern; the sort payload is a
 format-neutral compact encoding (fixed-width absolute i32 is the same 4 bytes
