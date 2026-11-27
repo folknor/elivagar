@@ -106,17 +106,17 @@ also round to nearest, with exact half values rounded away from zero.
 The buffer is 8 rendered pixels, or 128 MVT extent units, on each tile edge.
 The point path selects tiles from the point's bounding box and encodes the
 point without a clipping buffer. The line path selects candidate tiles from
-the unbuffered simplified line bounding box. When the line spans multiple
-tiles, it clips each segment to the selected tile's buffered rectangle; a
-bounding box whose unclamped tile indices name one in-world tile uses a fast
-path without clipping. The polygon
+the simplified line bounding box grown by the buffer, so a line inside one
+tile but within 128 units of its edge also lands in the neighbour's buffer.
+When the buffered box spans multiple tiles, the line is clipped to each
+selected tile's buffered rectangle; a buffered box whose unclamped tile
+indices name one in-world tile uses a fast path without clipping. The polygon
 pyramid selects its root cells from the unbuffered shape bounds. As it
 descends, it intersects parent fragments with every child's buffered
 rectangle. A descendant can therefore contain geometry in its buffer even
-when that geometry does not enter the descendant tile's proper area. Only
-line tiles selected from the unbuffered simplified bbox can carry line buffer
-geometry; polygon descent can emit buffer-only descendants, while points are
-never clipped.
+when that geometry does not enter the descendant tile's proper area. Lines
+and polygons can both emit buffer-only tiles; points are never clipped and
+never buffered, one tile per zoom.
 
 ## Archive and sort ordering
 

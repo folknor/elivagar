@@ -68,6 +68,20 @@ fn tile_range(bbox: &MercBbox, zoom: u8) -> Option<(u32, u32, u32, u32)> {
     ))
 }
 
+/// Expand a line bbox to select tiles whose buffered rectangles intersect it.
+/// The lower bounds include the tile on the low side of an exact buffer edge
+/// because the line clip rectangle includes that edge.
+#[inline]
+pub(crate) fn buffered_line_bbox(bbox: &MercBbox, zoom: u8) -> MercBbox {
+    let buffer = BUFFER_FRACTION / f64::from(1u32 << zoom);
+    MercBbox {
+        min_x: (bbox.min_x - buffer).next_down(),
+        min_y: (bbox.min_y - buffer).next_down(),
+        max_x: bbox.max_x + buffer,
+        max_y: bbox.max_y + buffer,
+    }
+}
+
 /// Check whether a bbox falls entirely within a single tile at the given zoom.
 ///
 /// When true, clipping is unnecessary - all geometry coordinates are within

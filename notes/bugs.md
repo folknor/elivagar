@@ -51,15 +51,6 @@ ticket's credit until the memory it admitted is actually released.
 
 # Emission and lines
 
-## BUG-009 - Point and line tile enumeration ignores the clip buffer
-
-Reported by the emission and line-kernels hunters. Point and line emission
-enumerates tiles from the unbuffered bbox (`geometry/tiles.rs`) while line
-clipping uses buffered rectangles and polygon coverage includes the buffer
-(`pyramid.rs`). A point or line just inside one tile is never emitted into a
-neighbour whose buffer contains it. The code establishes the omission; a
-visible rendering defect was not established. Fixing it changes output.
-
 ---
 
 # Polygon engine

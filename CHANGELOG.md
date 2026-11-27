@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Lines near a tile edge now also appear in the neighbouring tile's
+  buffer, as polygons already did, so strokes join cleanly across tile
+  seams. Tiles carry slightly more line geometry; points are unchanged.
+
 - The ocean artifact policy version is now 9. Rebuild any world ocean
   artifact with `elivagar ocean-build`: v8 artifacts are refused. The
   polygon snapping change below altered ocean tiles without a version

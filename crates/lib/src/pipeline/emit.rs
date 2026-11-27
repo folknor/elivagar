@@ -599,6 +599,9 @@ pub(super) fn emit_match(
         feature_id,
     };
     match m.geom_expect {
+        // Keep one tile per point per zoom. Shortbread leaves point buffering
+        // to the producer, and Shortbread Tilemaker indexes nodes in their
+        // containing tile.
         GeomExpect::Point | GeomExpect::PolygonCentroid | GeomExpect::PolygonPointOnSurface => {
             Ok(match geometry {
                 FeatureGeometry::Node(p) => {
@@ -900,12 +903,13 @@ pub(super) fn emit_line_feature(
         // Recompute bbox from simplified coords - at low zooms DP may reduce the
         // geometry to far fewer tiles than the original bbox suggests.
         let simp_bbox = merc_bbox(simplified);
-        let single_tile = geometry::tiles::is_single_tile(&simp_bbox, z);
+        let buffered_bbox = geometry::tiles::buffered_line_bbox(&simp_bbox, z);
+        let single_tile = geometry::tiles::is_single_tile(&buffered_bbox, z);
 
         // Skip min-size filtering at max zoom and for boundaries/streets
         let skip_size_filter =
             z >= MAX_ZOOM || m.layer == Layer::Boundaries || m.layer == Layer::Streets;
-        geometry::tiles::for_each_tile_in_bbox(&simp_bbox, z, |tx, ty| {
+        geometry::tiles::for_each_tile_in_bbox(&buffered_bbox, z, |tx, ty| {
             if single_tile {
                 // Fast path: bbox fits in one tile - clipping is a no-op.
                 if simplified.len() < 2 {
@@ -1319,6 +1323,64 @@ mod landing2_tests {
         );
         let (z, x, _) = records[0].key.tile().coord();
         assert_eq!((z, x), (12, 4095));
+    }
+
+    fn assert_z1_street_line(coords: &[Point], expected: &[(u32, [(i32, i32); 2])]) {
+        let m = LayerMatch {
+            layer: Layer::Streets,
+            min_zoom: 1,
+            geom_expect: GeomExpect::Line,
+            paint_rank: 0,
+            attrs: smallvec![],
+        };
+        let mut records = Vec::new();
+        let mut scratch = LineEmitScratch::new();
+        let count = emit_line_feature(7, coords, &[], false, &m, 1, 1, &mut records, &mut scratch);
+        assert_eq!(
+            usize::try_from(count).expect("record count fits usize"),
+            records.len()
+        );
+        assert_eq!(records.len(), expected.len());
+        for (record, &(x, tile_coords)) in records.iter().zip(expected) {
+            assert_eq!(record.key.tile(), TileId::at(1, x, 0));
+            let mut layer = mvt::LayerBuilder::new("streets");
+            crate::wire_format::add_feature_to_layer(&mut layer, &record.data)
+                .expect("emitted record decodes");
+            let feature = layer.test_feature(0);
+            assert_eq!(feature.id, Some(7));
+            assert_eq!(feature.geom_type, GeomType::LineString);
+            let mut commands = Vec::new();
+            mvt::encode_linestring(&mut commands, &tile_coords);
+            assert_eq!(feature.geometry, commands);
+        }
+    }
+
+    #[test]
+    fn line_in_one_tile_is_clipped_into_its_neighbours_buffer() {
+        let coords = [pt(0.507_812_5, 0.25), pt(0.523_437_5, 0.375)];
+        assert_z1_street_line(
+            &coords,
+            &[
+                (0, [(4160, 2048), (4224, 2560)]),
+                (1, [(64, 2048), (192, 3072)]),
+            ],
+        );
+
+        // A line on the inclusive buffer edge also belongs in both tiles.
+        let coords = [pt(0.515_625, 0.25), pt(0.515_625, 0.375)];
+        assert_z1_street_line(
+            &coords,
+            &[
+                (0, [(4224, 2048), (4224, 3072)]),
+                (1, [(128, 2048), (128, 3072)]),
+            ],
+        );
+    }
+
+    #[test]
+    fn line_away_from_tile_edges_keeps_its_tile_and_geometry() {
+        let coords = [pt(0.625, 0.25), pt(0.75, 0.375)];
+        assert_z1_street_line(&coords, &[(1, [(1024, 2048), (2048, 3072)])]);
     }
 
     #[test]
