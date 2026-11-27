@@ -88,7 +88,7 @@ pub(crate) struct AssemblyStats {
 
 impl AssemblyStats {
     fn publish(self) {
-        use crate::debug::MULTIPOLYGON;
+        use crate::telemetry::MULTIPOLYGON;
         use std::sync::atomic::Ordering::Relaxed;
         for (counter, value) in [
             (&MULTIPOLYGON.unclosed_chains, self.unclosed_chains),

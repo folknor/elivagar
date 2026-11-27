@@ -3,24 +3,12 @@
 //! delta-encoded stream handled by [`commands`]. The [`merge`] module
 //! combines same-attribute geometries and merges eligible lines.
 
-// FxHashMap (rustc-hash) is load-bearing twice over, and only one of the two is
-// about speed.
-//
-// Determinism: Fx is fixed-seed, so iteration order is a function of the
-// insertion sequence alone. std's HashMap seeds RandomState per process, so
-// iterating one can reorder output between two runs of the same binary on the
-// same input - which would break the byte-identity that regress depends on.
-// Swapping back to std::collections::HashMap is therefore NOT a safe revert; it
-// is banned in clippy.toml for this reason.
-//
-// Speed: non-cryptographic hash ~3x faster than std SipHash for small keys.
-// Safe here because keys are short strings and interned integers - no
-// adversarial input. Tradeoff: weaker collision resistance, irrelevant for tile
-// encoding.
+use crate::shortbread::AttrKey;
 use rustc_hash::FxHashMap;
-use std::hash::{Hash, Hasher};
+use std::collections::hash_map::Entry;
 
 pub(crate) mod commands;
+pub(crate) mod consumer_limits;
 pub(crate) mod merge;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -39,11 +27,7 @@ pub enum Value {
     Bool(bool),
 }
 
-// Manual PartialEq+Eq+Hash: can't derive because f32/f64 don't impl Eq/Hash.
-// Using to_bits() for floats gives bitwise equality, which is correct for
-// tile value interning (we want exact dedup, not fuzzy float comparison).
-// This also makes PartialEq consistent with Hash (both use to_bits()),
-// satisfying the Eq contract even for NaN values.
+// Compare doubles by their encoded bits, including NaN payloads and signed zero.
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -58,16 +42,11 @@ impl PartialEq for Value {
 
 impl Eq for Value {}
 
-impl Hash for Value {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        std::mem::discriminant(self).hash(state);
-        match self {
-            Value::String(s) => s.hash(state),
-            Value::Double(f) => f.to_bits().hash(state),
-            Value::Int(i) => i.hash(state),
-            Value::Bool(b) => b.hash(state),
-        }
-    }
+#[derive(PartialEq, Eq, Hash)]
+enum ScalarValue {
+    DoubleBits(u64),
+    Int(i64),
+    Bool(bool),
 }
 
 pub struct Feature {
@@ -115,10 +94,14 @@ impl LineMergeScratch {
 pub struct LayerBuilder {
     name: String,
     features: Vec<Feature>,
+    // Keep both tables in first-seen order. The indices and maps only look up
+    // positions in these tables.
     keys: Vec<String>,
-    key_map: FxHashMap<String, u32>,
+    attr_key_indices: [Option<u32>; AttrKey::ALL.len()],
+    #[cfg(test)]
+    fixture_key_indices: FxHashMap<String, u32>,
     values: Vec<Value>,
-    value_map: FxHashMap<Value, u32>,
+    scalar_value_map: FxHashMap<ScalarValue, u32>,
     string_value_map: FxHashMap<String, u32>,
 }
 
@@ -132,9 +115,11 @@ impl LayerBuilder {
             name: name.to_string(),
             features: Vec::new(),
             keys: Vec::new(),
-            key_map: FxHashMap::default(),
+            attr_key_indices: [None; AttrKey::ALL.len()],
+            #[cfg(test)]
+            fixture_key_indices: FxHashMap::default(),
             values: Vec::new(),
-            value_map: FxHashMap::default(),
+            scalar_value_map: FxHashMap::default(),
             string_value_map: FxHashMap::default(),
         }
     }
@@ -159,40 +144,60 @@ impl LayerBuilder {
         &self.values
     }
 
-    // MVT tag indices are uint32 on the wire. Keep the intern tables, tags
-    // and canonical remaps at that width, and reject an unrepresentable index
-    // before inserting it rather than aliasing an existing entry.
+    // Assembly currently passes the name of a decoded AttrKey. Test fixtures
+    // can also supply names outside the Shortbread schema.
     pub fn intern_key(&mut self, key: &str) -> u32 {
-        if let Some(&idx) = self.key_map.get(key) {
+        match AttrKey::from_name(key) {
+            Some(key) => self.intern_attr_key(key),
+            #[cfg(test)]
+            None => self.intern_fixture_key(key),
+            #[cfg(not(test))]
+            None => unreachable!("sort record key {key:?} must be in the Shortbread schema"),
+        }
+    }
+
+    pub(crate) fn intern_attr_key(&mut self, key: AttrKey) -> u32 {
+        let slot = &mut self.attr_key_indices[key as usize];
+        if let Some(idx) = *slot {
+            return idx;
+        }
+        // MVT tags and the canonical remaps use uint32 table indices.
+        let idx = u32::try_from(self.keys.len()).expect("MVT key index exceeds uint32");
+        self.keys.push(key.name().to_owned());
+        *slot = Some(idx);
+        idx
+    }
+
+    #[cfg(test)]
+    fn intern_fixture_key(&mut self, key: &str) -> u32 {
+        if let Some(&idx) = self.fixture_key_indices.get(key) {
             return idx;
         }
         let idx = u32::try_from(self.keys.len()).expect("MVT key index exceeds uint32");
-        let owned = key.to_string();
-        self.key_map.insert(owned.clone(), idx);
-        self.keys.push(owned);
+        self.keys.push(key.to_owned());
+        self.fixture_key_indices.insert(key.to_owned(), idx);
         idx
     }
 
     pub fn intern_value(&mut self, val: Value) -> u32 {
-        // Route string values through the borrowed-str path to keep
-        // string_value_map and value_map consistent.
-        if let Value::String(ref s) = val {
-            return self.intern_string_value(s);
+        let scalar = match val {
+            Value::String(ref s) => return self.intern_string_value(s),
+            Value::Double(d) => ScalarValue::DoubleBits(d.to_bits()),
+            Value::Int(i) => ScalarValue::Int(i),
+            Value::Bool(b) => ScalarValue::Bool(b),
+        };
+        match self.scalar_value_map.entry(scalar) {
+            Entry::Occupied(entry) => *entry.get(),
+            Entry::Vacant(entry) => {
+                let idx = u32::try_from(self.values.len()).expect("MVT value index exceeds uint32");
+                self.values.push(val);
+                entry.insert(idx);
+                idx
+            }
         }
-        if let Some(&idx) = self.value_map.get(&val) {
-            return idx;
-        }
-        let idx = u32::try_from(self.values.len()).expect("MVT value index exceeds uint32");
-        self.value_map.insert(val.clone(), idx);
-        self.values.push(val);
-        idx
     }
 
-    /// Intern a string value by borrowed `&str`, avoiding allocation on cache hit.
-    /// Same pattern as `intern_key`: `HashMap<String, u32>` supports `get(&str)`
-    /// because `String: Borrow<str>`.
-    // Two owned Strings needed on miss: HashMap key + Value enum. Can't avoid
-    // without redesigning the interning data structure.
+    /// Look up borrowed strings without allocating on a hit.
     pub fn intern_string_value(&mut self, s: &str) -> u32 {
         if let Some(&idx) = self.string_value_map.get(s) {
             return idx;
@@ -233,5 +238,45 @@ impl LayerBuilder {
     /// Resolve a value index to its `Value`.
     pub fn test_value(&self, idx: u32) -> &Value {
         &self.values[idx as usize]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_indices_follow_first_use_across_entry_points() {
+        let mut layer = LayerBuilder::new("streets");
+        assert_eq!(layer.intern_attr_key(AttrKey::Surface), 0);
+        assert_eq!(layer.intern_key("fixture_key"), 1);
+        assert_eq!(layer.intern_key("kind"), 2);
+        assert_eq!(layer.intern_key("surface"), 0);
+        assert_eq!(layer.intern_attr_key(AttrKey::Kind), 2);
+        assert_eq!(layer.intern_key("fixture_key"), 1);
+        assert_eq!(layer.keys(), ["surface", "fixture_key", "kind"]);
+    }
+
+    #[test]
+    fn value_indices_follow_first_use_and_preserve_float_bits() {
+        let mut layer = LayerBuilder::new("test");
+        let values = [
+            Value::Double(-0.0),
+            Value::String("one".to_owned()),
+            Value::Bool(true),
+            Value::Int(1),
+            Value::Double(0.0),
+            Value::Double(f64::from_bits(0x7ff8_0000_0000_0001)),
+            Value::Double(f64::from_bits(0x7ff8_0000_0000_0002)),
+        ];
+        assert_eq!(layer.intern_value(values[0].clone()), 0);
+        assert_eq!(layer.intern_string_value("one"), 1);
+        for (idx, value) in (2_u32..).zip(&values[2..]) {
+            assert_eq!(layer.intern_value(value.clone()), idx);
+        }
+        for (idx, value) in (0_u32..).zip(&values) {
+            assert_eq!(layer.intern_value(value.clone()), idx);
+        }
+        assert_eq!(layer.values(), values);
     }
 }

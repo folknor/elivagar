@@ -6,9 +6,9 @@ use std::sync::atomic::Ordering;
 use std::sync::{Condvar, Mutex, PoisonError, mpsc};
 
 use crate::archive::PmtilesWriter;
-use crate::debug::{WAIT, wait_span};
 use crate::shortbread::Layer;
 use crate::sort;
+use crate::telemetry::{WAIT, wait_span};
 use crate::tiling::TileId;
 
 use super::super::{PipelineError, TileContract};
@@ -423,8 +423,8 @@ pub(super) fn phase_assemble_partitions(
         }
     }
     let union = split_union;
-    crate::debug::emit_counter_usize("assemble_split_partitions", split_partitions);
-    crate::debug::emit_counter_usize("assemble_split_pieces", split_pieces);
+    crate::telemetry::emit_counter_usize("assemble_split_partitions", split_partitions);
+    crate::telemetry::emit_counter_usize("assemble_split_pieces", split_pieces);
     let partition_count = union.len();
     if partition_count == 0 {
         return Ok(AssembleCore {
@@ -667,8 +667,8 @@ pub(super) fn phase_assemble_partitions(
     let state = claims.progress.lock().map_err(|_| {
         PipelineError::internal("assemble write progress lock poisoned".to_string())
     })?;
-    crate::debug::emit_counter_usize("assemble_parked_bytes_hwm", state.max_parked_bytes);
-    crate::debug::emit_counter_usize("assemble_partition_encoded_max", max_partition_encoded);
+    crate::telemetry::emit_counter_usize("assemble_parked_bytes_hwm", state.max_parked_bytes);
+    crate::telemetry::emit_counter_usize("assemble_partition_encoded_max", max_partition_encoded);
 
     Ok(AssembleCore {
         features_read,

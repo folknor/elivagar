@@ -2,8 +2,8 @@
 //! enrichments, the coordinate source, the node store, and the bounded
 //! unordered block source used in locations mode.
 
-use crate::debug::{WAIT, wait_span};
 use crate::node_index::NodeStore;
+use crate::telemetry::{WAIT, wait_span};
 use pbfhogg::{BlockType, Element, PrimitiveBlock};
 
 use super::super::{PbfInput, PipelineError, RunPlan};

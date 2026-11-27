@@ -89,6 +89,7 @@ pub mod resources;
 pub mod shortbread;
 pub mod sort;
 pub mod svg;
+pub(crate) mod telemetry;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod tile_detail;

@@ -545,17 +545,15 @@ impl WayIndexWriter {
         for map in [&offsets_mmap, &data_mmap].into_iter().flatten() {
             fell_back += populate(map)?;
         }
-        crate::debug::emit_counter_u64(
-            "way_index_populate_ns",
-            u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX),
-        );
-        crate::debug::emit_counter_usize("way_index_populate_willneed", fell_back);
+        crate::telemetry::BusyCounter::WAY_INDEX_POPULATE
+            .emit(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+        crate::telemetry::emit_counter_usize("way_index_populate_willneed", fell_back);
 
         let data_bytes = data_mmap.as_ref().map_or(0, |m| m.len());
         let index_bytes = entry_count * OFFSET_ENTRY_SIZE;
-        crate::debug::emit_counter_u64("way_index_ways", self.way_count);
-        crate::debug::emit_counter_usize("way_index_data_bytes", data_bytes);
-        crate::debug::emit_counter_usize("way_index_index_bytes", index_bytes);
+        crate::telemetry::emit_counter_u64("way_index_ways", self.way_count);
+        crate::telemetry::emit_counter_usize("way_index_data_bytes", data_bytes);
+        crate::telemetry::emit_counter_usize("way_index_index_bytes", index_bytes);
         let data_mb = data_bytes as f64 / (1024.0 * 1024.0);
         let index_mb = index_bytes as f64 / (1024.0 * 1024.0);
         eprintln!(

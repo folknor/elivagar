@@ -21,9 +21,9 @@ mod report;
 mod schedule;
 
 use crate::archive::{BlobRef, DedupStats, LonLatBbox, MapCenter, PmtilesConfig, PmtilesWriter};
-use crate::debug::{WAIT, emit_counter_u64, emit_counter_usize, wait_span};
 use crate::shortbread::Layer;
 use crate::sort;
+use crate::telemetry::{BusyCounter, WAIT, emit_counter_u64, emit_counter_usize, wait_span};
 use crate::tiling::TileId;
 
 #[cfg(test)]
@@ -522,10 +522,10 @@ pub(in crate::pipeline) fn phase_assemble_with_ocean(
         reader_ns as f64 / 1_000_000_000.0,
         reader_total_ns as f64 / 1_000_000_000.0
     );
-    emit_counter_u64("assemble_reader_total_ns", reader_total_ns);
+    BusyCounter::ASSEMBLE_READER_TOTAL.emit(reader_total_ns);
     emit_counter_usize("assemble_partition_workers", partition_workers);
     emit_counter_usize("assemble_partitions", partition_count);
-    emit_counter_u64("assemble_reader_ns", reader_ns);
+    BusyCounter::ASSEMBLE_READER.emit(reader_ns);
     match &spec.role {
         ArchiveRole::Tileset {
             contract,
@@ -562,7 +562,7 @@ pub(in crate::pipeline) fn phase_assemble_with_ocean(
         ArchiveRole::OceanArtifact { .. } => {
             // The artifact is identified by its top-level ocean_artifact
             // member and has no input PBF or run-shaped provenance to write.
-            crate::debug::emit_counter("ocean_artifact_no_run_provenance", 1);
+            crate::telemetry::emit_counter("ocean_artifact_no_run_provenance", 1);
         }
     }
     let unique_tiles = pmtiles.unique_tile_count();

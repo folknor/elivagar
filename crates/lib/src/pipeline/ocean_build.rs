@@ -22,7 +22,7 @@ pub fn ocean_build(
     threads: std::num::NonZeroUsize,
 ) -> Result<(), PipelineError> {
     validate_compression_level(compression_level)?;
-    crate::debug::reset_run_counters();
+    crate::telemetry::reset_run_counters();
     crate::ocean::reset_ocean_counters();
     sort::reset_sort_counters();
     let plan = crate::ocean::OceanPlan::new(Some(full_shapefile), simplified_shapefile, None)

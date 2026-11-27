@@ -29,8 +29,10 @@ decision it lives with that decision in `notes/consolidations.md`, not here.
   orchestration - it belongs top-level beside `geometry`.
 - The geometry engine depends on the MVT encoder (`PyramidSink` receives
   encoded command streams; see STR-013) and on the pipeline's telemetry
-  (`geometry/poly/pyramid.rs` bumps `crate::debug::RING_CAP` atomics);
-  return per-call stats and let the producer emit counters.
+  (`geometry/poly/pyramid.rs` bumps the `RING_CAP` telemetry atomics);
+  return per-call stats and let the producer emit counters. The ring-cap
+  limit itself now lives in `tile_model/consumer_limits.rs`, so geometry
+  depends on the tile model for it rather than on `mvt`.
 - `shortbread -> pois -> shortbread`: the attribute constructors and
   `name_attrs` now live in the leaf `shortbread/attrs.rs`, but `pois.rs`
   still takes the shared profile types from its parent module.
@@ -216,48 +218,6 @@ on injected-pin input. Two residues remain start-dependent:
   translated) lift. Closing it means choosing the canonical start on wrapped
   coordinates before unwrapping, with a defined policy for winding cycles and
   exact half-world edges.
-
----
-
-# Encoding and the sort record
-
-## STR-024 - Tile model interning and consumer limits
-
-The format-neutral `tile_model/` and the borrowed `wire_format`
-`FeatureRecord` view have landed. Remaining: `LayerBuilder` keeps three maps for one table (`key_map`, `value_map`,
-`string_value_map`); strings never reach `value_map` only by routing
-discipline. With typed keys and kinds, keys become a fixed array index and the
-key `FxHashMap` goes. `MAX_FEATURE_RINGS`, a MapLibre consumer limit binding
-at emission in `geometry/poly/pyramid.rs`, lives in `mvt/mod.rs` and belongs
-with geometry emission policy or a `consumer_limits` module.
-
-Reported by the encoding hunt.
-
----
-
-# Storage, sort and resources
-
-## STR-030 - `debug.rs` is the telemetry channel and should be named and typed as one
-
-`debug.rs` holds the sidecar FIFO protocol, stall and busy accounting, the
-ring-cap tallies (a geometry statistic parked there), and glibc allocator
-control. It is the always-on channel brokkr's tooling depends on. Counter
-names are free strings, many `format!`-built (`fanout_capped_features_{name}_z{z}`,
-`malloc_held_{boundary}`, `sort_layer_<name>_z<z>_...`), emitted from about
-seven modules; brokkr parses them (`--stalls` keys on `_wait_ns`) and the
-suffix protocol is enforced by convention. `emit_marker(&str)` lets anyone add
-a fifth marker that floods the phase views, though AGENTS.md reserves markers
-for phase boundaries. Process-global statics are why "nothing resets between
-runs" is an assumption.
-
-Proposed `telemetry/`: `fifo.rs` (protocol only), `counters.rs` (a declared
-registry extending `counter_group!`, each counter declared once with a kind -
-`Wait`, `Busy`, `Gauge`, `Total` - deciding its suffix; absorbing
-`SORT_MERGE_*`, `OCEAN_LAYER_STATS` and the ring-cap pair), `alloc.rs`;
-markers as `enum Phase { Phase12, Ocean, Sort, Assemble }` with start/end;
-a run-owned `Telemetry` handle (or reset at `run` entry).
-
-Reported by the storage, polygon-engine and pipeline hunts.
 
 ---
 

@@ -1007,7 +1007,7 @@ pub(super) fn emit_line_feature(
 /// nothing and is counted; see `poly::space::Unrepresentable` for why that is a
 /// property of the input rather than of the z14 grid.
 fn count_unrepresentable_copy() {
-    crate::debug::OSM_POLYGON
+    crate::telemetry::OSM_POLYGON
         .copy_unrepresentable
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }

@@ -2,9 +2,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use smallvec::SmallVec;
 
-use crate::debug::{emit_counter_u64, emit_counter_usize, layer_stats_enabled};
 use crate::shortbread::Layer;
 use crate::sort::{self, LayerZoom, PerLayerZoom};
+use crate::telemetry::{emit_counter_u64, emit_counter_usize, layer_stats_enabled};
 use crate::tiling::{MAX_ZOOM, TileId};
 
 pub(super) const TILE_OVERSIZE_WARN_BYTES: u64 = 500 * 1024;

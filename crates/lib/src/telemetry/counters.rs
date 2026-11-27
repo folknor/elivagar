@@ -1,0 +1,255 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::fifo::emit_counter_u64;
+
+/// Whether `ELIVAGAR_LAYER_STATS` is set, read once per process: the one
+/// reader both the pipeline and the ocean flush path consult.
+///
+/// The per-layer per-zoom sort stats (records, bytes, fanout percentiles,
+/// threshold counts) are a ~800-counter firehose - roughly 26 layers x 15 zooms
+/// x several metrics - that swamps `brokkr sidecar --counters` and floods an
+/// optimizer's context. They are diagnostic detail wanted only during layer or
+/// fanout-cap analysis, so they are emitted only when the variable is set. The
+/// per-layer totals (`sort_layer_<name>_records`/`_bytes`) are always emitted.
+///
+/// The gate is about volume, not cost: the pipeline's are emitted at end of
+/// run and never touch timing; the ocean flush path asks per flush, which is
+/// why the answer is cached. brokkr's `capture_env` records the variable with
+/// the run, so a run carrying the firehose is identifiable from its results row.
+pub(crate) fn layer_stats_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("ELIVAGAR_LAYER_STATS").is_some())
+}
+
+macro_rules! counter_name {
+    (Wait, $stem:expr) => {
+        concat!($stem, "_wait_ns")
+    };
+    (Busy, $stem:expr) => {
+        concat!($stem, "_ns")
+    };
+    ($prefix:literal, $stem:expr) => {
+        concat!($prefix, $stem)
+    };
+}
+
+macro_rules! counter_group {
+    ($struct_name:ident, $kind:tt { $($field:ident),+ $(,)? }) => {
+        pub(crate) struct $struct_name {
+            $(pub(crate) $field: AtomicU64,)*
+        }
+        impl $struct_name {
+            const fn new() -> Self {
+                Self { $($field: AtomicU64::new(0),)* }
+            }
+            fn reset(&self) {
+                $(self.$field.store(0, Ordering::Relaxed);)*
+            }
+            fn drain(&self, mut emit: impl FnMut(&'static str, u64)) {
+                $(
+                    let value = self.$field.swap(0, Ordering::Relaxed);
+                    if value > 0 {
+                        emit(counter_name!($kind, stringify!($field)), value);
+                    }
+                )*
+            }
+        }
+    };
+}
+
+counter_group!(
+    WaitCounters,
+    Wait {
+        sort_chunk_write,
+        sort_flush,
+        sort_open,
+        sort_finish,
+        assemble_partition_batch,
+        assemble_claim_window,
+        assemble_reader_backpressure,
+        assemble_writer_backpressure,
+        assemble_encode_input,
+        assemble_encode_backpressure,
+        assemble_write_input,
+        assemble_reader_join,
+        assemble_writer_join,
+        pmtiles_write,
+        way_block_send,
+        way_budget,
+        way_result_send,
+        node_block_send,
+        node_worker_join,
+        prepass_join,
+        input_hash_join,
+        read_raw_send,
+        read_decoded_send,
+        read_decoded_recv,
+    }
+);
+
+// Ring-cap partition accounting (geometry/poly/pyramid.rs). Emission runs on
+// many workers and on three entry paths - the ocean extract pass, ocean-build,
+// and OSM ways/relations - so the tallies live in one process-global pair of
+// atomics rather than per-path locals. Observability only: the gate is
+// ring-cap-census.mjs at zero over the cap, plus the internal-invariant error
+// the partition returns if a shape stays over the cap in an indivisible rect.
+counter_group!(RingCapCounters, "ring_cap_" {
+    partitions,
+    pieces,
+});
+
+// Multipolygon assembly salvage (multipolygon.rs). Assembly keeps what it
+// can from broken relations rather than failing them; these make the losses
+// visible. `unclosed_chains` are member chains that never closed and were
+// dropped, `degenerate_rings` closed rings under 3 vertices dropped,
+// `short_members` member ways under 2 coordinates ignored, and
+// `orphan_inners` inner rings no outer contains, kept as outer shells.
+counter_group!(MultipolygonCounters, "multipolygon_" {
+    unclosed_chains,
+    degenerate_rings,
+    short_members,
+    orphan_inners,
+});
+
+// OSM polygon copies refused because a vertex quantizes outside the overlay
+// engine's coordinate interval (pipeline/emit.rs). One count per
+// attempted world copy per layer match, not per source polygon: antimeridian
+// unwrapping follows each previous vertex without bound, so a path winding
+// round the globe many times can reach it. Before the refusal such a copy
+// aborted the run or overflowed the engine's arithmetic.
+counter_group!(OsmPolygonCounters, "osm_polygon_" {
+    copy_unrepresentable,
+});
+
+// Phase12 work spans cover node-block processing, per-way plan building,
+// drain-thread result handling, and relation processing. The way and relation
+// totals sum work across Rayon threads. Read these alongside the wait counters
+// to see how busy the pipeline's workers are.
+counter_group!(
+    BusyCounters,
+    Busy {
+        phase12_node_blocks,
+        phase12_plan_build,
+        phase12_drain,
+        phase12_relation_tail,
+    }
+);
+
+/// Process-global stall accumulators, drained by `emit_run_counters`.
+pub(crate) static WAIT: WaitCounters = WaitCounters::new();
+
+/// Process-global busy-time accumulators, drained with [`WAIT`].
+pub(crate) static BUSY: BusyCounters = BusyCounters::new();
+
+/// Process-global ring-cap partition tallies; drained with [`WAIT`].
+/// `partitions` counts normalized shapes split at the consumer's ring limit.
+/// `pieces` counts the resulting pieces.
+pub(crate) static RING_CAP: RingCapCounters = RingCapCounters::new();
+
+/// Process-global multipolygon salvage tallies; drained with [`WAIT`].
+pub(crate) static MULTIPOLYGON: MultipolygonCounters = MultipolygonCounters::new();
+
+/// Process-global OSM polygon refusal tallies; drained with [`WAIT`].
+pub(crate) static OSM_POLYGON: OsmPolygonCounters = OsmPolygonCounters::new();
+
+/// Discard totals left by a previous failed run before starting the next one.
+/// Pipeline runs must be sequential because these accumulators are shared.
+pub(crate) fn reset_run_counters() {
+    WAIT.reset();
+    BUSY.reset();
+    RING_CAP.reset();
+    MULTIPOLYGON.reset();
+    OSM_POLYGON.reset();
+}
+
+/// Drain accumulated stall, busy, ring-cap, multipolygon and OSM polygon
+/// totals to the sidecar. Call once at end of run; a no-op per counter when
+/// nothing accumulated.
+pub(crate) fn emit_run_counters() {
+    WAIT.drain(emit_counter_u64);
+    BUSY.drain(emit_counter_u64);
+    RING_CAP.drain(emit_counter_u64);
+    MULTIPOLYGON.drain(emit_counter_u64);
+    OSM_POLYGON.drain(emit_counter_u64);
+}
+
+/// RAII guard timing one interval. On drop it adds elapsed nanoseconds to the
+/// accumulator. The sum of concurrent waits can exceed wall time, so
+/// `--stalls` can report more than 100%.
+pub(crate) struct WaitSpan {
+    counter: &'static AtomicU64,
+    start: std::time::Instant,
+}
+
+impl Drop for WaitSpan {
+    fn drop(&mut self) {
+        let ns = u64::try_from(self.start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.counter.fetch_add(ns, Ordering::Relaxed);
+    }
+}
+
+/// Time an interval into a field of [`WAIT`] or [`BUSY`]. The guard records
+/// elapsed time on drop.
+#[must_use]
+pub(crate) fn wait_span(counter: &'static AtomicU64) -> WaitSpan {
+    WaitSpan {
+        counter,
+        start: std::time::Instant::now(),
+    }
+}
+
+/// A nanosecond counter emitted at the measurement site.
+pub(crate) struct BusyCounter(&'static str);
+
+impl BusyCounter {
+    pub(crate) const ASSEMBLE_READER: Self = Self(counter_name!(Busy, "assemble_reader"));
+    pub(crate) const ASSEMBLE_READER_TOTAL: Self =
+        Self(counter_name!(Busy, "assemble_reader_total"));
+    pub(crate) const OCEAN_UNION: Self = Self(counter_name!(Busy, "ocean_union"));
+    pub(crate) const WAY_INDEX_POPULATE: Self = Self(counter_name!(Busy, "way_index_populate"));
+
+    pub(crate) fn emit(self, nanos: u64) {
+        emit_counter_u64(self.0, nanos);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{BusyCounter, BusyCounters, Ordering, WaitCounters};
+
+    #[test]
+    fn timing_groups_drain_in_declaration_order() {
+        let wait = WaitCounters::new();
+        let busy = BusyCounters::new();
+        wait.sort_open.store(42, Ordering::Relaxed);
+        wait.sort_chunk_write.store(7, Ordering::Relaxed);
+        busy.phase12_drain.store(9, Ordering::Relaxed);
+        busy.phase12_node_blocks.store(18, Ordering::Relaxed);
+
+        let mut emitted = Vec::new();
+        wait.drain(|name, value| emitted.push((name, value)));
+        busy.drain(|name, value| emitted.push((name, value)));
+        wait.drain(|name, value| emitted.push((name, value)));
+        busy.drain(|name, value| emitted.push((name, value)));
+        assert_eq!(
+            emitted,
+            [
+                ("sort_chunk_write_wait_ns", 7),
+                ("sort_open_wait_ns", 42),
+                ("phase12_node_blocks_ns", 18),
+                ("phase12_drain_ns", 9),
+            ]
+        );
+    }
+
+    #[test]
+    fn immediate_busy_counters_keep_their_wire_names() {
+        assert_eq!(BusyCounter::ASSEMBLE_READER.0, "assemble_reader_ns");
+        assert_eq!(
+            BusyCounter::ASSEMBLE_READER_TOTAL.0,
+            "assemble_reader_total_ns"
+        );
+        assert_eq!(BusyCounter::OCEAN_UNION.0, "ocean_union_ns");
+        assert_eq!(BusyCounter::WAY_INDEX_POPULATE.0, "way_index_populate_ns");
+    }
+}

@@ -8,13 +8,13 @@ use rustc_hash::FxHashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use crate::debug::{BUSY, WAIT, wait_span};
 use crate::geometry::{self, projection::Point};
 use crate::node_index::{LatLonE7, NodeId, NodeStoreReader};
 use crate::pipeline::PipelineError;
 use crate::resources::WayAdmission;
 use crate::shortbread::{self, OsmGeomType, Tags};
 use crate::sort::{RecordTally, SpillCoalescer};
+use crate::telemetry::{BUSY, WAIT, wait_span};
 use crate::tiling::ZoomRange;
 use crate::way_index::{WayId, WayIndexWriter};
 use pbfhogg::{Element, Way};

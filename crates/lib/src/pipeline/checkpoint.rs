@@ -25,10 +25,10 @@
 use serde::{Deserialize, Serialize};
 
 use super::{PipelineError, ResumeRefusal, SkipTo};
-use crate::debug::emit_counter;
 use crate::geometry::projection::MercBbox;
 use crate::ocean::{OceanSourceKey, Xxh128};
 use crate::sort::ChunkCompression;
+use crate::telemetry::emit_counter;
 
 const CHECKPOINT_FILE: &str = "checkpoint.txt";
 const COMPLETION_FILE: &str = "chunks_complete.json";

@@ -194,7 +194,9 @@ measured child when that sidecar marker fires, for benchmarking one phase.
   and stores no sidecar metrics.
 - Reserve markers for the start and end of the four phases. Report other
   observations as counters, with `*_wait_ns` for stalls and `*_ns` for busy
-  time. See `crates/lib/src/debug.rs` for the emitter contract.
+  time. See `crates/lib/src/telemetry/` for the emitter contract; phase
+  markers are the `telemetry::Phase` enum, so a fifth cannot be added by
+  accident.
 - See `reference/performance.md` for how to read the numbers.
 
 With no selector, sidecar shows the per-phase summary. `--stalls` rolls up
@@ -287,7 +289,7 @@ Paths are relative to `crates/lib/src/`.
 
 - `archive/` - PMTiles v3 I/O.
 - `config.rs` - tile generation configuration types.
-- `debug.rs` - pipeline instrumentation.
+- `telemetry/` - sidecar FIFO protocol, typed phase markers and counters, allocator snapshots (`debug.rs` re-exports it).
 - `decode_error.rs` - shared decode errors.
 - `diag.rs` - tile diagnostics.
 - `geometry/` - projection, clipping, simplification and polygon emission.

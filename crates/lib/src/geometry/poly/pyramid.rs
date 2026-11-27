@@ -33,7 +33,7 @@ use super::space::{
 use super::{IntEmitScratch, IntPoint, Shape, Shapes};
 use crate::debug::RING_CAP;
 use crate::geometry::polygon::{Area, ExtentUnits, WINDOW_DP_TOL};
-use crate::mvt::MAX_FEATURE_RINGS;
+use crate::tile_model::consumer_limits::MAX_FEATURE_RINGS;
 use crate::tiling::MAX_ZOOM;
 use rustc_hash::FxHashSet;
 use std::sync::atomic::Ordering;

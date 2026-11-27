@@ -73,7 +73,7 @@ static OCEAN_STATS: OceanStats = OceanStats {
 use crate::tiling::ZOOM_COUNT;
 
 fn ocean_layer_stats_enabled() -> bool {
-    crate::debug::layer_stats_enabled()
+    crate::telemetry::layer_stats_enabled()
 }
 
 /// Discard ocean totals left by a previous failed sequential pipeline run.
@@ -100,7 +100,7 @@ pub(crate) fn reset_ocean_counters() {
 /// payload-byte totals. For the optional per-zoom breakdown, see
 /// `ELIVAGAR_LAYER_STATS` in `reference/cli.md`.
 pub(crate) fn emit_ocean_counters() {
-    use crate::debug::emit_counter_u64;
+    use crate::telemetry::emit_counter_u64;
     let shapes = OCEAN_STATS.shapes.swap(0, Ordering::Relaxed);
     let shapes_hit = OCEAN_STATS.shapes_hit.swap(0, Ordering::Relaxed);
     let pieces = OCEAN_STATS.pieces.swap(0, Ordering::Relaxed);
@@ -461,11 +461,8 @@ fn process_ocean_shapefile_inner(
             "  Union: {input_pieces} pieces ({input_vertices} vertices) -> {} shapes ({output_vertices} vertices) in {union_elapsed:.2?}",
             pieces.len()
         );
-        use crate::debug::emit_counter_u64;
-        emit_counter_u64(
-            "ocean_union_ns",
-            u64::try_from(union_elapsed.as_nanos()).unwrap_or(u64::MAX),
-        );
+        use crate::telemetry::{BusyCounter, emit_counter_u64};
+        BusyCounter::OCEAN_UNION.emit(u64::try_from(union_elapsed.as_nanos()).unwrap_or(u64::MAX));
         emit_counter_u64(
             "ocean_union_input_pieces",
             u64::try_from(input_pieces).unwrap_or(u64::MAX),

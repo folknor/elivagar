@@ -18,11 +18,11 @@ mod ways;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use crate::debug::{BUSY, WAIT, wait_span};
 use crate::geometry::projection::MercBbox;
 use crate::node_index::NodeStore;
 use crate::resources::{Resources, WayAdmission};
 use crate::sort::{SortWriter, SpillCoalescer};
+use crate::telemetry::{BUSY, WAIT, wait_span};
 use crate::way_index::WayIndexWriter;
 use pbfhogg::read::input::InputFile;
 use pbfhogg::{BlobFilter, PrimitiveBlock};
@@ -627,8 +627,8 @@ pub(super) fn phase_read_and_process(
                 PipelineError::failed("relation replay: failed to open PBF").with_cause(e)
             })?;
             let runs = replay::FrameRuns::new(Arc::clone(file.file()), replay::merge_runs(frames)?);
-            crate::debug::emit_counter_u64("relation_replay_bytes", runs.total_bytes());
-            crate::debug::emit_counter_usize("relation_replay_runs", runs.run_count());
+            crate::telemetry::emit_counter_u64("relation_replay_bytes", runs.total_bytes());
+            crate::telemetry::emit_counter_usize("relation_replay_runs", runs.run_count());
             Box::new(RelationReplaySource {
                 source: Some(UnorderedBlockSource::spawn_replay(runs, decode_threads)),
             })

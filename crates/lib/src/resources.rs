@@ -17,8 +17,8 @@
 
 use std::num::NonZeroUsize;
 
-use crate::debug::emit_counter_usize;
 use crate::pipeline::{PipelineError, TilegenConfig};
+use crate::telemetry::emit_counter_usize;
 
 /// A positive byte budget.
 ///

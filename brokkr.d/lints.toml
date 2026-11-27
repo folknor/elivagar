@@ -33,7 +33,7 @@ require_live_paths = true
 name = "markers-only-for-phase-boundaries"
 pattern = '\bemit_marker\s*\('
 paths = ["crates/lib/src/**/*.rs", "crates/cli/src/**/*.rs", "crates/lib/examples/**/*.rs"]
-exclude = ["crates/lib/src/debug.rs"]
+exclude = ["crates/lib/src/debug.rs", "crates/lib/src/telemetry/**"]
 except = ['emit_marker\("(?:PHASE12|OCEAN|SORT|ASSEMBLE)_(?:START|END)"\)']
 region = "code"
 must_scan = ["crates/lib/src/pipeline/mod.rs", "crates/lib/src/ocean/emit.rs"]
@@ -44,10 +44,10 @@ require_live_paths = true
 name = "marker-fifo-only-in-debug"
 pattern = 'BROKKR_MARKER_FIFO'
 paths = ["crates/lib/src/**/*.rs", "crates/cli/src/**/*.rs"]
-exclude = ["crates/lib/src/debug.rs"]
+exclude = ["crates/lib/src/telemetry/fifo.rs"]
 region = "string"
 must_scan = ["crates/lib/src/pipeline/mod.rs", "crates/cli/src/main.rs"]
-message = "only crates/lib/src/debug.rs opens the sidecar FIFO"
+message = "only crates/lib/src/telemetry/fifo.rs opens the sidecar FIFO"
 
 # The system allocator is the allocator, decided by measurement (the CLI's
 # main.rs has the A/B). Its one global_allocator is hotpath-alloc's counter.
@@ -61,16 +61,17 @@ region = "code"
 must_scan = ["crates/lib/src/lib.rs", "crates/lib/examples/bench_pmtiles.rs"]
 message = "the system allocator is the allocator; no global_allocator without a fresh A/B"
 
-# glibc-only allocator calls live in debug.rs behind its target_env gnu gate.
+# glibc-only allocator calls live in telemetry/allocator.rs behind its
+# target_env gnu gate.
 [[textlint]]
 require_live_paths = true
-name = "glibc-allocator-calls-live-in-debug"
+name = "glibc-allocator-calls-live-in-telemetry"
 pattern = '\blibc::(?:mallopt|mallinfo2?|malloc_trim|malloc_stats|malloc_info|M_[A-Z_]+)\b'
 paths = ["crates/lib/src/**/*.rs", "crates/cli/src/**/*.rs", "crates/lib/tests/**/*.rs", "crates/cli/tests/**/*.rs", "crates/lib/examples/**/*.rs"]
-exclude = ["crates/lib/src/debug.rs"]
+exclude = ["crates/lib/src/telemetry/allocator.rs"]
 region = "code"
 must_scan = ["crates/lib/src/pipeline/mod.rs", "crates/cli/src/main.rs"]
-message = "glibc-only allocator calls belong in crates/lib/src/debug.rs behind its target_env gnu gate"
+message = "glibc-only allocator calls belong in crates/lib/src/telemetry/allocator.rs behind its target_env gnu gate"
 
 # archive/reader.rs is the only PMTiles reader: header decode, directory
 # routing and payload decompression happen nowhere else.
@@ -115,7 +116,7 @@ require_live_paths = true
 name = "env-reads-only-in-resources"
 pattern = '\benv::vars?(?:_os)?\s*\('
 paths = ["crates/lib/src/**/*.rs", "crates/cli/src/**/*.rs"]
-exclude = ["crates/lib/src/resources.rs", "crates/lib/src/debug.rs", "crates/cli/src/main.rs"]
+exclude = ["crates/lib/src/resources.rs", "crates/lib/src/telemetry/fifo.rs", "crates/lib/src/telemetry/counters.rs", "crates/cli/src/main.rs"]
 region = "code"
 test_code = "skip"
 must_scan = ["crates/lib/src/pipeline/mod.rs", "crates/lib/src/ocean/emit.rs"]

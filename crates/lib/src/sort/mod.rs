@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 
-use crate::debug::{WAIT, wait_span};
+use crate::telemetry::{WAIT, wait_span};
 use lz4_flex::frame::{FrameDecoder, FrameEncoder};
 
 // ---------------------------------------------------------------------------
@@ -52,8 +52,8 @@ pub fn emit_sort_counters() {
     if bytes == 0 {
         return;
     }
-    crate::debug::emit_counter_u64("sort_merge_bytes", bytes);
-    crate::debug::emit_counter_u64("sort_merge_max_fanin", SORT_MERGE_MAX_FANIN.load(Relaxed));
+    crate::telemetry::emit_counter_u64("sort_merge_bytes", bytes);
+    crate::telemetry::emit_counter_u64("sort_merge_max_fanin", SORT_MERGE_MAX_FANIN.load(Relaxed));
 }
 
 // ---------------------------------------------------------------------------

@@ -1055,11 +1055,11 @@ impl PmtilesWriter {
         // taken before it is dropped. The byte figure is an estimate: bucket
         // entries are 24-byte (u64, u32, u64) tuples plus per-bucket Vec
         // headers and the map's own table, dominated by the entry payload.
-        crate::debug::emit_counter_usize("pmtiles_dedup_entries", self.dedup.entry_count());
+        crate::telemetry::emit_counter_usize("pmtiles_dedup_entries", self.dedup.entry_count());
         let dedup_bytes_est = self.dedup.entry_count() * std::mem::size_of::<(u64, u32, u64)>()
             + self.dedup.bucket_count()
                 * (std::mem::size_of::<u64>() + std::mem::size_of::<Vec<(u64, u32, u64)>>());
-        crate::debug::emit_counter_usize("pmtiles_dedup_bytes_est", dedup_bytes_est);
+        crate::telemetry::emit_counter_usize("pmtiles_dedup_bytes_est", dedup_bytes_est);
 
         // Free dedup map - no longer needed after all tiles are added.
         self.dedup.release();
@@ -1067,9 +1067,9 @@ impl PmtilesWriter {
         // Build directories through sequential passes over the shared spill
         // interface. File-backed leaf construction reads bounded chunks.
         let (root_bytes, leaf_bytes, num_entries) = self.finalize_directories()?;
-        crate::debug::emit_counter_u64("pmtiles_dir_entries", num_entries);
-        crate::debug::emit_counter_usize("pmtiles_root_dir_bytes", root_bytes.len());
-        crate::debug::emit_counter_usize("pmtiles_leaf_dirs_bytes", leaf_bytes.len());
+        crate::telemetry::emit_counter_u64("pmtiles_dir_entries", num_entries);
+        crate::telemetry::emit_counter_usize("pmtiles_root_dir_bytes", root_bytes.len());
+        crate::telemetry::emit_counter_usize("pmtiles_leaf_dirs_bytes", leaf_bytes.len());
         let metadata_json = if let Some(metadata) = &self.metadata_verbatim {
             metadata.as_bytes().to_vec()
         } else {

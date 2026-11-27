@@ -14,6 +14,9 @@ use crate::geometry::tiles::grid::EXTENT as MVT_EXTENT;
 pub(crate) use crate::tile_model::Feature;
 pub(crate) use crate::tile_model::commands as decode;
 use crate::tile_model::commands::{command, zigzag};
+// Keep the intra-doc link in debug.rs resolving at its existing path.
+#[allow(unused_imports)]
+pub(crate) use crate::tile_model::consumer_limits::MAX_FEATURE_RINGS;
 pub(crate) use crate::tile_model::{GeomType, LayerBuilder, Value};
 use protohoggr::{
     WIRE_64BIT, encode_bytes_field_always, encode_packed_uint32, encode_tag,
@@ -22,24 +25,6 @@ use protohoggr::{
 pub(crate) mod message;
 
 const MVT_VERSION: u64 = 2;
-
-/// The most rings one CLASSIFIED POLYGON may carry - MapLibre's
-/// classifyRings clamps `EARCUT_MAX_RINGS = 500` per polygon (an outer plus
-/// its following opposite-wound holes), NOT per feature, and silently drops
-/// all but the 500 largest rings of any polygon over it. Rings lost that way
-/// are invisible to every other consumer and to the earcut oracle, which only
-/// ever sees the retained ones.
-///
-/// Concatenating already-safe polygons into one multi-geometry feature is
-/// therefore harmless: each outer starts a new polygon with its own budget.
-/// The cap binds at emission, where a single normalized shape (one outer plus
-/// N holes) becomes one classified polygon - see the rect-bisection partition
-/// in the geometry pyramid.
-///
-/// The mirror instrument is `scripts/validate/ring-cap-census.mjs`, which
-/// groups rings with the same verbatim classifyRings and gates at 0 polygons
-/// over this number.
-pub const MAX_FEATURE_RINGS: usize = 500;
 
 /// Reusable scratch buffers for MVT encoding, avoiding per-feature allocations.
 pub struct EncodeScratch {

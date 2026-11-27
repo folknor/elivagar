@@ -33,7 +33,7 @@
 //! The phase-end `*_rss_kb` counters sample the process-lifetime `VmHWM`
 //! from `/proc/self/status`. `peak_rss_kb` is the maximum of the available
 //! phase readings. The pipeline also snapshots glibc heap accounting via
-//! [`crate::debug::emit_alloc_boundary`] at run and phase boundaries.
+//! [`crate::telemetry::emit_alloc_boundary`] at run and phase boundaries.
 
 mod assemble;
 mod boundary_prescan;
@@ -65,9 +65,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crate::debug::{
-    WAIT, emit_alloc_boundary, emit_counter, emit_counter_u64, emit_counter_usize, emit_marker,
-    emit_wait_counters, wait_span,
+use crate::telemetry::{
+    Phase, WAIT, emit_alloc_boundary, emit_counter, emit_counter_u64, emit_counter_usize,
+    emit_run_counters, wait_span,
 };
 use std::time::{Duration, Instant};
 
@@ -820,7 +820,7 @@ fn process_pbf(
     let (mut sw, bounds, stats) =
         phase12::phase_read_and_process(config, &config.resources, input)?;
     let phase12_elapsed = phase12_start.elapsed();
-    emit_marker("PHASE12_END");
+    Phase::Phase12.end();
     emit_counter(
         "phase12_ms",
         i64::try_from(phase12_elapsed.as_millis()).unwrap_or(i64::MAX),
@@ -874,7 +874,7 @@ fn process_ocean(
     // The plan fixes the passes: z0-z7 from the simplified file when one
     // is named and from the full file otherwise, z8-z14 from the full
     // file. The window only decides what each pass emits.
-    emit_marker("OCEAN_START");
+    Phase::Ocean.start();
     emit_allocator_boundary("ocean_start");
     let (Some(plan), Some(source_key)) = (ocean.plan(), ocean.source_key()) else {
         return Ok(None);
@@ -926,7 +926,7 @@ pub fn run(config: &TilegenConfig) -> Result<(), PipelineError> {
 
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
-    crate::debug::reset_run_counters();
+    crate::telemetry::reset_run_counters();
     crate::ocean::reset_ocean_counters();
     sort::reset_sort_counters();
     let mut config = RunPlan::resolve(config)?;
@@ -961,7 +961,7 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
     }
 
     // --- Phase 1+2: PBF read + feature processing ---
-    emit_marker("PHASE12_START");
+    Phase::Phase12.start();
     emit_allocator_boundary("phase12_start");
     let time_sort = !matches!(&start, Start::ResumeAssemble(_));
     let (pbf, phase12, mut sort_writer, resumed_sort_chunks) = match &start {
@@ -1003,7 +1003,7 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
         (None, None)
     };
 
-    emit_marker("OCEAN_END");
+    Phase::Ocean.end();
     emit_allocator_boundary("ocean_end");
     crate::ocean::emit_ocean_counters();
     if let Some(ref report) = ocean_report {
@@ -1018,7 +1018,7 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
     }
 
     // --- Phase 3: Sort ---
-    emit_marker("SORT_START");
+    Phase::Sort.start();
     emit_allocator_boundary("sort_start");
     // Flush any trailing buffer so chunk_count() reflects all chunks on disk,
     // then save the completion count for later resumes.
@@ -1049,7 +1049,7 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
     let phase3_elapsed = phase3_start.map(|start| start.elapsed());
     let sort_rss = peak_rss_kb();
 
-    emit_marker("SORT_END");
+    Phase::Sort.end();
     emit_allocator_boundary("sort_end");
 
     // The band the ocean phase produced under, or on a resume past it the
@@ -1066,7 +1066,7 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
     };
 
     // --- Phase 4: Tile assembly + PMTiles write ---
-    emit_marker("ASSEMBLE_START");
+    Phase::Assemble.start();
     emit_allocator_boundary("assemble_start");
     let phase4_start = Instant::now();
     eprintln!("--- Tile assembly ---");
@@ -1092,7 +1092,7 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
     drop(sort_reader);
     sort::emit_sort_counters();
     let phase4_elapsed = phase4_start.elapsed();
-    emit_marker("ASSEMBLE_END");
+    Phase::Assemble.end();
     emit_allocator_boundary("assemble_end");
     emit_counter(
         "assemble_ms",
@@ -1119,7 +1119,7 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
         "total_ms",
         i64::try_from(total.as_millis()).unwrap_or(i64::MAX),
     );
-    emit_wait_counters();
+    emit_run_counters();
     // Record the run's tile encoding config as enum-int counters. Counters are
     // i64-only, so these categorical settings would otherwise be unrecorded in
     // the sidecar; they are only otherwise recoverable from cli_args, and then

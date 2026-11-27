@@ -8,12 +8,12 @@
 //! source and per-worker sinks make node work order-free. Records flow to the
 //! shared spill coalescer, so workers never own the sort writer.
 
-use crate::debug::{BUSY, WAIT, wait_span};
 use crate::geometry;
 use crate::node_index::{LatLonE7, NodeId, NodeStore};
 use crate::pipeline::PipelineError;
 use crate::shortbread::{self, OsmGeomType, Tags};
 use crate::sort::{RecordTally, SortRecord, SpillCoalescer};
+use crate::telemetry::{BUSY, WAIT, wait_span};
 use crate::tiling::ZoomRange;
 use pbfhogg::{Element, PrimitiveBlock};
 

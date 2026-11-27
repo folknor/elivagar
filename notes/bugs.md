@@ -62,6 +62,15 @@ document the divergence):
 Several of these (the extra line and street matches) may be deliberate
 profile choices; nothing records which.
 
+## BUG-027 - Resumed runs can emit unpaired phase markers
+
+Reported by the telemetry agent while typing the markers. A `--skip-to` run
+starts mid-pipeline, and some resume paths emit a phase END without its
+START (or the reverse), which brokkr's marker-pairing views (`--durations`,
+the default summary) then mis-segment. Unverified against a measured
+`--skip-to` run; check with `brokkr bench tilegen --skip-to sort` and
+`brokkr sidecar <uuid> --durations`.
+
 ---
 
 # Emission and lines
