@@ -16,6 +16,7 @@ use super::space::{
 use super::{Contour, IntEmitScratch, IntPoint, Shape};
 use crate::geometry::polygon::{self, Area2x, ExtentUnits, WINDOW_DP_TOL};
 use crate::ocean::OCEAN_VW_AREA_2X;
+use rustc_hash::FxHashSet;
 use std::{cmp::Reverse, collections::BinaryHeap};
 
 #[derive(Default)]
@@ -473,13 +474,15 @@ fn farthest_from_segment(chain: &Contour, start: usize, end: usize) -> Option<(u
     best.map(|(idx, num, _, _)| (idx, num, den))
 }
 
-/// Second simplification pass over a zoom-scale shape: tolerance WINDOW_DP_TOL, with
-/// only the ENDPOINTS of maximal in-window vertex runs pinned (window =
-/// within the 128-unit buffer of the cell's tile edge lines, in zoom
-/// coordinates). Run endpoints include the cut vertices on clip lines, so
-/// fragment bounds survive; run interiors thin to WINDOW_DP_TOL fidelity.
-/// This deliberately classifies the rounded coordinates, unlike the initial
-/// base-space pins in `build_edge_flags`. With a two-bit downshift, x=513
+/// Second simplification pass over a zoom-scale shape at WINDOW_DP_TOL.
+/// Source junctions, supplied in zoom coordinates, and the endpoints of
+/// maximal in-window vertex runs stay pinned. The window is the 128-unit
+/// buffer of the cell's tile edge lines. Run endpoints include the cut
+/// vertices on clip lines, so fragment bounds survive while unpinned run
+/// interiors thin to WINDOW_DP_TOL fidelity.
+///
+/// Window membership uses the rounded coordinates. `build_edge_flags` checks
+/// the initial edge strips in base coordinates. With a two-bit downshift, x=513
 /// rounds to 128: outside the base strip of width 512, inside this strip.
 /// Sharing a post-rescale window would change first-pass pins, not just
 /// remove duplicate arithmetic. Preserve this distinction unless changing
@@ -487,6 +490,7 @@ fn farthest_from_segment(chain: &Contour, start: usize, end: usize) -> Option<(u
 pub(super) fn thin_window_runs(
     shape_z: &mut Shape,
     cell: PyramidCell,
+    source_pins_z: Option<&FxHashSet<(i32, i32)>>,
     flags_buf: &mut PinnedRings,
     int: &mut IntEmitScratch,
 ) {
@@ -505,7 +509,11 @@ pub(super) fn thin_window_runs(
                 || near_line(i64::from(p.y), top, buffer)
                 || near_line(i64::from(p.y), bottom, buffer)
         };
-        flags.resize(n, false);
+        if let Some(pins) = source_pins_z {
+            flags.extend(ring.iter().map(|p| pins.contains(&(p.x, p.y))));
+        } else {
+            flags.resize(n, false);
+        }
         for i in 0..n {
             if !in_window(ring[i]) {
                 continue;
@@ -594,6 +602,65 @@ mod tests {
         let mut pts: Vec<(i32, i32)> = ring.iter().map(|p| (p.x, p.y)).collect();
         pts.sort_unstable();
         pts
+    }
+
+    const WINDOW_CELL: PyramidCell = PyramidCell { z: 0, tx: 0, ty: 0 };
+    const INTERIOR_JUNCTION: IntPoint = IntPoint { x: 512, y: 1023 };
+
+    fn window_thinning_fixture() -> Shape {
+        vec![vec![
+            p(64, 256),
+            p(128, 256), // Collinear window-run endpoint.
+            p(1024, 256),
+            p(1024, 1024),
+            INTERIOR_JUNCTION, // One unit off the edge, outside the window.
+            p(64, 1024),
+            p(65, 640), // Unpinned detail inside the window run.
+        ]]
+    }
+
+    #[test]
+    fn thin_window_runs_keeps_an_interior_source_junction_and_run_endpoints() {
+        let mut shape = window_thinning_fixture();
+        let pins = [(INTERIOR_JUNCTION.x, INTERIOR_JUNCTION.y)]
+            .into_iter()
+            .collect::<FxHashSet<_>>();
+
+        thin_window_runs(
+            &mut shape,
+            WINDOW_CELL,
+            Some(&pins),
+            &mut PinnedRings::default(),
+            &mut IntEmitScratch::new(),
+        );
+
+        let mut expected = window_thinning_fixture();
+        expected[0].truncate(6);
+        assert_eq!(shape, expected);
+    }
+
+    #[test]
+    fn thin_window_runs_without_source_pins_keeps_the_existing_output() {
+        let mut shape = window_thinning_fixture();
+
+        thin_window_runs(
+            &mut shape,
+            WINDOW_CELL,
+            None,
+            &mut PinnedRings::default(),
+            &mut IntEmitScratch::new(),
+        );
+
+        assert_eq!(
+            shape,
+            vec![vec![
+                p(64, 256),
+                p(128, 256),
+                p(1024, 256),
+                p(1024, 1024),
+                p(64, 1024),
+            ]]
+        );
     }
 
     #[test]

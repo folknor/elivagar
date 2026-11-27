@@ -55,23 +55,6 @@ ticket's credit until the memory it admitted is actually released.
 
 # Polygon engine
 
-## BUG-015 - Window thinning drops source-junction pins
-
-Reported by the pyramid hunter. The first simplification pass pins
-`params.pins`; the window-thinning pass (`thin_window_runs`) builds a new mask
-of only window-run endpoints and simplifies the whole shape, so a protected
-interior junction can be removed whenever any part of the ring triggers
-thinning. Whether a shared boundary actually breaks depends on the neighbour.
-
-## BUG-016 - A singleton root is emitted without clipping to its buffered rectangle
-
-Reported by the pyramid hunter. `root_bisect` returns immediately for a
-one-cell range (`pyramid.rs`). World-clamped root indices do not establish
-containment for geometry crossing the world edge, so an antimeridian-shifted
-polygon can reach emission outside its buffer. Separately, root selection uses
-zero margin, so buffer-only neighbouring roots are omitted; changing that
-changes tile presence.
-
 ## BUG-017 - Quantization rejects self-crossing rings with cancelling signed area
 
 Reported by the pyramid hunter. `ring_is_valid` (`int_ocean.rs`) rejects zero

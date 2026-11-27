@@ -150,6 +150,7 @@ pub(crate) struct PyramidScratch {
     frag_pool: Vec<Shapes>,
     edge_flags: PinnedRings,
     flags_z: PinnedRings,
+    source_pins_z: FxHashSet<(i32, i32)>,
 }
 
 impl PyramidScratch {
@@ -159,6 +160,7 @@ impl PyramidScratch {
             frag_pool: Vec::new(),
             edge_flags: PinnedRings::default(),
             flags_z: PinnedRings::default(),
+            source_pins_z: FxHashSet::default(),
         }
     }
 
@@ -169,6 +171,49 @@ impl PyramidScratch {
     fn return_shapes(&mut self, mut shapes: Shapes) {
         self.int.recycle_shapes(&mut shapes);
         self.frag_pool.push(shapes);
+    }
+
+    fn collect_source_pins_z(&mut self, shape: &Shape, pins: &FxHashSet<(i32, i32)>, shift: u8) {
+        self.source_pins_z.clear();
+        if shift == 0 {
+            self.source_pins_z.extend(
+                shape
+                    .iter()
+                    .flatten()
+                    .map(|p| (p.x, p.y))
+                    .filter(|point| pins.contains(point)),
+            );
+            return;
+        }
+
+        // The first pass has finished with these masks. Project only the
+        // source flags through the same rounding and vertex cleanup.
+        let mut has_source_pin = false;
+        self.edge_flags.fill_for_shape(shape, |_, ring, flags| {
+            flags.extend(ring.iter().map(|p| {
+                let pinned = pins.contains(&(p.x, p.y));
+                has_source_pin |= pinned;
+                pinned
+            }));
+        });
+        if !has_source_pin {
+            return;
+        }
+        let mut projected = self.int.take_shape(shape.len());
+        rescale_shape_pinned_into(
+            &mut self.int,
+            shape,
+            shift,
+            &self.edge_flags,
+            &mut projected,
+            &mut self.flags_z,
+        );
+        self.source_pins_z.extend(
+            self.flags_z
+                .pinned_points_for(&projected)
+                .map(|p| (p.x, p.y)),
+        );
+        self.int.recycle_owned_shape(projected);
     }
 }
 
@@ -297,21 +342,34 @@ fn root_fragments(
         scratch.return_shapes(normalized);
         return Vec::new();
     };
-    let (tx_min, tx_max, ty_min, ty_max) =
-        tile_cover(bbox, params.zooms.grid(), params.zooms.top(), 0);
+    let grid = params.zooms.grid();
+    let top = params.zooms.top();
+    // MapLibre clips unshifted fills at tile edges, so a neighboring root
+    // that meets the polygon only in its buffer adds no visible fill.
+    let (tx_min, tx_max, ty_min, ty_max) = tile_cover(bbox, grid, top, 0);
+    let range = RootRange {
+        tx0: tx_min,
+        tx1: tx_max,
+        ty0: ty_min,
+        ty1: ty_max,
+    };
+    if tx_min == tx_max && ty_min == ty_max {
+        // Bisection will emit this root without a cut. World-clamped tile
+        // indices can hide coordinates beyond the root's buffered bounds.
+        let rect = buffered_range_rect_base(grid, top, range);
+        if bbox.min_x < rect.min_x
+            || bbox.max_x > rect.max_x
+            || bbox.min_y < rect.min_y
+            || bbox.max_y > rect.max_y
+        {
+            let mut clipped = scratch.take_shapes();
+            intersect_shapes_with_rect(&mut scratch.int, &normalized, rect, &mut clipped);
+            scratch.return_shapes(normalized);
+            normalized = clipped;
+        }
+    }
     let mut roots = Vec::new();
-    root_bisect(
-        RootRange {
-            tx0: tx_min,
-            tx1: tx_max,
-            ty0: ty_min,
-            ty1: ty_max,
-        },
-        normalized,
-        params,
-        scratch,
-        &mut roots,
-    );
+    root_bisect(range, normalized, params, scratch, &mut roots);
     roots
 }
 
@@ -464,17 +522,23 @@ fn emit_cell(
         // Brick 8 (spec 3.3 contingency, tripped by norway +34-38% coastal
         // layer bytes): the hard window pins keep full-resolution coastline
         // in every edge strip. Thin the pinned window runs with a second DP
-        // at WINDOW_DP_TOL - interior vertices already carry no sub-dp_tol
-        // detail so they are unaffected; window runs drop to 2-unit
-        // fidelity. Cross-side seam drift is now bounded by 2 zoom units
-        // (sub-pixel at render) instead of zero; the seam-window test
+        // at WINDOW_DP_TOL while retaining source junctions. Window runs
+        // drop to 2-unit fidelity. Cross-side seam drift is bounded by 2 zoom
+        // units (sub-pixel at render) instead of zero; the seam-window test
         // budget matches. This runs for VW too because dp_tol controls this
         // supplemental pass, not the selected primary simplifier. The strict
         // gate stays dp_tol > WINDOW_DP_TOL; seam-deferral layers stay verbatim.
         if dp_tol > WINDOW_DP_TOL {
+            let source_pins_z = if let Some(pins) = params.pins {
+                scratch.collect_source_pins_z(shape, pins, shift);
+                (!scratch.source_pins_z.is_empty()).then_some(&scratch.source_pins_z)
+            } else {
+                None
+            };
             thin_window_runs(
                 &mut shape_z,
                 cell,
+                source_pins_z,
                 &mut scratch.edge_flags,
                 &mut scratch.int,
             );
@@ -1032,6 +1096,30 @@ mod tests {
         out
     }
 
+    #[test]
+    fn pyramid_window_thinning_keeps_source_junctions_on_both_grids() {
+        let junction = (1025, 2049);
+        let source = shape(
+            &[(128, 512), (2048, 512), (2048, 2048), junction, (128, 2048)],
+            &[],
+        );
+        let pins = [junction].into_iter().collect::<FxHashSet<_>>();
+
+        for (z, expected) in [(0, (513, 1025)), (1, junction)] {
+            let key = (z, 0, 0);
+            let unpinned = params(1, z, z, 16);
+            let plain = collect_pyramid(&source, &unpinned);
+            assert!(!polygon_rings(&plain[&key])[0].contains(&expected));
+
+            let pinned = PyramidParams {
+                pins: Some(&pins),
+                ..unpinned
+            };
+            let protected = collect_pyramid(&source, &pinned);
+            assert!(polygon_rings(&protected[&key])[0].contains(&expected));
+        }
+    }
+
     fn collect_direct(
         shape_base: &Shape,
         params: &PyramidParams<'_>,
@@ -1476,6 +1564,39 @@ mod tests {
         let params = params(2, 0, 2, 0);
         let got = collect_pyramid(&Vec::new(), &params);
         assert!(got.is_empty());
+    }
+
+    #[test]
+    fn singleton_world_edge_root_clips_before_emission() {
+        let source = shape(&[(-600, 500), (700, 500), (700, 1400), (-600, 1400)], &[]);
+        let emitted = collect_pyramid(&source, &params(2, 1, 1, 0));
+        assert_eq!(emitted.len(), 1);
+        let rings = polygon_rings(&emitted[&(1, 0, 0)]);
+        assert_eq!(rings.len(), 1);
+        assert_eq!(
+            shape_bbox(&vec![decoded_contour(&rings[0])]),
+            Some(IntRect {
+                min_x: -128,
+                min_y: 250,
+                max_x: 350,
+                max_y: 700,
+            }),
+        );
+    }
+
+    #[test]
+    fn contained_singleton_root_preserves_fragment_and_root_selection() {
+        // The next root's buffer reaches the polygon, but its tile does not.
+        let source = shape(&[(7800, 500), (8100, 500), (8100, 1400), (7800, 1400)], &[]);
+        let mut scratch = PyramidScratch::new();
+        let roots = root_fragments(&source, &params(2, 1, 1, 0), &mut scratch);
+        assert_eq!(
+            roots,
+            vec![(
+                PyramidCell { z: 1, tx: 0, ty: 0 },
+                normalize(source, Area::ZERO),
+            )],
+        );
     }
 
     #[test]
