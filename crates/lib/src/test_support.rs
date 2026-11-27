@@ -490,3 +490,9 @@ fn growing_a_primitive_block_preserves_the_next_frame() {
     assert!(updated_end > first_end);
     assert_eq!(&pbf[updated_end..], next_frame.as_slice());
 }
+
+#[allow(clippy::cast_possible_truncation)]
+pub(crate) fn merc_as_e7(p: &crate::geometry::projection::Point) -> crate::node_index::LatLonE7 {
+    let (lon, lat) = crate::geometry::projection::unproject(p);
+    crate::node_index::LatLonE7::new((lat * 1e7).round() as i32, (lon * 1e7).round() as i32)
+}

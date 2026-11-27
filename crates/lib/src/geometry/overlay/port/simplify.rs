@@ -96,7 +96,7 @@ impl Overlay {
         let output_clockwise = output_direction == Clockwise;
 
         match fill_rule {
-            FillRule::NonZero => {
+            FillRule::EvenOdd | FillRule::NonZero => {
                 if contour_clockwise != output_clockwise {
                     ContourFillDirection::Reverse
                 } else {

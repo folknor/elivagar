@@ -11,7 +11,7 @@ Shortbread vector tile generator. Reads OSM PBF files and produces PMTiles v3 ar
 - The user can exempt you from any rule at any time.
 - ./docs/ is the published VitePress site and is durable. Its pages are written for outside readers, so they say less than the internal documents and must never contradict them. See the docs site section below.
 - ./reference/* is durable and lives on. Code comments may reference these. The site includes these files verbatim rather than restating them, so reference/* stays the single source of truth.
-- ./research/* holds full vendored source for related projects, readable from any agent sandbox. Two are our own dependencies, not competitors: `research/pbfhogg/` (Rust, our PBF reader and the injection/preprocessing counterpart) and `research/iOverlay/` (the reference source the in-tree polygon topology engine used for Simplify/Intersect was ported from; i_overlay itself is now only a dev-dependency, the differential oracle that gates that engine). Consult these directly when a task involves changing what pbfhogg injects into the PBF, or modifying the in-tree polygon topology engine. (The competitor sources, available for research, live here too: `research/planetiler/` (Java), `research/tilemaker/` (C++), `research/tippecanoe/` (C++), `research/stedsplakat/` (TypeScript/JSTS Overpass-to-SVG poster renderer).)
+- ./research/* holds full vendored source for related projects, readable from any agent sandbox. Our own dependency there is `research/pbfhogg/` (Rust, our PBF reader and the injection/preprocessing counterpart). The Cargo registry copy of `i_overlay` 9.2.0 is the reference source for the in-tree polygon topology engine. The crate is also the dev-dependency differential oracle. Consult these directly when a task involves changing what pbfhogg injects into the PBF, or modifying the in-tree polygon topology engine. (The competitor sources, available for research, live here too: `research/planetiler/` (Java), `research/tilemaker/` (C++), `research/tippecanoe/` (C++), `research/stedsplakat/` (TypeScript/JSTS Overpass-to-SVG poster renderer).)
 - When asked to write a plan or a specification, read `reference/technical-implementation-spec.md` first; it defines what such a document must contain.
 
 ### Bash rules
@@ -249,6 +249,7 @@ history, known limitations.
 - `seam-probe.mjs <file.pmtiles> <z> <x> <y> [layer|all] [tolPx]` - ADVISORY. Exact versus near-miss shared edges between rings.
 - `line-hausdorff.mjs <a.pmtiles> <b.pmtiles> <zmax> <minx,miny,maxx,maxy>` - ADVISORY, uncalibrated. Vertex-to-segment distance between two archives' line layers.
 - `svg-roi.mjs <minx> <miny> <maxx> <maxy> <file.svg...>` - ADVISORY. SVG path edges touching a bbox, for comparing one region across archives.
+- `tile-feature-diff.mjs <current.pmtiles> <comparand.pmtiles> [--point-min N] [--labels] [--quiet-polygons] [--tile z/x/y] [--dump]` - ADVISORY, uncalibrated. Every differing tile of two archives classed per layer as order-only or changed, with one line per changed feature, for adjudicating an intended output change.
 - `overlay-diff.mjs [--rings] <overlay.svg...>` - ADVISORY. Edges changed per `regress --overlay` pair, and how many touch the visible tile.
 - `overlay-rank.mjs <overlay-dir> [top]` / `overlay-rank.mjs --rings <overlay.svg> [pair]` - ADVISORY. Ranks `regress --overlay` pairs by fill-area change.
 
@@ -302,7 +303,7 @@ Paths are relative to `crates/lib/src/`.
 - `geometry/` - projection, clipping, simplification and polygon emission.
 - `inspect.rs` - archive inspection.
 - `mlt.rs` - MapLibre Tile encoding.
-- `multipolygon.rs` - OSM relation ring assembly.
+- `geometry/multipolygon/` - OSM relation graph assembly, longitude lifting, parity fill and labels.
 - `mvt/` - Mapbox Vector Tile encoding and message reading.
 - `node_index.rs` - node coordinate lookup.
 - `ocean/` - ocean shapefile processing and artifact support.

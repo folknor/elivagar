@@ -113,6 +113,14 @@ impl Overlay {
         );
     }
 
+    pub(super) fn add_subject_segment(&mut self, a: IntPoint, b: IntPoint) {
+        self.segments.push(Segment::create_and_validate(
+            a,
+            b,
+            ShapeCountBoolean::SUBJ_DIRECT,
+        ));
+    }
+
     /// Adds multiple paths to the overlay as either subject or clip paths.
     /// - `contours`: An array of `IntContour` instances to be added to the overlay.
     /// - `shape_type`: Specifies the role of the added paths in the overlay operation, either as `Subject` or `Clip`.
@@ -337,11 +345,12 @@ impl Solver {
     }
 }
 
-/// Winding rule for the boolean engine. The two-op engine only ever fills
-/// non-zero sub-regions, so `NonZero` is the sole variant retained from
-/// i_overlay (EvenOdd / Positive / Negative pruned).
+/// Winding rule for the boolean engine. `EvenOdd` fills relation parity
+/// networks and `NonZero` everything else; i_overlay's Positive / Negative
+/// are pruned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum FillRule {
+    EvenOdd,
     #[default]
     NonZero,
 }

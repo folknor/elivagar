@@ -21,7 +21,7 @@ pixel is 16 extent units.
 | Hilbert tile id | Unsigned integer | PMTiles ordering id derived from a tile address. It orders tiles along a Hilbert curve within each zoom and places zooms in consecutive ranges. |
 | Sort key | Unsigned 64-bit integer | A Hilbert tile id followed by the layer byte and paint-priority byte. |
 | Sort partition id | Unsigned integer | An ordered bucket derived from the zoom and the high-order Hilbert id range. It groups sort records for storage and assembly; it is not a tile address. |
-| Vertex identity key | Integer pair | A lookup key for recognizing shared vertices. The float-space key uses scaled normalized Mercator coordinates; polygon pinning also uses quantized base-grid coordinates. |
+| Vertex identity | Endpoint node id with exact E7 position, exact E7 position, or base-grid integer pair | Relation joins first use node ids checked against their E7 positions. Salvage, longitude lifting, parity network membership and source pin detection use exact E7. The polygon pyramid looks up pins by base cell. |
 
 ## Geographic and projected coordinates
 
@@ -40,17 +40,54 @@ x = (east_m + C / 2) / C
 y = (C / 2 - north_m) / C
 ```
 
-For a path crossing the antimeridian, unwrapping adjusts each x by whole world
-widths so consecutive x differences are at most half a world. A closed path's
-last coordinate is then set to its first. Where a point must be wrapped,
-`x.rem_euclid(1)` returns it to one world copy.
+Longitude lifting uses integer E7 deltas. An edge wraps by one world when
+its absolute delta exceeds 1,800,000,000 E7 units. An exact half-world edge
+keeps its signed delta. One world is 3,600,000,000 E7 units. The projection
+uses the wrapped coordinate, then adds the integer world offset to x.
+For point emission, `x.rem_euclid(1)` returns x to one world copy.
 
-Relation members are joined in their original wrapped coordinates before
-unwrapping each complete ring. Containment and hole pairing then compare each
-inner ring in the world copy nearest the candidate shell. This keeps shared
-endpoints joined and avoids choosing a hole's world copy from an unrelated
-member of a multipart relation. Shared-vertex pin lookup accepts whole-world
-translations of the source coordinates.
+Relation assembly first joins explicit-role members on node id and exact E7
+position, then tries exact E7 within the same role, then exact E7 across all
+remaining roles. Each pass removes leaves and bridges and drops canonical
+chains until the graph has even degree. Duplicate members count once for
+assembly. Conflicting explicit roles defer to containment when the cycle
+has no agreed explicit role.
+
+Selected cycles sharing any exact E7 vertex form a longitude lift group.
+The least (longitude, latitude) vertex anchors each group at offset zero.
+A conflicting lift or a span of at least one world refuses the entire
+relation and increments `multipolygon_winding_relations`. If quantization
+cannot represent a lifted vertex or aligned region, the whole relation is
+refused and counted in `multipolygon_unrepresentable_relations`. A refused
+relation is absent from every relation-fed layer; the ocean path does not
+use relation assembly and is unaffected. Winding closed ways are not
+refused.
+
+Blank and conflicting cycle roles use containment depth on lifted Mercator
+coordinates before quantization. Each candidate pair aligns by the nearest
+whole-world bbox-centre shift. The containment test uses one off-boundary
+vertex or edge midpoint. It can misclassify crossing cycles. Member edges
+should meet only at endpoints and should avoid overlaps and retracing.
+Inputs that violate these conditions still produce deterministic fill, with
+unspecified inferred roles. In the mixed-role pass, explicit role continuity
+takes precedence at a junction. Canonical chain order decides remaining
+ties, and the resulting cycle split can affect inferred roles.
+
+Cycles with the same role and a shared exact E7 position fill together by
+integer parity, even when their node ids differ. Two nested explicit outers
+that share a position can therefore make a shell with a hole. Integer
+region containment assigns an inner to the smallest enclosing outer, or to
+multiple overlapping outers when their union encloses it. An inner that
+reaches past its outers stays a hole of the outers it overlaps while at
+least half of its area lies inside their union, and the part outside them
+fills nothing: quantization alone pushes a hole vertex mapped onto a shell
+edge across that edge, so a sliver outside must not turn a hole into fill.
+An inner with less than half its area inside is promoted to an outer and
+counted in `multipolygon_orphan_inners`. A relation with no outer region
+has nothing to promote against and emits nothing. Each outer minus its
+assigned inner regions goes directly into the polygon pyramid. Relation
+world copies translate each normalized component and its pins together by
+whole base-grid worlds.
 
 ## Tile coordinates and integer polygons
 
@@ -83,8 +120,9 @@ interval `[-2^30, 2^30 - 1]`, and a polygon with any vertex outside it (or
 non-finite) is refused whole rather than quantized: OSM polygons skip that
 world copy and count it, while ocean never reaches the check because the
 shapefile reader refuses points outside normalized `[-1, 2]`. `M` is at most
-z14, which bounds tile sizes and buffers but not input coordinates; an
-antimeridian unwrap follows each previous vertex and has no fixed span.
+z14, which bounds tile sizes and buffers but not input coordinates; a
+way lift follows each previous vertex and has no fixed span. Relation
+lift groups must span less than one world.
 Since `4096 = 2^12`, one tile at
 zoom `z` spans `4096 * 2^(M - z)` base units. Rescaling to zoom z rounds the
 signed base coordinate to the nearest integer, with exact half values rounded
@@ -178,11 +216,10 @@ no special case, because a start shared with another way is pinned like any
 junction. Block-local pins (raw input) cannot see junctions with ways in
 other blocks, so on that path a closed line also requires its source start,
 which makes raw-input output start-dependent by construction. A closed way
-crossing the antimeridian is unwrapped from the canonical rotation of its
-wrapped coordinates, so it is start-independent too; a ring that winds around
-the world puts its unavoidable discontinuity on the edge entering that
-canonical start. Relation rings assembled in `multipolygon.rs` unwrap on a
-separate path that still runs from the assembled ring's start.
+crossing the antimeridian lifts from the least rotation of its E7 cycle,
+ordered by (longitude, latitude). A winding closed way puts its unavoidable
+discontinuity on the edge entering that canonical start and keeps its
+closing vertex equal to its first.
 
 Integer polygon simplification works after rescaling to a zoom grid. Its
 tolerance is measured in zoom-grid MVT extent units; 16 units equal one
@@ -197,13 +234,15 @@ The `area_sq_meters` helper converts normalized Mercator ring area to
 approximate square metres using a latitude correction along each edge. This
 physical area is separate from the integer grid area used by polygon filters.
 
-Shared-vertex lookup in normalized Mercator rounds each coordinate multiplied
-by 1,000,000,000,000 into an integer pair. Polygon pinning after quantization
-uses integer base-grid coordinate pairs. These keys are equality lookup
-coordinates, not persistent feature identifiers or archive hashes.
+Way pin masks stay index-parallel through quantization. Relation pins
+recognize exact E7 positions visited by at least two member occurrences,
+excluding each closing duplicate and keeping longitudes -180 and +180
+distinct. After quantization, both use integer base-grid coordinate pairs.
+A component vertex in the same base cell as a pin inherits the pin.
 
 The implementation for these conversions lives in `geometry/projection.rs`,
 `geometry/tiles.rs`, `geometry/poly/frame/` (`grid.rs` and `cell.rs`),
+`geometry/multipolygon/` (`lift.rs` for the shared longitude lift),
 `emit.rs`, `tiling.rs` (zoom domains, tile ids and the Hilbert
 curve), and `sort/key.rs`.
 

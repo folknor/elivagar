@@ -218,13 +218,14 @@ struct SimplifyNode {
     prev: usize,
 }
 
-/// The boolean operations the two-op engine supports. i_overlay's Clip / Union
-/// / Difference / InverseDifference / Xor are pruned - the engine is only ever
-/// driven at Subject (self-union) and Intersect.
+/// The boolean operations the engine supports. i_overlay's Clip / Union /
+/// InverseDifference / Xor are pruned - the engine is only ever driven at
+/// Subject (self-union), Intersect and Difference.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum OverlayRule {
     Subject,
     Intersect,
+    Difference,
 }
 
 impl OverlayRule {
@@ -233,6 +234,7 @@ impl OverlayRule {
         match self {
             OverlayRule::Subject => fill & SUBJ_TOP == SUBJ_TOP,
             OverlayRule::Intersect => fill & BOTH_TOP == BOTH_TOP,
+            OverlayRule::Difference => fill & BOTH_TOP == SUBJ_TOP,
         }
     }
 }

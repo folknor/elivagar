@@ -108,7 +108,7 @@ only relations with unresolved members wait for the way-input seal to
 establish absence. Release geometry after its last consumer. The relations
 hunter: deduplicate geometry storage and lookup, not member occurrences. The
 assembler should accept oriented span references rather than owned
-`Vec<Point>` members (see PERF-006). A partitioned directory of per-task
+owned member coordinate vectors. A partitioned directory of per-task
 segments replaces the single offset file; tiny per-task files would trade
 serialization for fragmentation.
 
@@ -210,52 +210,24 @@ so the result needs explicit validity; pbfhogg's raw coordinate scanner uses
 checked scaling while the element accessors wrap and narrow, so reuse can
 change accepted coordinates on pathological input.
 
-## PERF-006 - Multipolygon assembly copies chains and pairs rings exhaustively
+## PERF-006 - Multipolygon role inference and host pairing are exhaustive
 
-Rewrite. Reported by the relations hunter.
+Reported by the relations hunter; narrowed after the graph and parity
+rewrite replaced the greedy chain joiner.
 
-Mechanism. `multipolygon.rs` joins chains as coordinate vectors: prepend
-allocates and copies the existing chain (quadratic coordinate movement over
-repeated prepends), reversing allocates, and the second pass rebuilds the
-endpoint map, performs one merge and restarts (quadratic bookkeeping). Ring
-role assignment tests every unclassified ring against every explicit and
-unclassified ring, and hole pairing tests every hole against every outer, each
-comparison rescanning coordinates for bboxes, boundary membership,
-point-in-polygon and shell area, with no spatial rejection first.
-`normalize_ring_start` compares rotations by rescanning common prefixes
-(quadratic worst case). Bounding boxes are recomputed inside sort comparisons;
-centroid work repeats.
+Mechanism. Role inference for blank or conflicting cycles tests every such
+cycle against every other cycle with `ring_contains_ring`, which rescans
+coordinates for bboxes, boundary membership and point-in-polygon with no
+spatial rejection first. Host pairing is bbox-prefiltered but still tries
+candidates linearly.
 
-Redesign. A topology compiler: chains are ordered lists of oriented fragment
-handles with endpoint metadata and counts; joining edits links and
-orientation bits; accepted rings gather vertices once, skipping the same
-junction and closure vertices as today. Degree-two endpoint components walk
-linearly; independent components run in parallel within a relation. Ring
-descriptors carry cached bounds, area, ordering keys and an indexed edge
-representation; index candidate containers spatially, query in the right world
-copy, run the existing containment predicate only on candidates, reuse
-containment results for depth and hole pairing, choose the smallest containing
-original outer with today's tie rule. Linear minimum-rotation for canonical
-start, preserving its tie choice.
+Redesign. Cached ring bounds and area, a spatial index over candidate
+containers, the existing containment predicate run only on candidates, and
+containment results reused between depth and host pairing. Pruning must be
+conservative under the predicate, which uses a single off-boundary sample
+rather than proving full containment.
 
-Payoff. Large for long fragmented rings (country boundaries) and for
-relations with many separate rings.
-
-Risks. The endpoint map today keeps one chain per endpoint, overwrites and
-later recovers; a graph walk that finds more valid cycles is not equivalent,
-so branch choices and salvage must be reproduced. Endpoint equivalence is
-projected coordinates rounded at 1e9; pins use 1e12; tile geometry the z14
-grid; collapsing them changes output. The containment predicate uses the first
-off-boundary vertex or edge midpoint rather than proving full containment, so
-pruning must be conservative under that predicate, not full-bbox containment.
-Behaviours to keep explicit: partial salvage of broken relations; orphan
-inners promoted only when an outer exists; pins counted over member
-occurrences including members whose chains are later discarded;
-`ClosedRings::push` checks vertex count, not distinct vertices. pbfhogg's ring
-assembler is not a drop-in (full backtracking, exponential without its budget,
-different semantics). The design hunt's entry on assembling multipolygons in
-integer space (`notes/structural.md`) is a different proposal over the same
-module.
+Payoff. Large only for relations with many separate rings.
 
 ## PERF-007 - Locations-on-ways blocks are walked and decoded several times
 
@@ -1124,7 +1096,7 @@ Admin boundary relations often need assembled geometry only for
 builds the shared-vertex pin map (scanning all member vertices into
 relation-wide hash tables, `emit.rs`) before checking that assembly produced
 anything and whether any polygon output needs pins; the relation plan should
-name its consumers. Surface-point aggregation (`multipolygon.rs`) computes a
+name its consumers. Surface-point aggregation (`geometry/multipolygon/label.rs`) computes a
 surface point for every component then picks the largest successful one;
 compute areas first, visit in descending area (original order on ties), stop
 at the first success. In `surface.rs`, every outer scanline interval rescans

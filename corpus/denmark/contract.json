@@ -5,9 +5,9 @@
     ],
     "cargo_lock_xxh3_128": "2890822c73d1baf38a2f71fbc5b6ca9f",
     "elivagar": {
-      "commit": "a2c6ec152f61acb0633995d88dd205da1e4adc96",
+      "commit": "8adeae18745d34e0f488a91422a46d43ec4590a7",
       "dirty": false,
-      "source_xxh3_128": "cca6d385463cf7c1a4ddde41b9842099"
+      "source_xxh3_128": "ef3d5e9d6ccac594fb30cfef92a9356c"
     },
     "pbfhogg_reader": {
       "version": "0.6.0"

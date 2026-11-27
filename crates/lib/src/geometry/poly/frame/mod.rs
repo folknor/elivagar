@@ -72,6 +72,21 @@ impl<Sp> Default for PinSet<Sp> {
 }
 
 impl<Sp: SpaceTag> PinSet<Sp> {
+    pub(crate) fn insert(&mut self, point: super::IntPoint) {
+        self.points.insert((point.x, point.y));
+    }
+
+    pub(crate) fn extend_translated(
+        &mut self,
+        other: &Self,
+        shift: i64,
+    ) -> Result<(), grid::Unrepresentable> {
+        for &(x, y) in &other.points {
+            self.insert(grid::translate_x(super::IntPoint::new(x, y), shift)?);
+        }
+        Ok(())
+    }
+
     pub(crate) fn extend_from_pinned(&mut self, pinned: &Pinned<'_, Sp, Draft>) {
         self.points
             .extend(pinned.pinned_points().map(|p| (p.x, p.y)));

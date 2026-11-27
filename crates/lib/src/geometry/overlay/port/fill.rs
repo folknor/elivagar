@@ -265,6 +265,29 @@ impl<C: WindingCount> SweepRunner<C> {
 }
 
 pub(crate) struct NonZeroStrategy;
+struct EvenOddStrategy;
+
+impl FillStrategy<ShapeCountBoolean> for EvenOddStrategy {
+    #[inline(always)]
+    fn add_and_fill(
+        this: ShapeCountBoolean,
+        bot: ShapeCountBoolean,
+    ) -> (ShapeCountBoolean, SegmentFill) {
+        let top = bot.add(this);
+        let fill =
+            (top.subj & 1) | ((bot.subj & 1) << 1) | ((top.clip & 1) << 2) | ((bot.clip & 1) << 3);
+        (top, fill as SegmentFill)
+    }
+}
+
+struct DifferenceFilter;
+
+impl InclusionFilterStrategy for DifferenceFilter {
+    #[inline(always)]
+    fn is_included(fill: SegmentFill) -> bool {
+        ((fill & BOTH_TOP) == SUBJ_TOP) != ((fill & BOTH_BOTTOM) == SUBJ_BOTTOM)
+    }
+}
 
 impl GraphBuilder<ShapeCountBoolean> {
     #[inline]
@@ -280,6 +303,7 @@ impl GraphBuilder<ShapeCountBoolean> {
         match overlay_rule {
             OverlayRule::Subject => self.build_links_by_filter::<SubjectFilter>(segments),
             OverlayRule::Intersect => self.build_links_by_filter::<IntersectFilter>(segments),
+            OverlayRule::Difference => self.build_links_by_filter::<DifferenceFilter>(segments),
         }
         self.boolean_graph(options)
     }
@@ -292,6 +316,9 @@ impl GraphBuilder<ShapeCountBoolean> {
         segments: &[Segment<ShapeCountBoolean>],
     ) {
         match fill_rule {
+            FillRule::EvenOdd => {
+                self.build_fills_with_strategy::<EvenOddStrategy>(solver, segments);
+            }
             FillRule::NonZero => {
                 self.build_fills_with_strategy::<NonZeroStrategy>(solver, segments);
             }
@@ -374,6 +401,13 @@ impl OverlayLinkFilter for [OverlayLink] {
         match overlay_rule {
             OverlayRule::Subject => filter_subject_into(self, buffer),
             OverlayRule::Intersect => filter_intersect_into(self, buffer),
+            OverlayRule::Difference => {
+                buffer.clear();
+                buffer.extend(
+                    self.iter()
+                        .map(|link| VisitState::new(!DifferenceFilter::is_included(link.fill))),
+                );
+            }
         }
     }
 }

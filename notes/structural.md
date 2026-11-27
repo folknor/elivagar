@@ -127,34 +127,6 @@ on the same tile-local coordinate in every layer" true.
 
 Reported by the coordinate-spaces hunt.
 
-## STR-019 - Assemble OSM multipolygons in integer space
-
-`multipolygon.rs` receives member ways already projected to f64 Mercator
-(`relations.rs` maps E7 through `project_e7`) and rebuilds identity by
-quantizing to a 1e-9 grid, then decides orientation and ring order itself
-before the integer engine decides them again - a float detour (E7 -> f64 ->
-quantize-for-hash -> f64 -> quantize-early) the rest of the polygon pipeline
-abandoned. Proposed: assemble `RelationPolygon` geometry in integer space
-keyed on the E7 pair or node ids, producing integer rings the engine
-consumes directly, with role and
-pairing from the engine's containment and NonZero normalization. Fixes the
-inner-ring pairing defect by construction. The module then belongs under
-`geometry/`; `WayRole::from_str` (an OSM tag interpretation, shadowing
-`FromStr` naming without implementing the trait) belongs with relation member
-parsing.
-
-Reported by the storage hunt.
-
-## STR-046 - Closed-line simplification depends on the source start vertex
-
-Closed ways are start-independent on injected-pin input, including across
-the antimeridian (canonical rotation of the wrapped coordinates before
-unwrapping). The raw-input residue stays by decision, recorded at
-`line_start_required`. Remaining: relation rings assembled in
-`multipolygon.rs` unwrap on a separate path that still walks from the
-assembled ring's start; it folds naturally into STR-019's integer
-assembly.
-
 ---
 
 # Tests and documentation
@@ -174,3 +146,20 @@ assembly.
   private.
 
 Reported by every hunt.
+
+---
+
+# Follow-ups from relation assembly
+
+- `area_sq_meters` uses a midpoint latitude correction. It is not
+  translation invariant and can give a thin triangle a large area even
+  as its true area tends to zero. Use a translation-invariant edge integral.
+- The pre-quantization role inference sample can accept a crossing inner
+  when its first off-boundary sample lies inside the shell.
+- `.plans/coordinate-integer/` is a stale tree copy that can pollute
+  repository-wide searches.
+- Record the refused-world-winding relation census on a planet build
+  using `multipolygon_winding_relations`.
+- Closed-line simplification still chooses its Mercator start with
+  `least_rotation`. Raw input also pins its source start by design because
+  block-local pins cannot see junctions outside their own block.

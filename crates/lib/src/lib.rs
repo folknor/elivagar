@@ -79,7 +79,6 @@ pub(crate) mod geometry;
 pub mod inspect;
 #[cfg(feature = "mlt")]
 pub(crate) mod mlt;
-pub(crate) mod multipolygon;
 pub(crate) mod mvt;
 pub mod node_index;
 pub(crate) mod ocean;

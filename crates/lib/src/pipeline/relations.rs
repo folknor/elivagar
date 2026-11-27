@@ -3,11 +3,13 @@ use smallvec::SmallVec;
 
 use crate::emit::{
     EmitCtx, FeatureGeometry, FeatureRecordSink, MultipolygonEmitScratch, PointEmitScratch,
-    RecordSink, emit_match, relation_shared_vertex_keys, unwrap_antimeridian_path,
+    RecordSink, emit_match,
 };
 use crate::geometry::poly::frame::cell::RingCapError;
-use crate::geometry::{self, projection::Point};
-use crate::multipolygon::{self, MemberWay, WayRole};
+use crate::geometry::{
+    self,
+    multipolygon::{self, MemberRole, MemberWay, RelationPolygon},
+};
 use crate::mvt::GeomType;
 use crate::shortbread::{self, Hits, Tags};
 use crate::sort::{self, SortWriter};
@@ -17,6 +19,14 @@ use pbfhogg::MemberId;
 
 use super::PipelineError;
 use super::stats::{FanoutStats, MissingRefStatsAtomic, record_fanout_from_payload_records};
+
+fn member_role(role: &str) -> MemberRole {
+    match role {
+        "outer" => MemberRole::Outer,
+        "inner" => MemberRole::Inner,
+        _ => MemberRole::Blank,
+    }
+}
 
 /// A relation with geometry resolved from way_index, ready for parallel processing.
 /// Matches are resolved eagerly in `prepare_relation` while PBF borrows are alive,
@@ -35,7 +45,10 @@ fn estimate_prepared_rel_bytes(r: &PreparedRelation) -> usize {
         + r.matches.heap_bytes()
         + r.member_ways
             .iter()
-            .map(|mw| 32 + mw.coords.len() * 16)
+            .map(|mw| {
+                std::mem::size_of::<MemberWay>()
+                    + mw.coords.capacity() * std::mem::size_of::<crate::node_index::LatLonE7>()
+            })
             .sum::<usize>()
 }
 
@@ -82,7 +95,7 @@ pub(super) fn prepare_relation(
         let role = member.role().map_err(bad_role)?;
         match member.id {
             MemberId::Way(way_id) => {
-                let role = WayRole::from_str(role);
+                let role = member_role(role);
                 let way_id = WayId::new(way_id);
                 let coords_e7 = way_index.get(way_id).map_err(|error| {
                     PipelineError::io(
@@ -94,12 +107,13 @@ pub(super) fn prepare_relation(
                         error,
                     )
                 })?;
-                if let Some(coords_e7) = coords_e7 {
-                    let merc: Vec<Point> = coords_e7
-                        .iter()
-                        .map(|coord| geometry::projection::project_e7(coord.lat, coord.lon))
-                        .collect();
-                    member_ways.push(MemberWay { role, coords: merc });
+                if let Some(way) = coords_e7 {
+                    member_ways.push(MemberWay {
+                        role,
+                        first_ref: way.first_ref,
+                        last_ref: way.last_ref,
+                        coords: way.coords,
+                    });
                 } else {
                     had_missing_way_ref = true;
                     missing_ref_stats.record_relation_missing_way_ref();
@@ -461,16 +475,16 @@ pub(super) fn process_prepared_relation_into(
     polygon_simplify_factor: f64,
     fanout: &mut FanoutStats,
 ) -> Result<(), RingCapError> {
-    let multi = multipolygon::assemble_wrapped(&rel.member_ways);
-    let shared_vertex_keys = relation_shared_vertex_keys(&rel.member_ways);
-
-    if multi.polygons.is_empty() {
+    let components = multipolygon::assemble(&rel.member_ways, &mut multipolygon_emit.assembly);
+    if components.is_empty() {
         return Ok(());
     }
-
+    // Dequantized once, and only if an area rule or a label needs it.
+    let label_polygons = std::cell::OnceCell::<Vec<RelationPolygon>>::new();
+    let dequantized =
+        || label_polygons.get_or_init(|| components.iter().map(RelationPolygon::from).collect());
     let matches = rel.matches.finish(|| {
-        multi
-            .polygons
+        dequantized()
             .iter()
             .map(|polygon| {
                 geometry::polygon::area_sq_meters(&polygon.outer)
@@ -490,8 +504,7 @@ pub(super) fn process_prepared_relation_into(
     };
     for m in &matches {
         if let Some(strategy) = m.layer.polygon_point_strategy() {
-            if let Some(label_point) = multipolygon::relation_label_point(&multi.polygons, strategy)
-            {
+            if let Some(label_point) = multipolygon::relation_label_point(dequantized(), strategy) {
                 emit_match(
                     rel.osm_id,
                     FeatureGeometry::AreaLabel {
@@ -505,23 +518,12 @@ pub(super) fn process_prepared_relation_into(
             }
             continue;
         }
-        for polygon in &multi.polygons {
-            // Assembled rings are open: preserve the final triangle vertex.
-            if polygon.outer.len() < 3 {
-                continue;
-            }
-            let mut outer = polygon.outer.clone();
-            let mut inners = polygon.holes.clone();
-            let _ = unwrap_antimeridian_path(&mut outer, false);
-            for inner in &mut inners {
-                let _ = unwrap_antimeridian_path(inner, false);
-            }
+        for component in &components {
             emit_match(
                 rel.osm_id,
                 FeatureGeometry::Area {
-                    outer: &outer,
-                    inners: &inners,
-                    pins: &shared_vertex_keys,
+                    component: &component.polygon,
+                    pins: &component.pins,
                     polygon: multipolygon_emit,
                     fanout,
                 },

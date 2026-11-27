@@ -220,6 +220,126 @@ fn fill_rect_contour<Sp: SpaceTag>(out: &mut Contour, rect: Rect<Sp>) {
     out.push(IntPoint::new(rect.min_x(), rect.max_y()));
 }
 
+#[hotpath::measure]
+pub(crate) fn even_odd_segments_into<Sp: SpaceTag>(
+    space: Space<Sp>,
+    scratch: &mut IntEmitScratch,
+    segments: impl IntoIterator<Item = (IntPoint, IntPoint)>,
+    out: &mut Vec<Polygon<Sp, Normalized>>,
+) {
+    let mut edges: Vec<_> = segments
+        .into_iter()
+        .filter_map(|(a, b)| (a != b).then_some((a.min(b), a.max(b))))
+        .collect();
+    edges.sort_unstable();
+    let parity_edges = edges
+        .chunk_by(|a, b| a == b)
+        .filter_map(|copies| (copies.len() % 2 == 1).then_some(copies[0]));
+    let mut raw = begin_output(scratch, out);
+    scratch.overlay.min_output_area = Area::ZERO;
+    scratch.overlay.even_odd_segments(parity_edges, &mut raw);
+    finish_output(space, scratch, raw, Area::ZERO, out);
+}
+
+#[hotpath::measure]
+pub(crate) fn difference_into<Sp: SpaceTag>(
+    scratch: &mut IntEmitScratch,
+    subject: &impl PolygonView<Sp>,
+    clips: &[impl PolygonView<Sp>],
+    out: &mut Vec<Polygon<Sp, Normalized>>,
+) {
+    let mut raw = begin_output(scratch, out);
+    scratch.overlay.clear();
+    scratch.overlay.min_output_area = Area::ZERO;
+    for (_, ring) in subject.rings() {
+        scratch.overlay.add_contour(ring, ShapeType::Subject);
+    }
+    for (_, ring) in clips.iter().flat_map(PolygonView::rings) {
+        scratch.overlay.add_contour(ring, ShapeType::Clip);
+    }
+    scratch
+        .overlay
+        .overlay_nested(BoolRule::Difference, &mut raw);
+    finish_output(subject.space(), scratch, raw, Area::ZERO, out);
+}
+
+/// Difference with certified isolated clips. The subject and each clip
+/// have a single contour. Each clip lies strictly inside the subject,
+/// and the clip bboxes are pairwise disjoint. No boundary can be split
+/// or shared, so extraction only reverses the clip contours into holes.
+pub(crate) fn difference_disjoint_holes<Sp: SpaceTag>(
+    scratch: &mut IntEmitScratch,
+    subject: Polygon<Sp, Normalized>,
+    clips: Vec<Polygon<Sp, Normalized>>,
+) -> Polygon<Sp, Normalized> {
+    #[cfg(debug_assertions)]
+    let mut expected = {
+        let mut expected = Vec::new();
+        difference_into(scratch, &subject, &clips, &mut expected);
+        expected
+    };
+    let space = subject.space();
+    let mut rings = subject.into_storage();
+    for clip in clips {
+        let mut shell = clip.into_storage();
+        let mut hole = shell.pop().expect("isolated clip has one contour");
+        scratch.overlay.contour_pool().recycle(shell);
+        hole.reverse();
+        let start =
+            crate::geometry::simplify::least_rotation_by(hole.len(), |i, j| hole[i].cmp(&hole[j]));
+        hole.rotate_left(start);
+        rings.push(hole);
+    }
+    rings[1..].sort_unstable_by_key(|ring| ring[0]);
+    let result = Polygon::from_cleaned(space, rings);
+    #[cfg(debug_assertions)]
+    {
+        debug_assert!(expected.len() == 1 && same_contours(&result, &expected[0]));
+        scratch.recycle_batch(&mut expected);
+    }
+    result
+}
+
+#[cfg(any(debug_assertions, test))]
+pub(crate) fn is_nonzero_fixed_point<Sp: SpaceTag>(
+    scratch: &mut IntEmitScratch,
+    shape: &Polygon<Sp, Normalized>,
+) -> bool {
+    let mut normalized = Vec::new();
+    let draft = Polygon::copy_from_view(shape, scratch.overlay.contour_pool());
+    normalize_into(scratch, draft, Area::ZERO, &mut normalized);
+    let same = if let [rebuilt] = normalized.as_slice() {
+        same_contours(shape, rebuilt)
+    } else {
+        false
+    };
+    scratch.recycle_batch(&mut normalized);
+    same
+}
+
+#[cfg(any(debug_assertions, test))]
+fn same_contours<Sp: SpaceTag>(
+    shape: &Polygon<Sp, Normalized>,
+    rebuilt: &Polygon<Sp, Normalized>,
+) -> bool {
+    fn key(ring: &[IntPoint]) -> Vec<IntPoint> {
+        let start =
+            crate::geometry::simplify::least_rotation_by(ring.len(), |i, j| ring[i].cmp(&ring[j]));
+        ring[start..]
+            .iter()
+            .chain(&ring[..start])
+            .copied()
+            .collect()
+    }
+
+    let holes = |p: &Polygon<Sp, Normalized>| {
+        let mut keys: Vec<_> = p.holes().iter().map(|ring| key(ring)).collect();
+        keys.sort_unstable();
+        keys
+    };
+    key(shape.outer()) == key(rebuilt.outer()) && holes(shape) == holes(rebuilt)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::ring::point_in_contour;

@@ -53,7 +53,7 @@ fn zigzag_decode(v: u32) -> i32 {
 }
 
 #[allow(clippy::cast_possible_truncation)]
-fn write_varint(buf: &mut Vec<u8>, mut v: u32) {
+fn write_varint(buf: &mut Vec<u8>, mut v: u64) {
     while v >= 0x80 {
         buf.push((v as u8) | 0x80);
         v >>= 7;
@@ -61,34 +61,46 @@ fn write_varint(buf: &mut Vec<u8>, mut v: u32) {
     buf.push(v as u8);
 }
 
-fn read_varint(data: &[u8], pos: &mut usize) -> io::Result<u32> {
-    let mut result: u32 = 0;
-    for shift in (0..=28).step_by(7) {
-        let b = *data
+fn read_varint(data: &[u8], pos: &mut usize) -> io::Result<u64> {
+    let mut result = 0;
+    for shift in (0..=63).step_by(7) {
+        let byte = *data
             .get(*pos)
             .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "truncated way varint"))?;
         *pos += 1;
-        if shift == 28 && b & 0xF0 != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "way varint exceeds u32",
-            ));
+        if shift == 63 && byte > 1 {
+            break;
         }
-        result |= u32::from(b & 0x7F) << shift;
-        if b & 0x80 == 0 {
+        result |= u64::from(byte & 0x7f) << shift;
+        if byte < 0x80 {
             return Ok(result);
         }
     }
     Err(io::Error::new(
         io::ErrorKind::InvalidData,
-        "way varint exceeds five bytes",
+        "way varint exceeds u64",
     ))
 }
 
-/// Encode a way's coordinates: varint coord_count + first coord raw + deltas as zigzag varints.
+fn read_coord_varint(data: &[u8], pos: &mut usize) -> io::Result<u32> {
+    u32::try_from(read_varint(data, pos)?)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "way varint exceeds u32"))
+}
+
+#[derive(Debug)]
+pub(crate) struct IndexedWay {
+    pub(crate) first_ref: i64,
+    pub(crate) last_ref: i64,
+    pub(crate) coords: Vec<LatLonE7>,
+}
+
+/// Encode absolute endpoint refs, coordinate count, first coordinate and deltas.
 #[allow(clippy::cast_possible_truncation)]
-fn encode_way(buf: &mut Vec<u8>, coords: &[LatLonE7]) {
-    write_varint(buf, coords.len() as u32);
+fn encode_way(buf: &mut Vec<u8>, first_ref: i64, last_ref: i64, coords: &[LatLonE7]) {
+    for node_ref in [first_ref, last_ref] {
+        write_varint(buf, ((node_ref << 1) ^ (node_ref >> 63)).cast_unsigned());
+    }
+    write_varint(buf, coords.len() as u64);
     let LatLonE7 {
         lat: mut prev_lat,
         lon: mut prev_lon,
@@ -96,16 +108,28 @@ fn encode_way(buf: &mut Vec<u8>, coords: &[LatLonE7]) {
     buf.extend_from_slice(&prev_lat.to_le_bytes());
     buf.extend_from_slice(&prev_lon.to_le_bytes());
     for coord in &coords[1..] {
-        write_varint(buf, zigzag_encode(coord.lat.wrapping_sub(prev_lat)));
-        write_varint(buf, zigzag_encode(coord.lon.wrapping_sub(prev_lon)));
+        write_varint(
+            buf,
+            u64::from(zigzag_encode(coord.lat.wrapping_sub(prev_lat))),
+        );
+        write_varint(
+            buf,
+            u64::from(zigzag_encode(coord.lon.wrapping_sub(prev_lon))),
+        );
         prev_lat = coord.lat;
         prev_lon = coord.lon;
     }
 }
 
 /// Decode a way's coordinates from the compressed data buffer at the given offset.
-fn decode_way(data: &[u8], offset: usize) -> io::Result<Vec<LatLonE7>> {
+fn decode_way(data: &[u8], offset: usize) -> io::Result<IndexedWay> {
     let mut pos = offset;
+    let mut read_ref = || {
+        let value = read_varint(data, &mut pos)?;
+        Ok::<_, io::Error>((value >> 1).cast_signed() ^ -(value & 1).cast_signed())
+    };
+    let first_ref = read_ref()?;
+    let last_ref = read_ref()?;
     let count = usize::try_from(read_varint(data, &mut pos)?)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "way coordinate count overflow"))?;
     if count == 0 {
@@ -136,13 +160,17 @@ fn decode_way(data: &[u8], offset: usize) -> io::Result<Vec<LatLonE7>> {
     let mut prev_lat = lat;
     let mut prev_lon = lon;
     for _ in 1..count {
-        let dlat = zigzag_decode(read_varint(data, &mut pos)?);
-        let dlon = zigzag_decode(read_varint(data, &mut pos)?);
+        let dlat = zigzag_decode(read_coord_varint(data, &mut pos)?);
+        let dlon = zigzag_decode(read_coord_varint(data, &mut pos)?);
         prev_lat = prev_lat.wrapping_add(dlat);
         prev_lon = prev_lon.wrapping_add(dlon);
         coords.push(LatLonE7::new(prev_lat, prev_lon));
     }
-    Ok(coords)
+    Ok(IndexedWay {
+        first_ref,
+        last_ref,
+        coords,
+    })
 }
 
 // --- Offset entry I/O helpers ---
@@ -471,7 +499,13 @@ impl WayIndexWriter {
     ///
     /// A failed put may leave a partial entry behind, so the writer must not
     /// be used again after an error.
-    pub fn put(&mut self, way_id: WayId, coords: &[LatLonE7]) -> io::Result<()> {
+    pub fn put(
+        &mut self,
+        way_id: WayId,
+        first_ref: i64,
+        last_ref: i64,
+        coords: &[LatLonE7],
+    ) -> io::Result<()> {
         if coords.is_empty() {
             return Ok(());
         }
@@ -480,7 +514,7 @@ impl WayIndexWriter {
 
         // Encode compressed way into scratch buffer
         self.encode_buf.clear();
-        encode_way(&mut self.encode_buf, coords);
+        encode_way(&mut self.encode_buf, first_ref, last_ref, coords);
 
         // Write compressed data
         self.data_writer.write_all(&self.encode_buf)?;
@@ -592,7 +626,7 @@ impl WayIndexReader {
     /// Look up geometry for a way by ID. Only valid after `finish_writing()`.
     /// Returns decoded coordinates, None if way_id was never stored, or an
     /// error if the indexed data is corrupt.
-    pub fn get(&self, way_id: WayId) -> io::Result<Option<Vec<LatLonE7>>> {
+    pub fn get(&self, way_id: WayId) -> io::Result<Option<IndexedWay>> {
         if self.way_count == 0 {
             return Ok(None);
         }
@@ -640,9 +674,9 @@ mod tests {
             LatLonE7::new(30, 40),
             LatLonE7::new(50, 60),
         ];
-        idx.put(WayId::new(100), &coords).unwrap();
+        idx.put(WayId::new(100), 0, 0, &coords).unwrap();
         let idx = idx.finish_writing().unwrap();
-        let result = idx.get(WayId::new(100)).unwrap().unwrap();
+        let result = idx.get(WayId::new(100)).unwrap().unwrap().coords;
         assert_eq!(result, coords);
     }
 
@@ -660,25 +694,30 @@ mod tests {
             LatLonE7::new(700, 800),
         ];
 
-        idx.put(WayId::new(5), &coords_a).unwrap();
-        idx.put(WayId::new(42), &coords_b).unwrap();
-        idx.put(WayId::new(999), &coords_c).unwrap();
+        idx.put(WayId::new(5), 0, 0, &coords_a).unwrap();
+        idx.put(WayId::new(42), 0, 0, &coords_b).unwrap();
+        idx.put(WayId::new(999), 0, 0, &coords_c).unwrap();
         let idx = idx.finish_writing().unwrap();
 
-        assert_eq!(idx.get(WayId::new(5)).unwrap().unwrap(), coords_a);
-        assert_eq!(idx.get(WayId::new(42)).unwrap().unwrap(), coords_b);
-        assert_eq!(idx.get(WayId::new(999)).unwrap().unwrap(), coords_c);
+        assert_eq!(idx.get(WayId::new(5)).unwrap().unwrap().coords, coords_a);
+        assert_eq!(idx.get(WayId::new(42)).unwrap().unwrap().coords, coords_b);
+        assert_eq!(idx.get(WayId::new(999)).unwrap().unwrap().coords, coords_c);
     }
 
     #[test]
     fn finish_produces_readable_index() {
         let dir = tempfile::tempdir().unwrap();
         let mut idx = WayIndexWriter::create(dir.path()).unwrap();
-        idx.put(WayId::new(7), &[LatLonE7::new(1, 2), LatLonE7::new(3, 4)])
-            .unwrap();
+        idx.put(
+            WayId::new(7),
+            0,
+            0,
+            &[LatLonE7::new(1, 2), LatLonE7::new(3, 4)],
+        )
+        .unwrap();
         let idx = idx.finish_writing().unwrap();
         assert_eq!(
-            idx.get(WayId::new(7)).unwrap().unwrap(),
+            idx.get(WayId::new(7)).unwrap().unwrap().coords,
             [LatLonE7::new(1, 2), LatLonE7::new(3, 4)]
         );
     }
@@ -687,7 +726,8 @@ mod tests {
     fn get_nonexistent() {
         let dir = tempfile::tempdir().unwrap();
         let mut idx = WayIndexWriter::create(dir.path()).unwrap();
-        idx.put(WayId::new(1), &[LatLonE7::new(1, 2)]).unwrap();
+        idx.put(WayId::new(1), 0, 0, &[LatLonE7::new(1, 2)])
+            .unwrap();
         let idx = idx.finish_writing().unwrap();
         // way_id 9999 was never written.
         assert!(idx.get(WayId::new(9999)).unwrap().is_none());
@@ -699,7 +739,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut idx = WayIndexWriter::create(dir.path()).unwrap();
         let empty: [LatLonE7; 0] = [];
-        idx.put(WayId::new(50), &empty).unwrap();
+        idx.put(WayId::new(50), 0, 0, &empty).unwrap();
         let idx = idx.finish_writing().unwrap();
         assert!(idx.get(WayId::new(50)).unwrap().is_none());
     }
@@ -715,9 +755,9 @@ mod tests {
             LatLonE7::new(-200_000_000, -400_000_000), // large negative jump
             LatLonE7::new(0, 0),                     // jump to origin
         ];
-        idx.put(WayId::new(1), &coords).unwrap();
+        idx.put(WayId::new(1), 0, 0, &coords).unwrap();
         let idx = idx.finish_writing().unwrap();
-        assert_eq!(idx.get(WayId::new(1)).unwrap().unwrap(), coords);
+        assert_eq!(idx.get(WayId::new(1)).unwrap().unwrap().coords, coords);
     }
 
     #[test]
@@ -747,8 +787,20 @@ mod tests {
         }
 
         let mut encoded = Vec::new();
-        encode_way(&mut encoded, &coords);
-        assert_eq!(decode_way(&encoded, 0).unwrap(), coords);
+        encode_way(&mut encoded, i64::MIN, i64::MAX, &coords);
+        assert_eq!(decode_way(&encoded, 0).unwrap().coords, coords);
+    }
+
+    #[test]
+    fn way_index_round_trips_endpoint_refs() {
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
+        let mut writer = WayIndexWriter::create(dir.path()).unwrap();
+        let id = WayId::new(17);
+        let coords = [LatLonE7::new(1, 2), LatLonE7::new(3, 4)];
+        writer.put(id, i64::MIN, i64::MAX, &coords).unwrap();
+        let way = writer.finish_writing().unwrap().get(id).unwrap().unwrap();
+        assert_eq!((way.first_ref, way.last_ref), (i64::MIN, i64::MAX));
+        assert_eq!(way.coords, coords);
     }
 
     #[test]
@@ -764,21 +816,24 @@ mod tests {
         // finish_writing sorts them for binary search.
         let dir = tempfile::tempdir().unwrap();
         let mut idx = WayIndexWriter::create(dir.path()).unwrap();
-        idx.put(WayId::new(500), &[LatLonE7::new(50, 60)]).unwrap();
-        idx.put(WayId::new(100), &[LatLonE7::new(10, 20)]).unwrap();
-        idx.put(WayId::new(300), &[LatLonE7::new(30, 40)]).unwrap();
+        idx.put(WayId::new(500), 0, 0, &[LatLonE7::new(50, 60)])
+            .unwrap();
+        idx.put(WayId::new(100), 0, 0, &[LatLonE7::new(10, 20)])
+            .unwrap();
+        idx.put(WayId::new(300), 0, 0, &[LatLonE7::new(30, 40)])
+            .unwrap();
         let idx = idx.finish_writing().unwrap();
 
         assert_eq!(
-            idx.get(WayId::new(100)).unwrap().unwrap(),
+            idx.get(WayId::new(100)).unwrap().unwrap().coords,
             [LatLonE7::new(10, 20)]
         );
         assert_eq!(
-            idx.get(WayId::new(300)).unwrap().unwrap(),
+            idx.get(WayId::new(300)).unwrap().unwrap().coords,
             [LatLonE7::new(30, 40)]
         );
         assert_eq!(
-            idx.get(WayId::new(500)).unwrap().unwrap(),
+            idx.get(WayId::new(500)).unwrap().unwrap().coords,
             [LatLonE7::new(50, 60)]
         );
         assert!(idx.get(WayId::new(200)).unwrap().is_none());
@@ -790,7 +845,7 @@ mod tests {
             .expect("create way index test directory");
         let mut idx = WayIndexWriter::create(dir.path()).expect("create way index");
         for (id, coord) in [(42, 10), (1, 20), (42, 30)] {
-            idx.put(WayId::new(id), &[LatLonE7::new(coord, coord)])
+            idx.put(WayId::new(id), 0, 0, &[LatLonE7::new(coord, coord)])
                 .expect("append way geometry");
         }
 

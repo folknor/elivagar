@@ -612,7 +612,32 @@ impl<'m, Sp: SpaceTag> Pinned<'m, Sp, Draft> {
 }
 
 impl<Sp: SpaceTag> Polygon<Sp, Normalized> {
-    #[cfg(test)]
+    pub(super) fn copy_normalized(&self, pool: &mut ContourPool) -> Self {
+        let mut rings = pool.take_shell(self.ring_count());
+        for (_, contour) in self.rings() {
+            let mut copy = pool.take_contour(contour.len());
+            copy.extend_from_slice(contour);
+            rings.push(copy);
+        }
+        Self::from_cleaned(self.space(), rings)
+    }
+
+    pub(crate) fn translated_x(
+        &self,
+        shift: i64,
+    ) -> Result<Self, super::frame::grid::Unrepresentable> {
+        let rings = self
+            .rings
+            .iter()
+            .map(|ring| {
+                ring.iter()
+                    .map(|&point| super::frame::grid::translate_x(point, shift))
+                    .collect()
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self::from_cleaned(self.space(), rings))
+    }
+
     pub(super) fn from_cleaned(_: Space<Sp>, rings: Vec<Contour>) -> Self {
         debug_assert!(rings.first().is_some_and(|outer| outer.len() >= 3));
         Self {

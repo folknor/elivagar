@@ -270,13 +270,18 @@ fn is_own_reverse(points: &[Point]) -> bool {
 /// empty `required` slice compares coordinates alone.
 /// Two-pointer minimal rotation, linear in the cycle length.
 pub(crate) fn least_rotation(points: &[Point], required: &[bool]) -> usize {
-    let unique_len = points.len();
-    let cmp = |i: usize, j: usize| {
+    least_rotation_by(points.len(), |i, j| {
         let (p, q) = (points[i], points[j]);
         p.y.total_cmp(&q.y)
             .then(p.x.total_cmp(&q.x))
             .then_with(|| required.get(i).cmp(&required.get(j)))
-    };
+    })
+}
+
+pub(crate) fn least_rotation_by(
+    unique_len: usize,
+    cmp: impl Fn(usize, usize) -> std::cmp::Ordering,
+) -> usize {
     let (mut i, mut j, mut k) = (0usize, 1usize, 0usize);
     while i < unique_len && j < unique_len && k < unique_len {
         match cmp((i + k) % unique_len, (j + k) % unique_len) {

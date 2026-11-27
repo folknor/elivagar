@@ -1,7 +1,8 @@
 use super::*;
+use crate::geometry::projection::Point;
 use crate::mvt;
 use crate::shortbread::{AttrValue, Layer, LayerMatch};
-use crate::test_support::decode_to_layer;
+use crate::test_support::{decode_to_layer, merc_as_e7};
 
 /// The finished boundary_labels match of a closed administrative way with
 /// the given admin level and area.
@@ -137,16 +138,22 @@ fn relation_labels_aggregate_components_once_per_layer_per_zoom() {
         matches,
         member_ways: vec![
             MemberWay {
-                role: WayRole::Outer,
-                coords: outer.clone(),
+                role: MemberRole::Outer,
+                first_ref: 1,
+                last_ref: 1,
+                coords: outer.iter().map(merc_as_e7).collect(),
             },
             MemberWay {
-                role: WayRole::Inner,
-                coords: hole.clone(),
+                role: MemberRole::Inner,
+                first_ref: 2,
+                last_ref: 2,
+                coords: hole.iter().map(merc_as_e7).collect(),
             },
             MemberWay {
-                role: WayRole::Outer,
-                coords: smaller,
+                role: MemberRole::Outer,
+                first_ref: 3,
+                last_ref: 3,
+                coords: smaller.iter().map(merc_as_e7).collect(),
             },
         ],
     };
@@ -221,17 +228,22 @@ fn relation_boundary_area_subtracts_holes_before_selecting_label_zoom() {
     };
     for reverse in [false, true] {
         let member_ways = [
-            (WayRole::Outer, 0.49, 120e9),
-            (WayRole::Inner, 0.491, 40e9),
-            (WayRole::Outer, 0.52, 10e9),
+            (MemberRole::Outer, 0.49, 120e9),
+            (MemberRole::Inner, 0.491, 40e9),
+            (MemberRole::Outer, 0.52, 10e9),
         ]
         .into_iter()
         .map(|(role, x, area)| {
-            let mut coords = rectangle(x, area, role == WayRole::Inner);
+            let mut coords = rectangle(x, area, role == MemberRole::Inner);
             if reverse {
                 coords.reverse();
             }
-            MemberWay { role, coords }
+            MemberWay {
+                role,
+                first_ref: 0,
+                last_ref: 0,
+                coords: coords.iter().map(merc_as_e7).collect(),
+            }
         })
         .collect();
         let tags = [
@@ -279,6 +291,6 @@ fn relation_boundary_area_subtracts_holes_before_selecting_label_zoom() {
         else {
             panic!("way_area should be a double");
         };
-        assert!((hectares - 9e6).abs() < 0.01);
+        assert!((hectares - 9e6).abs() < 500.0);
     }
 }

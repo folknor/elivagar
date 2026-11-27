@@ -168,7 +168,7 @@ pub(super) fn true_area(ring: &Contour) -> Area {
     signed_area_2x(ring).true_area()
 }
 
-pub(super) fn point_in_contour(x: i32, y: i32, ring: &Contour) -> bool {
+pub(in crate::geometry) fn point_in_contour(x: i32, y: i32, ring: &Contour) -> bool {
     if ring.len() < 3 {
         return false;
     }

@@ -1,5 +1,4 @@
 use super::*;
-use crate::multipolygon::WayRole;
 use crate::shortbread::{Attr, AttrValue};
 use crate::test_support::decode_to_layer;
 use smallvec::smallvec;
@@ -7,140 +6,6 @@ use std::borrow::Cow;
 
 fn zxy(tile_id: TileId) -> (u8, u32, u32) {
     tile_id.coord()
-}
-
-#[test]
-fn relation_shared_vertex_keys_detects_shared_closed_way_vertices() {
-    let member_ways = vec![
-        MemberWay {
-            role: WayRole::Outer,
-            coords: vec![
-                Point { x: 0.0, y: 0.0 },
-                Point { x: 1.0, y: 0.0 },
-                Point { x: 1.0, y: 1.0 },
-                Point { x: 0.0, y: 1.0 },
-                Point { x: 0.0, y: 0.0 },
-            ],
-        },
-        MemberWay {
-            role: WayRole::Outer,
-            coords: vec![
-                Point { x: 1.0, y: 0.0 },
-                Point { x: 2.0, y: 0.0 },
-                Point { x: 2.0, y: 1.0 },
-                Point { x: 1.0, y: 1.0 },
-                Point { x: 1.0, y: 0.0 },
-            ],
-        },
-    ];
-    let keys = relation_shared_vertex_keys(&member_ways);
-    assert!(keys.contains(&merc_point_key(&Point { x: 1.0, y: 0.0 })));
-    assert!(keys.contains(&merc_point_key(&Point { x: 1.0, y: 1.0 })));
-    assert_eq!(keys.len(), 2);
-}
-
-#[test]
-fn relation_shared_vertex_keys_quantization_near_equal_points_share_key() {
-    let base = Point {
-        x: 0.500_000_000_000,
-        y: 0.2,
-    };
-    let near = Point {
-        x: 0.500_000_000_000_4,
-        y: 0.2,
-    }; // +0.4e-12
-    assert_eq!(
-        merc_point_key(&base),
-        merc_point_key(&near),
-        "near-equal points should quantize to same key"
-    );
-
-    let member_ways = vec![
-        MemberWay {
-            role: WayRole::Outer,
-            coords: vec![
-                Point { x: 0.1, y: 0.1 },
-                base,
-                Point { x: 0.1, y: 0.3 },
-                Point { x: 0.1, y: 0.1 },
-            ],
-        },
-        MemberWay {
-            role: WayRole::Outer,
-            coords: vec![
-                Point { x: 0.9, y: 0.1 },
-                near,
-                Point { x: 0.9, y: 0.3 },
-                Point { x: 0.9, y: 0.1 },
-            ],
-        },
-    ];
-    let keys = relation_shared_vertex_keys(&member_ways);
-    assert!(
-        keys.contains(&merc_point_key(&base)),
-        "shared key should include quantized near-equal vertex"
-    );
-    assert_eq!(keys.len(), 1);
-}
-
-#[test]
-fn relation_shared_vertex_keys_quantization_boundary_distinguishes_points() {
-    let base = Point {
-        x: 0.500_000_000_000,
-        y: 0.2,
-    };
-    let far = Point {
-        x: 0.500_000_000_000_6,
-        y: 0.2,
-    }; // +0.6e-12
-    assert_ne!(
-        merc_point_key(&base),
-        merc_point_key(&far),
-        "points beyond rounding half-step should quantize differently"
-    );
-
-    let member_ways = vec![
-        MemberWay {
-            role: WayRole::Outer,
-            coords: vec![
-                Point { x: 0.1, y: 0.1 },
-                base,
-                Point { x: 0.1, y: 0.3 },
-                Point { x: 0.1, y: 0.1 },
-            ],
-        },
-        MemberWay {
-            role: WayRole::Outer,
-            coords: vec![
-                Point { x: 0.9, y: 0.1 },
-                far,
-                Point { x: 0.9, y: 0.3 },
-                Point { x: 0.9, y: 0.1 },
-            ],
-        },
-    ];
-    let keys = relation_shared_vertex_keys(&member_ways);
-    assert!(
-        !keys.contains(&merc_point_key(&base)),
-        "non-shared quantized vertex should not be marked shared"
-    );
-    assert!(
-        !keys.contains(&merc_point_key(&far)),
-        "non-shared quantized vertex should not be marked shared"
-    );
-    assert!(keys.is_empty());
-}
-
-#[test]
-fn unwrap_antimeridian_path_keeps_crossing_segment_local() {
-    let mut pts = vec![Point { x: 0.995, y: 0.4 }, Point { x: 0.005, y: 0.4 }];
-    let changed = unwrap_antimeridian_path(&mut pts, false);
-    assert!(changed);
-    assert!(pts[1].x > 1.0, "second point should unwrap across +1 seam");
-    assert!(
-        (pts[1].x - pts[0].x).abs() < 0.05,
-        "segment should stay short after unwrapping"
-    );
 }
 
 #[test]
@@ -301,11 +166,10 @@ fn antimeridian_wrapped_multipolygon_emits_both_seam_tiles_without_duplicates() 
     let mut emit_scratch = MultipolygonEmitScratch::new();
     for shift in antimeridian_shifts_for_bbox(&bbox) {
         if shift == 0.0 {
-            let _ = emit_multipolygon_feature(
+            let _ = emit_mercator_fixture(
                 7003,
                 &outer,
                 &inners,
-                None,
                 &m,
                 1,
                 1,
@@ -323,11 +187,10 @@ fn antimeridian_wrapped_multipolygon_emits_both_seam_tiles_without_duplicates() 
                     y: p.y,
                 })
                 .collect();
-            let _ = emit_multipolygon_feature(
+            let _ = emit_mercator_fixture(
                 7003,
                 &outer_shifted,
                 &inners,
-                None,
                 &m,
                 1,
                 1,
@@ -619,11 +482,9 @@ fn dispatch_namespaces_mixed_source_ids_on_the_wire() {
         fanout_caps: &caps,
         polygon_simplify_factor: 1.0,
     };
-    let pins = rustc_hash::FxHashSet::default();
     let mut point_scratch = PointEmitScratch::new();
     let mut line = LineEmitScratch::new();
     let mut polygon = PolygonEmitScratch::new();
-    let mut area = MultipolygonEmitScratch::new();
     let mut fanout = FanoutStats::new();
     let mut ids = Vec::new();
     for source in 0..3 {
@@ -633,17 +494,12 @@ fn dispatch_namespaces_mixed_source_ids_on_the_wire() {
                 coords: &outer,
                 pins: &[],
                 line_start_required: false,
+                crosses_seam: false,
                 line: &mut line,
                 polygon: &mut polygon,
                 fanout: &mut fanout,
             },
-            _ => FeatureGeometry::Area {
-                outer: &outer,
-                inners: &[],
-                pins: &pins,
-                polygon: &mut area,
-                fanout: &mut fanout,
-            },
+            _ => FeatureGeometry::AreaLabel { point: &point },
         };
         let mut records = Vec::new();
         assert_eq!(
@@ -1311,7 +1167,7 @@ fn emit_polygon_preserve_mask_keeps_required_vertices() {
     assert!(!contains_point_near(&plain_pts, expected));
 }
 #[test]
-fn emit_multipolygon_preserve_keys_keep_required_vertices() {
+fn emit_multipolygon_base_pins_keep_required_vertices() {
     let m = test_layer_match(Layer::Buildings, GeomExpect::Polygon);
     let target = Point {
         x: 0.500_050_0,
@@ -1348,9 +1204,9 @@ fn emit_multipolygon_preserve_keys_keep_required_vertices() {
             y: 0.500_010_0,
         },
     ];
-    let inners: Vec<Vec<Point>> = Vec::new();
-    let mut keys = rustc_hash::FxHashSet::default();
-    keys.insert(merc_point_key(&target));
+    let component = normalized_fixture(&outer);
+    let mut keys = BasePins::default();
+    keys.insert(OSM_GRID.quantize_point(target).expect("valid base point"));
 
     let mut records_plain = Vec::new();
     let mut records_pinned = Vec::new();
@@ -1359,9 +1215,8 @@ fn emit_multipolygon_preserve_keys_keep_required_vertices() {
 
     emit_multipolygon_feature(
         990,
-        &outer,
-        &inners,
-        None,
+        &component,
+        &BasePins::default(),
         &m,
         13,
         13,
@@ -1373,9 +1228,8 @@ fn emit_multipolygon_preserve_keys_keep_required_vertices() {
     .expect("emit geometry");
     emit_multipolygon_feature(
         990,
-        &outer,
-        &inners,
-        Some(&keys),
+        &component,
+        &keys,
         &m,
         13,
         13,
@@ -1400,106 +1254,6 @@ fn emit_multipolygon_preserve_keys_keep_required_vertices() {
     assert!(contains_point_near(&pinned_pts, expected));
     assert!(!contains_point_near(&plain_pts, expected));
 }
-#[test]
-fn emit_multipolygon_relation_derived_shared_keys_preserve_vertices() {
-    let m = test_layer_match(Layer::Buildings, GeomExpect::Polygon);
-    let target = Point {
-        x: 0.500_050_0,
-        y: 0.500_010_2,
-    };
-    let outer = vec![
-        Point {
-            x: 0.500_010_0,
-            y: 0.500_010_0,
-        },
-        Point {
-            x: 0.500_030_0,
-            y: 0.500_010_1,
-        },
-        target,
-        Point {
-            x: 0.500_070_0,
-            y: 0.500_010_1,
-        },
-        Point {
-            x: 0.500_090_0,
-            y: 0.500_010_0,
-        },
-        Point {
-            x: 0.500_090_0,
-            y: 0.500_090_0,
-        },
-        Point {
-            x: 0.500_010_0,
-            y: 0.500_090_0,
-        },
-        Point {
-            x: 0.500_010_0,
-            y: 0.500_010_0,
-        },
-    ];
-    let relation_members = vec![
-        MemberWay {
-            role: WayRole::Outer,
-            coords: vec![Point { x: 0.0, y: 0.0 }, target, Point { x: 0.0, y: 0.2 }],
-        },
-        MemberWay {
-            role: WayRole::Outer,
-            coords: vec![Point { x: 1.0, y: 0.0 }, target, Point { x: 1.0, y: 0.2 }],
-        },
-    ];
-    let shared_keys = relation_shared_vertex_keys(&relation_members);
-    assert!(shared_keys.contains(&merc_point_key(&target)));
-
-    let mut records_plain = Vec::new();
-    let mut records_pinned = Vec::new();
-    let mut emit_plain = MultipolygonEmitScratch::new();
-    let mut emit_pinned = MultipolygonEmitScratch::new();
-
-    emit_multipolygon_feature(
-        991,
-        &outer,
-        &[],
-        None,
-        &m,
-        13,
-        13,
-        &mut records_plain,
-        &mut emit_plain,
-        None,
-        1.0,
-    )
-    .expect("emit geometry");
-    emit_multipolygon_feature(
-        991,
-        &outer,
-        &[],
-        Some(&shared_keys),
-        &m,
-        13,
-        13,
-        &mut records_pinned,
-        &mut emit_pinned,
-        None,
-        1.0,
-    )
-    .expect("emit geometry");
-
-    assert_eq!(records_plain.len(), 1);
-    assert_eq!(records_pinned.len(), 1);
-    let (tile_id, _) = decode_key(&records_pinned[0]);
-    let (z, tx, ty) = zxy(tile_id);
-    let mut target_tc = Vec::new();
-    geometry::tiles::to_tile_coords_into(&mut target_tc, &[target], tx, ty, z);
-    let expected = target_tc[0];
-    let plain_lb = decode_to_layer(&records_plain[0].data);
-    let pinned_lb = decode_to_layer(&records_pinned[0].data);
-    let plain_pts = decode_commands_to_abs_coords(&plain_lb.features()[0].geometry);
-    let pinned_pts = decode_commands_to_abs_coords(&pinned_lb.features()[0].geometry);
-    assert!(contains_point_near(&pinned_pts, expected));
-    assert!(!contains_point_near(&plain_pts, expected));
-}
-
 #[test]
 fn multipolygon_with_two_outers_and_nested_holes_emits_two_clean_features() {
     let m = test_layer_match(Layer::Buildings, GeomExpect::Polygon);
@@ -1534,11 +1288,10 @@ fn multipolygon_with_two_outers_and_nested_holes_emits_two_clean_features() {
 
     let mut records = Vec::new();
     let mut emit_scratch = MultipolygonEmitScratch::new();
-    emit_multipolygon_feature(
+    emit_mercator_fixture(
         9902,
         &outer_a,
         &hole_a,
-        None,
         &m,
         0,
         0,
@@ -1548,11 +1301,10 @@ fn multipolygon_with_two_outers_and_nested_holes_emits_two_clean_features() {
         1.0,
     )
     .expect("emit geometry");
-    emit_multipolygon_feature(
+    emit_mercator_fixture(
         9903,
         &outer_b,
         &hole_b,
-        None,
         &m,
         0,
         0,
@@ -1629,11 +1381,10 @@ fn collapsed_multipolygon_regressions_emit_nothing() {
 
     let mut records = Vec::new();
     let mut emit_scratch = MultipolygonEmitScratch::new();
-    emit_multipolygon_feature(
+    emit_mercator_fixture(
         9904,
         &zero_area_outer,
         &large_hole,
-        None,
         &m,
         0,
         0,
@@ -1643,11 +1394,10 @@ fn collapsed_multipolygon_regressions_emit_nothing() {
         1.0,
     )
     .expect("emit geometry");
-    emit_multipolygon_feature(
+    emit_mercator_fixture(
         9905,
         &tiny_outer,
         &bigger_than_outer_hole,
-        None,
         &m,
         0,
         0,
@@ -1768,11 +1518,10 @@ fn multipolygon_emits_nothing_for_empty_outer() {
     let mut records = Vec::new();
     let mut emit_scratch = MultipolygonEmitScratch::new();
 
-    let count = emit_multipolygon_feature(
+    let count = emit_mercator_fixture(
         401,
         &[],
         &[],
-        None,
         &m,
         0,
         0,
@@ -1807,11 +1556,10 @@ fn multipolygon_record_preserves_outer_and_hole_rings() {
 
     let mut records = Vec::new();
     let mut emit_scratch = MultipolygonEmitScratch::new();
-    let count = emit_multipolygon_feature(
+    let count = emit_mercator_fixture(
         402,
         &outer,
         &inners,
-        None,
         &m,
         0,
         0,
@@ -1866,11 +1614,10 @@ fn emit_multipolygon_large_shape_clips_to_multiple_tiles() {
 
     let mut records = Vec::new();
     let mut emit_scratch = MultipolygonEmitScratch::new();
-    let count = emit_multipolygon_feature(
+    let count = emit_mercator_fixture(
         403,
         &outer,
         &inners,
-        None,
         &m,
         2,
         2,
@@ -1926,11 +1673,10 @@ fn emit_multipolygon_drops_degenerate_inner_rings() {
     let mut with_bad_holes = Vec::new();
     let mut emit_a = MultipolygonEmitScratch::new();
     let mut emit_b = MultipolygonEmitScratch::new();
-    emit_multipolygon_feature(
+    emit_mercator_fixture(
         404,
         &outer,
         &[],
-        None,
         &m,
         0,
         0,
@@ -1940,11 +1686,10 @@ fn emit_multipolygon_drops_degenerate_inner_rings() {
         1.0,
     )
     .expect("emit geometry");
-    emit_multipolygon_feature(
+    emit_mercator_fixture(
         404,
         &outer,
         &inners,
-        None,
         &m,
         0,
         0,
@@ -2018,11 +1763,10 @@ fn emit_multipolygon_invalid_inner_rejected_below_z14_but_allowed_at_z14() {
     let mut z14_records = Vec::new();
     let mut emit_13 = MultipolygonEmitScratch::new();
     let mut emit_14 = MultipolygonEmitScratch::new();
-    emit_multipolygon_feature(
+    emit_mercator_fixture(
         405,
         &outer,
         &bowtie_inner,
-        None,
         &m,
         13,
         13,
@@ -2032,11 +1776,10 @@ fn emit_multipolygon_invalid_inner_rejected_below_z14_but_allowed_at_z14() {
         1.0,
     )
     .expect("emit geometry");
-    emit_multipolygon_feature(
+    emit_mercator_fixture(
         405,
         &outer,
         &bowtie_inner,
-        None,
         &m,
         14,
         14,
@@ -2090,11 +1833,10 @@ fn emit_multipolygon_invalid_outer_repaired_or_dropped_by_integer_normalize() {
     let mut emit_13 = MultipolygonEmitScratch::new();
     let mut emit_14 = MultipolygonEmitScratch::new();
 
-    emit_multipolygon_feature(
+    emit_mercator_fixture(
         4051,
         &bowtie_outer,
         &[],
-        None,
         &m,
         13,
         13,
@@ -2104,11 +1846,10 @@ fn emit_multipolygon_invalid_outer_repaired_or_dropped_by_integer_normalize() {
         1.0,
     )
     .expect("emit geometry");
-    emit_multipolygon_feature(
+    emit_mercator_fixture(
         4051,
         &bowtie_outer,
         &[],
-        None,
         &m,
         14,
         14,
@@ -2139,11 +1880,10 @@ fn emit_multipolygon_emits_across_zoom_range_not_just_single_zoom() {
     ];
     let mut records = Vec::new();
     let mut emit_scratch = MultipolygonEmitScratch::new();
-    let count = emit_multipolygon_feature(
+    let count = emit_mercator_fixture(
         406,
         &outer,
         &[],
-        None,
         &m,
         0,
         2,
@@ -2257,11 +1997,10 @@ fn zoom_window_emission_equals_full_emission_restricted() {
     let emit_multipolygon = |lo, hi| {
         let mut records = Vec::new();
         let mut scratch = MultipolygonEmitScratch::new();
-        emit_multipolygon_feature(
+        emit_mercator_fixture(
             3,
             &ring,
             &[],
-            None,
             &polygon_match,
             lo,
             hi,
@@ -2437,7 +2176,8 @@ fn line_away_from_tile_edges_keeps_its_tile_and_geometry() {
 fn area_plain_point_and_line_are_explicit_skips() {
     // Entire square fits inside tile (2048, 2048) at z12.
     let outer = square(0.500_10, 0.500_11);
-    let keys = FxHashSet::default();
+    let keys = BasePins::default();
+    let component = normalized_fixture(&outer);
     let mut polygon = MultipolygonEmitScratch::new();
     let mut point = PointEmitScratch::new();
     let mut fanout = FanoutStats::new();
@@ -2459,8 +2199,7 @@ fn area_plain_point_and_line_are_explicit_skips() {
             emit_match(
                 7,
                 FeatureGeometry::Area {
-                    outer: &outer,
-                    inners: &[],
+                    component: &component,
                     pins: &keys,
                     polygon: &mut polygon,
                     fanout: &mut fanout,
@@ -2476,16 +2215,197 @@ fn area_plain_point_and_line_are_explicit_skips() {
     assert!(records.is_empty());
 }
 
-#[test]
-fn relation_pins_survive_world_translation() {
-    let mut keys = FxHashSet::default();
-    keys.insert(merc_point_key(&Point::new(0.25, 0.5)));
-    keys.insert(merc_point_key(&Point::new(1.0, 0.5)));
-    for x in [-0.75, 0.25, 1.25] {
-        assert!(relation_vertex_is_pinned(&keys, &Point::new(x, 0.5)));
+#[allow(clippy::too_many_arguments)]
+fn emit_mercator_fixture(
+    id: u64,
+    outer: &[Point],
+    holes: &[Vec<Point>],
+    m: &LayerMatch,
+    lo: u8,
+    hi: u8,
+    records: &mut impl FeatureRecordSink,
+    scratch: &mut MultipolygonEmitScratch,
+    cap: Option<NonZeroU32>,
+    tolerance: f64,
+) -> Result<u64, RingCapError> {
+    use crate::geometry::poly::{IntEmitScratch, boolean};
+    let Ok(Some(draft)) = OSM_GRID.quantize_into(outer, holes, &mut ContourPool::default()) else {
+        return Ok(0);
+    };
+    let mut shapes = Vec::new();
+    boolean::normalize_into(&mut IntEmitScratch::new(), draft, Area::ZERO, &mut shapes);
+    let mut total = 0;
+    for shape in shapes {
+        total += emit_multipolygon_feature(
+            id,
+            &shape,
+            &BasePins::default(),
+            m,
+            lo,
+            hi,
+            records,
+            scratch,
+            cap,
+            tolerance,
+        )?;
     }
-    assert!(relation_vertex_is_pinned(&keys, &Point::new(0.0, 0.5)));
-    assert!(!relation_vertex_is_pinned(&keys, &Point::new(0.5, 0.5)));
+    Ok(total)
+}
+
+fn normalized_fixture(outer: &[Point]) -> BasePolygon {
+    use crate::geometry::poly::{IntEmitScratch, boolean};
+    let draft = OSM_GRID
+        .quantize_into(outer, &[], &mut ContourPool::default())
+        .expect("representable fixture")
+        .expect("nonempty fixture");
+    let mut shapes = Vec::new();
+    boolean::normalize_into(&mut IntEmitScratch::new(), draft, Area::ZERO, &mut shapes);
+    assert_eq!(shapes.len(), 1);
+    shapes.pop().expect("normalized fixture")
+}
+
+#[test]
+fn relation_world_copies_translate_pins_exactly() {
+    let polygon = normalized_fixture(&square(0.999_99, 1.000_01));
+    assert_eq!(
+        relation_world_shifts(&polygon).collect::<Vec<_>>(),
+        [0, -WORLD_BASE]
+    );
+    let mut pins = BasePins::default();
+    pins.insert(polygon.outer()[0]);
+    let copy = polygon.translated_x(-WORLD_BASE).expect("valid copy");
+    let mut moved = BasePins::default();
+    moved
+        .extend_translated(&pins, -WORLD_BASE)
+        .expect("valid pins");
+    assert!(moved.contains(copy.outer()[0]));
+    assert!(!moved.contains(polygon.outer()[0]));
+
+    // The dispatch itself must emit the seam copy: the component's right
+    // half lands in the last column, its wrapped left half in column 0.
+    let m = test_layer_match(Layer::WaterPolygons, GeomExpect::Polygon);
+    let caps = [None; Layer::count()];
+    let ctx = EmitCtx {
+        window: ZoomRange::new(14, 14).expect("z14 window"),
+        fanout_caps: &caps,
+        polygon_simplify_factor: 1.0,
+    };
+    let mut scratch = MultipolygonEmitScratch::new();
+    let mut point = PointEmitScratch::new();
+    let mut fanout = FanoutStats::new();
+    let mut records = Vec::new();
+    let count = emit_match(
+        7,
+        FeatureGeometry::Area {
+            component: &polygon,
+            pins: &pins,
+            polygon: &mut scratch,
+            fanout: &mut fanout,
+        },
+        &m,
+        &ctx,
+        &mut records,
+        &mut point,
+    )
+    .expect("seam component emits");
+    assert_eq!(
+        usize::try_from(count).expect("record count fits usize"),
+        records.len()
+    );
+    let last = (1 << 14) - 1;
+    let tiles: Vec<_> = records.iter().map(|r| r.key.tile()).collect();
+    assert!(tiles.contains(&TileId::at(14, last, last)), "{tiles:?}");
+    assert!(tiles.contains(&TileId::at(14, 0, last)), "{tiles:?}");
+}
+
+#[test]
+fn relation_world_copy_simplifier_sees_translated_pins() {
+    let m = test_layer_match(Layer::WaterPolygons, GeomExpect::Polygon);
+    let caps = [None; Layer::count()];
+
+    // The translated pin must reach the copy's simplifier: a near-collinear
+    // vertex past the seam survives in the wrapped copy only when pinned.
+    // Were the pins handed over untranslated, they would miss every copy
+    // vertex and the column-0 output would match the unpinned run.
+    // The bump is kept well under the z13 tolerance: the seam clip adds a
+    // vertex west of the chain, and the chord from it must still leave the
+    // target droppable when unpinned.
+    let dx = 0.499_98;
+    let target = pt(0.500_050_0 + dx, 0.500_010_05);
+    let outer: Vec<Point> = [
+        (0.500_010_0, 0.500_010_0),
+        (0.500_030_0, 0.500_010_02),
+        (target.x - dx, target.y),
+        (0.500_070_0, 0.500_010_02),
+        (0.500_090_0, 0.500_010_0),
+        (0.500_090_0, 0.500_090_0),
+        (0.500_010_0, 0.500_090_0),
+        (0.500_010_0, 0.500_010_0),
+    ]
+    .iter()
+    .map(|&(x, y)| pt(x + dx, y))
+    .collect();
+    let component = normalized_fixture(&outer);
+    assert_eq!(
+        relation_world_shifts(&component).collect::<Vec<_>>(),
+        [0, -WORLD_BASE]
+    );
+    let mut target_pins = BasePins::default();
+    target_pins.insert(OSM_GRID.quantize_point(target).expect("valid base point"));
+    let ctx13 = EmitCtx {
+        window: ZoomRange::new(13, 13).expect("z13 window"),
+        fanout_caps: &caps,
+        polygon_simplify_factor: 1.0,
+    };
+    let wrapped_points = |pins: &BasePins| {
+        let mut scratch = MultipolygonEmitScratch::new();
+        let mut point = PointEmitScratch::new();
+        let mut fanout = FanoutStats::new();
+        let mut records = Vec::new();
+        emit_match(
+            7,
+            FeatureGeometry::Area {
+                component: &component,
+                pins,
+                polygon: &mut scratch,
+                fanout: &mut fanout,
+            },
+            &m,
+            &ctx13,
+            &mut records,
+            &mut point,
+        )
+        .expect("seam component emits");
+        let wrapped: Vec<_> = records
+            .iter()
+            .filter(|r| zxy(decode_key(r).0).1 == 0)
+            .collect();
+        assert_eq!(wrapped.len(), 1, "one wrapped record in column 0");
+        let (z, tx, ty) = zxy(decode_key(wrapped[0]).0);
+        let mut target_tc = Vec::new();
+        geometry::tiles::to_tile_coords_into(
+            &mut target_tc,
+            &[pt(target.x - 1.0, target.y)],
+            tx,
+            ty,
+            z,
+        );
+        let layer = decode_to_layer(&wrapped[0].data);
+        (
+            decode_commands_to_abs_coords(&layer.features()[0].geometry),
+            target_tc[0],
+        )
+    };
+    let (pinned_pts, expected) = wrapped_points(&target_pins);
+    let (plain_pts, _) = wrapped_points(&BasePins::default());
+    assert!(
+        contains_point_near(&pinned_pts, expected),
+        "expected {expected:?}, pinned={pinned_pts:?}, plain={plain_pts:?}",
+    );
+    assert!(
+        !contains_point_near(&plain_pts, expected),
+        "expected {expected:?}, pinned={pinned_pts:?}, plain={plain_pts:?}",
+    );
 }
 
 #[test]
@@ -2566,7 +2486,7 @@ fn cap_suffix_property() {
         .expect("a square survives quantization");
     let mut cap_events = Vec::new();
     let z_bottom = polygon_z_bottom_after_caps(
-        &shape,
+        shape.bbox(),
         0,
         4,
         Layer::Buildings,

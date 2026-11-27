@@ -1275,3 +1275,77 @@ The world ocean build took 5m28s at `394cbf3` (Brokkr history 99475)
 and 5m21s with the integer change (99487). These are single builds with
 the same two shapefiles. Raw comparison found identical stored payloads
 at all 212,393,398 tile addresses.
+
+## Relation assembly (plantasjen, locations)
+
+The pre-rewrite baseline is `7bc117d71` on plantasjen, with the locations
+inputs, the default tilegen block and three iterations per run. These runs
+used a writable workspace scratch directory because the mounted input data
+was read-only in the session.
+
+| Dataset | Run UUID | Best of 3 | Relation tail (ns) |
+|---|---|---:|---:|
+| Denmark | `13b35c40ba774223a19ea63cc3d9ced5` | 11.829 s | 224,436,300 |
+| Denmark | `3b132d5af5434921bed0f44187e027bb` | 11.051 s | 222,883,148 |
+| Norway | `a31e66d57d2a458084b4c5f871b038f6` | 31.579 s | 14,251,589,249 |
+| Norway | `d3b5721ef5a0462fbfa5a0771561ba2f` | 32.159 s | 14,343,050,846 |
+
+The run spread is 0.779 s for Denmark and 0.580 s for Norway.
+
+The first uncommitted rewrite measured 11.5 s in Denmark
+(`cde28b4af61f4be2b4941e339a479e47`) and 45.9 s in Norway
+(`d6fd2c66d52f4909b993e328cca5d1d8`). Norway's relation tail rose from
+14.25 s to 29.21 s, while way-index coordinate data grew from 419,529,268
+to 454,852,266 bytes for 3,533,010 indexed ways. The hotpath run
+`c107510ea363412a9adcb51463021f6c` attributed 361.78 s of aggregate worker
+time to 1,144,397 Difference calls. A bbox containment certificate skips
+the per-candidate call when no host boundary meets the inner bbox and the
+bbox lies wholly in or out of the host. Ambiguous candidates still use
+Difference. These working-tree measurements are marked dirty by Brokkr.
+
+The first containment shortcut reduced the Norway run to 37.2 s
+(`277effdf280d4b418585b1808e643fcb`) and the relation tail to 19.42 s.
+That result remained above the 5% limit.
+
+Indexing large host boundaries and testing exact segment entry into the
+inner's open bbox reduced the remaining Norway Difference calls to
+301,861 in the phase12 profile `0609d034bfce43248ef43d713cf525ae`.
+The next best-of-three run `4f4b564648b04a448cc5b6f2ca7e6243` took
+33.079 s, with a 17.24 s relation tail. The 4.75% increase over the
+fastest original baseline triggered the repeat rule.
+
+The Denmark repeat was 11.160 s at the baseline
+(`1250ef2d1eb1481e85ce6f92bf44ff10`) and 11.183 s with indexed containment
+(`202486cd14f5404588f2f30fb69b2601`). The Norway repeat was 31.102 s at
+the baseline (`4ee90923d0df43eab29e6345998384aa`) and 34.553 s with indexed
+containment (`0745c1ddb209430cb7cedeecc1cc6d34`). That Norway repeat
+exceeded the limit even though the first indexed run was within it.
+
+The uncommitted endpoint-ref and E7 lift stage measured 29.910 s in
+Norway (`d245f3fc231d4e7b933186bddfdfb3a6`). Its coordinate file was
+35,322,998 bytes larger than the baseline, about 10 bytes per indexed way.
+Phase12 process writes in the winning iterations were 5,455,652 kB at that
+stage and 5,421,200 kB at the baseline. Their reads used different cache
+states, so the read totals do not isolate the ref encoding cost.
+
+The final code also certifies separation from the actual edges of short
+inner shells when the bbox alone is inconclusive. Difference can compose
+strictly isolated holes directly. Debug builds compare both certificates
+against the full overlay.
+
+| Dataset | Baseline | Candidate | Wall-time change |
+|---|---|---|---:|
+| Denmark | 11.160 s, `1250ef2d1eb1481e85ce6f92bf44ff10` | 11.081 s, `ab96307aaf5641de996e3b3f681873f9` | -0.71% |
+| Norway repeat | 30.270 s, `bfeefbb9c9104d5a9476a9e5a46f07e6` | 31.735 s, `5d7cce64d52644a899ef1ec1cded84b1` | +4.84% |
+
+The Norway repeat's relation tail was 14.41 s at the baseline and 15.83 s
+with the rewrite. The preceding 33.233 s run
+(`0f1a06dfa7c14bca9a9d10e342c6a9b0`) triggered the repeat. The final
+candidate timings were measured on the uncommitted working tree and
+compared numerically because Brokkr excludes dirty runs from commit
+comparisons.
+
+The final Denmark archive preserved the indexed candidate's tile bytes.
+In Norway, the isolated-hole shortcut changed one forest ring's starting
+vertex at z14/8608/4632. Every contour in the tile retained its vertex
+cycle, winding, and attributes.

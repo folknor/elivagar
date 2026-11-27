@@ -10,7 +10,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::emit::{
     EmitCtx, FeatureGeometry, LineEmitScratch, PointEmitScratch, PolygonEmitScratch, emit_match,
-    unwrap_antimeridian_path,
 };
 use crate::geometry::{self, projection::Point};
 use crate::node_index::{LatLonE7, NodeId, NodeStoreReader};
@@ -423,7 +422,7 @@ struct WayTaskResult {
     count: u64,
     tally: RecordTally,
     fanout: FanoutStats,
-    way_puts: Vec<(WayId, Vec<LatLonE7>)>,
+    way_puts: Vec<(WayId, i64, i64, Vec<LatLonE7>)>,
     location_extent: CoordinateExtent,
 }
 
@@ -432,7 +431,7 @@ struct WayTaskResult {
 struct WayAcc<'a> {
     sink: SpillRecordSink<'a>,
     fanout: FanoutStats,
-    way_puts: Vec<(WayId, Vec<LatLonE7>)>,
+    way_puts: Vec<(WayId, i64, i64, Vec<LatLonE7>)>,
     location_extent: CoordinateExtent,
     merc: Vec<Point>,
     point_emit: PointEmitScratch,
@@ -483,8 +482,11 @@ fn drain_way_task_result(
     let result = admitted.result;
     drained.extent.merge(result.location_extent);
     if !drained.index_failed {
-        for (way_id, coords_e7) in result.way_puts {
-            if let Err(err) = drained.way_index.put(way_id, &coords_e7) {
+        for (way_id, first_ref, last_ref, coords_e7) in result.way_puts {
+            if let Err(err) = drained
+                .way_index
+                .put(way_id, first_ref, last_ref, &coords_e7)
+            {
                 counters.record_failure(PipelineError::io("way index write failed", err));
                 drained.index_failed = true;
                 break;
@@ -595,7 +597,12 @@ fn process_planned_way_into(
         return Ok(0);
     }
     if plan.is_member {
-        acc.way_puts.push((plan.way_id, coords_e7.clone()));
+        acc.way_puts.push((
+            plan.way_id,
+            resolved_node_refs[0],
+            resolved_node_refs[coords_e7.len() - 1],
+            coords_e7.clone(),
+        ));
     }
 
     let is_closed = coords_e7.len() >= 4 && coords_e7.first() == coords_e7.last();
@@ -670,7 +677,7 @@ fn process_planned_way_into(
             .iter()
             .map(|coord| geometry::projection::project_e7(coord.lat, coord.lon)),
     );
-    let _ = unwrap_antimeridian_path(&mut acc.merc, is_closed);
+    let lift = geometry::multipolygon::lift_way(&coords_e7, &mut acc.merc, is_closed);
 
     {
         let merc = acc.merc.as_slice();
@@ -691,6 +698,7 @@ fn process_planned_way_into(
             emit_match(
                 osm_id,
                 FeatureGeometry::Way {
+                    crosses_seam: lift.crosses || lift.winds,
                     coords: merc,
                     pins: &preserve_vertex_mask,
                     // Injected pins are global: a closed way start shared by
@@ -864,7 +872,7 @@ mod admission_tests {
             count: 0,
             tally: RecordTally::default(),
             fanout: FanoutStats::new(),
-            way_puts: vec![(way_id, coords.to_vec())],
+            way_puts: vec![(way_id, 0, 0, coords.to_vec())],
             location_extent: CoordinateExtent::default(),
         };
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
@@ -883,7 +891,14 @@ mod admission_tests {
             .way_index
             .finish_writing()
             .expect("finish way index");
-        assert_eq!(index.get(way_id).expect("read way"), Some(coords.to_vec()));
+        assert_eq!(
+            index
+                .get(way_id)
+                .expect("read way")
+                .expect("indexed way")
+                .coords,
+            coords
+        );
     }
 }
 

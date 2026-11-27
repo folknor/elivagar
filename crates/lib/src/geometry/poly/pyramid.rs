@@ -26,7 +26,9 @@ use super::encode::emit_full_tile;
 use super::frame::Base;
 use super::frame::cell::{CellScratch, RingCapError, emit_cell};
 use super::frame::grid::{Cell, CellRange, Grid};
-use super::polygon::{Fragment, PinSet, Polygon, PolygonView, Rect, into_fragments, retag_empty};
+use super::polygon::{
+    Fragment, Normalized, PinSet, Polygon, PolygonView, Rect, into_fragments, retag_empty,
+};
 use super::{IntEmitScratch, IntPoint};
 use crate::geometry::polygon::{Area, ExtentUnits};
 
@@ -207,17 +209,44 @@ pub(crate) fn emit_shape_pyramid<const G: u8>(
     scratch: &mut PyramidScratch<G>,
     sink: PyramidSink<'_>,
 ) -> PyramidEmission<()> {
-    let mut stats = PyramidStats::default();
     if shape_base.ring_count() == 0 {
         #[cfg(debug_assertions)]
         scratch.finish_fragments(0);
         return PyramidEmission {
             result: Ok(()),
-            stats,
+            stats: PyramidStats::default(),
         };
     }
 
-    let mut roots = root_fragments(shape_base, params, scratch).into_iter();
+    let roots = root_fragments(shape_base, params, scratch);
+    emit_roots(roots, params, scratch, sink)
+}
+
+pub(crate) fn emit_normalized_pyramid<const G: u8>(
+    shape_base: &Polygon<Base<G>, Normalized>,
+    params: &PyramidParams<'_, G>,
+    scratch: &mut PyramidScratch<G>,
+    sink: PyramidSink<'_>,
+) -> PyramidEmission<()> {
+    #[cfg(debug_assertions)]
+    debug_assert!(super::boolean::is_nonzero_fixed_point(
+        &mut scratch.int,
+        shape_base
+    ));
+    let mut normalized = scratch.take_batch();
+    normalized.push(shape_base.copy_normalized(scratch.int.overlay.contour_pool()));
+    let roots = place_roots(normalized, params, scratch);
+    emit_roots(roots, params, scratch, sink)
+}
+
+fn emit_roots<const G: u8>(
+    roots: Vec<(Cell<G>, Vec<Polygon<Base<G>, Fragment>>)>,
+    params: &PyramidParams<'_, G>,
+    scratch: &mut PyramidScratch<G>,
+    sink: PyramidSink<'_>,
+) -> PyramidEmission<()> {
+    let mut stats = PyramidStats::default();
+    let mut roots = roots.into_iter();
     while let Some((cell, frag)) = roots.next() {
         if let Err(err) = descend(cell, frag, params, scratch, sink, &mut stats) {
             for (_, frag) in roots {
@@ -367,6 +396,14 @@ fn root_fragments<const G: u8>(
     let mut normalized = scratch.take_batch();
     let root_shape = Polygon::copy_from_view(shape_base, scratch.int.overlay.contour_pool());
     normalize_into(&mut scratch.int, root_shape, Area::ZERO, &mut normalized);
+    place_roots(normalized, params, scratch)
+}
+
+fn place_roots<const G: u8>(
+    normalized: Vec<Polygon<Base<G>, Normalized>>,
+    params: &PyramidParams<'_, G>,
+    scratch: &mut PyramidScratch<G>,
+) -> Vec<(Cell<G>, Vec<Polygon<Base<G>, Fragment>>)> {
     // An empty batch is the only way to have no bbox.
     let Some(bbox) = batch_bbox(&normalized) else {
         scratch.return_batch(normalized);

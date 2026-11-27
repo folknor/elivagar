@@ -29,6 +29,17 @@ use crate::tiling::MAX_ZOOM;
 const BASE_COORD_MIN: i64 = -(1 << 30);
 const BASE_COORD_MAX: i64 = (1 << 30) - 1;
 
+pub(crate) fn translate_x(point: IntPoint, shift: i64) -> Result<IntPoint, Unrepresentable> {
+    let x = i64::from(point.x) + shift;
+    if !(BASE_COORD_MIN..=BASE_COORD_MAX).contains(&x) {
+        return Err(Unrepresentable);
+    }
+    Ok(IntPoint::new(
+        i32::try_from(x).map_err(|_| Unrepresentable)?,
+        point.y,
+    ))
+}
+
 /// A polygon with a vertex that is non-finite or quantizes outside the
 /// overlay interval. Quantization is unclamped on purpose (antimeridian
 /// copies sit outside `[0, 1]`), so representability is a property of the
@@ -194,6 +205,18 @@ impl<const G: u8> Grid<G> {
         Some(builder.finish())
     }
 
+    /// Quantize one point, refusing it if it falls outside the overlay interval.
+    pub(crate) fn quantize_point(self, point: Point) -> Result<IntPoint, Unrepresentable> {
+        let scale = Self::SCALE;
+        if !coord_is_representable(point.x, scale) || !coord_is_representable(point.y, scale) {
+            return Err(Unrepresentable);
+        }
+        Ok(IntPoint::new(
+            quantize_coord(point.x, scale),
+            quantize_coord(point.y, scale),
+        ))
+    }
+
     /// Quantize open OSM rings, keeping zero-shoelace crossings for normalization.
     pub(crate) fn quantize_into(
         self,
@@ -225,11 +248,13 @@ impl<const G: u8> Grid<G> {
     }
 
     /// Quantize OSM rings while keeping vertex pin masks aligned to the points.
+    /// `pin_masks` holds one mask per ring, outer first, each index-parallel
+    /// to its ring's points.
     pub(crate) fn quantize_pinned_into<'m>(
         self,
         outer: &[Point],
         inners: &[Vec<Point>],
-        mut pin_test: impl FnMut(&Point) -> bool,
+        pin_masks: &[&[bool]],
         pool: &mut ContourPool,
         masks: &'m mut PinnedRings,
     ) -> Result<Option<Pinned<'m, Base<G>, Draft>>, Unrepresentable> {
@@ -237,12 +262,14 @@ impl<const G: u8> Grid<G> {
             masks.clear();
             return Err(err);
         }
+        debug_assert_eq!(pin_masks.len(), 1 + inners.len());
         let scale = Self::SCALE;
-        let mut fill = |points: &[Point], ring: &mut PinnedRingMut<'_>| {
-            for p in points {
+        let fill = |points: &[Point], flags: &[bool], ring: &mut PinnedRingMut<'_>| {
+            debug_assert_eq!(points.len(), flags.len());
+            for (p, &flag) in points.iter().zip(flags) {
                 ring.push_nonduplicate(
                     IntPoint::new(quantize_coord(p.x, scale), quantize_coord(p.y, scale)),
-                    pin_test(p),
+                    flag,
                 );
             }
             ring.remove_closing_duplicate();
@@ -250,12 +277,12 @@ impl<const G: u8> Grid<G> {
         };
         let Some(mut builder) =
             PinnedPolygonBuilder::new(self.space(), pool, masks, 1 + inners.len())
-                .push_outer(|ring| fill(outer, ring))
+                .push_outer(|ring| fill(outer, pin_masks[0], ring))
         else {
             return Ok(None);
         };
-        for inner in inners {
-            builder.push_hole(|ring| fill(inner, ring));
+        for (inner, flags) in inners.iter().zip(&pin_masks[1..]) {
+            builder.push_hole(|ring| fill(inner, flags, ring));
         }
         Ok(Some(builder.finish()))
     }
@@ -430,13 +457,25 @@ mod tests {
 
         let mut flags = PinnedRings::default();
         let good_shape = Grid::<14>::new()
-            .quantize_pinned_into(&good, &[], |_| true, &mut pool, &mut flags)
+            .quantize_pinned_into(
+                &good,
+                &[],
+                &[&vec![true; good.len()]],
+                &mut pool,
+                &mut flags,
+            )
             .expect("in-world")
             .expect("valid outer")
             .unpin();
         pool.recycle(good_shape.into_storage());
         assert!(matches!(
-            Grid::<14>::new().quantize_pinned_into(&good, &[far], |_| true, &mut pool, &mut flags),
+            Grid::<14>::new().quantize_pinned_into(
+                &good,
+                &[far],
+                &[&[], &[]],
+                &mut pool,
+                &mut flags
+            ),
             Err(Unrepresentable)
         ));
         assert!(flags.is_empty());
@@ -464,7 +503,10 @@ mod tests {
             .quantize_pinned_into(
                 &outer,
                 &[],
-                |point| point.x <= 0.0 && point.y > 0.0,
+                &[&outer
+                    .iter()
+                    .map(|point| point.x <= 0.0 && point.y > 0.0)
+                    .collect::<Vec<_>>()],
                 &mut pool,
                 &mut flags,
             )
@@ -541,7 +583,10 @@ mod tests {
             .quantize_pinned_into(
                 &outer,
                 &[],
-                |point| point.x < 0.5 && point.y >= 0.5,
+                &[&outer
+                    .iter()
+                    .map(|point| point.x < 0.5 && point.y >= 0.5)
+                    .collect::<Vec<_>>()],
                 &mut pool,
                 &mut flags,
             )

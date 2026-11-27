@@ -49,20 +49,6 @@ every geometry kind - i.e. lines and points onto the integer pipeline (see
 
 Reported by the polygon-engine and coordinate-spaces hunts.
 
-## CON-018 - What identifies a vertex across features?
-
-`emit::merc_point_key` rounds Merc x/y times 1e12 (`FxHashSet<(i64, i64)>`
-pin keys); `multipolygon::quantize` rounds times 1e9 (about 4 cm); base-space
-pins are `FxHashSet<(i32, i32)>`; per-ring `Vec<Vec<bool>>` flags must stay
-index-parallel to the shape. Ring assembly can treat two nodes about 4 cm
-apart as one endpoint while pinning treats them as two, and points straddling
-a 1e9 rounding boundary fail to join. Each is recovering node identity that
-was exact as an E7 pair before projection. Owner proposed: carry the E7 pair
-(or node id) alongside the Merc point and key on it. The pin-flag side is in
-`notes/structural.md` (pinned rings).
-
-Reported by the coordinate-spaces, storage and polygon-engine hunts.
-
 ---
 
 # Emission dispatch and per-layer policy

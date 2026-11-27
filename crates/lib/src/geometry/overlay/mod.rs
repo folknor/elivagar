@@ -1,14 +1,13 @@
 //! Integer polygon overlay engine extracted from i_overlay.
 //!
-//! Only the Subject and Intersect rules at NonZero fill on i32 coordinates
-//! are retained, and for those the result is held point-for-point equal to
-//! the dev-dependency i_overlay by the differential oracle tests below. That
+//! The differential tests compare Subject, Intersect, and Difference at
+//! NonZero fill, and Subject at EvenOdd fill, against i_overlay. That
 //! equivalence covers the retained operations and the options these tests
 //! drive, not upstream's wider API.
 //!
 //! Portions of this module are derived from i_overlay and its helper crates,
 //! copyright Nail Sharipov and licensed under MIT OR Apache-2.0. The pristine
-//! reference sources are kept under `research/`.
+//! reference source is i_overlay 9.2.0 in the Cargo registry.
 //!
 //! The ocean emission path runs on this engine and its output is cached in
 //! the durable world-ocean artifact. A change that alters result bits must
@@ -37,6 +36,7 @@ pub(crate) enum ShapeType {
 pub(crate) enum BoolRule {
     Subject,
     Intersect,
+    Difference,
 }
 
 pub(crate) struct BoolOverlay {
@@ -75,6 +75,20 @@ impl BoolOverlay {
         self.sync_options();
         self.inner
             .overlay_into_nested(rule.into_port_rule(), FillRule::NonZero, out);
+    }
+
+    pub(in crate::geometry) fn even_odd_segments(
+        &mut self,
+        segments: impl IntoIterator<Item = (IntPoint, IntPoint)>,
+        out: &mut Vec<Polygon<Unplaced, Extracted>>,
+    ) {
+        self.sync_options();
+        self.inner.clear();
+        for (a, b) in segments {
+            self.inner.add_subject_segment(a, b);
+        }
+        self.inner
+            .overlay_into_nested(OverlayRule::Subject, FillRule::EvenOdd, out);
     }
 
     pub(in crate::geometry) fn simplify_contour_into(
@@ -119,6 +133,7 @@ impl BoolRule {
         match self {
             Self::Subject => OverlayRule::Subject,
             Self::Intersect => OverlayRule::Intersect,
+            Self::Difference => OverlayRule::Difference,
         }
     }
 }
@@ -208,6 +223,107 @@ mod tests {
             IntPoint::new(0, 10),
         ]])];
         engine.overlay_nested(BoolRule::Subject, &mut out);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn differential_oracle_even_odd_and_difference() {
+        let mut rng = Lcg::new(0x8f9d_a421_3b70_cafe);
+        for _ in 0..250 {
+            let rings = 1 + rng.usize(6);
+            let subject = generated_shape(&mut rng, rings, 64);
+            let clip = generated_rect(&mut rng);
+
+            let mut engine = BoolOverlay::new();
+            engine.add_shape(&subject, ShapeType::Subject);
+            engine.add_contour(&clip, ShapeType::Clip);
+            let mut out = Vec::new();
+            engine.overlay_nested(BoolRule::Difference, &mut out);
+            assert_eq!(
+                project(&out),
+                oracle_overlay(
+                    &subject,
+                    Some(&clip),
+                    OracleRule::Difference,
+                    OracleSolver::AUTO
+                )
+            );
+
+            engine.recycle(&mut out);
+            engine.clear();
+            engine.add_shape(&subject, ShapeType::Subject);
+            engine
+                .inner
+                .overlay_into_nested(OverlayRule::Subject, FillRule::EvenOdd, &mut out);
+            assert_eq!(project(&out), oracle_parity(&subject));
+        }
+    }
+
+    fn oracle_parity(subject: &Shape) -> Shapes {
+        let mut oracle = OracleOverlay::new_custom(0, oracle_options(), OracleSolver::AUTO);
+        oracle.add_source(&to_oracle_shape(subject), OracleShapeType::Subject);
+        from_oracle_shapes(oracle.overlay(OracleRule::Subject, OracleFillRule::EvenOdd))
+    }
+
+    #[test]
+    fn parity_segment_lenses_and_cancelled_coincident_edges_match_oracle() {
+        use crate::geometry::poly::{IntEmitScratch, boolean, frame::grid::Grid};
+
+        let a = IntPoint::new(300, 800);
+        let b = IntPoint::new(1300, 800);
+        let lenses = vec![
+            vec![a, IntPoint::new(800, 300), b, IntPoint::new(800, 1000)],
+            vec![a, IntPoint::new(800, 600), b, IntPoint::new(800, 1300)],
+        ];
+        let control = rect(1400, 400, 1800, 700);
+        let coincident = vec![
+            lenses[0].clone(),
+            lenses[1].clone(),
+            control.clone(),
+            control,
+        ];
+        for input in [lenses, coincident] {
+            let edges = input.iter().flat_map(|ring| {
+                ring.iter()
+                    .copied()
+                    .zip(ring.iter().copied().cycle().skip(1))
+            });
+            let mut out = Vec::new();
+            boolean::even_odd_segments_into(
+                Grid::<0>::new().space(),
+                &mut IntEmitScratch::new(),
+                edges,
+                &mut out,
+            );
+            let expected = oracle_parity(&input);
+            assert_eq!(out.len(), 2);
+            assert_eq!(
+                out.into_iter()
+                    .map(Polygon::into_storage)
+                    .collect::<Shapes>(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn difference_collapsed_annulus_matches_oracle() {
+        let shell = rect(400, 400, 800, 800);
+        let subject = vec![shell.clone()];
+        let mut engine = BoolOverlay::new();
+        engine.add_shape(&subject, ShapeType::Subject);
+        engine.add_contour(&shell, ShapeType::Clip);
+        let mut out = Vec::new();
+        engine.overlay_nested(BoolRule::Difference, &mut out);
+        assert_eq!(
+            project(&out),
+            oracle_overlay(
+                &subject,
+                Some(&shell),
+                OracleRule::Difference,
+                OracleSolver::AUTO
+            )
+        );
         assert!(out.is_empty());
     }
 

@@ -6,6 +6,7 @@
 
 pub mod clip;
 pub(crate) mod line_merge;
+pub(crate) mod multipolygon;
 pub(crate) mod overlay;
 pub(crate) mod poly;
 pub mod polygon;

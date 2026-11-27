@@ -98,17 +98,24 @@ counter_group!(RingCapCounters, "ring_cap_" {
     pieces,
 });
 
-// Multipolygon assembly salvage (multipolygon.rs). Assembly keeps what it
-// can from broken relations rather than failing them; these make the losses
-// visible. `unclosed_chains` are member chains that never closed and were
-// dropped, `degenerate_rings` closed rings under 3 vertices dropped,
-// `short_members` member ways under 2 coordinates ignored, and
-// `orphan_inners` inner rings no outer contains, kept as outer shells.
+// Relation assembly salvage and refusals (geometry/multipolygon/).
+// `unclosed_chains` counts member edges still unrecovered after the
+// mixed-role pass, `degenerate_rings` selected cycles with fewer than 3
+// distinct positions, `short_members` member ways under 2 distinct
+// coordinates, `duplicate_members` repeated identical member edges,
+// `orphan_inners` inner regions with less than half their area inside the
+// outers they overlap, promoted to shells (none when no outer exists).
+// `winding_relations` and `unrepresentable_relations` are whole relations
+// refused for a world-winding or world-wide lift, or a vertex outside the
+// overlay interval.
 counter_group!(MultipolygonCounters, "multipolygon_" {
     unclosed_chains,
     degenerate_rings,
     short_members,
     orphan_inners,
+    duplicate_members,
+    winding_relations,
+    unrepresentable_relations,
 });
 
 // OSM polygon copies refused because a vertex quantizes outside the overlay

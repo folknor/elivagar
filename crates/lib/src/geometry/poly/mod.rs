@@ -18,8 +18,9 @@ pub(crate) mod ring;
 mod simplify;
 pub(crate) mod space;
 
+use super::overlay::BoolOverlay;
+pub(super) use super::overlay::Contour;
 pub(crate) use super::overlay::IntPoint;
-use super::overlay::{BoolOverlay, Contour};
 
 // Raw test input and point-for-point projections for the differential oracles.
 #[cfg(test)]

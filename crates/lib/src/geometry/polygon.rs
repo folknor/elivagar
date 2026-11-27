@@ -296,9 +296,6 @@ pub fn area_sq_meters(ring: &[Point]) -> f64 {
 }
 
 /// Ray-casting point-in-polygon test. Returns true if `p` is inside `ring`.
-///
-/// Consolidated from ocean.rs and multipolygon.rs which both had independent
-/// implementations of the same ray-casting algorithm.
 pub fn point_in_polygon(p: &Point, ring: &[Point]) -> bool {
     let n = ring.len();
     if n < 3 {
