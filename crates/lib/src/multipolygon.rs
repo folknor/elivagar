@@ -43,13 +43,16 @@ pub struct MemberWay {
 }
 const _: () = assert!(std::mem::size_of::<MemberWay>() == 32);
 
-/// A single polygon: (outer_ring, inner_rings).
+/// An assembled outer ring and its holes.
 /// Rings do NOT have duplicated closing vertices.
-pub type Polygon = (Vec<Point>, Vec<Vec<Point>>);
+pub struct RelationPolygon {
+    pub outer: Vec<Point>,
+    pub holes: Vec<Vec<Point>>,
+}
 
 /// A fully assembled multipolygon.
 pub struct MultiPolygon {
-    pub polygons: Box<[Polygon]>,
+    pub polygons: Box<[RelationPolygon]>,
 }
 
 // ---------------------------------------------------------------------------
@@ -114,10 +117,10 @@ pub(crate) fn assemble_with_stats(
     wrapped: bool,
 ) -> (MultiPolygon, AssemblyStats) {
     let mut stats = AssemblyStats::default();
-    let (outer_ways, inner_ways, unclassified_ways) = separate_by_role(members, &mut stats);
+    let ways = separate_by_role(members, &mut stats);
 
-    let mut outer_rings = join_ways(&outer_ways, &mut stats);
-    let mut inner_rings = join_ways(&inner_ways, &mut stats);
+    let mut outer_rings = join_ways(&ways.outer, &mut stats);
+    let mut inner_rings = join_ways(&ways.inner, &mut stats);
     if wrapped {
         for ring in outer_rings.iter_mut().chain(inner_rings.iter_mut()) {
             unwrap_ring(ring);
@@ -125,7 +128,7 @@ pub(crate) fn assemble_with_stats(
     }
 
     classify_unclassified(
-        &unclassified_ways,
+        &ways.unclassified,
         &mut outer_rings,
         &mut inner_rings,
         wrapped,
@@ -138,10 +141,10 @@ pub(crate) fn assemble_with_stats(
     sort_rings_deterministic(&mut inner_rings);
 
     let mut polygons = pair_rings(outer_rings, inner_rings, wrapped, &mut stats);
-    for (_, inners) in &mut polygons {
-        sort_rings_deterministic(inners);
+    for polygon in &mut polygons {
+        sort_rings_deterministic(&mut polygon.holes);
     }
-    polygons.sort_by_key(|(outer, _)| ring_sort_key(outer));
+    polygons.sort_by_key(|polygon| ring_sort_key(&polygon.outer));
     let polygons = polygons.into_boxed_slice();
     (MultiPolygon { polygons }, stats)
 }
@@ -149,7 +152,7 @@ pub(crate) fn assemble_with_stats(
 /// Place one label for an assembled relation, treating all polygon components
 /// as one source geometry.
 pub(crate) fn relation_label_point(
-    polygons: &[Polygon],
+    polygons: &[RelationPolygon],
     strategy: PolygonPointStrategy,
 ) -> Option<Point> {
     match strategy {
@@ -157,11 +160,11 @@ pub(crate) fn relation_label_point(
         PolygonPointStrategy::CentroidIfConvex => {
             // A single-shell relation is a Polygon in Planetiler too. Preserve
             // the convex shortcut for that case; multiple shells use a surface point.
-            if let [(outer, inners)] = polygons
-                && inners.is_empty()
+            if let [RelationPolygon { outer, holes }] = polygons
+                && holes.is_empty()
                 && geometry::surface::is_convex(outer)
             {
-                geometry::surface::polygon_centroid(outer, inners)
+                geometry::surface::polygon_centroid(outer, holes)
             } else {
                 aggregate_point_on_surface(polygons)
             }
@@ -170,14 +173,14 @@ pub(crate) fn relation_label_point(
     }
 }
 
-fn aggregate_centroid(polygons: &[Polygon]) -> Option<Point> {
+fn aggregate_centroid(polygons: &[RelationPolygon]) -> Option<Point> {
     if let [polygon] = polygons {
-        return geometry::surface::polygon_centroid(&polygon.0, &polygon.1);
+        return geometry::surface::polygon_centroid(&polygon.outer, &polygon.holes);
     }
     let reference_x = polygons
         .iter()
-        .filter_map(|(outer, inners)| {
-            let (area, centroid) = geometry::surface::polygon_area_centroid(outer, inners)?;
+        .filter_map(|RelationPolygon { outer, holes }| {
+            let (area, centroid) = geometry::surface::polygon_area_centroid(outer, holes)?;
             Some((area, centroid.x))
         })
         .max_by(|a, b| a.0.total_cmp(&b.0))
@@ -186,8 +189,8 @@ fn aggregate_centroid(polygons: &[Polygon]) -> Option<Point> {
     let mut weighted_x = 0.0;
     let mut weighted_y = 0.0;
 
-    for (outer, inners) in polygons {
-        let Some((area, centroid)) = geometry::surface::polygon_area_centroid(outer, inners) else {
+    for RelationPolygon { outer, holes } in polygons {
+        let Some((area, centroid)) = geometry::surface::polygon_area_centroid(outer, holes) else {
             continue;
         };
         // Components crossing the antimeridian can occupy adjacent world
@@ -209,13 +212,13 @@ fn aggregate_centroid(polygons: &[Polygon]) -> Option<Point> {
     (point.x.is_finite() && point.y.is_finite()).then_some(point)
 }
 
-fn aggregate_point_on_surface(polygons: &[Polygon]) -> Option<Point> {
+fn aggregate_point_on_surface(polygons: &[RelationPolygon]) -> Option<Point> {
     let mut best: Option<(f64, Point)> = None;
-    for (outer, inners) in polygons {
-        let Some(area) = planar_area(outer, inners) else {
+    for RelationPolygon { outer, holes } in polygons {
+        let Some(area) = planar_area(outer, holes) else {
             continue;
         };
-        let Some(point) = geometry::surface::point_on_surface_with_holes(outer, inners) else {
+        let Some(point) = geometry::surface::point_on_surface_with_holes(outer, holes) else {
             continue;
         };
         if best.is_none_or(|(best_area, _)| area > best_area) {
@@ -254,15 +257,25 @@ fn containment_shift(outer: &[Point], inner: &[Point], wrapped: bool) -> Option<
     ring_contains_ring(outer, inner, shift).then_some(shift)
 }
 
+/// Member way coordinates grouped by their relation role.
+struct MemberWaysByRole<'a> {
+    outer: Vec<&'a [Point]>,
+    inner: Vec<&'a [Point]>,
+    unclassified: Vec<&'a [Point]>,
+}
+
 /// Separate member ways into outer, inner, and unclassified groups.
 ///
 /// Skips ways with fewer than 2 coordinates.
-type RingGroups<'a> = (Vec<&'a [Point]>, Vec<&'a [Point]>, Vec<&'a [Point]>);
-
-fn separate_by_role<'a>(members: &'a [MemberWay], stats: &mut AssemblyStats) -> RingGroups<'a> {
-    let mut outers = Vec::with_capacity(members.len());
-    let mut inners = Vec::with_capacity(members.len());
-    let mut unclassified = Vec::with_capacity(members.len());
+fn separate_by_role<'a>(
+    members: &'a [MemberWay],
+    stats: &mut AssemblyStats,
+) -> MemberWaysByRole<'a> {
+    let mut ways = MemberWaysByRole {
+        outer: Vec::with_capacity(members.len()),
+        inner: Vec::with_capacity(members.len()),
+        unclassified: Vec::with_capacity(members.len()),
+    };
 
     for m in members {
         if m.coords.len() < 2 {
@@ -270,13 +283,13 @@ fn separate_by_role<'a>(members: &'a [MemberWay], stats: &mut AssemblyStats) -> 
             continue;
         }
         match m.role {
-            WayRole::Outer => outers.push(m.coords.as_slice()),
-            WayRole::Inner => inners.push(m.coords.as_slice()),
-            WayRole::Other => unclassified.push(m.coords.as_slice()),
+            WayRole::Outer => ways.outer.push(m.coords.as_slice()),
+            WayRole::Inner => ways.inner.push(m.coords.as_slice()),
+            WayRole::Other => ways.unclassified.push(m.coords.as_slice()),
         }
     }
 
-    (outers, inners, unclassified)
+    ways
 }
 
 /// Infer missing roles from containment depth, independent of way direction.
@@ -356,19 +369,21 @@ fn ring_contains_ring(outer: &[Point], inner: &[Point], shift: f64) -> bool {
     false
 }
 
-/// Ensure all outer rings have positive signed_area (CW on screen).
+/// Ensure all outer rings have positive shoelace (renders clockwise in y-down tiles).
 fn ensure_outer_orientation(rings: &mut [Vec<Point>]) {
     for ring in rings.iter_mut() {
-        if polygon::ring_role(polygon::signed_area(ring)) == Some(RingOrientation::Negative) {
+        if polygon::ring_orientation(polygon::signed_area(ring)) == Some(RingOrientation::Negative)
+        {
             ring.reverse();
         }
     }
 }
 
-/// Ensure all inner rings have negative signed_area (CCW on screen).
+/// Ensure all inner rings have negative shoelace (renders counterclockwise in y-down tiles).
 fn ensure_inner_orientation(rings: &mut [Vec<Point>]) {
     for ring in rings.iter_mut() {
-        if polygon::ring_role(polygon::signed_area(ring)) == Some(RingOrientation::Positive) {
+        if polygon::ring_orientation(polygon::signed_area(ring)) == Some(RingOrientation::Positive)
+        {
             ring.reverse();
         }
     }
@@ -380,13 +395,18 @@ fn pair_rings(
     inner_rings: Vec<Vec<Point>>,
     wrapped: bool,
     stats: &mut AssemblyStats,
-) -> Vec<(Vec<Point>, Vec<Vec<Point>>)> {
+) -> Vec<RelationPolygon> {
     if outer_rings.is_empty() {
         return Vec::new();
     }
 
-    let mut polygons: Vec<(Vec<Point>, Vec<Vec<Point>>)> =
-        outer_rings.into_iter().map(|r| (r, Vec::new())).collect();
+    let mut polygons: Vec<RelationPolygon> = outer_rings
+        .into_iter()
+        .map(|outer| RelationPolygon {
+            outer,
+            holes: Vec::new(),
+        })
+        .collect();
 
     let outer_count = polygons.len();
     for mut inner in inner_rings {
@@ -400,8 +420,8 @@ fn pair_rings(
             .iter()
             .enumerate()
             .filter_map(|(i, poly)| {
-                containment_shift(&poly.0, &inner, wrapped)
-                    .map(|shift| (i, shift, polygon::signed_area(&poly.0).abs()))
+                containment_shift(&poly.outer, &inner, wrapped)
+                    .map(|shift| (i, shift, polygon::signed_area(&poly.outer).abs()))
             })
             .min_by(|a, b| a.2.total_cmp(&b.2));
         if let Some((idx, shift, _)) = target {
@@ -410,13 +430,16 @@ fn pair_rings(
                     point.x += shift;
                 }
             }
-            polygons[idx].1.push(inner);
+            polygons[idx].holes.push(inner);
         } else {
             // Orphan inner ring: promote to an oriented outer shell.
             stats.orphan_inners += 1;
             inner.reverse();
             normalize_ring_start(&mut inner);
-            polygons.push((inner, Vec::new()));
+            polygons.push(RelationPolygon {
+                outer: inner,
+                holes: Vec::new(),
+            });
         }
     }
 
@@ -835,11 +858,15 @@ mod tests {
                     assert_eq!(
                         mp.polygons
                             .iter()
-                            .map(|(_, holes)| holes.len())
+                            .map(|polygon| polygon.holes.len())
                             .sum::<usize>(),
                         1
                     );
-                    for (shell, holes) in &mp.polygons {
+                    for RelationPolygon {
+                        outer: shell,
+                        holes,
+                    } in &mp.polygons
+                    {
                         assert!(
                             holes
                                 .iter()
@@ -867,7 +894,7 @@ mod tests {
             ),
         ]);
         assert_eq!(mp.polygons.len(), 1);
-        assert_eq!(mp.polygons[0].0.len(), 6);
+        assert_eq!(mp.polygons[0].outer.len(), 6);
     }
 
     #[test]
@@ -887,7 +914,7 @@ mod tests {
                     make_member("inner", rotated),
                 ]);
                 assert_eq!(mp.polygons.len(), 1);
-                assert_eq!(mp.polygons[0].1.len(), 1);
+                assert_eq!(mp.polygons[0].holes.len(), 1);
             }
         }
     }
@@ -908,7 +935,7 @@ mod tests {
             ),
         ]);
         assert_eq!(mp.polygons.len(), 1);
-        assert_eq!(mp.polygons[0].1.len(), 1);
+        assert_eq!(mp.polygons[0].holes.len(), 1);
     }
 
     #[test]
@@ -920,10 +947,10 @@ mod tests {
             make_member("inner", square(0.375, 0.625)),
         ]);
         assert_eq!(mp.polygons.len(), 2);
-        assert!(mp.polygons.iter().all(|(_, holes)| holes.len() == 1));
+        assert!(mp.polygons.iter().all(|polygon| polygon.holes.len() == 1));
         assert!(
-            polygon::signed_area(&mp.polygons[1].1[0]).abs()
-                < polygon::signed_area(&mp.polygons[0].1[0]).abs()
+            polygon::signed_area(&mp.polygons[1].holes[0]).abs()
+                < polygon::signed_area(&mp.polygons[0].holes[0]).abs()
         );
     }
 
@@ -951,7 +978,7 @@ mod tests {
             }
             let mp = assemble(&members);
             assert_eq!(mp.polygons.len(), 2);
-            assert!(mp.polygons.iter().all(|(_, holes)| holes.len() == 1));
+            assert!(mp.polygons.iter().all(|polygon| polygon.holes.len() == 1));
         }
     }
 
@@ -964,7 +991,7 @@ mod tests {
             make_member("", square(0.375, 0.625)),
         ]);
         assert_eq!(mp.polygons.len(), 2);
-        assert!(mp.polygons.iter().all(|(_, holes)| holes.len() == 1));
+        assert!(mp.polygons.iter().all(|polygon| polygon.holes.len() == 1));
     }
 
     #[test]
@@ -1016,7 +1043,7 @@ mod tests {
         assert!(
             mp.polygons
                 .iter()
-                .all(|(shell, _)| polygon::signed_area(shell) > 0.0)
+                .all(|polygon| polygon::signed_area(&polygon.outer) > 0.0)
         );
     }
 
@@ -1063,7 +1090,10 @@ mod tests {
 
         let mp = assemble(&members);
         assert_eq!(mp.polygons.len(), 1, "should produce one polygon");
-        let (outer, inners) = &mp.polygons[0];
+        let RelationPolygon {
+            outer,
+            holes: inners,
+        } = &mp.polygons[0];
         assert_eq!(
             outer.len(),
             3,
@@ -1103,7 +1133,10 @@ mod tests {
 
         let mp = assemble(&members);
         assert_eq!(mp.polygons.len(), 1, "should produce one polygon");
-        let (outer, inners) = &mp.polygons[0];
+        let RelationPolygon {
+            outer,
+            holes: inners,
+        } = &mp.polygons[0];
         assert!(
             outer.len() >= 3,
             "outer ring should have at least 3 vertices",
@@ -1144,7 +1177,11 @@ mod tests {
 
         let mp = assemble(&members);
         assert_eq!(mp.polygons.len(), 2, "should produce two polygons");
-        for (outer, inners) in &mp.polygons {
+        for RelationPolygon {
+            outer,
+            holes: inners,
+        } in &mp.polygons
+        {
             assert!(
                 outer.len() >= 3,
                 "each outer ring should have at least 3 vertices",
@@ -1184,7 +1221,7 @@ mod tests {
 
         let mp = assemble(&members);
         assert_eq!(mp.polygons.len(), 1, "should produce one polygon");
-        let (_, inners) = &mp.polygons[0];
+        let inners = &mp.polygons[0].holes;
         assert_eq!(inners.len(), 1, "should have one inner ring");
     }
 
@@ -1228,7 +1265,7 @@ mod tests {
 
         let mp = assemble(&members);
         assert_eq!(mp.polygons.len(), 1, "reversed ways should still join");
-        assert!(mp.polygons[0].0.len() >= 3);
+        assert!(mp.polygons[0].outer.len() >= 3);
     }
 
     // --- Ring orientation enforcement ---
@@ -1249,7 +1286,7 @@ mod tests {
 
         let mp = assemble(&members);
         assert_eq!(mp.polygons.len(), 1);
-        let area = polygon::signed_area(&mp.polygons[0].0);
+        let area = polygon::signed_area(&mp.polygons[0].outer);
         assert!(
             area > 0.0,
             "outer ring should have positive signed_area, got {area}",
@@ -1285,7 +1322,7 @@ mod tests {
 
         let mp = assemble(&members);
         assert_eq!(mp.polygons.len(), 1);
-        let inner_area = polygon::signed_area(&mp.polygons[0].1[0]);
+        let inner_area = polygon::signed_area(&mp.polygons[0].holes[0]);
         assert!(
             inner_area < 0.0,
             "inner ring should have negative signed_area, got {inner_area}",
@@ -1319,7 +1356,11 @@ mod tests {
             1,
             "out-of-order ways should form one polygon"
         );
-        assert_eq!(mp.polygons[0].0.len(), 4, "square should have 4 vertices");
+        assert_eq!(
+            mp.polygons[0].outer.len(),
+            4,
+            "square should have 4 vertices"
+        );
     }
 
     #[test]
@@ -1341,7 +1382,15 @@ mod tests {
         let b = assemble(&members_b);
 
         assert_eq!(a.polygons.len(), b.polygons.len());
-        for ((a_outer, a_inners), (b_outer, b_inners)) in a.polygons.iter().zip(b.polygons.iter()) {
+        for (a, b) in a.polygons.iter().zip(b.polygons.iter()) {
+            let RelationPolygon {
+                outer: a_outer,
+                holes: a_inners,
+            } = a;
+            let RelationPolygon {
+                outer: b_outer,
+                holes: b_inners,
+            } = b;
             assert_eq!(ring_sort_key(a_outer), ring_sort_key(b_outer));
             assert_eq!(ring_keys(a_outer), ring_keys(b_outer));
             assert_eq!(a_inners.len(), b_inners.len());
@@ -1356,8 +1405,14 @@ mod tests {
     fn relation_centroid_aligns_antimeridian_world_copies() {
         let rectangle = |x0, x1| vec![pt(x0, 0.25), pt(x1, 0.25), pt(x1, 0.375), pt(x0, 0.375)];
         let polygons = vec![
-            (rectangle(0.875, 1.0), Vec::new()),
-            (rectangle(0.0, 0.125), Vec::new()),
+            RelationPolygon {
+                outer: rectangle(0.875, 1.0),
+                holes: Vec::new(),
+            },
+            RelationPolygon {
+                outer: rectangle(0.0, 0.125),
+                holes: Vec::new(),
+            },
         ];
         let point = relation_label_point(&polygons, PolygonPointStrategy::Centroid).unwrap();
         assert!(point.x.rem_euclid(1.0).abs() < 1e-12);
@@ -1368,8 +1423,14 @@ mod tests {
     fn relation_surface_skips_degenerate_components() {
         let valid = square(0.25, 0.375);
         let polygons = vec![
-            (vec![pt(0.0, 0.0), pt(0.5, 0.5), pt(1.0, 1.0)], Vec::new()),
-            (valid.clone(), Vec::new()),
+            RelationPolygon {
+                outer: vec![pt(0.0, 0.0), pt(0.5, 0.5), pt(1.0, 1.0)],
+                holes: Vec::new(),
+            },
+            RelationPolygon {
+                outer: valid.clone(),
+                holes: Vec::new(),
+            },
         ];
         for strategy in [
             PolygonPointStrategy::PointOnSurface,
@@ -1396,8 +1457,14 @@ mod tests {
         let outer = rectangle(0.0, 0.0, 4.0, 4.0);
         let hole = rectangle(1.0, 1.0, 3.0, 3.0);
         let polygons = vec![
-            (outer.clone(), vec![hole.clone()]),
-            (rectangle(8.0, 0.0, 10.0, 2.0), Vec::new()),
+            RelationPolygon {
+                outer: outer.clone(),
+                holes: vec![hole.clone()],
+            },
+            RelationPolygon {
+                outer: rectangle(8.0, 0.0, 10.0, 2.0),
+                holes: Vec::new(),
+            },
         ];
         let centroid = relation_label_point(&polygons, PolygonPointStrategy::Centroid)
             .expect("small components retain their positive net areas");
@@ -1416,7 +1483,10 @@ mod tests {
     #[test]
     fn single_component_relation_addresses_keep_convex_centroids() {
         let outer = vec![pt(0.25, 0.25), pt(0.375, 0.25), pt(0.25, 0.375)];
-        let polygons = vec![(outer.clone(), Vec::new())];
+        let polygons = vec![RelationPolygon {
+            outer: outer.clone(),
+            holes: Vec::new(),
+        }];
         let centroid = geometry::surface::polygon_centroid(&outer, &[]).expect("triangle centroid");
         let point = relation_label_point(&polygons, PolygonPointStrategy::CentroidIfConvex)
             .expect("single-shell address centroid");

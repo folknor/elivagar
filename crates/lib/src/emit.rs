@@ -6,15 +6,15 @@ use std::num::NonZeroU32;
 use std::sync::atomic::Ordering;
 
 use crate::debug::RING_CAP;
-use crate::geometry::poly::Shape;
+use crate::geometry::poly::polygon::PinnedRings;
+use crate::geometry::poly::polygon::{ContourPool, Draft, Pinned, Polygon};
 use crate::geometry::poly::pyramid::{
     PyramidParams, PyramidScratch, PyramidStats, PyramidZooms, RingCapError, Simplifier,
     emit_shape_pyramid,
 };
-use crate::geometry::poly::ring::PinnedRings;
 use crate::geometry::poly::space::{
     IntRect, PyramidCell, TILE_BUFFER_I32, quantize_polygon_into, quantize_polygon_pinned_into,
-    shape_bbox, tile_cover,
+    tile_cover,
 };
 use crate::geometry::polygon::{Area, ExtentUnits, MIN_POLY_AREA_AREA, RENDER_PX};
 use crate::geometry::{
@@ -256,9 +256,9 @@ pub(crate) struct PolygonEmitScratch {
     pin_keys: FxHashSet<(i64, i64)>,
     base_pins: FxHashSet<(i32, i32)>,
     cap_events: Vec<CapEvent>,
-    /// Quantized base shape + pin flags, ring Vecs recycled across features
-    /// (H6: one fresh Shape per feature was 5.2 GB per denmark build).
-    shape_base: Shape,
+    /// Quantized base polygon storage, recycled across features
+    /// (H6: one fresh base polygon per feature was 5.2 GB per denmark build).
+    base_pool: ContourPool,
     flags_base: PinnedRings,
 }
 
@@ -270,7 +270,7 @@ impl PolygonEmitScratch {
             pin_keys: FxHashSet::default(),
             base_pins: FxHashSet::default(),
             cap_events: Vec::new(),
-            shape_base: Shape::new(),
+            base_pool: ContourPool::default(),
             flags_base: PinnedRings::default(),
         }
     }
@@ -281,8 +281,8 @@ pub(crate) struct MultipolygonEmitScratch {
     attrs_by_zoom: [Option<Vec<u8>>; ZOOM_COUNT],
     base_pins: FxHashSet<(i32, i32)>,
     cap_events: Vec<CapEvent>,
-    /// See `PolygonEmitScratch::shape_base`.
-    shape_base: Shape,
+    /// See `PolygonEmitScratch::base_pool`.
+    base_pool: ContourPool,
     flags_base: PinnedRings,
 }
 
@@ -293,7 +293,7 @@ impl MultipolygonEmitScratch {
             attrs_by_zoom: std::array::from_fn(|_| None),
             base_pins: FxHashSet::default(),
             cap_events: Vec::new(),
-            shape_base: Shape::new(),
+            base_pool: ContourPool::default(),
             flags_base: PinnedRings::default(),
         }
     }
@@ -509,9 +509,9 @@ fn fill_pin_keys_from_mask(
     }
 }
 
-fn fill_base_pins(shape: &Shape, flags: &PinnedRings, out: &mut FxHashSet<(i32, i32)>) {
-    out.clear();
-    out.extend(flags.pinned_points_for(shape).map(|p| (p.x, p.y)));
+fn fill_base_pins(pinned: Pinned<'_, Draft>, out: &mut FxHashSet<(i32, i32)>) -> Polygon<Draft> {
+    out.extend(pinned.pinned_points().map(|p| (p.x, p.y)));
+    pinned.unpin()
 }
 
 fn polygon_z_start(merc: &[Point], z_lo: u8, z_hi: u8) -> Option<u8> {
@@ -525,7 +525,7 @@ fn tile_count_for_base_rect(rect: IntRect, maxz: u8, z: u8) -> u64 {
 }
 
 fn polygon_z_bottom_after_caps(
-    shape_base: &Shape,
+    shape_base: &Polygon<Draft>,
     z_start: u8,
     z_hi: u8,
     layer: Layer,
@@ -536,7 +536,7 @@ fn polygon_z_bottom_after_caps(
     let Some(fanout_cap) = fanout_cap else {
         return Some(z_hi);
     };
-    let bbox = shape_bbox(shape_base)?;
+    let bbox = shape_base.bbox();
     let mut z_bottom = z_hi;
     let event = |z: u8, bbox_tiles: u64| CapEvent {
         at: LayerZoom::new(layer, z).expect("OSM polygon zooms are profile zooms"),
@@ -574,7 +574,7 @@ fn polygon_z_bottom_after_caps(
 /// the window are kept.
 #[allow(clippy::too_many_arguments)]
 fn polygon_zoom_plan(
-    shape_base: &Shape,
+    shape_base: &Polygon<Draft>,
     merc: &[Point],
     m: &LayerMatch,
     z_lo: u8,
@@ -1133,42 +1133,32 @@ fn emit_polygon_feature(
         return Ok(0);
     }
     fill_pin_keys_from_mask(merc, preserve_vertex_mask, &mut scratch.pin_keys);
-    let has_pins = !scratch.pin_keys.is_empty();
-    let quantized = if has_pins {
+    scratch.base_pins.clear();
+    let quantized = if scratch.pin_keys.is_empty() {
+        quantize_polygon_into(merc, &[], OSM_POLYGON_MAX_Z, &mut scratch.base_pool)
+    } else {
         let pin_keys = &scratch.pin_keys;
         quantize_polygon_pinned_into(
             merc,
             &[],
             OSM_POLYGON_MAX_Z,
             |p| pin_keys.contains(&merc_point_key(p)),
-            &mut scratch.shape_base,
+            &mut scratch.base_pool,
             &mut scratch.flags_base,
         )
-    } else {
-        quantize_polygon_into(merc, &[], OSM_POLYGON_MAX_Z, &mut scratch.shape_base)
+        .map(|pinned| pinned.map(|p| fill_base_pins(p, &mut scratch.base_pins)))
     };
-    if quantized.is_err() {
-        count_unrepresentable_copy();
-        return Ok(0);
-    }
-    if !has_pins {
-        scratch
-            .flags_base
-            .fill_for_shape(&scratch.shape_base, |_, ring, flags| {
-                flags.resize(ring.len(), false);
-            });
-    }
-    if scratch.shape_base.is_empty() {
-        return Ok(0);
-    }
-    fill_base_pins(
-        &scratch.shape_base,
-        &scratch.flags_base,
-        &mut scratch.base_pins,
-    );
+    let shape_base = match quantized {
+        Ok(Some(shape)) => shape,
+        Ok(None) => return Ok(0),
+        Err(_) => {
+            count_unrepresentable_copy();
+            return Ok(0);
+        }
+    };
 
     let Some((z_start, z_bottom)) = polygon_zoom_plan(
-        &scratch.shape_base,
+        &shape_base,
         merc,
         m,
         z_lo,
@@ -1177,6 +1167,7 @@ fn emit_polygon_feature(
         fanout_cap,
         &mut scratch.cap_events,
     ) else {
+        scratch.base_pool.recycle(shape_base.into_storage());
         return Ok(0);
     };
 
@@ -1223,7 +1214,8 @@ fn emit_polygon_feature(
         );
         count += 1;
     };
-    let emission = emit_shape_pyramid(&scratch.shape_base, &params, pyramid, &mut sink);
+    let emission = emit_shape_pyramid(&shape_base, &params, pyramid, &mut sink);
+    scratch.base_pool.recycle(shape_base.into_storage());
     record_ring_cap_stats(emission.stats);
     emission.result?;
     Ok(count)
@@ -1245,46 +1237,36 @@ fn emit_multipolygon_feature(
     tol_scale: f64,
 ) -> Result<u64, RingCapError> {
     emit_scratch.cap_events.clear();
-    let pinned = preserve_vertex_keys.filter(|k| !k.is_empty());
-    let quantized = if let Some(keys) = pinned {
+    emit_scratch.base_pins.clear();
+    let quantized = if let Some(keys) = preserve_vertex_keys.filter(|k| !k.is_empty()) {
         quantize_polygon_pinned_into(
             outer,
             inners,
             OSM_POLYGON_MAX_Z,
             |p| relation_vertex_is_pinned(keys, p),
-            &mut emit_scratch.shape_base,
+            &mut emit_scratch.base_pool,
             &mut emit_scratch.flags_base,
         )
+        .map(|pinned| pinned.map(|p| fill_base_pins(p, &mut emit_scratch.base_pins)))
     } else {
         quantize_polygon_into(
             outer,
             inners,
             OSM_POLYGON_MAX_Z,
-            &mut emit_scratch.shape_base,
+            &mut emit_scratch.base_pool,
         )
     };
-    if quantized.is_err() {
-        count_unrepresentable_copy();
-        return Ok(0);
-    }
-    if pinned.is_none() {
-        emit_scratch
-            .flags_base
-            .fill_for_shape(&emit_scratch.shape_base, |_, ring, flags| {
-                flags.resize(ring.len(), false);
-            });
-    }
-    if emit_scratch.shape_base.is_empty() {
-        return Ok(0);
-    }
-    fill_base_pins(
-        &emit_scratch.shape_base,
-        &emit_scratch.flags_base,
-        &mut emit_scratch.base_pins,
-    );
+    let shape_base = match quantized {
+        Ok(Some(shape)) => shape,
+        Ok(None) => return Ok(0),
+        Err(_) => {
+            count_unrepresentable_copy();
+            return Ok(0);
+        }
+    };
 
     let Some((z_start, z_bottom)) = polygon_zoom_plan(
-        &emit_scratch.shape_base,
+        &shape_base,
         outer,
         m,
         z_lo,
@@ -1293,6 +1275,7 @@ fn emit_multipolygon_feature(
         fanout_cap,
         &mut emit_scratch.cap_events,
     ) else {
+        emit_scratch.base_pool.recycle(shape_base.into_storage());
         return Ok(0);
     };
 
@@ -1339,7 +1322,8 @@ fn emit_multipolygon_feature(
         );
         count += 1;
     };
-    let emission = emit_shape_pyramid(&emit_scratch.shape_base, &params, pyramid, &mut sink);
+    let emission = emit_shape_pyramid(&shape_base, &params, pyramid, &mut sink);
+    emit_scratch.base_pool.recycle(shape_base.into_storage());
     record_ring_cap_stats(emission.stats);
     emission.result?;
     Ok(count)

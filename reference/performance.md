@@ -1216,3 +1216,29 @@ Same host and spelling as the section above; one iteration per row.
   its output until every partition before it lands. The allocation churn
   that showed up as the jemalloc assemble gap was the better target, and
   `4c73021` took it.
+
+## Ring role typing (2026-11-27, plantasjen, denmark locations)
+
+Three iterations per run. Timing and peak sampled RSS come from the fastest
+timing iteration. The allocation columns are whole-function-report totals
+from separate runs in byte and count mode. Scratch was under the writable
+target directory on the same NVMe drive. The implementation runs use
+uncommitted snapshots identified by their Brokkr run IDs.
+
+| source | timing run | wall ms | peak RSS KiB | byte run | bytes | count run | allocations |
+|---|---|---:|---:|---|---:|---|---:|
+| `79a22cab0` baseline | `4b7c9569` | 11741.081 | 2098528 | `6d09932a` | 24.5 GB | `b45843c1` | 135882055 |
+| `79a22cab0` baseline repeat | `63e09f13` | 11617.105 | 2174744 | | | | |
+| Draft producers and editors | `04d8eec2` | 11310.002 | 2081208 | `e433ca3b` | 24.5 GB | `c1ae83ca` | 136652472 |
+| Typed descent and encoding | `89affe6b` | 11198.226 | 2068292 | `c4c7ed85` | 24.5 GB | `bc2f685d` | 136650600 |
+| Typed extraction and sweep | `9bf3070f` | 11152.091 | 2103636 | `41c7f62d` | 24.5 GB | `cf476daa` | 136650898 |
+
+The first draft timing run `f0a671ee` peaked at 2266260 KiB (8.0% above
+the first baseline). The first descent timing run `33e39b33` peaked at
+2235128 KiB (6.5% above). Both repeats fell within the 5% limit against
+both baseline runs. The first baseline exercised the ocean union with
+430 inputs and recorded no ring-cap partitions.
+
+Timing artifact hashes are `eb6e16533a99ac3298fb1ea0bdec8286` for the
+draft stage, `d2759bfa2ba9b68b627f7eaed222a8d6` for typed descent, and
+`4084af78db14623d4b6ca6b9970fa84e` for typed extraction.

@@ -17,13 +17,12 @@ use crate::geometry::overlay::port::scan::{KeyExpCollection, KeyExpList, KeyExpT
 use crate::geometry::overlay::port::segment::{BOTH_TOP, SUBJ_TOP, SegmentFill};
 use crate::geometry::overlay::port::segment::{BottomSegment, VSegment};
 use crate::geometry::overlay::port::sort::TwoKeysAndCmpSort;
+use crate::geometry::poly::polygon::{ContourPool, Extracted, Polygon};
 use crate::geometry::polygon::Area;
 use alloc::vec::Vec;
 use core::cmp::Ordering;
 
 pub(crate) type IntContour = Vec<IntPoint>;
-pub(crate) type IntShape = Vec<IntContour>;
-pub(crate) type IntShapes = Vec<IntShape>;
 pub(crate) type IntPath = Vec<IntPoint>;
 
 /// Grows a `Vec` toward `new_capacity` without ever shrinking (i_shape's
@@ -688,7 +687,7 @@ pub(crate) trait JoinHoles {
     );
 }
 
-impl JoinHoles for Vec<IntShape> {
+impl JoinHoles for Vec<Polygon<Extracted>> {
     #[inline]
     fn join_sorted_holes(
         &mut self,
@@ -705,7 +704,7 @@ impl JoinHoles for Vec<IntShape> {
         }
 
         if self.len() == 1 {
-            self[0].append(holes);
+            self[0].append_bound_holes(holes);
             anchors.clear();
             return;
         }
@@ -726,11 +725,11 @@ impl JoinHoles for Vec<IntShape> {
         let x_min = hole_segments[0].v_segment.a.x;
         let x_max = hole_segments[hole_segments.len() - 1].v_segment.a.x;
 
-        let capacity = self.iter().fold(0, |s, it| s + it[0].len()) / 2;
+        let capacity = self.iter().fold(0, |s, it| s + it.outer().len()) / 2;
         scratch.segments.clear();
         scratch.segments.reserve(capacity);
         for (i, shape) in self.iter().enumerate() {
-            shape[0].append_id_segments(
+            shape.outer().append_id_segments(
                 &mut scratch.segments,
                 ContourIndex::new_shape(i),
                 x_min,
@@ -758,12 +757,12 @@ impl JoinHoles for Vec<IntShape> {
         scratch.segments = segments;
 
         for (shape_index, &capacity) in scratch.children_count_for_parent.iter().enumerate() {
-            self[shape_index].reserve(capacity);
+            self[shape_index].reserve_holes(capacity);
         }
 
         for (hole_index, hole) in holes.drain(..).enumerate() {
             let shape_index = scratch.parent_for_child[hole_index];
-            self[shape_index].push(hole);
+            self[shape_index].push_bound_hole(hole);
         }
         hole_segments.clear();
     }
@@ -898,6 +897,16 @@ mod bind_solver_tests {
             ]],
         ];
 
+        let mut pool = crate::geometry::poly::polygon::ContourPool::default();
+        let mut shapes: Vec<_> = shapes
+            .drain(..)
+            .map(|mut rings| {
+                crate::geometry::poly::polygon::Polygon::from_extracted_outer(
+                    rings.pop().expect("test outer"),
+                    &mut pool,
+                )
+            })
+            .collect();
         let mut holes = vec![
             vec![
                 IntPoint::new(2, 3),
@@ -927,8 +936,8 @@ mod bind_solver_tests {
         let mut scratch = BinderScratch::default();
         shapes.scan_join(&mut holes, &mut hole_segments, false, &mut scratch);
 
-        assert_eq!(shapes[0].len(), 1);
-        assert_eq!(shapes[1].len(), 3);
+        assert_eq!(shapes[0].ring_count(), 1);
+        assert_eq!(shapes[1].ring_count(), 3);
     }
 
     #[test]
@@ -972,135 +981,48 @@ pub struct BooleanExtractionBuffer {
     holes: Vec<IntContour>,
     anchors: Vec<IdSegment>,
     binder: BinderScratch,
-    contour_pool: Vec<IntContour>,
-    shape_pool: Vec<IntShape>,
+    pub(crate) pool: ContourPool,
 }
 
 impl BooleanExtractionBuffer {
-    pub(crate) fn take_shape(&mut self, ring_count: usize) -> IntShape {
-        let mut shape = take_vec_with_capacity(&mut self.shape_pool, ring_count);
-        shape.clear();
-        shape.reserve_capacity(ring_count);
-        for _ in 0..ring_count {
-            let mut contour = take_vec_with_capacity(&mut self.contour_pool, 0);
-            contour.clear();
-            shape.push(contour);
-        }
-        shape
-    }
-
-    pub(crate) fn recycle_owned_shape(&mut self, mut shape: IntShape) {
-        self.recycle_shape(&mut shape);
-        self.shape_pool.push(shape);
-    }
-
-    pub(crate) fn recycle_shapes(&mut self, shapes: &mut IntShapes) {
-        self.recycle_shapes_from(shapes, 0);
-    }
-
-    pub(crate) fn recycle_shapes_from(&mut self, shapes: &mut IntShapes, start: usize) {
-        for mut shape in shapes.drain(start..) {
-            self.recycle_shape(&mut shape);
-            self.shape_pool.push(shape);
-        }
-    }
-
-    pub(crate) fn recycle_shape(&mut self, shape: &mut IntShape) {
-        self.recycle_contours_from(shape, 0);
-    }
-
-    pub(crate) fn recycle_contours_from(&mut self, shape: &mut IntShape, start: usize) {
-        for contour in shape.drain(start..) {
-            self.recycle_contour(contour);
+    pub(crate) fn recycle_shapes(&mut self, shapes: &mut Vec<Polygon<Extracted>>) {
+        for shape in shapes.drain(..) {
+            self.pool.recycle(shape.into_storage());
         }
     }
 
     fn take_contour_from_points(&mut self) -> IntContour {
-        let mut contour = take_vec_with_capacity(&mut self.contour_pool, self.points.len());
+        let mut contour = self.pool.take_contour(self.points.len());
         contour.clear();
         contour.extend_from_slice(&self.points);
         contour
     }
 
-    fn recycle_contour(&mut self, mut contour: IntContour) {
-        contour.clear();
-        self.contour_pool.push(contour);
-    }
-
-    fn take_shape_with_contour(&mut self, contour: IntContour) -> IntShape {
-        let mut shape = take_vec_with_capacity(&mut self.shape_pool, 1);
-        shape.clear();
-        shape.push(contour);
-        shape
-    }
-
-    pub(crate) fn push_reversed_contour_into(&mut self, contour: &[IntPoint], out: &mut IntShapes) {
-        let mut reversed = take_vec_with_capacity(&mut self.contour_pool, contour.len());
-        reversed.clear();
+    pub(crate) fn push_reversed_contour_into(
+        &mut self,
+        contour: &[IntPoint],
+        out: &mut Vec<Polygon<Extracted>>,
+    ) {
+        let mut reversed = self.pool.take_contour(contour.len());
         reversed.extend(contour.iter().rev().copied());
-        let shape = self.take_shape_with_contour(reversed);
-        out.push(shape);
+        out.push(Polygon::from_extracted_outer(reversed, &mut self.pool));
     }
 
     /// Returns holes that extraction found no outer for to the contour pool.
     fn recycle_unbound_holes(&mut self) {
         while let Some(hole) = self.holes.pop() {
-            self.recycle_contour(hole);
+            self.pool.recycle_contour(hole);
         }
     }
 
-    /// Collinear cleanup of freshly bound shapes, with i_shape's `Simplify`
-    /// semantics for `IntShapes`: a shape whose outer collapses below three
-    /// points is dropped together with all its holes, a collapsed hole is
-    /// dropped on its own, and every survivor keeps its relative order. Dead
-    /// shapes and holes are swapped down to the tail and recycled into the
-    /// pools, never dropped.
-    fn simplify_bound_shapes(&mut self, shapes: &mut IntShapes) {
-        let mut write = 0;
-        for read in 0..shapes.len() {
-            if self.simplify_bound_shape(&mut shapes[read]) {
-                shapes.swap(write, read);
-                write += 1;
-            }
-        }
-        self.recycle_shapes_from(shapes, write);
-    }
-
-    /// Returns whether the shape survives cleanup. A shape whose contours are
-    /// all already simple comes back untouched, as in i_shape.
-    fn simplify_bound_shape(&mut self, shape: &mut IntShape) -> bool {
-        let Some(outer) = shape.first_mut() else {
-            return true;
-        };
-        outer.simplify_contour(&mut self.simplifier);
-        if outer.len() < 3 {
-            return false;
-        }
-
-        let mut write = 1;
-        for read in 1..shape.len() {
-            shape[read].simplify_contour(&mut self.simplifier);
-            if shape[read].len() >= 3 {
-                shape.swap(write, read);
-                write += 1;
-            }
-        }
-        self.recycle_contours_from(shape, write);
-        true
-    }
-}
-
-fn take_vec_with_capacity<T>(pool: &mut Vec<Vec<T>>, needed: usize) -> Vec<T> {
-    let index = pool
-        .iter()
-        .rposition(|buffer| buffer.capacity() >= needed)
-        .or_else(|| {
-            pool.iter()
-                .enumerate()
-                .max_by_key(|(_, buffer)| buffer.capacity())
-                .map(|(index, _)| index)
+    /// Stable cleanup after binding. A collapsed outer takes its holes with it.
+    fn simplify_bound_shapes(&mut self, shapes: &mut Vec<Polygon<Extracted>>) {
+        let simplifier = &mut self.simplifier;
+        Polygon::compact_bound(shapes, &mut self.pool, |ring| {
+            ring.simplify_contour(simplifier);
+            ring.len() >= 3
         });
-    index.map_or_else(Vec::new, |index| pool.swap_remove(index))
+    }
 }
 
 impl OverlayGraph<'_> {
@@ -1109,7 +1031,7 @@ impl OverlayGraph<'_> {
         &self,
         overlay_rule: OverlayRule,
         buffer: &mut BooleanExtractionBuffer,
-        out: &mut IntShapes,
+        out: &mut Vec<Polygon<Extracted>>,
     ) {
         self.links
             .filter_by_overlay_into(overlay_rule, &mut buffer.visited);
@@ -1120,7 +1042,7 @@ impl OverlayGraph<'_> {
         &self,
         overlay_rule: OverlayRule,
         buffer: &mut BooleanExtractionBuffer,
-        out: &mut IntShapes,
+        out: &mut Vec<Polygon<Extracted>>,
     ) {
         let clockwise = self.options.output_direction == ContourDirection::Clockwise;
 
@@ -1184,7 +1106,7 @@ impl OverlayGraph<'_> {
                     .push(IdSegment::with_segment(id_data, v_segment));
                 buffer.holes.push(contour);
             } else {
-                out.push(buffer.take_shape_with_contour(contour));
+                out.push(Polygon::from_extracted_outer(contour, &mut buffer.pool));
             }
         }
 
@@ -1624,18 +1546,19 @@ mod reserve_tests {
 #[cfg(test)]
 mod deferred_cleanup_tests {
     //! The post-binding collinear cleanup against i_shape's own `Simplify`
-    //! for `IntShapes`. Graph extraction removes most degeneracies before
+    //! for extracted components. Graph extraction removes most degeneracies before
     //! cleanup ever sees a shape, so the differential oracle alone would
     //! leave the collapse branches untested; these drive them directly.
 
-    use crate::geometry::overlay::port::extract::{BooleanExtractionBuffer, IntShapes};
+    use super::{BooleanExtractionBuffer, Extracted, IntContour, Polygon};
+    type OracleInput = Vec<Vec<IntContour>>;
     use crate::geometry::overlay::port::point::IntPoint;
     use i_overlay::i_float::int::point::IntPoint as OraclePoint;
     use i_overlay::i_shape::int::simple::Simplify as OracleSimplify;
 
     type OracleShapes = Vec<Vec<Vec<OraclePoint>>>;
 
-    fn shapes(raw: &[&[&[(i32, i32)]]]) -> IntShapes {
+    fn shapes(raw: &[&[&[(i32, i32)]]]) -> OracleInput {
         raw.iter()
             .map(|shape| {
                 shape
@@ -1646,7 +1569,7 @@ mod deferred_cleanup_tests {
             .collect()
     }
 
-    fn to_oracle(shapes: &IntShapes) -> OracleShapes {
+    fn to_oracle(shapes: &OracleInput) -> OracleShapes {
         shapes
             .iter()
             .map(|shape| {
@@ -1658,7 +1581,7 @@ mod deferred_cleanup_tests {
             .collect()
     }
 
-    fn from_oracle(shapes: OracleShapes) -> IntShapes {
+    fn from_oracle(shapes: OracleShapes) -> OracleInput {
         shapes
             .into_iter()
             .map(|shape| {
@@ -1670,7 +1593,7 @@ mod deferred_cleanup_tests {
             .collect()
     }
 
-    fn assert_matches_i_shape(buffer: &mut BooleanExtractionBuffer, input: &IntShapes) {
+    fn assert_matches_i_shape(buffer: &mut BooleanExtractionBuffer, input: &OracleInput) {
         let mut expected = to_oracle(input);
         expected.simplify_contour();
         let expected = from_oracle(expected);
@@ -1678,16 +1601,27 @@ mod deferred_cleanup_tests {
         // Build the input out of pooled shells and contours, so every case
         // reacquires what earlier cases' cleanup recycled, then hand the
         // survivors back: the pool round trip is what production does.
-        let mut actual = IntShapes::new();
+        let mut actual: Vec<Polygon<Extracted>> = Vec::new();
         for shape in input {
-            let mut pooled = buffer.take_shape(shape.len());
-            for (ring, source) in pooled.iter_mut().zip(shape) {
+            let mut contours = shape.iter().map(|source| {
+                let mut ring = buffer.pool.take_contour(source.len());
                 ring.extend_from_slice(source);
+                ring
+            });
+            let outer = contours.next().expect("oracle input outer");
+            let holes: Vec<_> = contours.collect();
+            let mut polygon = Polygon::from_extracted_outer(outer, &mut buffer.pool);
+            for hole in holes {
+                polygon.push_bound_hole(hole);
             }
-            actual.push(pooled);
+            actual.push(polygon);
         }
         buffer.simplify_bound_shapes(&mut actual);
-        assert_eq!(actual, expected, "input: {input:?}");
+        let projected: OracleInput = actual
+            .iter()
+            .map(|p| p.rings().map(|(_, r)| r.clone()).collect())
+            .collect();
+        assert_eq!(projected, expected, "input: {input:?}");
         buffer.recycle_shapes(&mut actual);
     }
 
@@ -1738,7 +1672,7 @@ mod deferred_cleanup_tests {
         let mut buffer = BooleanExtractionBuffer::default();
         for _case in 0..5_000 {
             let shape_count = rng.below(6);
-            let mut input = IntShapes::new();
+            let mut input = OracleInput::new();
             for _ in 0..shape_count {
                 let ring_count = 1 + rng.below(4);
                 let mut shape = Vec::new();

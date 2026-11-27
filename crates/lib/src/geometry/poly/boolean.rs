@@ -1,59 +1,123 @@
 //! NonZero polygon normalization and intersection through the in-tree
 //! overlay engine. Normalization uses its Subject operation (Simplify).
 
-use super::ring::{clean_shape_in_place, clean_shapes_in_place};
+use super::polygon::{Draft, Extracted, Normalized, Polygon, PolygonView, RingRole, retag_empty};
+use super::ring::{clean_contour_in_place, orient_ring, ring_is_valid, true_area};
 use super::space::IntRect;
-use super::{Contour, IntEmitScratch, IntPoint, Shape, Shapes};
+use super::{Contour, IntEmitScratch, IntPoint};
+#[cfg(test)]
+use super::{RawPolygonFixture as Shape, RawPolygonFixtures as Shapes};
 use crate::geometry::overlay::{BoolRule, ShapeType};
 use crate::geometry::polygon::Area;
+
+fn begin_output(
+    scratch: &mut IntEmitScratch,
+    out: &mut Vec<Polygon<Normalized>>,
+) -> Vec<Polygon<Extracted>> {
+    scratch.recycle_batch(out);
+    retag_empty(std::mem::take(out))
+}
+
+pub(super) fn clean_ring(role: RingRole, ring: &mut Contour, min_area: Area) -> bool {
+    clean_contour_in_place(ring);
+    if !ring_is_valid(ring) || !true_area(ring).meets(min_area) {
+        return false;
+    }
+    orient_ring(ring, role);
+    true
+}
+
+fn finish_output(
+    scratch: &mut IntEmitScratch,
+    raw: Vec<Polygon<Extracted>>,
+    min_area: Area,
+    out: &mut Vec<Polygon<Normalized>>,
+) {
+    let pool = scratch.overlay.contour_pool();
+    *out = raw
+        .into_iter()
+        .filter_map(|polygon| {
+            Polygon::clean(polygon, pool, |role, ring| clean_ring(role, ring, min_area))
+        })
+        .collect();
+}
 
 #[cfg(test)]
 #[allow(clippy::needless_pass_by_value)]
 pub(crate) fn normalize(shape: Shape, min_area: Area) -> Shapes {
     let mut scratch = IntEmitScratch::new();
     let mut out = Vec::new();
-    normalize_into(&mut scratch, shape, min_area, &mut out);
-    out
+    normalize_legacy_into(&mut scratch, shape, min_area, &mut out);
+    out.into_iter().map(Polygon::into_storage).collect()
+}
+
+#[cfg(test)]
+pub(super) fn normalize_legacy_into(
+    scratch: &mut IntEmitScratch,
+    shape: Shape,
+    min_area: Area,
+    out: &mut Vec<Polygon<Normalized>>,
+) {
+    if let Some(polygon) = Polygon::from_legacy(shape) {
+        normalize_into(scratch, polygon, min_area, out);
+    } else {
+        scratch.recycle_batch(out);
+    }
 }
 
 #[hotpath::measure]
 pub(crate) fn normalize_into(
     scratch: &mut IntEmitScratch,
-    mut shape: Shape,
+    shape: Polygon<Draft>,
     min_area: Area,
-    out: &mut Shapes,
+    out: &mut Vec<Polygon<Normalized>>,
 ) {
-    scratch.overlay.recycle(out);
-    if shape.is_empty() {
-        scratch.overlay.recycle_owned_shape(shape);
-        return;
-    }
+    let mut raw = begin_output(scratch, out);
     scratch.overlay.min_output_area = min_area;
-    if shape.len() == 1 {
+    if shape.holes().is_empty() {
         // The port fast path omits its threshold filter. Both paths below
         // re-check through Area::meets, preserving that deliberate handoff.
-        if scratch.overlay.simplify_contour_into(&shape[0], out) {
-            scratch.overlay.recycle_owned_shape(shape);
-            clean_shapes_in_place(scratch, out, min_area);
+        if scratch
+            .overlay
+            .simplify_contour_into(shape.outer(), &mut raw)
+        {
+            scratch.recycle_polygon(shape);
+            finish_output(scratch, raw, min_area, out);
             return;
         }
-        clean_shape_in_place(scratch, &mut shape, min_area);
-        if shape.first().is_some_and(|outer| outer.len() >= 3) {
-            out.push(shape);
-        } else {
-            // The cleaned shape is dead (clean keeps only >= 3-point rings,
-            // so this means it is empty): return the pooled shell instead of
-            // dropping it.
-            scratch.overlay.recycle_owned_shape(shape);
+        *out = retag_empty(raw);
+        if let Some(clean) = Polygon::clean(shape, scratch.overlay.contour_pool(), |role, ring| {
+            clean_ring(role, ring, min_area)
+        }) {
+            out.push(clean);
         }
         return;
     }
 
     scratch.overlay.clear();
-    scratch.overlay.add_shape(&shape, ShapeType::Subject);
-    scratch.overlay.recycle_owned_shape(shape);
-    scratch.overlay.overlay_nested(BoolRule::Subject, out);
-    clean_shapes_in_place(scratch, out, min_area);
+    for (_, ring) in shape.rings() {
+        scratch.overlay.add_contour(ring, ShapeType::Subject);
+    }
+    scratch.recycle_polygon(shape);
+    scratch.overlay.overlay_nested(BoolRule::Subject, &mut raw);
+    finish_output(scratch, raw, min_area, out);
+}
+
+/// Normalize a contour stream using each contour's original winding.
+pub(crate) fn normalize_contours_into<'a>(
+    scratch: &mut IntEmitScratch,
+    contours: impl Iterator<Item = &'a Contour>,
+    min_area: Area,
+    out: &mut Vec<Polygon<Normalized>>,
+) {
+    let mut raw = begin_output(scratch, out);
+    scratch.overlay.min_output_area = min_area;
+    scratch.overlay.clear();
+    for contour in contours {
+        scratch.overlay.add_contour(contour, ShapeType::Subject);
+    }
+    scratch.overlay.overlay_nested(BoolRule::Subject, &mut raw);
+    finish_output(scratch, raw, min_area, out);
 }
 
 #[cfg(test)]
@@ -61,31 +125,36 @@ pub(super) fn intersect_rect(shape: &Shape, rect: IntRect, min_area: Area) -> Sh
     let mut scratch = IntEmitScratch::new();
     let mut out = Vec::new();
     intersect_rect_into(&mut scratch, shape, rect, min_area, &mut out);
-    out
+    out.into_iter().map(Polygon::into_storage).collect()
 }
 
 #[hotpath::measure]
 pub(crate) fn intersect_rect_into(
     scratch: &mut IntEmitScratch,
-    shape: &Shape,
+    shape: &impl PolygonView,
     rect: IntRect,
     min_area: Area,
-    out: &mut Shapes,
+    out: &mut Vec<Polygon<Normalized>>,
 ) {
-    scratch.overlay.recycle(out);
-    if shape.is_empty() || rect.min_x >= rect.max_x || rect.min_y >= rect.max_y {
+    let mut raw = begin_output(scratch, out);
+    if shape.ring_count() == 0 || rect.min_x >= rect.max_x || rect.min_y >= rect.max_y {
+        *out = retag_empty(raw);
         return;
     }
 
     fill_rect_contour(&mut scratch.rect_contour, rect);
     scratch.overlay.min_output_area = min_area;
     scratch.overlay.clear();
-    scratch.overlay.add_shape(shape, ShapeType::Subject);
+    for (_, ring) in shape.rings() {
+        scratch.overlay.add_contour(ring, ShapeType::Subject);
+    }
     scratch
         .overlay
         .add_contour(&scratch.rect_contour, ShapeType::Clip);
-    scratch.overlay.overlay_nested(BoolRule::Intersect, out);
-    clean_shapes_in_place(scratch, out, min_area);
+    scratch
+        .overlay
+        .overlay_nested(BoolRule::Intersect, &mut raw);
+    finish_output(scratch, raw, min_area, out);
 }
 
 /// Shape-vs-shape Intersect. Production clipping is rect-vs-shape
@@ -94,19 +163,27 @@ pub(crate) fn intersect_rect_into(
 #[cfg(test)]
 pub(super) fn intersect_shapes_into(
     scratch: &mut IntEmitScratch,
-    subject: &Shape,
-    clip: &Shape,
-    out: &mut Shapes,
+    subject: &impl PolygonView,
+    clip: &impl PolygonView,
+    out: &mut Vec<Polygon<Normalized>>,
 ) {
-    scratch.overlay.recycle(out);
-    if subject.is_empty() || clip.is_empty() {
+    let mut raw = begin_output(scratch, out);
+    if subject.ring_count() == 0 || clip.ring_count() == 0 {
+        *out = retag_empty(raw);
         return;
     }
     scratch.overlay.clear();
-    scratch.overlay.add_shape(subject, ShapeType::Subject);
-    scratch.overlay.add_shape(clip, ShapeType::Clip);
-    scratch.overlay.overlay_nested(BoolRule::Intersect, out);
-    clean_shapes_in_place(scratch, out, Area::ZERO);
+    scratch.overlay.min_output_area = Area::ZERO;
+    for (_, ring) in subject.rings() {
+        scratch.overlay.add_contour(ring, ShapeType::Subject);
+    }
+    for (_, ring) in clip.rings() {
+        scratch.overlay.add_contour(ring, ShapeType::Clip);
+    }
+    scratch
+        .overlay
+        .overlay_nested(BoolRule::Intersect, &mut raw);
+    finish_output(scratch, raw, Area::ZERO, out);
 }
 
 fn fill_rect_contour(out: &mut Contour, rect: IntRect) {
@@ -120,7 +197,6 @@ fn fill_rect_contour(out: &mut Contour, rect: IntRect) {
 #[cfg(test)]
 mod tests {
     use super::super::ring::point_in_contour;
-    use super::super::space::shape_bbox;
     use super::super::test_support::{assert_winding, p, square_shape};
     use super::*;
 
@@ -130,7 +206,7 @@ mod tests {
         let shapes = normalize(shape, Area::ZERO);
         assert_eq!(shapes.len(), 2);
         for shape in &shapes {
-            assert_winding(shape);
+            assert_winding(&Polygon::from_legacy(shape.clone()).expect("normalized polygon"));
         }
     }
 
@@ -183,7 +259,7 @@ mod tests {
         );
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].len(), 2);
-        assert_winding(&out[0]);
+        assert_winding(&Polygon::from_legacy(out[0].clone()).expect("normalized polygon"));
     }
 
     #[test]
@@ -223,7 +299,7 @@ mod tests {
             Area::ZERO,
         );
         assert_eq!(out.len(), 1);
-        assert_winding(&out[0]);
+        assert_winding(&Polygon::from_legacy(out[0].clone()).expect("normalized polygon"));
     }
 
     #[test]
@@ -231,8 +307,8 @@ mod tests {
         // A shape whose ring rotation i_overlay would canonicalize: if the
         // containment fast path is taken, the ring comes back VERBATIM.
         let ring: Contour = vec![p(500, 500), p(900, 500), p(900, 900), p(500, 900)];
-        let shape: Shape = vec![ring.clone()];
-        let bb = shape_bbox(&shape).expect("bbox");
+        let shape = Polygon::from_legacy(vec![ring.clone()]).expect("fixture outer");
+        let bb = shape.bbox();
         let data = IntRect {
             min_x: 0,
             min_y: 0,
@@ -244,9 +320,16 @@ mod tests {
         // contract is verbatim passthrough - assert the geometric identity
         // the skip relies on: intersect of a contained shape equals itself
         // up to ring rotation, so passthrough is legal.
-        let out = intersect_rect(&shape, data, Area::ZERO);
+        let mut out = Vec::new();
+        intersect_rect_into(
+            &mut IntEmitScratch::new(),
+            &shape,
+            data,
+            Area::ZERO,
+            &mut out,
+        );
         assert_eq!(out.len(), 1);
-        let mut got: Vec<(i32, i32)> = out[0][0].iter().map(|q| (q.x, q.y)).collect();
+        let mut got: Vec<(i32, i32)> = out[0].outer().iter().map(|q| (q.x, q.y)).collect();
         let want: Vec<(i32, i32)> = ring.iter().map(|q| (q.x, q.y)).collect();
         // rotation-normalize both
         fn rot_min(v: &[(i32, i32)]) -> Vec<(i32, i32)> {

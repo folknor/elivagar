@@ -5,11 +5,11 @@ use crate::geometry::overlay::port::ContourDirection;
 use crate::geometry::overlay::port::ContourDirection::Clockwise;
 use crate::geometry::overlay::port::FillRule;
 use crate::geometry::overlay::port::extract::ContourExtension;
-use crate::geometry::overlay::port::extract::IntShapes;
 use crate::geometry::overlay::port::extract::OverlayRule;
 use crate::geometry::overlay::port::point::IntPoint;
 use crate::geometry::overlay::port::segment::BuildSegments;
 use crate::geometry::overlay::port::{Overlay, ShapeType};
+use crate::geometry::poly::polygon::{Extracted, Polygon};
 
 enum ContourFillDirection {
     Reverse,
@@ -31,7 +31,7 @@ impl Overlay {
         &mut self,
         contour: &[IntPoint],
         fill_rule: FillRule,
-        out: &mut IntShapes,
+        out: &mut Vec<Polygon<Extracted>>,
     ) -> bool {
         self.simplify_contour_into_slow(contour, fill_rule, out)
     }
@@ -44,7 +44,7 @@ impl Overlay {
         &mut self,
         contour: &[IntPoint],
         fill_rule: FillRule,
-        out: &mut IntShapes,
+        out: &mut Vec<Polygon<Extracted>>,
     ) -> bool {
         self.recycle_shapes(out);
         self.clear();
@@ -212,7 +212,7 @@ mod tests {
 
     fn assert_slow_verdict(contour: &[IntPoint]) {
         let mut overlay = Overlay::new_custom(0, IntOverlayOptions::default(), Default::default());
-        let mut out = IntShapes::new();
+        let mut out = Vec::new();
         let rebuilt = overlay.simplify_contour_into_slow(contour, FillRule::NonZero, &mut out);
         assert!(
             !rebuilt,

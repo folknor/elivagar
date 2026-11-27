@@ -2612,9 +2612,10 @@ fn zoom_set_parity_bruteforce() {
 
 #[test]
 fn cap_suffix_property() {
-    let mut shape = Shape::new();
-    quantize_polygon_into(&square(0.1, 0.9), &[], OSM_POLYGON_MAX_Z, &mut shape)
-        .expect("an in-world square is representable");
+    let mut pool = ContourPool::default();
+    let shape = quantize_polygon_into(&square(0.1, 0.9), &[], OSM_POLYGON_MAX_Z, &mut pool)
+        .expect("an in-world square is representable")
+        .expect("a square survives quantization");
     let mut cap_events = Vec::new();
     let z_bottom = polygon_z_bottom_after_caps(
         &shape,

@@ -10,7 +10,7 @@ use crate::PipelineError;
 use std::path::Path;
 
 use crate::archive::Archive;
-use crate::geometry::polygon::{RingOrientation, ring_is_simple, ring_role, signed_area_2x};
+use crate::geometry::polygon::{RingOrientation, ring_is_simple, ring_orientation, signed_area_2x};
 use crate::mvt::decode::{self, Words};
 use crate::mvt::message;
 use crate::tile_detail::Strictness;
@@ -88,7 +88,7 @@ fn print_rings(fi: usize, fid: u64, geom_type: u8, rings: &[Vec<(i32, i32)>]) {
     for (ri, ring) in rings.iter().enumerate() {
         let area2x = signed_area_2x(ring.iter().copied());
         let area = area2x.get() / 2;
-        let winding = match ring_role(area2x) {
+        let winding = match ring_orientation(area2x) {
             Some(RingOrientation::Positive) => "CW (outer)",
             Some(RingOrientation::Negative) => "CCW (hole)",
             None => "ZERO",

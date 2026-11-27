@@ -36,10 +36,10 @@ encoding and Shortbread hunts.
 
 ## STR-010 - Type the coordinate spaces
 
-`IntPoint`, `Contour`, `Shape`, `Shapes` and `IntRect` are used unchanged in
+`IntPoint`, `Contour`, `Polygon<St>` and `IntRect` are used unchanged in
 base space (global pixels at `maxz`: `quantize_polygon*`, pyramid fragments,
 `buffered_cell_rect_base`, `PyramidParams::pins`), zoom space (2^(z+12):
-`rescale_shape_pinned_into` output, `buffered_tile_rect`, `thin_window_runs`,
+`rescale` output, `buffered_tile_rect`, `thin_window_runs`,
 `enforce_ring_cap`'s rect) and tile-local space (`(i32, i32)` after
 `append_translated_ring` subtracts `tile_origin`). The only marker is the
 `_base` suffix on some function names. Passing a base rect where a zoom rect
@@ -69,21 +69,6 @@ overlay engine's `2^30` interval (`int_ocean::Unrepresentable`), so the
 
 Reported by the polygon-engine, coordinate-spaces and ocean hunts.
 
-## STR-012 - Make ring role a type
-
-Role is "index 0 of a `Shape` is the outer, the rest are holes" plus "outer
-has positive shoelace area"; every in-place compaction must preserve the
-slot-0 invariant by hand, and the sites already use different rules. Proposed:
-`struct Polygon<S> { outer: Ring<S>, holes: Vec<Ring<S>> }` with orientation
-normalized at construction and one `Orientation::{Outer, Hole}`. If the
-pooled `Vec<Vec<IntPoint>>` layout is load-bearing for allocation, keep it as
-storage behind a type whose methods own the slot-0 rule. `multipolygon.rs`
-has the same positional shape: `Polygon = (Vec<Point>, Vec<Vec<Point>>)` and
-`RingGroups` a 3-tuple of same-typed Vecs (outer, inner, unclassified
-swappable).
-
-Reported by the polygon-engine and storage hunts.
-
 ## STR-013 - Typed tile-local geometry instead of MVT command streams as the internal representation
 
 The engine's output is an MVT command stream: `PyramidSink` is
@@ -104,13 +89,14 @@ reconstructed with a different classifier; the line merger infers
 "clip-created endpoint" from position.
 
 Proposed (polygon-engine and encoding hunts converge): the engine emits a
-`TilePolygon` with roles in tile-local space; the tile model is a typed
-`TileGeom { kind, points: Vec<IPoint>, parts: Vec<Range> }` with polygon
-parts tagged outer/hole and clip-created endpoints marked; MVT delta/zigzag
-becomes a pure encoder concern; the sort payload is a format-neutral compact
-encoding (fixed-width absolute i32 is the same 4 bytes as zigzag-delta u32;
-varint delta is an independent optimisation). This subsumes the ring-role
-and decoder consolidations for internal consumers.
+`TilePolygon` with roles in tile-local space from `Polygon<St>`. The tile
+model is a typed `TileGeom { kind, points: Vec<IPoint>, parts: Vec<Range> }`
+with polygon parts tagged outer/hole and clip-created endpoints marked; MVT
+delta/zigzag becomes a pure encoder concern; the sort payload is a
+format-neutral compact encoding (fixed-width absolute i32 is the same 4 bytes
+as zigzag-delta u32; varint delta is an independent optimisation). This
+carries the existing ring roles across the tile-local handoff and
+consolidates decoding for internal consumers.
 
 Reported by the polygon-engine and encoding hunts.
 
@@ -182,8 +168,9 @@ Reported by the coordinate-spaces hunt.
 quantizing to a 1e-9 grid, then decides orientation and ring order itself
 before the integer engine decides them again - a float detour (E7 -> f64 ->
 quantize-for-hash -> f64 -> quantize-early) the rest of the polygon pipeline
-abandoned. Proposed: assemble in integer space keyed on the E7 pair or node
-ids, producing integer rings the engine consumes directly, with role and
+abandoned. Proposed: assemble `RelationPolygon` geometry in integer space
+keyed on the E7 pair or node ids, producing integer rings the engine
+consumes directly, with role and
 pairing from the engine's containment and NonZero normalization. Fixes the
 inner-ring pairing defect by construction. The module then belongs under
 `geometry/`; `WayRole::from_str` (an OSM tag interpretation, shadowing

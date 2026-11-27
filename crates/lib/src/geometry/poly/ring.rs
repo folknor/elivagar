@@ -1,88 +1,12 @@
 //! Integer polygon ring cleanup, orientation and area checks. Pin masks
 //! pair each vertex with its protection flag through cleanup and rescaling.
 
+#[cfg(test)]
+use super::RawPolygonFixture as Shape;
+use super::polygon::RingRole;
 use super::space::Axis;
-use super::{Contour, IntEmitScratch, IntPoint, Shape, Shapes};
-use crate::geometry::polygon::{self, Area, Area2x, RingOrientation};
-
-/// Reused per-ring pin masks. A mask is paired with a contour only through
-/// `PinnedRing`, which checks the point-for-point invariant before use.
-#[derive(Default)]
-pub(crate) struct PinnedRings {
-    pub(super) rings: Vec<Vec<bool>>,
-}
-
-impl PinnedRings {
-    pub(crate) fn fill_for_shape(
-        &mut self,
-        shape: &Shape,
-        mut fill: impl FnMut(usize, &Contour, &mut Vec<bool>),
-    ) {
-        self.rings.resize_with(shape.len(), Vec::new);
-        for (idx, (points, pins)) in shape.iter().zip(&mut self.rings).enumerate() {
-            pins.clear();
-            fill(idx, points, pins);
-            PinnedRing::new(points, pins);
-        }
-        self.rings.truncate(shape.len());
-    }
-
-    pub(crate) fn validate_for(&self, shape: &Shape) {
-        assert_eq!(
-            self.rings.len(),
-            shape.len(),
-            "pinned ring count does not match shape ring count"
-        );
-        for (points, pins) in shape.iter().zip(&self.rings) {
-            PinnedRing::new(points, pins);
-        }
-    }
-
-    /// Iterate pinned coordinates only after checking every ring and mask.
-    pub(crate) fn pinned_points_for<'a>(
-        &'a self,
-        shape: &'a Shape,
-    ) -> impl Iterator<Item = &'a IntPoint> + 'a {
-        self.validate_for(shape);
-        (0..shape.len()).flat_map(move |idx| self.ring_for(shape, idx).pinned_points())
-    }
-
-    pub(super) fn ring_for<'a>(&'a self, shape: &'a Shape, idx: usize) -> PinnedRing<'a> {
-        let points = &shape[idx];
-        PinnedRing::new(points, &self.rings[idx])
-    }
-
-    pub(super) fn prepare(&mut self, ring_count: usize) {
-        self.rings.resize_with(ring_count, Vec::new);
-        self.rings.truncate(ring_count);
-        for pins in &mut self.rings {
-            pins.clear();
-        }
-    }
-
-    pub(super) fn clear_contents(&mut self) {
-        for pins in &mut self.rings {
-            pins.clear();
-        }
-    }
-
-    pub(super) fn truncate(&mut self, ring_count: usize) {
-        self.rings.truncate(ring_count);
-    }
-
-    pub(super) fn ring_flags_mut(&mut self, idx: usize) -> &mut Vec<bool> {
-        &mut self.rings[idx]
-    }
-
-    pub(super) fn copy_for_shape(&mut self, shape: &Shape, source: &Self) {
-        source.validate_for(shape);
-        self.prepare(shape.len());
-        for (idx, points) in shape.iter().enumerate() {
-            self.rings[idx].extend_from_slice(&source.rings[idx]);
-            PinnedRing::new(points, &self.rings[idx]);
-        }
-    }
-}
+use super::{Contour, IntPoint};
+use crate::geometry::polygon::{self, Area, Area2x};
 
 /// A contour and the point-aligned pin mask that constrains its simplification.
 pub(super) struct PinnedRing<'a> {
@@ -100,19 +24,12 @@ impl<'a> PinnedRing<'a> {
         Self { points, flags }
     }
 
-    fn pinned_points(self) -> impl Iterator<Item = &'a IntPoint> + 'a {
-        self.points
-            .iter()
-            .zip(self.flags)
-            .filter_map(|(point, &pinned)| pinned.then_some(point))
-    }
-
     pub(super) fn flags(&self) -> &'a [bool] {
         self.flags
     }
 }
 
-pub(super) struct PinnedRingMut<'a> {
+pub(crate) struct PinnedRingMut<'a> {
     points: &'a mut Contour,
     flags: &'a mut Vec<bool>,
 }
@@ -147,16 +64,24 @@ impl<'a> PinnedRingMut<'a> {
         }
     }
 
-    pub(super) fn orient(&mut self, outer: bool) {
-        let expected = if outer {
-            RingOrientation::Positive
-        } else {
-            RingOrientation::Negative
-        };
+    pub(super) fn orient(&mut self, role: RingRole) {
+        let expected = role.orientation();
         if polygon::should_reverse(signed_area_2x(self.points), expected) {
             self.points.reverse();
             self.flags.reverse();
         }
+    }
+
+    /// Simplification consumes its mask. The resulting contour remains
+    /// paired until it leaves the compactor.
+    pub(super) fn simplify(
+        &mut self,
+        simplify: impl FnOnce(&mut Contour, &[bool]) -> bool,
+    ) -> bool {
+        let keep = simplify(self.points, self.flags);
+        self.flags.clear();
+        self.flags.resize(self.points.len(), false);
+        keep
     }
 
     pub(super) fn points(&self) -> &Contour {
@@ -193,7 +118,7 @@ pub(super) fn ring_has_noncollinear_points(ring: &Contour) -> bool {
 }
 
 pub(super) fn ring_is_valid(ring: &Contour) -> bool {
-    if ring.len() < 3 || polygon::ring_role(signed_area_2x(ring)).is_none() {
+    if ring.len() < 3 || polygon::ring_orientation(signed_area_2x(ring)).is_none() {
         return false;
     }
     // Distinct-point count saturating at 3, tracked in a fixed array: this
@@ -213,12 +138,8 @@ pub(super) fn ring_is_valid(ring: &Contour) -> bool {
     false
 }
 
-pub(super) fn orient_ring(ring: &mut Contour, outer: bool) {
-    let expected = if outer {
-        RingOrientation::Positive
-    } else {
-        RingOrientation::Negative
-    };
+pub(super) fn orient_ring(ring: &mut Contour, role: RingRole) {
+    let expected = role.orientation();
     if polygon::should_reverse(signed_area_2x(ring), expected) {
         ring.reverse();
     }
@@ -228,48 +149,7 @@ pub(crate) fn signed_area_2x(ring: &Contour) -> Area2x {
     polygon::signed_area_2x(ring.iter().map(|point| (point.x, point.y)))
 }
 
-pub(super) fn clean_shapes_in_place(
-    scratch: &mut IntEmitScratch,
-    shapes: &mut Shapes,
-    min_area: Area,
-) {
-    let mut write = 0usize;
-    for read in 0..shapes.len() {
-        clean_shape_in_place(scratch, &mut shapes[read], min_area);
-        if shapes[read].first().is_some_and(|outer| outer.len() >= 3) {
-            if write != read {
-                shapes.swap(write, read);
-            }
-            write += 1;
-        }
-    }
-    scratch.recycle_shapes_from(shapes, write);
-}
-
-pub(super) fn clean_shape_in_place(
-    scratch: &mut IntEmitScratch,
-    shape: &mut Shape,
-    min_area: Area,
-) {
-    let mut write = 0usize;
-    for read in 0..shape.len() {
-        clean_contour_in_place(&mut shape[read]);
-        if ring_is_valid(&shape[read]) && true_area(&shape[read]).meets(min_area) {
-            orient_ring(&mut shape[read], read == 0);
-            if write != read {
-                shape.swap(write, read);
-            }
-            write += 1;
-        } else if read == 0 {
-            // Overlay output still obeys the outer-then-holes contract.
-            scratch.recycle_contours_from(shape, 0);
-            return;
-        }
-    }
-    scratch.recycle_contours_from(shape, write);
-}
-
-fn clean_contour_in_place(ring: &mut Contour) {
+pub(super) fn clean_contour_in_place(ring: &mut Contour) {
     if ring.is_empty() {
         return;
     }
@@ -284,7 +164,7 @@ fn clean_contour_in_place(ring: &mut Contour) {
     remove_closing_duplicate(ring);
 }
 
-fn true_area(ring: &Contour) -> Area {
+pub(super) fn true_area(ring: &Contour) -> Area {
     signed_area_2x(ring).true_area()
 }
 
@@ -332,13 +212,6 @@ pub(super) fn contour_area_is_below(ring: &Contour, min_area: Area) -> bool {
     true_area(ring).below_nonzero_minimum(min_area)
 }
 
-pub(super) fn is_convex_single_ring(shape: &Shape) -> bool {
-    if shape.len() != 1 || shape[0].len() < 3 {
-        return false;
-    }
-    is_convex_ring(&shape[0])
-}
-
 /// True only for a genuinely convex, simple ring - a sound gate for
 /// skipping normalization at emission.
 ///
@@ -356,7 +229,7 @@ pub(super) fn is_convex_single_ring(shape: &Shape) -> bool {
 /// splits into two x-monotone chains at its leftmost/rightmost vertices
 /// (two x-flips) and two y-monotone chains (two y-flips); a lapping ring
 /// flips four or more times.
-fn is_convex_ring(ring: &Contour) -> bool {
+pub(super) fn is_convex_ring(ring: &Contour) -> bool {
     let n = ring.len();
     if n < 3 {
         return false;
@@ -420,41 +293,30 @@ fn direction_flips(ring: &Contour, axis: Axis) -> u32 {
 mod tests {
     use super::super::test_support::{p, square_shape};
     use super::*;
-
-    #[test]
-    #[should_panic(expected = "pinned ring point count does not match pin flag count")]
-    fn pinned_rings_reject_mask_desynchronization() {
-        let shape = square_shape(0, 100);
-        let pins = PinnedRings {
-            rings: vec![vec![false; 3]],
-        };
-        pins.validate_for(&shape);
-    }
-
-    #[test]
-    #[should_panic(expected = "pinned ring count does not match shape ring count")]
-    fn pinned_point_iteration_rejects_missing_ring_masks() {
-        let shape = square_shape(0, 100);
-        let pins = PinnedRings::default();
-        assert_eq!(pins.pinned_points_for(&shape).count(), 0);
+    fn clean_fixture(shape: Shape, area: Area) -> Option<Shape> {
+        use super::super::polygon::{ContourPool, Polygon};
+        let polygon = Polygon::from_legacy(shape)?;
+        Polygon::clean(polygon, &mut ContourPool::default(), |role, ring| {
+            super::super::boolean::clean_ring(role, ring, area)
+        })
+        .map(Polygon::into_storage)
     }
 
     #[test]
     fn clean_shape_does_not_promote_holes_after_outer_area_rejection() {
         // A malformed overlay result still must not promote its hole.
-        let mut shape = vec![
+        let shape = vec![
             vec![p(0, 0), p(1, 0), p(1, 1), p(0, 1)],
             vec![p(4, 4), p(4, 12), p(12, 12), p(12, 4)],
         ];
-        clean_shape_in_place(&mut IntEmitScratch::new(), &mut shape, Area::from_u64(2));
-        assert!(shape.is_empty());
+        assert!(clean_fixture(shape, Area::from_u64(2)).is_none());
     }
 
     #[test]
     fn clean_shape_still_rejects_zero_area_contours() {
         let mut shape = square_shape(0, 20);
         shape.push(vec![p(5, 5), p(15, 15), p(5, 15), p(15, 5)]);
-        clean_shape_in_place(&mut IntEmitScratch::new(), &mut shape, Area::ZERO);
+        let shape = clean_fixture(shape, Area::ZERO).expect("outer survives");
         assert_eq!(shape, square_shape(0, 20));
     }
 

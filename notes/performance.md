@@ -854,8 +854,8 @@ lists, partner and visited arrays and rebuilt rings, repeats for each hole and
 reassigns holes, and may abandon all of it for the boolean fallback;
 emission copies the fragment into zoom coordinates, simplifies, normalizes
 and encodes, then discards the simplified result while descendants continue
-from the unsimplified base fragment. Every cut yields another
-`Vec<Vec<Vec<IntPoint>>>`. The topology interface clears and uploads the
+from the unsimplified base fragment. Every cut yields another batch of
+`Polygon<Fragment>` components. The topology interface clears and uploads the
 subject per call (`intersect_rect_into`, `overlay_into_nested`); its retained
 buffers reuse storage, not a prepared subject. Pooling cuts allocation, not
 these scans and copies.
@@ -911,10 +911,9 @@ bypass applies. At OSM z14 rescale is identity and tolerance and min area are
 zero, yet emission copies and normalizes again. Ocean union and exact clip
 outputs are normalized, and `root_fragments` normalizes them again.
 
-Redesign. A polygon representation carrying ring roles, containment and
-contacts, whether boundaries are fully noded, stable edge ids and spatial
-index, which vertices and edges a transformation changed, and what is needed
-to reproduce output traversal. DP and VW decisions stay; they report what they
+Redesign. Extend `Polygon<St>` to retain containment and contacts, whether
+boundaries are fully noded, stable edge ids and spatial index, which vertices
+and edges a transformation changed, and what is needed to reproduce output traversal. DP and VW decisions stay; they report what they
 changed; validate against retained topology and run arrangement construction
 only when repair is needed. Small single contours get a direct exact
 classifier; larger ones an indexed classifier; conservative rejection falls
@@ -989,8 +988,8 @@ the overlay hunter.
 A general call holds segments and sort scratch, spatial fragments and split
 marks, fill bytes, links with endpoint coordinates and node ids, endpoint
 records and their sort scratch, CSR adjacency, a walked contour buffer, copied
-contour vectors and shape shells, and a second segment set for hole binding
-(`fill.rs` `GraphBuilder`, `graph.rs`, `extract.rs` `extract_into`). Use
+contour vectors and `Polygon<St>` shells, and a second segment set for hole
+binding (`fill.rs` `GraphBuilder`, `graph.rs`, `extract.rs` `extract_into`). Use
 compact vertex storage, indexed boundary edges and a contour arena with
 ranges; extraction writes into the arena, hole binding attaches contour ids,
 collinear cleanup runs after binding; the pyramid consumes ranges and views.
@@ -1089,8 +1088,9 @@ bounded windows instead (backlog item 8).
 Algorithm rewrite, medium conviction. Reported by the ocean and overlay
 hunters.
 
-`union_pieces` gathers every contour into one `Shape` and runs serial NonZero
-normalization; root construction then copies and normalizes each result again.
+`union_pieces` streams contours in their original traversal order into serial
+NonZero normalization. Root construction then copies and normalizes each
+`Polygon<Normalized>` again.
 Source-cell boundaries are rediscovered and dissolved globally on each run.
 The ocean hunter: spatially organized mosaic topology that reconciles shared
 chains, dissolves artificial seams, keeps component and hole relations and

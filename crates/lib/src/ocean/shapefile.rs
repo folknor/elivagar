@@ -418,7 +418,7 @@ impl RecordSource<'_> {
                 true
             } else {
                 let signed_area = geometry::polygon::signed_area(&ring);
-                match geometry::polygon::ring_role(signed_area) {
+                match geometry::polygon::ring_orientation(signed_area) {
                     Some(geometry::polygon::RingOrientation::Positive) => true,
                     Some(geometry::polygon::RingOrientation::Negative) => false,
                     None => signed_area == 0.0,
@@ -824,7 +824,7 @@ mod tests {
             .read_polygons(
                 shapefile.records()[0],
                 |_, _| true,
-                |outer| geometry::poly::space::quantize_polygon(outer, &[], 14).is_empty(),
+                |outer| geometry::poly::space::quantize_polygon(outer, &[], 14).is_none(),
                 |_, holes| hole_counts.push(holes.len()),
             )
             .expect("accept a polygon whose outer collapses");

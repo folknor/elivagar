@@ -162,7 +162,14 @@ struct Stamp {
 }
 
 fn main() {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    // Read when the script runs, never baked in with `env!`: cargo keys this
+    // script's compiled binary by workspace-relative path, so two checkouts
+    // sharing a target directory share the binary. A compile-time path made
+    // the binary built in one checkout stamp that checkout's tree, or nothing
+    // once it was deleted, into every build of the other.
+    let manifest = PathBuf::from(
+        std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"),
+    );
     // The git root: this package is crates/lib in the workspace.
     let root = manifest.join("../..");
     let inputs = SourceInputs::embedded();

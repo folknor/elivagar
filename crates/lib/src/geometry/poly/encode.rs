@@ -1,14 +1,43 @@
 //! Translate pyramid fragments into tile-local coordinates and encode their
 //! rings as MVT commands. Full cells use a buffered rectangular ring.
 
+use super::polygon::{Draft, Normalized, Polygon, RingRole};
+use super::ring::{contour_area_is_below, is_convex_ring};
 use super::space::{TILE_BUFFER_I32, TILE_EXTENT_I32, localize_contour, tile_origin};
-use super::{Contour, IntEmitScratch, Shape};
-use crate::geometry::polygon::{self, Area2x, RingOrientation};
+use super::{Contour, IntEmitScratch};
+use crate::geometry::polygon::{self, Area, Area2x};
 use crate::mvt;
+use crate::tile_model::consumer_limits::MAX_FEATURE_RINGS;
 use std::ops::Range;
 
+#[derive(Clone, Copy)]
+pub(super) struct Encodable<'a>(&'a [Contour]);
+
+impl<'a> Encodable<'a> {
+    pub(super) fn normalized(polygon: &'a Polygon<Normalized>) -> Self {
+        debug_assert!(polygon.ring_count() <= MAX_FEATURE_RINGS);
+        Self(polygon.encoding_rings())
+    }
+}
+
+pub(super) enum ConvexAdmission<'a> {
+    Encode(Encodable<'a>),
+    Discard,
+    Normalize,
+}
+
+pub(super) fn admit_convex(polygon: &Polygon<Draft>, min_area: Area) -> ConvexAdmission<'_> {
+    if !polygon.holes().is_empty() || !is_convex_ring(polygon.outer()) {
+        ConvexAdmission::Normalize
+    } else if contour_area_is_below(polygon.outer(), min_area) {
+        ConvexAdmission::Discard
+    } else {
+        ConvexAdmission::Encode(Encodable(polygon.encoding_rings()))
+    }
+}
+
 pub(super) fn encode_tile_shape(
-    tile_shape: &Shape,
+    tile_shape: Encodable<'_>,
     tx: u32,
     ty: u32,
     scratch: &mut IntEmitScratch,
@@ -18,21 +47,27 @@ pub(super) fn encode_tile_shape(
     let oy = tile_origin(ty);
     scratch.tile_points.clear();
     scratch.tile_ranges.clear();
-    for (i, contour) in tile_shape.iter().enumerate() {
-        if contour.len() < 3 {
-            continue;
-        }
+    let (outer, holes) = tile_shape.0.split_first().expect("encodable outer");
+    append_translated_ring(
+        outer,
+        ox,
+        oy,
+        RingRole::Outer,
+        &mut scratch.tile_points,
+        &mut scratch.tile_ranges,
+    );
+    if scratch.tile_ranges.is_empty() {
+        return;
+    }
+    for hole in holes {
         append_translated_ring(
-            contour,
+            hole,
             ox,
             oy,
-            i == 0,
+            RingRole::Hole,
             &mut scratch.tile_points,
             &mut scratch.tile_ranges,
         );
-    }
-    if scratch.tile_ranges.is_empty() {
-        return;
     }
 
     mvt::encode_polygon_ranges(
@@ -49,11 +84,12 @@ fn append_translated_ring(
     contour: &Contour,
     ox: i32,
     oy: i32,
-    clockwise: bool,
+    role: RingRole,
     points: &mut Vec<(i32, i32)>,
     ranges: &mut Vec<Range<usize>>,
 ) {
-    // Tile y grows down, so positive shoelace is the rendered clockwise role.
+    debug_assert!(contour.len() >= 3);
+    // Positive shoelace renders clockwise in y-down tiles.
     let start = points.len();
     points.extend(localize_contour(contour, ox, oy));
     if points[start..].first() != points[start..].last()
@@ -61,11 +97,7 @@ fn append_translated_ring(
     {
         points.push(first);
     }
-    let expected = if clockwise {
-        RingOrientation::Positive
-    } else {
-        RingOrientation::Negative
-    };
+    let expected = role.orientation();
     if polygon::should_reverse(signed_area_tile_2x(&points[start..]), expected) {
         points[start..].reverse();
     }

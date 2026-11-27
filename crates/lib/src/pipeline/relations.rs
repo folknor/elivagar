@@ -472,9 +472,10 @@ pub(super) fn process_prepared_relation_into(
         multi
             .polygons
             .iter()
-            .map(|(outer, inners)| {
-                geometry::polygon::area_sq_meters(outer)
-                    - inners
+            .map(|polygon| {
+                geometry::polygon::area_sq_meters(&polygon.outer)
+                    - polygon
+                        .holes
                         .iter()
                         .map(|inner| geometry::polygon::area_sq_meters(inner))
                         .sum::<f64>()
@@ -504,13 +505,13 @@ pub(super) fn process_prepared_relation_into(
             }
             continue;
         }
-        for (outer, inners) in &multi.polygons {
+        for polygon in &multi.polygons {
             // Assembled rings are open: preserve the final triangle vertex.
-            if outer.len() < 3 {
+            if polygon.outer.len() < 3 {
                 continue;
             }
-            let mut outer = outer.clone();
-            let mut inners = inners.clone();
+            let mut outer = polygon.outer.clone();
+            let mut inners = polygon.holes.clone();
             let _ = unwrap_antimeridian_path(&mut outer, false);
             for inner in &mut inners {
                 let _ = unwrap_antimeridian_path(inner, false);

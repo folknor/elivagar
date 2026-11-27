@@ -128,7 +128,7 @@ pub(crate) enum RingOrientation {
 /// so they return `None` and are skipped by ring grouping. An unordered value
 /// such as NaN also returns `None`.
 #[allow(clippy::needless_pass_by_value)] // scalar area; by-value keeps call sites simple
-pub(crate) fn ring_role<T>(area: T) -> Option<RingOrientation>
+pub(crate) fn ring_orientation<T>(area: T) -> Option<RingOrientation>
 where
     T: PartialOrd + From<i8>,
 {
@@ -142,7 +142,7 @@ where
 /// Return whether a ring must be reversed to take the requested shoelace role.
 /// A zero-area ring keeps its order, matching the polygon engine's old checks.
 pub(crate) fn should_reverse(area: Area2x, expected: RingOrientation) -> bool {
-    ring_role(area).is_some_and(|actual| actual != expected)
+    ring_orientation(area).is_some_and(|actual| actual != expected)
 }
 
 /// Signed doubled shoelace area for integer coordinates, shared by integer
@@ -207,7 +207,7 @@ pub(crate) fn group_rings<R>(
     let mut groups: Vec<RingGroup<R>> = Vec::new();
     let mut exterior = None;
     for ring in std::iter::once(first).chain(rings) {
-        let Some(orientation) = ring_role(area(&ring)) else {
+        let Some(orientation) = ring_orientation(area(&ring)) else {
             continue;
         };
         match exterior {

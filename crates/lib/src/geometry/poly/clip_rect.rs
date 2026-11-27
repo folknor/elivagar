@@ -3,10 +3,11 @@
 //! containing outer. Ambiguous cuts fall back to the general overlay.
 
 use super::boolean::intersect_rect_into;
-use super::ring::{point_in_contour, signed_area_2x};
-use super::space::{Axis, IntRect, copy_shape_into, shape_bbox};
-use super::{Contour, IntEmitScratch, IntPoint, Shape, Shapes};
-use crate::geometry::polygon::{self, Area, Area2x, RingOrientation};
+use super::polygon::{Fragment, Polygon, RingRole, into_fragments};
+use super::ring::{orient_ring, point_in_contour, signed_area_2x};
+use super::space::{Axis, IntRect};
+use super::{Contour, IntEmitScratch, IntPoint};
+use crate::geometry::polygon::{Area, Area2x};
 
 /// Cut a fragment set against an axis-aligned rect (Spec 4 Landing 3,
 /// pulled forward after profiling showed the general boolean dominating the
@@ -19,16 +20,14 @@ use crate::geometry::polygon::{self, Area, Area2x, RingOrientation};
 ///   polygon boolean engine.
 pub(super) fn intersect_shapes_with_rect(
     scratch: &mut IntEmitScratch,
-    shapes: &Shapes,
+    shapes: &[Polygon<Fragment>],
     rect: IntRect,
-    out: &mut Shapes,
+    out: &mut Vec<Polygon<Fragment>>,
 ) {
-    scratch.recycle_shapes(out);
+    scratch.recycle_batch(out);
     let mut clipped = Vec::new();
     for shape in shapes {
-        let Some(bb) = shape_bbox(shape) else {
-            continue;
-        };
+        let bb = shape.bbox();
         if bb.min_x > rect.max_x
             || bb.max_x < rect.min_x
             || bb.min_y > rect.max_y
@@ -45,16 +44,16 @@ pub(super) fn intersect_shapes_with_rect(
             // copy - built from pooled rings instead of a fresh clone (this
             // is the most-hit tier in the descent, one copy per contained
             // shape per cell).
-            let mut copy = scratch.take_shape(shape.len());
-            copy_shape_into(shape, &mut copy);
-            out.push(copy);
+            out.push(shape.copy_verbatim(scratch.overlay.contour_pool()));
             continue;
         }
         if clip_shape_rect_fast(shape, rect, out) {
             continue;
         }
         intersect_rect_into(scratch, shape, rect, Area::ZERO, &mut clipped);
-        out.append(&mut clipped);
+        let mut converted = into_fragments(clipped);
+        out.append(&mut converted);
+        clipped = super::polygon::retag_empty(converted);
     }
 }
 
@@ -66,7 +65,11 @@ pub(super) fn intersect_shapes_with_rect(
 /// components. Hole runs coincident with the outer along a cut line are
 /// legal here - emission-time normalization resolves tangencies, exactly
 /// as it does for the boolean's output.
-fn clip_shape_rect_fast(shape: &Shape, rect: IntRect, out: &mut Shapes) -> bool {
+fn clip_shape_rect_fast(
+    shape: &Polygon<Fragment>,
+    rect: IntRect,
+    out: &mut Vec<Polygon<Fragment>>,
+) -> bool {
     let passes: [(Axis, i32, bool); 4] = [
         (Axis::X, rect.min_x, false),
         (Axis::X, rect.max_x, true),
@@ -74,7 +77,7 @@ fn clip_shape_rect_fast(shape: &Shape, rect: IntRect, out: &mut Shapes) -> bool 
         (Axis::Y, rect.max_y, true),
     ];
 
-    let mut outers: Vec<Contour> = vec![shape[0].clone()];
+    let mut outers: Vec<Contour> = vec![shape.outer().clone()];
     for &(axis, bound, keep_le) in &passes {
         let mut next = Vec::with_capacity(outers.len());
         for ring in &outers {
@@ -99,7 +102,7 @@ fn clip_shape_rect_fast(shape: &Shape, rect: IntRect, out: &mut Shapes) -> bool 
     }
 
     let mut holes: Vec<Contour> = Vec::new();
-    for hole in &shape[1..] {
+    for hole in shape.holes() {
         let mut parts = vec![hole.clone()];
         for &(axis, bound, keep_le) in &passes {
             let mut next = Vec::with_capacity(parts.len());
@@ -120,30 +123,31 @@ fn clip_shape_rect_fast(shape: &Shape, rect: IntRect, out: &mut Shapes) -> bool 
     // Enforce role winding (reconnection preserves geometry, not
     // necessarily traversal direction).
     for o in &mut outers {
-        if polygon::should_reverse(signed_area_2x(o), RingOrientation::Positive) {
-            o.reverse();
-        }
+        orient_ring(o, RingRole::Outer);
     }
     for h in &mut holes {
-        if polygon::should_reverse(signed_area_2x(h), RingOrientation::Negative) {
-            h.reverse();
-        }
+        orient_ring(h, RingRole::Hole);
     }
 
     if outers.len() == 1 {
-        let mut component = Vec::with_capacity(1 + holes.len());
-        component.extend(outers);
-        component.extend(holes);
+        let outer = outers.pop().expect("one surviving outer");
+        let mut component = Polygon::from_clipped_outer(outer, holes.len());
+        for hole in holes {
+            component.push_clipped_hole(hole);
+        }
         out.push(component);
         return true;
     }
 
-    let mut components: Vec<Shape> = outers.into_iter().map(|o| vec![o]).collect();
+    let mut components: Vec<_> = outers
+        .into_iter()
+        .map(|outer| Polygon::from_clipped_outer(outer, 0))
+        .collect();
     'holes: for hole in holes {
         let probe = hole[0];
         for component in &mut components {
-            if point_in_contour(probe.x, probe.y, &component[0]) {
-                component.push(hole);
+            if point_in_contour(probe.x, probe.y, component.outer()) {
+                component.push_clipped_hole(hole);
                 continue 'holes;
             }
         }
@@ -349,6 +353,127 @@ fn round_div(num: i128, den: i128) -> i128 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{RawPolygonFixture as Shape, RawPolygonFixtures as Shapes};
+
+    #[test]
+    fn fast_clip_shared_cut_segment_hole_feeds_next_cut() {
+        let raw = vec![
+            vec![
+                IntPoint::new(0, 0),
+                IntPoint::new(12, 0),
+                IntPoint::new(12, 12),
+                IntPoint::new(0, 12),
+            ],
+            vec![
+                IntPoint::new(2, 2),
+                IntPoint::new(2, 10),
+                IntPoint::new(10, 10),
+                IntPoint::new(10, 2),
+            ],
+        ];
+        let first = IntRect {
+            min_x: 4,
+            min_y: 0,
+            max_x: 12,
+            max_y: 12,
+        };
+        let second = IntRect {
+            min_x: 6,
+            min_y: 0,
+            max_x: 12,
+            max_y: 12,
+        };
+        let mut fragments = Vec::new();
+        assert!(super::clip_shape_rect_fast(
+            &fragment(&raw),
+            first,
+            &mut fragments
+        ));
+        let [cut] = fragments.as_slice() else {
+            panic!("single surviving outer")
+        };
+        let [hole] = cut.holes() else {
+            panic!("hole survives until normalization")
+        };
+        assert_eq!(cut.outer().iter().filter(|p| p.x == 4).count(), 2);
+        assert_eq!(hole.iter().filter(|p| p.x == 4).count(), 2);
+        let mut scratch = IntEmitScratch::new();
+        let mut next = Vec::new();
+        super::intersect_shapes_with_rect(&mut scratch, &fragments, second, &mut next);
+        let mut exact = Vec::new();
+        intersect_rect_into(&mut scratch, &raw, second, Area::ZERO, &mut exact);
+        let result: Shapes = next
+            .into_iter()
+            .flat_map(|p| super::super::boolean::normalize(p.into_storage(), Area::ZERO))
+            .collect();
+        let exact: Shapes = exact.into_iter().map(Polygon::into_storage).collect();
+        assert_eq!(xor_shapes_area(&result, &exact), 0);
+    }
+
+    #[test]
+    fn fast_clip_single_outer_attaches_holes_without_probe() {
+        let raw = vec![
+            vec![
+                IntPoint::new(0, 0),
+                IntPoint::new(12, 0),
+                IntPoint::new(12, 12),
+                IntPoint::new(0, 12),
+            ],
+            vec![
+                IntPoint::new(4, 2),
+                IntPoint::new(4, 10),
+                IntPoint::new(10, 10),
+                IntPoint::new(10, 2),
+            ],
+        ];
+        let rect = IntRect {
+            min_x: 4,
+            min_y: 0,
+            max_x: 12,
+            max_y: 12,
+        };
+        let mut fragments = Vec::new();
+        assert!(super::clip_shape_rect_fast(
+            &fragment(&raw),
+            rect,
+            &mut fragments
+        ));
+        let [cut] = fragments.as_slice() else {
+            panic!("single surviving outer")
+        };
+        let [hole] = cut.holes() else {
+            panic!("hole must attach without probing")
+        };
+        assert_eq!(hole[0].x, 4);
+    }
+
+    fn fragment(input: &Shape) -> Polygon<Fragment> {
+        let mut result = Polygon::from_clipped_outer(input[0].clone(), input.len() - 1);
+        for hole in &input[1..] {
+            result.push_clipped_hole(hole.clone());
+        }
+        result
+    }
+
+    fn clip_shape_rect_fast(input: &Shape, rect: IntRect, out: &mut Shapes) -> bool {
+        let mut typed = Vec::new();
+        let handled = super::clip_shape_rect_fast(&fragment(input), rect, &mut typed);
+        out.extend(typed.into_iter().map(Polygon::into_storage));
+        handled
+    }
+
+    fn intersect_shapes_with_rect(
+        scratch: &mut IntEmitScratch,
+        input: &[Shape],
+        rect: IntRect,
+        out: &mut Shapes,
+    ) {
+        let typed: Vec<_> = input.iter().map(fragment).collect();
+        let mut result = Vec::new();
+        super::intersect_shapes_with_rect(scratch, &typed, rect, &mut result);
+        out.extend(result.into_iter().map(Polygon::into_storage));
+    }
+
     use super::super::boolean::intersect_rect;
     use super::super::test_support::{shape, xor_shapes_area};
     use super::*;
@@ -506,7 +631,12 @@ mod tests {
         for subject in [&subject, &comb] {
             for rect in rects {
                 let mut fast = Vec::new();
-                intersect_shapes_with_rect(&mut scratch, &vec![subject.clone()], rect, &mut fast);
+                intersect_shapes_with_rect(
+                    &mut scratch,
+                    std::slice::from_ref(subject),
+                    rect,
+                    &mut fast,
+                );
                 let exact = intersect_rect(subject, rect, Area::ZERO);
                 // The fast path's snap-rounded crossings can differ from
                 // i_overlay's noding by up to one unit ALONG the cut line,
@@ -588,6 +718,7 @@ mod tests {
             let mut fast = Vec::new();
             assert!(clip_shape_rect_fast(&subject, rect, &mut fast));
             intersect_rect_into(&mut scratch, &subject, rect, Area::ZERO, &mut exact);
+            let exact: Shapes = exact.iter().map(|p| p.encoding_rings().to_vec()).collect();
             // XOR true area floors a half-unit difference to zero.
             for clipped in [&exact, &fast] {
                 assert_eq!(clipped.len(), 1, "rect {rect:?}");

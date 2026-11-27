@@ -5,15 +5,22 @@
 //! It simplifies the two chains between the anchors while preserving pins.
 //! Visvalingam-Whyatt and window thinning provide the other reduction steps.
 
+#[cfg(test)]
+use super::IntEmitScratch;
+#[cfg(test)]
+use super::RawPolygonFixture as Shape;
+use super::polygon::{
+    ContourPool, Draft, Fragment, Pinned, PinnedRef, PinnedRings, Polygon, RingRole,
+};
 use super::pyramid::PyramidParams;
 use super::ring::{
-    PinnedRing, PinnedRingMut, PinnedRings, orient_ring, push_nonduplicate,
-    remove_closing_duplicate, ring_is_valid,
+    PinnedRing, PinnedRingMut, orient_ring, push_nonduplicate, remove_closing_duplicate,
+    ring_is_valid,
 };
 use super::space::{
     PyramidCell, TILE_BUFFER_I32, TILE_EXTENT_I32, cell_tile_size_base, grid_shift,
 };
-use super::{Contour, IntEmitScratch, IntPoint, Shape};
+use super::{Contour, IntPoint};
 use crate::geometry::polygon::{self, Area2x, ExtentUnits, WINDOW_DP_TOL};
 use crate::ocean::OCEAN_VW_AREA_2X;
 use rustc_hash::FxHashSet;
@@ -70,101 +77,92 @@ pub(super) struct DpScratch {
 }
 
 #[hotpath::measure]
-pub(super) fn simplify_shape_dp(
-    scratch: &mut IntEmitScratch,
-    shape: &mut Shape,
+pub(super) fn simplify_pinned_dp<'m>(
+    shape: Pinned<'m, Draft>,
     tol: ExtentUnits,
-    mut pins: Option<&mut PinnedRings>,
-) {
-    if let Some(pins) = pins.as_deref() {
-        pins.validate_for(shape);
-    }
+    pool: &mut ContourPool,
+    dp: &mut DpScratch,
+) -> Option<Pinned<'m, Draft>> {
     if tol.get() <= 0 {
-        return;
+        return Some(shape);
     }
-
-    // In place: each surviving contour is rewritten inside its own
-    // allocation and compacted forward; dead contours return to the ring
-    // pool. The original outer must survive before any hole is retained.
-    let mut write = 0usize;
-    for read in 0..shape.len() {
-        let pin_ring = pins.as_deref().map(|p| p.rings[read].as_slice());
-        if simplify_contour_dp_in_place(&mut shape[read], tol, pin_ring, read == 0, &mut scratch.dp)
-        {
-            shape.swap(write, read);
-            write += 1;
-        } else if read == 0 {
-            scratch.recycle_contours_from(shape, 0);
-            if let Some(pins) = pins.as_deref_mut() {
-                pins.clear_contents();
-            }
-            return;
-        }
-    }
-    scratch.recycle_contours_from(shape, write);
-    if !shape.first().is_some_and(|outer| outer.len() >= 3) {
-        scratch.recycle_contours_from(shape, 0);
-    }
-    if let Some(pins) = &mut pins {
-        pins.clear_contents();
-    }
+    shape.compact(pool, |role, ring| {
+        ring.simplify(|points, flags| {
+            simplify_contour_dp_in_place(points, tol, Some(flags), role, dp)
+        })
+    })
 }
 
 #[hotpath::measure]
-pub(super) fn simplify_shape_vw(
+pub(super) fn simplify_pinned_vw<'m>(
+    shape: Pinned<'m, Draft>,
+    threshold: Area2x,
+    pool: &mut ContourPool,
+    vw: &mut VwScratch,
+) -> Option<Pinned<'m, Draft>> {
+    if threshold <= Area2x::ZERO {
+        return Some(shape);
+    }
+    shape.compact(pool, |role, ring| {
+        ring.simplify(|points, flags| {
+            simplify_contour_vw_in_place(points, threshold, Some(flags), role, vw)
+        })
+    })
+}
+
+#[cfg(test)]
+fn simplify_shape_dp(
     scratch: &mut IntEmitScratch,
     shape: &mut Shape,
-    area_2x_thresh: Area2x,
-    mut pins: Option<&mut PinnedRings>,
+    tol: ExtentUnits,
+    pins: Option<&mut PinnedRings>,
 ) {
-    if let Some(pins) = pins.as_deref() {
-        pins.validate_for(shape);
-    }
-    if area_2x_thresh <= Area2x::ZERO {
+    let Some(polygon) = Polygon::from_legacy(std::mem::take(shape)) else {
         return;
-    }
-    if shape.is_empty() {
+    };
+    let pool = scratch.overlay.contour_pool();
+    let result = if let Some(pins) = pins {
+        simplify_pinned_dp(pins.pair_fixture(polygon), tol, pool, &mut scratch.dp)
+            .map(Pinned::unpin)
+    } else if tol.get() <= 0 {
+        Some(polygon)
+    } else {
+        polygon.compact(pool, |role, ring| {
+            simplify_contour_dp_in_place(ring, tol, None, role, &mut scratch.dp)
+        })
+    };
+    *shape = result.map_or_else(Vec::new, Polygon::into_storage);
+}
+
+#[cfg(test)]
+fn simplify_shape_vw(
+    scratch: &mut IntEmitScratch,
+    shape: &mut Shape,
+    threshold: Area2x,
+    pins: Option<&mut PinnedRings>,
+) {
+    let Some(polygon) = Polygon::from_legacy(std::mem::take(shape)) else {
         return;
-    }
-    let outer_pins = pins.as_deref().map(|p| p.rings[0].as_slice());
-    if !simplify_contour_vw_in_place(
-        &mut shape[0],
-        area_2x_thresh,
-        outer_pins,
-        true,
-        &mut scratch.vw,
-    ) {
-        scratch.recycle_contours_from(shape, 0);
-        if let Some(pins) = pins.as_deref_mut() {
-            pins.clear_contents();
-        }
-        return;
-    }
-    let mut write = 1usize;
-    for read in 1..shape.len() {
-        let pin_ring = pins.as_deref().map(|p| p.rings[read].as_slice());
-        if simplify_contour_vw_in_place(
-            &mut shape[read],
-            area_2x_thresh,
-            pin_ring,
-            false,
-            &mut scratch.vw,
-        ) {
-            shape.swap(write, read);
-            write += 1;
-        }
-    }
-    scratch.recycle_contours_from(shape, write);
-    if let Some(pins) = &mut pins {
-        pins.clear_contents();
-    }
+    };
+    let pool = scratch.overlay.contour_pool();
+    let result = if let Some(pins) = pins {
+        simplify_pinned_vw(pins.pair_fixture(polygon), threshold, pool, &mut scratch.vw)
+            .map(Pinned::unpin)
+    } else if threshold <= Area2x::ZERO {
+        Some(polygon)
+    } else {
+        polygon.compact(pool, |role, ring| {
+            simplify_contour_vw_in_place(ring, threshold, None, role, &mut scratch.vw)
+        })
+    };
+    *shape = result.map_or_else(Vec::new, Polygon::into_storage);
 }
 
 fn simplify_contour_vw_in_place(
     contour: &mut Contour,
     threshold: Area2x,
     pins: Option<&[bool]>,
-    outer: bool,
+    role: RingRole,
     vw: &mut VwScratch,
 ) -> bool {
     vw.work.clear();
@@ -187,7 +185,7 @@ fn simplify_contour_vw_in_place(
         }
         contour.clear();
         contour.extend_from_slice(&vw.work);
-        orient_ring(contour, outer);
+        orient_ring(contour, role);
         return true;
     }
     vw.prev.clear();
@@ -246,7 +244,7 @@ fn simplify_contour_vw_in_place(
     }
     contour.clear();
     contour.extend_from_slice(&vw.out);
-    orient_ring(contour, outer);
+    orient_ring(contour, role);
     true
 }
 
@@ -278,7 +276,7 @@ fn simplify_contour_dp_in_place(
     contour: &mut Contour,
     tol: ExtentUnits,
     pins: Option<&[bool]>,
-    outer: bool,
+    role: RingRole,
     dp: &mut DpScratch,
 ) -> bool {
     dp.ring.clear();
@@ -300,7 +298,7 @@ fn simplify_contour_dp_in_place(
         }
         contour.clear();
         contour.extend_from_slice(&dp.ring);
-        orient_ring(contour, outer);
+        orient_ring(contour, role);
         return true;
     }
 
@@ -340,7 +338,7 @@ fn simplify_contour_dp_in_place(
     }
     contour.clear();
     contour.extend_from_slice(&dp.out);
-    orient_ring(contour, outer);
+    orient_ring(contour, role);
     true
 }
 
@@ -488,12 +486,13 @@ fn farthest_from_segment(chain: &Contour, start: usize, end: usize) -> Option<(u
 /// remove duplicate arithmetic. Preserve this distinction unless changing
 /// polygon output and rotating the durable ocean artifact is intended.
 pub(super) fn thin_window_runs(
-    shape_z: &mut Shape,
+    shape_z: Polygon<Draft>,
     cell: PyramidCell,
     source_pins_z: Option<&FxHashSet<(i32, i32)>>,
     flags_buf: &mut PinnedRings,
-    int: &mut IntEmitScratch,
-) {
+    pool: &mut ContourPool,
+    dp: &mut DpScratch,
+) -> Option<Polygon<Draft>> {
     let left = i64::from(cell.tx) * i64::from(TILE_EXTENT_I32);
     let right = (i64::from(cell.tx) + 1) * i64::from(TILE_EXTENT_I32);
     let top = i64::from(cell.ty) * i64::from(TILE_EXTENT_I32);
@@ -501,7 +500,7 @@ pub(super) fn thin_window_runs(
     let buffer = i64::from(TILE_BUFFER_I32);
 
     let mut any_window = false;
-    flags_buf.fill_for_shape(shape_z, |_idx, ring, flags| {
+    let pinned = Pinned::fill(shape_z, flags_buf, |_, ring, flags| {
         let n = ring.len();
         let in_window = |p: IntPoint| {
             near_line(i64::from(p.x), left, buffer)
@@ -527,7 +526,9 @@ pub(super) fn thin_window_runs(
         }
     });
     if any_window {
-        simplify_shape_dp(int, shape_z, WINDOW_DP_TOL, Some(flags_buf));
+        simplify_pinned_dp(pinned, WINDOW_DP_TOL, pool, dp).map(Pinned::unpin)
+    } else {
+        Some(pinned.unpin())
     }
 }
 
@@ -537,19 +538,19 @@ pub(super) fn thin_window_runs(
 // rounds to (128, 2048), inside the left zoom-space strip. Both points fit
 // within that one tile. Rescale carries these flags forward (OR-ing flags
 // on collapsed vertices); rounding must not silently introduce new pins.
-pub(super) fn build_edge_flags(
-    shape: &Shape,
+pub(super) fn build_edge_flags<'a>(
+    shape: &'a Polygon<Fragment>,
     params: &PyramidParams<'_>,
     cell: PyramidCell,
-    out: &mut PinnedRings,
-) {
+    out: &'a mut PinnedRings,
+) -> PinnedRef<'a, Fragment> {
     let tile_size = cell_tile_size_base(params.zooms.grid(), cell.z);
     let buffer = i64::from(TILE_BUFFER_I32) << grid_shift(params.zooms.grid(), cell.z);
     let left = i64::from(cell.tx) * tile_size;
     let right = i64::from(cell.tx + 1) * tile_size;
     let top = i64::from(cell.ty) * tile_size;
     let bottom = i64::from(cell.ty + 1) * tile_size;
-    out.fill_for_shape(shape, |_idx, ring, flags| {
+    out.fill_for(shape, |_, ring, flags| {
         for p in ring {
             let junction = params.pins.is_some_and(|pins| pins.contains(&(p.x, p.y)));
             let edge_window = near_line(i64::from(p.x), left, buffer)
@@ -571,7 +572,7 @@ pub(super) fn build_edge_flags(
                 }
             }
         }
-    });
+    })
 }
 
 fn near_line(v: i64, line: i64, buffer: i64) -> bool {
@@ -619,20 +620,29 @@ mod tests {
         ]]
     }
 
+    fn thin_window_fixture(shape: &Shape, pins: Option<&FxHashSet<(i32, i32)>>) -> Shape {
+        let mut pool = ContourPool::default();
+        let shape = Polygon::copy_from_view(shape, &mut pool);
+        thin_window_runs(
+            shape,
+            WINDOW_CELL,
+            pins,
+            &mut PinnedRings::default(),
+            &mut pool,
+            &mut DpScratch::default(),
+        )
+        .expect("window shape survives")
+        .into_storage()
+    }
+
     #[test]
     fn thin_window_runs_keeps_an_interior_source_junction_and_run_endpoints() {
-        let mut shape = window_thinning_fixture();
+        let shape = window_thinning_fixture();
         let pins = [(INTERIOR_JUNCTION.x, INTERIOR_JUNCTION.y)]
             .into_iter()
             .collect::<FxHashSet<_>>();
 
-        thin_window_runs(
-            &mut shape,
-            WINDOW_CELL,
-            Some(&pins),
-            &mut PinnedRings::default(),
-            &mut IntEmitScratch::new(),
-        );
+        let shape = thin_window_fixture(&shape, Some(&pins));
 
         let mut expected = window_thinning_fixture();
         expected[0].truncate(6);
@@ -641,15 +651,9 @@ mod tests {
 
     #[test]
     fn thin_window_runs_without_source_pins_keeps_the_existing_output() {
-        let mut shape = window_thinning_fixture();
+        let shape = window_thinning_fixture();
 
-        thin_window_runs(
-            &mut shape,
-            WINDOW_CELL,
-            None,
-            &mut PinnedRings::default(),
-            &mut IntEmitScratch::new(),
-        );
+        let shape = thin_window_fixture(&shape, None);
 
         assert_eq!(
             shape,
@@ -834,10 +838,9 @@ mod tests {
         let inter_area: i128 = inter
             .iter()
             .map(|s| {
-                s.iter()
-                    .enumerate()
-                    .map(|(i, r)| {
-                        if i == 0 {
+                s.rings()
+                    .map(|(role, r)| {
+                        if role == RingRole::Outer {
                             signed_area_2x(r).magnitude().get()
                         } else {
                             -signed_area_2x(r).magnitude().get()

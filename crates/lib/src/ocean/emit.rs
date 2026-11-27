@@ -16,13 +16,15 @@ use super::plan::PassWindow;
 use super::policy::{FULL_FILL_FEATURE_ID, ocean_params};
 use super::shapefile::Shapefile;
 use crate::debug::RING_CAP;
-use crate::geometry::poly::boolean::{intersect_rect_into, normalize_into};
+use crate::geometry::overlay::Contour;
+use crate::geometry::poly::IntEmitScratch;
+use crate::geometry::poly::boolean::{intersect_rect_into, normalize_contours_into};
+use crate::geometry::poly::polygon::{Draft, Normalized, Polygon, PolygonView, RingRole};
 use crate::geometry::poly::pyramid::{
-    PyramidEmitKind, PyramidParams, PyramidScratch, PyramidStats, PyramidZooms, RingCapError,
-    emit_shape_pyramid, emit_shape_pyramid_cell, split_for_parallel,
+    FrontierItem, PyramidEmitKind, PyramidParams, PyramidScratch, PyramidStats, PyramidZooms,
+    RingCapError, emit_shape_pyramid, emit_shape_pyramid_cell, split_for_parallel,
 };
-use crate::geometry::poly::space::{IntRect, PyramidCell, quantize_polygon, shape_bbox};
-use crate::geometry::poly::{IntEmitScratch, Shape, Shapes};
+use crate::geometry::poly::space::{IntRect, PyramidCell, quantize_polygon};
 use crate::geometry::polygon::Area;
 use crate::geometry::projection::{MercBbox, Point};
 use crate::mvt::GeomType;
@@ -144,6 +146,46 @@ pub(crate) fn emit_ocean_counters() {
 
 const LARGE_PIECE_VERTICES: usize = 1024;
 
+enum OceanSource {
+    Draft(Polygon<Draft>),
+    Normalized(Polygon<Normalized>),
+}
+
+impl OceanSource {
+    fn vertex_count(&self) -> usize {
+        match self {
+            Self::Draft(p) => p.vertex_count(),
+            Self::Normalized(p) => p.vertex_count(),
+        }
+    }
+
+    #[cfg(test)]
+    fn into_storage(self) -> Vec<Contour> {
+        match self {
+            Self::Draft(p) => p.into_storage(),
+            Self::Normalized(p) => p.into_storage(),
+        }
+    }
+}
+
+impl PolygonView for OceanSource {
+    fn rings(&self) -> impl Iterator<Item = (RingRole, &Contour)> {
+        let (outer, holes) = match self {
+            Self::Draft(p) => (p.outer(), p.holes()),
+            Self::Normalized(p) => (p.outer(), p.holes()),
+        };
+        std::iter::once((RingRole::Outer, outer))
+            .chain(holes.iter().map(|hole| (RingRole::Hole, hole)))
+    }
+
+    fn ring_count(&self) -> usize {
+        match self {
+            Self::Draft(p) => p.ring_count(),
+            Self::Normalized(p) => p.ring_count(),
+        }
+    }
+}
+
 /// Union pre-split source pieces into seam-free shapes: every contour of
 /// every piece goes into one soup, and the overlay engine's nonzero Simplify
 /// re-derives ring roles geometrically. Quantization gives adjacent cells
@@ -154,19 +196,24 @@ const LARGE_PIECE_VERTICES: usize = 1024;
 /// outer with negative holes inside it and disjoint hole interiors satisfies
 /// this invariant. Piece interiors may overlap: the summed winding is positive
 /// exactly where at least one piece contributes positive winding.
-fn union_pieces(pieces: Vec<Shape>) -> Vec<Shape> {
+///
+/// The soup is a contour stream, not a polygon: each piece's rings reach the
+/// overlay in their stored order and winding. Building it through a polygon
+/// builder would orient every piece after the first as a hole, and NonZero
+/// Simplify would subtract it.
+fn union_pieces(pieces: Vec<OceanSource>) -> Vec<OceanSource> {
     if pieces.len() <= 1 {
         return pieces;
     }
-    let contour_count: usize = pieces.iter().map(Vec::len).sum();
-    let mut soup: Shape = Vec::with_capacity(contour_count);
-    for mut piece in pieces {
-        soup.append(&mut piece);
-    }
     let mut scratch = IntEmitScratch::new();
-    let mut merged: Shapes = Vec::new();
-    normalize_into(&mut scratch, soup, Area::ZERO, &mut merged);
-    merged
+    let mut merged = Vec::new();
+    normalize_contours_into(
+        &mut scratch,
+        pieces.iter().flat_map(|p| p.rings().map(|(_, ring)| ring)),
+        Area::ZERO,
+        &mut merged,
+    );
+    merged.into_iter().map(OceanSource::Normalized).collect()
 }
 // Cap each parallel fold accumulator's in-flight payload well below the
 // global sort_budget: with (piece x zoom) fan-out across many rayon workers,
@@ -178,7 +225,7 @@ fn union_pieces(pieces: Vec<Shape>) -> Vec<Shape> {
 const OCEAN_CHUNK_SIZE_LIMIT: usize = 4 * 1024 * 1024;
 
 struct ParsedOceanRecord {
-    pieces: Vec<Shape>,
+    pieces: Vec<OceanSource>,
     shapes_hit: u64,
 }
 
@@ -192,7 +239,7 @@ thread_local! {
 
 enum OceanWorkKind {
     Whole(usize),
-    Cell(PyramidCell, Shapes),
+    Cell(FrontierItem),
 }
 
 struct OceanWorkItem {
@@ -390,7 +437,7 @@ fn process_ocean_shapefile_inner(
             let hit = shapefile.read_polygons(
                 record,
                 |merc_min, merc_max| record_wanted(merc_min, merc_max, data_bounds, band, pass),
-                |outer| quantize_polygon(outer, &[], grid_zoom).is_empty(),
+                |outer| quantize_polygon(outer, &[], grid_zoom).is_none(),
                 |outer, inners| {
                     push_quantized_pieces(
                         scratch,
@@ -416,7 +463,7 @@ fn process_ocean_shapefile_inner(
         .map(|record| record.pieces.len())
         .sum();
 
-    let mut pieces: Vec<Shape> = Vec::with_capacity(parsed_pieces);
+    let mut pieces: Vec<OceanSource> = Vec::with_capacity(parsed_pieces);
     for record in parsed_records {
         pieces.extend(record.pieces);
     }
@@ -451,9 +498,9 @@ fn process_ocean_shapefile_inner(
     if pass.unions() {
         let union_start = std::time::Instant::now();
         let input_pieces = pieces.len();
-        let input_vertices: usize = pieces.iter().map(total_vertices).sum();
+        let input_vertices: usize = pieces.iter().map(OceanSource::vertex_count).sum();
         pieces = union_pieces(pieces);
-        let output_vertices: usize = pieces.iter().map(total_vertices).sum();
+        let output_vertices: usize = pieces.iter().map(OceanSource::vertex_count).sum();
         let union_elapsed = union_start.elapsed();
         eprintln!(
             "  Union: {input_pieces} pieces ({input_vertices} vertices) -> {} shapes ({output_vertices} vertices) in {union_elapsed:.2?}",
@@ -517,7 +564,7 @@ fn process_ocean_shapefile_inner(
         .enumerate()
         .map(|(piece_idx, piece)| {
             let feature_id = piece_idx as u64;
-            if total_vertices(piece) < LARGE_PIECE_VERTICES {
+            if piece.vertex_count() < LARGE_PIECE_VERTICES {
                 return Ok((
                     vec![OceanWorkItem {
                         feature_id,
@@ -549,9 +596,9 @@ fn process_ocean_shapefile_inner(
             acc.flush(&spill);
             let items = cells
                 .into_iter()
-                .map(|(cell, frag)| OceanWorkItem {
+                .map(|item| OceanWorkItem {
                     feature_id,
-                    kind: OceanWorkKind::Cell(cell, frag),
+                    kind: OceanWorkKind::Cell(item),
                 })
                 .collect();
             Ok((items, acc.count))
@@ -602,29 +649,26 @@ fn process_ocean_shapefile_inner(
 
 fn push_quantized_pieces(
     scratch: &mut IntEmitScratch,
-    pieces: &mut Vec<Shape>,
+    pieces: &mut Vec<OceanSource>,
     outer: &[Point],
     inners: &[Vec<Point>],
     max_zoom: u8,
     data_rect: IntRect,
 ) {
-    let shape = quantize_polygon(outer, inners, max_zoom);
-    if shape.is_empty() {
+    let Some(shape) = quantize_polygon(outer, inners, max_zoom) else {
         return;
-    }
+    };
 
     // The common case for an in-bounds extract: the shape lies entirely
     // inside the data bounds - the boolean is an expensive identity.
-    if shape_bbox(&shape).is_some_and(|bb| rect_contains(data_rect, bb)) {
-        pieces.push(shape);
+    if rect_contains(data_rect, shape.bbox()) {
+        pieces.push(OceanSource::Draft(shape));
         return;
     }
 
     let mut clipped = Vec::new();
     intersect_rect_into(scratch, &shape, data_rect, Area::ZERO, &mut clipped);
-    for piece in clipped {
-        pieces.push(piece);
-    }
+    pieces.extend(clipped.into_iter().map(OceanSource::Normalized));
 }
 
 /// Does this pass want a record with these projected bounds? It must overlap
@@ -647,10 +691,6 @@ fn record_wanted(
     band.is_none_or(|band| {
         band::pass_owns_root_range(merc_min.x, merc_min.y, merc_max.x, merc_max.y, band, pass)
     })
-}
-
-fn total_vertices(piece: &Shape) -> usize {
-    piece.iter().map(Vec::len).sum()
 }
 
 /// The record sink for one piece. Zooms shallower than `first_emitted`, the
@@ -691,7 +731,7 @@ fn ocean_sink<'a>(
 #[hotpath::measure]
 fn emit_ocean_piece(
     item: OceanWorkItem,
-    pieces: &[Shape],
+    pieces: &[OceanSource],
     params: &PyramidParams<'_>,
     attrs_bytes: &[u8],
     first_emitted: u8,
@@ -711,8 +751,8 @@ fn emit_ocean_piece(
             OceanWorkKind::Whole(piece_idx) => {
                 emit_shape_pyramid(&pieces[piece_idx], params, &mut scratch, &mut sink)
             }
-            OceanWorkKind::Cell(cell, frag) => {
-                emit_shape_pyramid_cell(cell, frag, params, &mut scratch, &mut sink)
+            OceanWorkKind::Cell(item) => {
+                emit_shape_pyramid_cell(item, params, &mut scratch, &mut sink)
             }
         };
         record_ring_cap_stats(emission.stats);
@@ -734,6 +774,19 @@ fn record_ring_cap_stats(stats: PyramidStats) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
+    use crate::geometry::poly::RawPolygonFixture as Shape;
+
+    fn union_pieces(pieces: Vec<Shape>) -> Vec<Shape> {
+        super::union_pieces(pieces.into_iter().map(draft_source).collect())
+            .into_iter()
+            .map(OceanSource::into_storage)
+            .collect()
+    }
+
+    fn draft_source(shape: Shape) -> OceanSource {
+        OceanSource::Draft(Polygon::from_legacy(shape).expect("valid ocean fixture"))
+    }
+
     use super::super::key::Xxh128;
     use super::super::shapefile::test_files::*;
     use super::*;
@@ -741,6 +794,12 @@ mod tests {
     use crate::geometry::poly::space::buffered_cell_rect_base;
     use std::fs;
     use std::path::Path;
+
+    fn quantize_polygon(outer: &[Point], inners: &[Vec<Point>], zoom: u8) -> Shape {
+        super::quantize_polygon(outer, inners, zoom)
+            .expect("valid ocean fixture")
+            .into_storage()
+    }
 
     const Z0_CELL: PyramidCell = PyramidCell { z: 0, tx: 0, ty: 0 };
 
@@ -754,12 +813,12 @@ mod tests {
     fn ocean_worker_reuses_scratch_across_whole_and_frontier_items() {
         // The square fits inside z1/0/0 and is 300 units wide at z0,
         // above the ocean minimum area at both zooms.
-        let pieces = [vec![vec![
+        let pieces = [draft_source(vec![vec![
             IntPoint::new(600, 600),
             IntPoint::new(1200, 600),
             IntPoint::new(1200, 1200),
             IntPoint::new(600, 1200),
-        ]]];
+        ]])];
         let params = ocean_params(PyramidZooms::new(1, 0, 1).expect("test zooms"), None);
         let mut attrs = Vec::new();
         encode_attrs_bytes(&mut attrs, &[], 1);
@@ -775,7 +834,15 @@ mod tests {
             assert!(!acc.records.is_empty(), "ocean item must emit records");
             (acc.payload, acc.records)
         };
-        let frontier = || OceanWorkKind::Cell(Z0_CELL, pieces.to_vec());
+        let frontier = || {
+            let mut scratch = PyramidScratch::new();
+            let item = split_for_parallel(&pieces[0], &params, 1, &mut scratch, &mut |_, _, _| {})
+                .result
+                .expect("frontier succeeds")
+                .pop()
+                .expect("one item");
+            OceanWorkKind::Cell(item)
+        };
         let whole = emit(OceanWorkKind::Whole(0));
         let cell = emit(frontier());
         assert_eq!(emit(OceanWorkKind::Whole(0)), whole);
@@ -946,6 +1013,35 @@ mod tests {
             Point { x: max_x, y: max_y },
             Point { x: min_x, y: max_y },
         ]
+    }
+
+    #[test]
+    fn union_soup_keeps_piece_outer_winding() {
+        use crate::geometry::poly::ring::signed_area_2x;
+        let pieces = [
+            quantize_polygon(&merc_square(0.25, 0.25, 0.5, 0.5), &[], 7),
+            quantize_polygon(&merc_square(0.5, 0.25, 0.75, 0.5), &[], 7),
+        ];
+        let mut scratch = IntEmitScratch::new();
+        let mut merged = Vec::new();
+        normalize_contours_into(
+            &mut scratch,
+            pieces.iter().flatten(),
+            Area::ZERO,
+            &mut merged,
+        );
+        assert_eq!(merged.len(), 1);
+        // The guard: the union's outer must keep the pieces' positive
+        // winding, so a reversed outer out of the soup path fails here.
+        assert!(merged[0].holes().is_empty());
+        assert!(signed_area_2x(merged[0].outer()).get() > 0);
+        assert_eq!(
+            union_pieces(Vec::from(pieces)),
+            merged
+                .into_iter()
+                .map(Polygon::into_storage)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

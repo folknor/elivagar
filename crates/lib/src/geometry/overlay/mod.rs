@@ -17,6 +17,7 @@
 
 mod port;
 
+use crate::geometry::poly::polygon::{ContourPool, Extracted, Polygon};
 use crate::geometry::polygon::Area;
 use port::FillRule;
 use port::{ContourDirection, IntOverlayOptions, Overlay, OverlayRule};
@@ -24,8 +25,6 @@ use port::{ContourDirection, IntOverlayOptions, Overlay, OverlayRule};
 pub(crate) use port::IntPoint;
 
 pub(crate) type Contour = Vec<IntPoint>;
-pub(crate) type Shape = Vec<Contour>;
-pub(crate) type Shapes = Vec<Shape>;
 
 #[derive(Clone, Copy)]
 pub(crate) enum ShapeType {
@@ -61,41 +60,43 @@ impl BoolOverlay {
             .add_contour(contour, shape_type.into_port_shape_type());
     }
 
-    pub(crate) fn add_shape(&mut self, shape: &Shape, shape_type: ShapeType) {
+    #[cfg(test)]
+    pub(crate) fn add_shape(&mut self, shape: &[Contour], shape_type: ShapeType) {
         self.inner
             .add_shape(shape, shape_type.into_port_shape_type());
     }
 
-    pub(crate) fn overlay_nested(&mut self, rule: BoolRule, out: &mut Shapes) {
+    pub(in crate::geometry) fn overlay_nested(
+        &mut self,
+        rule: BoolRule,
+        out: &mut Vec<Polygon<Extracted>>,
+    ) {
         self.sync_options();
         self.inner
             .overlay_into_nested(rule.into_port_rule(), FillRule::NonZero, out);
     }
 
-    pub(crate) fn simplify_contour_into(&mut self, contour: &[IntPoint], out: &mut Shapes) -> bool {
+    pub(in crate::geometry) fn simplify_contour_into(
+        &mut self,
+        contour: &[IntPoint],
+        out: &mut Vec<Polygon<Extracted>>,
+    ) -> bool {
         self.sync_options();
         self.inner
             .simplify_contour_into(contour, FillRule::NonZero, out)
     }
 
-    pub(crate) fn recycle(&mut self, shapes: &mut Shapes) {
+    #[cfg(test)]
+    pub(in crate::geometry) fn recycle(&mut self, shapes: &mut Vec<Polygon<Extracted>>) {
         self.inner.recycle_shapes(shapes);
     }
 
-    pub(crate) fn take_shape(&mut self, ring_count: usize) -> Shape {
-        self.inner.take_shape(ring_count)
-    }
-
-    pub(crate) fn recycle_owned_shape(&mut self, shape: Shape) {
-        self.inner.recycle_owned_shape(shape);
-    }
-
-    pub(crate) fn recycle_from(&mut self, shapes: &mut Shapes, start: usize) {
-        self.inner.recycle_shapes_from(shapes, start);
-    }
-
-    pub(crate) fn recycle_contours_from(&mut self, shape: &mut Shape, start: usize) {
-        self.inner.recycle_contours_from(shape, start);
+    pub(crate) fn contour_pool(&mut self) -> &mut ContourPool {
+        &mut self
+            .inner
+            .boolean_buffer
+            .get_or_insert_with(Default::default)
+            .pool
     }
 
     fn sync_options(&mut self) {
@@ -133,6 +134,27 @@ fn overlay_options(min_area: Area) -> IntOverlayOptions {
 
 #[cfg(test)]
 mod tests {
+    use crate::geometry::poly::{RawPolygonFixture as Shape, RawPolygonFixtures as Shapes};
+
+    fn project(batch: &[Polygon<Extracted>]) -> Shapes {
+        batch
+            .iter()
+            .map(|p| p.rings().map(|(_, r)| r.clone()).collect())
+            .collect()
+    }
+
+    fn extracted_fixture(rings: Shape) -> Polygon<Extracted> {
+        let mut rings = rings.into_iter();
+        let mut component = Polygon::from_extracted_outer(
+            rings.next().expect("fixture outer"),
+            &mut ContourPool::default(),
+        );
+        for hole in rings {
+            component.push_bound_hole(hole);
+        }
+        component
+    }
+
     use super::*;
     use i_overlay::core::fill_rule::FillRule as OracleFillRule;
     use i_overlay::core::overlay::{
@@ -179,11 +201,11 @@ mod tests {
         // stale shapes in a dirty caller buffer. Production callers recycle
         // the buffer first, so only this test reaches the drain.
         let mut engine = BoolOverlay::new();
-        let mut out: Shapes = vec![vec![vec![
+        let mut out = vec![extracted_fixture(vec![vec![
             IntPoint::new(0, 0),
             IntPoint::new(10, 0),
             IntPoint::new(0, 10),
-        ]]];
+        ]])];
         engine.overlay_nested(BoolRule::Subject, &mut out);
         assert!(out.is_empty());
     }
@@ -281,7 +303,7 @@ mod tests {
         // point-for-point against dev-dep i_overlay.
         let mut rng = Lcg::new(0x1234_5678_9abc_def0);
         let mut engine = BoolOverlay::new();
-        let mut out: Shapes = Vec::new();
+        let mut out = Vec::new();
         for case in 0..2_000_u32 {
             let rings = 1 + rng.usize(6);
             let shape = generated_shape(&mut rng, rings, 64);
@@ -293,19 +315,19 @@ mod tests {
             engine.add_shape(&shape, ShapeType::Subject);
             engine.overlay_nested(BoolRule::Subject, &mut out);
             let expected = oracle_overlay(&shape, None, OracleRule::Subject, OracleSolver::AUTO);
-            assert_eq!(out, expected, "subject case {case}");
+            assert_eq!(project(&out), expected, "subject case {case}");
 
             // Single-contour simplify fast path against the same warm engine,
             // so the pooled ring bodies from the op above are reused here. The
             // None/Some verdict (perfect-and-wound vs reversed/empty/rebuilt)
             // must match the dev-dep exactly, not just the output values.
-            let mut simplified: Shapes = Vec::new();
+            let mut simplified = Vec::new();
             engine.recycle(&mut simplified);
             let port_rebuilt = engine.simplify_contour_into(&shape[0], &mut simplified);
             match oracle_simplify(&shape[0]) {
                 Some(expected) => {
                     assert!(port_rebuilt, "simplify verdict case {case}");
-                    assert_eq!(simplified, expected, "simplify case {case}");
+                    assert_eq!(project(&simplified), expected, "simplify case {case}");
                 }
                 None => assert!(!port_rebuilt, "simplify verdict case {case}"),
             }
@@ -325,7 +347,7 @@ mod tests {
                 OracleRule::Intersect,
                 OracleSolver::AUTO,
             );
-            assert_eq!(out, expected, "intersect case {case}");
+            assert_eq!(project(&out), expected, "intersect case {case}");
         }
         engine.recycle(&mut out);
         assert!(out.is_empty());
@@ -345,7 +367,7 @@ mod tests {
         actual.overlay_nested(BoolRule::Subject, &mut actual_out);
 
         let expected = oracle_overlay(shape, None, OracleRule::Subject, OracleSolver::AUTO);
-        assert_eq!(actual_out, expected);
+        assert_eq!(project(&actual_out), expected);
     }
 
     fn assert_same_intersect(shape: &Shape, clip: &Contour) {
@@ -356,7 +378,7 @@ mod tests {
         actual.overlay_nested(BoolRule::Intersect, &mut actual_out);
 
         let expected = oracle_overlay(shape, Some(clip), OracleRule::Intersect, OracleSolver::AUTO);
-        assert_eq!(actual_out, expected);
+        assert_eq!(project(&actual_out), expected);
     }
 
     fn assert_same_subject_with_solver(
@@ -369,7 +391,7 @@ mod tests {
         let actual_out = actual.overlay(port::OverlayRule::Subject, port::FillRule::NonZero);
 
         let expected = oracle_overlay(shape, None, OracleRule::Subject, oracle_solver);
-        assert_eq!(actual_out, expected);
+        assert_eq!(project(&actual_out), expected);
     }
 
     fn assert_same_intersect_with_solver(
@@ -384,7 +406,7 @@ mod tests {
         let actual_out = actual.overlay(port::OverlayRule::Intersect, port::FillRule::NonZero);
 
         let expected = oracle_overlay(shape, Some(clip), OracleRule::Intersect, oracle_solver);
-        assert_eq!(actual_out, expected);
+        assert_eq!(project(&actual_out), expected);
     }
 
     // Upstream issue 91 inputs (i_overlay tests/issue_91_tests.rs). Both
@@ -457,23 +479,23 @@ mod tests {
         ring
     }
 
-    fn assert_hole_owner(shapes: &Shapes, hole: &[(i32, i32)], outer: &[(i32, i32)]) {
+    fn assert_hole_owner(shapes: &[Polygon<Extracted>], hole: &[(i32, i32)], outer: &[(i32, i32)]) {
         let hole = canonical(&contour(hole));
-        let owners: Vec<&Shape> = shapes
+        let owners: Vec<_> = shapes
             .iter()
-            .filter(|shape| shape.iter().skip(1).any(|ring| canonical(ring) == hole))
+            .filter(|shape| shape.holes().iter().any(|ring| canonical(ring) == hole))
             .collect();
         assert_eq!(owners.len(), 1, "expected exactly one owner: {shapes:?}");
         assert_eq!(
-            canonical(&owners[0][0]),
+            canonical(owners[0].outer()),
             canonical(&contour(outer)),
             "hole attached to the wrong shape: {shapes:?}"
         );
-        let hole_count: usize = shapes.iter().map(|shape| shape.len() - 1).sum();
+        let hole_count: usize = shapes.iter().map(|shape| shape.holes().len()).sum();
         assert_eq!(hole_count, 1);
     }
 
-    fn subject_union(engine: &mut BoolOverlay, shape: &Shape, out: &mut Shapes) {
+    fn subject_union(engine: &mut BoolOverlay, shape: &Shape, out: &mut Vec<Polygon<Extracted>>) {
         engine.clear();
         engine.add_shape(shape, ShapeType::Subject);
         engine.overlay_nested(BoolRule::Subject, out);
@@ -482,7 +504,7 @@ mod tests {
     #[test]
     fn issue_91_touching_shapes_bind_hole_across_tree_threshold() {
         let mut engine = BoolOverlay::new();
-        let mut out = Shapes::new();
+        let mut out = Vec::new();
         for squares in [0, 29, 30, 31] {
             let shape = padded(PANIC_INPUT, squares);
             // Recycle as production callers do, so this test isolates hole
@@ -493,14 +515,14 @@ mod tests {
             assert_eq!(out.len(), outers, "squares={squares}");
             assert_hole_owner(&out, PANIC_INPUT[1], PANIC_INPUT[0]);
             let expected = oracle_overlay(&shape, None, OracleRule::Subject, OracleSolver::AUTO);
-            assert_eq!(out, expected, "squares={squares}");
+            assert_eq!(project(&out), expected, "squares={squares}");
         }
     }
 
     #[test]
     fn issue_91_hole_stays_with_containing_shape() {
         let mut engine = BoolOverlay::new();
-        let mut out = Shapes::new();
+        let mut out = Vec::new();
         for squares in [0, 29, 30, 31] {
             let shape = padded(OWNER_INPUT, squares);
             engine.recycle(&mut out);
@@ -508,12 +530,12 @@ mod tests {
             let outers = usize::try_from(squares).expect("small count") + 2;
             assert_eq!(out.len(), outers, "squares={squares}");
             let owner = canonical(&contour(OWNER_OUTER));
-            let owners = out.iter().filter(|s| canonical(&s[0]) == owner).count();
+            let owners = out.iter().filter(|s| canonical(s.outer()) == owner).count();
             assert_eq!(owners, 1, "expected exactly one matching outer: {out:?}");
-            let hole_count: usize = out.iter().map(|shape| shape.len() - 1).sum();
+            let hole_count: usize = out.iter().map(|shape| shape.holes().len()).sum();
             assert_eq!(hole_count, 0, "squares={squares}");
             let expected = oracle_overlay(&shape, None, OracleRule::Subject, OracleSolver::AUTO);
-            assert_eq!(out, expected, "squares={squares}");
+            assert_eq!(project(&out), expected, "squares={squares}");
         }
     }
 
@@ -535,7 +557,7 @@ mod tests {
 
         let mut rng = Lcg::new(0x0a2e_a5ee_d000_0091);
         let mut engine = BoolOverlay::new();
-        let mut out = Shapes::new();
+        let mut out = Vec::new();
         for case in 0..400_u32 {
             let rings = 1 + rng.usize(6);
             let shape = generated_shape(&mut rng, rings, 48);
@@ -549,8 +571,7 @@ mod tests {
                 run_engine(&mut engine, &shape, clip, &mut out);
                 let areas: Vec<u64> = out
                     .iter()
-                    .flatten()
-                    .map(Vec::as_slice)
+                    .flat_map(|p| p.rings().map(|(_, ring)| ring.as_slice()))
                     .map(ring_area)
                     .step_by(3)
                     .take(3)
@@ -560,7 +581,7 @@ mod tests {
                         engine.min_output_area = Area::from_u64(min_area);
                         run_engine(&mut engine, &shape, clip, &mut out);
                         let expected = oracle_overlay_with_area(&shape, clip, min_area);
-                        assert_eq!(out, expected, "case {case}, min_area {min_area}");
+                        assert_eq!(project(&out), expected, "case {case}, min_area {min_area}");
                     }
                 }
             }
@@ -577,7 +598,7 @@ mod tests {
         engine: &mut BoolOverlay,
         shape: &Shape,
         clip: Option<&Contour>,
-        out: &mut Shapes,
+        out: &mut Vec<Polygon<Extracted>>,
     ) {
         engine.clear();
         engine.add_shape(shape, ShapeType::Subject);
@@ -592,9 +613,12 @@ mod tests {
     fn assert_same_with_area(shape: &Shape, clip: Option<&Contour>, min_area: u64) {
         let mut engine = BoolOverlay::new();
         engine.min_output_area = Area::from_u64(min_area);
-        let mut out = Shapes::new();
+        let mut out = Vec::new();
         run_engine(&mut engine, shape, clip, &mut out);
-        assert_eq!(out, oracle_overlay_with_area(shape, clip, min_area));
+        assert_eq!(
+            project(&out),
+            oracle_overlay_with_area(shape, clip, min_area)
+        );
     }
 
     fn oracle_overlay_with_area(shape: &Shape, clip: Option<&Contour>, min_area: u64) -> Shapes {
@@ -636,18 +660,18 @@ mod tests {
     fn engine_output_replaces_a_dirty_buffer() {
         // Every entry point must replace `out`, never append to it: hole
         // binding scans all of `out`, so a stale shape could steal a hole.
-        let dirty = || -> Shapes {
+        let dirty = || -> Vec<Polygon<Extracted>> {
             let mut shapes = padded(PANIC_INPUT, 31)
                 .into_iter()
-                .map(|ring| vec![ring])
-                .collect::<Shapes>();
-            shapes.push(vec![rect(4000, 3400, 4200, 3500)]);
+                .map(|ring| extracted_fixture(vec![ring]))
+                .collect::<Vec<_>>();
+            shapes.push(extracted_fixture(vec![rect(4000, 3400, 4200, 3500)]));
             shapes
         };
         let mut engine = BoolOverlay::new();
 
         let panic_case = padded(PANIC_INPUT, 30);
-        let mut clean = Shapes::new();
+        let mut clean = Vec::new();
         subject_union(&mut engine, &panic_case, &mut clean);
         let mut out = dirty();
         subject_union(&mut engine, &panic_case, &mut out);
@@ -667,14 +691,14 @@ mod tests {
         cw.reverse();
         let mut out = dirty();
         assert!(engine.simplify_contour_into(&cw, &mut out));
-        let mut clean = Shapes::new();
+        let mut clean = Vec::new();
         assert!(engine.simplify_contour_into(&cw, &mut clean));
         assert_eq!(out, clean, "reversed simplify");
 
         let flat = contour(&[(0, 0), (5, 0), (10, 0), (5, 0)]);
         let mut out = dirty();
         let rebuilt = engine.simplify_contour_into(&flat, &mut out);
-        let mut clean = Shapes::new();
+        let mut clean = Vec::new();
         assert_eq!(engine.simplify_contour_into(&flat, &mut clean), rebuilt);
         assert_eq!(out, clean, "collapsing simplify");
         assert!(out.is_empty(), "collapsing simplify: {out:?}");
@@ -686,7 +710,7 @@ mod tests {
         // hole binding on both sides of the 32-outer threshold, empty output,
         // collapse, and plain holes, each checked against the oracle.
         let mut engine = BoolOverlay::new();
-        let mut out = Shapes::new();
+        let mut out = Vec::new();
         let flat: Shape = vec![contour(&[(0, 0), (5, 0), (10, 0), (5, 0)])];
         let square_with_hole = vec![rect(0, 0, 100, 100), {
             let mut hole = rect(40, 40, 60, 60);
@@ -708,7 +732,7 @@ mod tests {
             for (step, shape) in sequence.iter().enumerate() {
                 subject_union(&mut engine, shape, &mut out);
                 let expected = oracle_overlay(shape, None, OracleRule::Subject, OracleSolver::AUTO);
-                assert_eq!(out, expected, "round {round}, step {step}");
+                assert_eq!(project(&out), expected, "round {round}, step {step}");
             }
         }
     }

@@ -1,6 +1,7 @@
 //! Integer polygon emission on the base and zoom grids.
 //!
-//! OSM and ocean shapes use the same [`pyramid`] for polygon emission.
+//! OSM and ocean inputs use the same [`pyramid`] for polygon emission.
+//! [`polygon::Polygon`] carries the ring roles and pipeline state.
 //! [`space`] quantizes once on the chosen base grid in MVT extent units and
 //! rescales to lower zooms. [`ring`] handles ring cleanup, orientation, area
 //! and pin masks. [`simplify`] provides integer simplification and thinning.
@@ -11,13 +12,20 @@
 pub(crate) mod boolean;
 mod clip_rect;
 mod encode;
+pub(crate) mod polygon;
 pub(crate) mod pyramid;
 pub(crate) mod ring;
 mod simplify;
 pub(crate) mod space;
 
+pub(crate) use super::overlay::IntPoint;
 use super::overlay::{BoolOverlay, Contour};
-pub(crate) use super::overlay::{IntPoint, Shape, Shapes};
+
+// Raw test input and point-for-point projections for the differential oracles.
+#[cfg(test)]
+pub(crate) type RawPolygonFixture = Vec<Contour>;
+#[cfg(test)]
+pub(crate) type RawPolygonFixtures = Vec<RawPolygonFixture>;
 use simplify::{DpScratch, VwScratch};
 use std::ops::Range;
 
@@ -47,23 +55,24 @@ impl IntEmitScratch {
         }
     }
 
-    fn recycle_shapes(&mut self, shapes: &mut Shapes) {
-        self.overlay.recycle(shapes);
+    fn recycle_batch<St>(&mut self, batch: &mut Vec<polygon::Polygon<St>>) {
+        let pool = self.overlay.contour_pool();
+        for polygon in batch.drain(..) {
+            pool.recycle(polygon.into_storage());
+        }
     }
 
-    fn take_shape(&mut self, ring_count: usize) -> Shape {
-        self.overlay.take_shape(ring_count)
+    #[cfg(test)]
+    fn take_shape(&mut self, ring_count: usize) -> RawPolygonFixture {
+        let pool = self.overlay.contour_pool();
+        let mut shell = pool.take_shell(ring_count);
+        for _ in 0..ring_count {
+            shell.push(pool.take_contour(0));
+        }
+        shell
     }
 
-    fn recycle_owned_shape(&mut self, shape: Shape) {
-        self.overlay.recycle_owned_shape(shape);
-    }
-
-    fn recycle_shapes_from(&mut self, shapes: &mut Shapes, start: usize) {
-        self.overlay.recycle_from(shapes, start);
-    }
-
-    fn recycle_contours_from(&mut self, shape: &mut Shape, start: usize) {
-        self.overlay.recycle_contours_from(shape, start);
+    fn recycle_polygon<St>(&mut self, polygon: polygon::Polygon<St>) {
+        self.overlay.contour_pool().recycle(polygon.into_storage());
     }
 }

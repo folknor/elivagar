@@ -1,6 +1,7 @@
+use super::polygon::Polygon;
 use super::ring::signed_area_2x;
-use super::{IntPoint, Shape, Shapes};
-use crate::geometry::polygon::{self, RingOrientation};
+use super::{IntPoint, RawPolygonFixture as Shape, RawPolygonFixtures as Shapes};
+use crate::geometry::polygon;
 use i_overlay::core::fill_rule::FillRule;
 use i_overlay::core::overlay::{IntOverlayOptions, Overlay, ShapeType};
 use i_overlay::core::overlay_rule::OverlayRule;
@@ -14,15 +15,11 @@ pub(super) fn square_shape(min: i32, max: i32) -> Shape {
     vec![vec![p(min, min), p(max, min), p(max, max), p(min, max)]]
 }
 
-pub(super) fn assert_winding(shape: &Shape) {
-    assert_eq!(
-        polygon::ring_role(signed_area_2x(&shape[0])),
-        Some(RingOrientation::Positive)
-    );
-    for hole in &shape[1..] {
+pub(super) fn assert_winding<St>(shape: &Polygon<St>) {
+    for (role, ring) in shape.rings() {
         assert_eq!(
-            polygon::ring_role(signed_area_2x(hole)),
-            Some(RingOrientation::Negative)
+            polygon::ring_orientation(signed_area_2x(ring)),
+            Some(role.orientation()),
         );
     }
 }

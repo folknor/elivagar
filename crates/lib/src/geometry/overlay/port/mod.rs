@@ -27,12 +27,14 @@ pub(super) use extract::OverlayRule;
 pub(crate) use point::IntPoint;
 
 use crate::geometry::overlay::port::extract::BooleanExtractionBuffer;
-use crate::geometry::overlay::port::extract::{IntContour, IntShape, IntShapes};
+#[cfg(test)]
+use crate::geometry::overlay::port::extract::IntContour;
 use crate::geometry::overlay::port::fill::GraphBuilder;
 use crate::geometry::overlay::port::segment::BuildSegments;
 use crate::geometry::overlay::port::segment::Segment;
 use crate::geometry::overlay::port::segment::ShapeCountBoolean;
 use crate::geometry::overlay::port::split::SplitSolver;
+use crate::geometry::poly::polygon::{Extracted, Polygon};
 
 /// Configuration options for polygon Boolean operations using [`Overlay`].
 ///
@@ -114,6 +116,7 @@ impl Overlay {
     /// - `contours`: An array of `IntContour` instances to be added to the overlay.
     /// - `shape_type`: Specifies the role of the added paths in the overlay operation, either as `Subject` or `Clip`.
     #[inline]
+    #[cfg(test)]
     pub fn add_contours(&mut self, contours: &[IntContour], shape_type: ShapeType) {
         for contour in contours {
             self.add_contour(contour, shape_type);
@@ -121,10 +124,11 @@ impl Overlay {
     }
 
     /// Adds a single shape to the overlay as either a subject or clip shape.
-    /// - `shape`: A reference to a `IntShape` instance to be added.
+    /// - `shape`: Input contours in their original traversal order.
     /// - `shape_type`: Specifies the role of the added shape in the overlay operation, either as `Subject` or `Clip`.
     #[inline]
-    pub fn add_shape(&mut self, shape: &IntShape, shape_type: ShapeType) {
+    #[cfg(test)]
+    pub fn add_shape(&mut self, shape: &[IntContour], shape_type: ShapeType) {
         self.add_contours(shape, shape_type);
     }
 
@@ -133,34 +137,9 @@ impl Overlay {
         self.segments.clear();
     }
 
-    pub fn recycle_shapes(&mut self, shapes: &mut IntShapes) {
+    pub fn recycle_shapes(&mut self, shapes: &mut Vec<Polygon<Extracted>>) {
         let mut buffer = self.boolean_buffer.take().unwrap_or_default();
         buffer.recycle_shapes(shapes);
-        self.boolean_buffer = Some(buffer);
-    }
-
-    pub fn take_shape(&mut self, ring_count: usize) -> IntShape {
-        let mut buffer = self.boolean_buffer.take().unwrap_or_default();
-        let shape = buffer.take_shape(ring_count);
-        self.boolean_buffer = Some(buffer);
-        shape
-    }
-
-    pub fn recycle_owned_shape(&mut self, shape: IntShape) {
-        let mut buffer = self.boolean_buffer.take().unwrap_or_default();
-        buffer.recycle_owned_shape(shape);
-        self.boolean_buffer = Some(buffer);
-    }
-
-    pub fn recycle_shapes_from(&mut self, shapes: &mut IntShapes, start: usize) {
-        let mut buffer = self.boolean_buffer.take().unwrap_or_default();
-        buffer.recycle_shapes_from(shapes, start);
-        self.boolean_buffer = Some(buffer);
-    }
-
-    pub fn recycle_contours_from(&mut self, shape: &mut IntShape, start: usize) {
-        let mut buffer = self.boolean_buffer.take().unwrap_or_default();
-        buffer.recycle_contours_from(shape, start);
         self.boolean_buffer = Some(buffer);
     }
 
@@ -183,20 +162,19 @@ impl Overlay {
     /// ### Parameters:
     /// - `overlay_rule`: The boolean operation rule to apply, determining how shapes are combined or subtracted.
     /// - `fill_rule`: Specifies the rule for determining filled areas within the shapes, influencing how the resulting graph represents intersections and unions.
-    /// - Returns: A vector of `IntShape` that meet the specified area criteria, representing the cleaned-up geometric result.
-    /// # Shape Representation
-    /// The output is a `IntShapes`, where:
-    /// - The outer `Vec<IntShape>` represents a set of shapes.
-    /// - Each shape `Vec<IntContour>` represents a collection of contours, where the first contour is the outer boundary, and all subsequent contours are holes in this boundary.
-    /// - Each path `Vec<IntPoint>` is a sequence of points, forming a closed path.
     ///
-    /// Note: Outer boundary paths have a counterclockwise order, and holes have a clockwise order.
+    /// Each output `Polygon<Extracted>` carries one outer and its bound
+    /// holes. Rings keep the configured winding and omit a closing duplicate.
     ///
     /// Allocating convenience wrapper over `overlay_into_nested`; production
     /// goes through the `_into` path, this survives for the oracle tests.
     #[allow(dead_code)]
     #[inline]
-    pub fn overlay(&mut self, overlay_rule: OverlayRule, fill_rule: FillRule) -> IntShapes {
+    pub fn overlay(
+        &mut self,
+        overlay_rule: OverlayRule,
+        fill_rule: FillRule,
+    ) -> Vec<Polygon<Extracted>> {
         let mut out = Vec::new();
         self.overlay_into_nested(overlay_rule, fill_rule, &mut out);
         out
@@ -213,7 +191,7 @@ impl Overlay {
         &mut self,
         overlay_rule: OverlayRule,
         fill_rule: FillRule,
-        out: &mut IntShapes,
+        out: &mut Vec<Polygon<Extracted>>,
     ) {
         self.recycle_shapes(out);
         self.split_solver
