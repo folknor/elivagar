@@ -1,5 +1,6 @@
 // Land coverage layers: land, sites, buildings, addresses.
 
+use super::matcher::{KindRow, kind_rows};
 use super::osm_value;
 use super::*;
 use smallvec::{SmallVec, smallvec};
@@ -134,16 +135,22 @@ fn land_layer_match(kind: LandKind, geom_expect: GeomExpect) -> LayerMatch {
     }
 }
 
-pub(super) fn match_land(tags: &Tags<'_>, out: &mut Hits) {
-    if let Some(kind) = land_match(tags) {
+pub(super) fn match_land(tags: &Tags<'_>, geom: OsmGeomType, out: &mut Hits) {
+    if matches!(geom, OsmGeomType::ClosedWay | OsmGeomType::MultiPolygon)
+        && let Some(kind) = land_match(tags)
+    {
         out.push(land_layer_match(kind, GeomExpect::Polygon));
+    }
+    if matches!(geom, OsmGeomType::OpenWay | OsmGeomType::ClosedWay)
+        && tags.has_value("natural", "cliff")
+    {
+        out.push(land_layer_match(LandKind::Cliff, GeomExpect::Line));
     }
 }
 
-pub(super) fn match_land_lines(tags: &Tags<'_>, out: &mut Hits) {
-    if tags.has_value("natural", "cliff") {
-        out.push(land_layer_match(LandKind::Cliff, GeomExpect::Line));
-    }
+pub(super) fn recover_paint_rank(attrs: &RankAttributes<'_>) -> Result<u8, RankError> {
+    let kind = LandKind::from_name(attrs.kind).ok_or(RankError::UnknownLandKind)?;
+    Ok(kind.paint_rank())
 }
 
 /// Tag precedence: amenity, landuse, leisure, natural, then wetland. The
@@ -249,18 +256,6 @@ fn land_match_wetland(v: &str) -> Option<LandKind> {
 // Sites
 // ---------------------------------------------------------------------------
 
-pub(super) fn match_sites(tags: &Tags<'_>, out: &mut Hits) {
-    if let Some(kind) = sites_kind(tags) {
-        out.push(LayerMatch {
-            layer: Layer::Sites,
-            min_zoom: 14,
-            geom_expect: GeomExpect::Polygon,
-            paint_rank: 0,
-            attrs: smallvec![attr_kind(kind)],
-        });
-    }
-}
-
 wire_kinds! {
     /// `kind` of sites.
     pub(super) enum SiteKind {
@@ -276,25 +271,18 @@ wire_kinds! {
     }
 }
 
-fn sites_kind(tags: &Tags<'_>) -> Option<SiteKind> {
-    use SiteKind as K;
-    transport::first_tag_match(
-        tags,
-        &[
-            ("military", "danger_area", K::DangerArea),
-            // OSM uses sports_centre, while the Shortbread sites fixture names
-            // its kind sports_center. Match the OSM tag and emit the fixture kind.
-            ("leisure", "sports_centre", K::SportsCenter),
-            ("landuse", "construction", K::Construction),
-            ("amenity", "bicycle_parking", K::BicycleParking),
-            ("amenity", "college", K::College),
-            ("amenity", "hospital", K::Hospital),
-            ("amenity", "parking", K::Parking),
-            ("amenity", "prison", K::Prison),
-            ("amenity", "university", K::University),
-        ],
-    )
-}
+// Match the OSM spelling sports_centre and emit the Shortbread kind sports_center.
+pub(super) const SITES: &[KindRow] = kind_rows![
+    ("military", "danger_area", SiteKind::DangerArea),
+    ("leisure", "sports_centre", SiteKind::SportsCenter),
+    ("landuse", "construction", SiteKind::Construction),
+    ("amenity", "bicycle_parking", SiteKind::BicycleParking),
+    ("amenity", "college", SiteKind::College),
+    ("amenity", "hospital", SiteKind::Hospital),
+    ("amenity", "parking", SiteKind::Parking),
+    ("amenity", "prison", SiteKind::Prison),
+    ("amenity", "university", SiteKind::University),
+];
 
 // ---------------------------------------------------------------------------
 // Buildings
@@ -316,7 +304,7 @@ pub(super) fn match_buildings(tags: &Tags<'_>, out: &mut Hits) {
         }
         out.push(LayerMatch {
             layer: Layer::Buildings,
-            min_zoom: 14,
+            min_zoom: Layer::Buildings.min_zoom(),
             geom_expect: GeomExpect::Polygon,
             paint_rank: 0,
             attrs,
@@ -337,7 +325,7 @@ fn is_poi_element(tags: &Tags<'_>) -> bool {
     crate::pois::would_match_poi(tags)
 }
 
-fn match_addresses(tags: &Tags<'_>, geom_expect: GeomExpect, out: &mut Hits) {
+pub(super) fn match_addresses(tags: &Tags<'_>, geom: OsmGeomType, out: &mut Hits) {
     if is_poi_element(tags) {
         return;
     }
@@ -355,19 +343,11 @@ fn match_addresses(tags: &Tags<'_>, geom_expect: GeomExpect, out: &mut Hits) {
     }
     out.push(LayerMatch {
         layer: Layer::Addresses,
-        min_zoom: 14,
-        geom_expect,
+        min_zoom: Layer::Addresses.min_zoom(),
+        geom_expect: Layer::Addresses.point_geom_expect(geom),
         paint_rank: 0,
         attrs,
     });
-}
-
-pub(super) fn match_addresses_point(tags: &Tags<'_>, out: &mut Hits) {
-    match_addresses(tags, GeomExpect::Point, out);
-}
-
-pub(super) fn match_addresses_polygon(tags: &Tags<'_>, out: &mut Hits) {
-    match_addresses(tags, Layer::Addresses.polygon_point_geom_expect(), out);
 }
 
 #[cfg(test)]

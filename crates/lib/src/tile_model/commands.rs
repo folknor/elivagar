@@ -1,4 +1,4 @@
-//! The one MVT geometry command decoder.
+//! The shared tile geometry command codec.
 //!
 //! Every reader of an MVT command stream in the crate - the `tile_detail`
 //! surface brokkr hashes, `verify`, `svg`, `diag`, the line merger, the MLT
@@ -26,6 +26,19 @@
 use std::fmt;
 
 use protohoggr::Cursor;
+
+#[inline]
+pub(crate) fn zigzag(v: i32) -> u32 {
+    #[allow(clippy::cast_sign_loss)]
+    {
+        ((v << 1) ^ (v >> 31)) as u32
+    }
+}
+
+#[inline]
+pub(crate) fn command(id: u32, count: u32) -> u32 {
+    id | (count << 3)
+}
 
 /// The three MVT geometry commands. Any other id is a decode error.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -1,7 +1,8 @@
-// Shortbread vector tile schema - hardcoded Rust implementation.
+// Shortbread vector tile schema - compiled Rust profile.
 //
 // Reference: <https://shortbread.geofabrik.de/>
-// No YAML parsing - every layer, filter, and attribute mapping is compiled code.
+// PROFILE declares dispatch and metadata. Layer modules define the tag rows
+// and the classification and attribute functions used by the table.
 //
 // Layer matching is split by domain:
 //   water.rs      - water polygons/lines/labels, dam, pier
@@ -52,15 +53,19 @@ macro_rules! wire_kinds {
                     $(Self::$variant => $wire,)+
                 }
             }
+
+            const fn kind_id(self) -> crate::wire_format::KindId {
+                match self {
+                    $(Self::$variant => const { crate::wire_format::KindId::interned($wire) },)+
+                }
+            }
         }
 
         impl crate::shortbread::sealed::Sealed for $name {}
 
         impl crate::shortbread::WireKind for $name {
             fn kind_id(self) -> crate::wire_format::KindId {
-                match self {
-                    $(Self::$variant => const { crate::wire_format::KindId::interned($wire) },)+
-                }
+                Self::kind_id(self)
             }
         }
 
@@ -86,8 +91,8 @@ mod sealed {
     pub(crate) trait Sealed {}
 }
 
-/// A `kind` value declared by `wire_kinds!`. The only way to build a `kind`
-/// attribute is `attr_kind`, which takes one of these.
+/// A `kind` value declared by `wire_kinds!`. The typed attribute constructor
+/// takes one of these, and the profile's tag rows store their interned IDs.
 pub(crate) trait WireKind: sealed::Sealed + Copy {
     fn kind_id(self) -> crate::wire_format::KindId;
 }
@@ -274,6 +279,7 @@ attr_keys! {
 mod attrs;
 pub(crate) mod boundaries;
 mod land;
+mod matcher;
 pub(crate) mod osm_value;
 mod place_labels;
 pub(crate) mod pois;
@@ -282,6 +288,7 @@ mod transport;
 mod water;
 
 pub(crate) use attrs::{attr_bool, attr_dyn, attr_float, attr_int, attr_kind, name_attrs};
+use matcher::{Matcher, Shape, TagMatcher, first_tag_match};
 
 // ---------------------------------------------------------------------------
 // Data types
@@ -328,13 +335,32 @@ impl PolygonPointStrategy {
     }
 }
 
-macro_rules! geometry_matches {
-    ($geom_type:expr;) => {
+type PaintRank = fn(&RankAttributes<'_>) -> Result<u8, RankError>;
+
+struct LayerSpec {
+    layer: Layer,
+    name: &'static str,
+    tile_order: u8,
+    min_zoom: u8,
+    fanout_cap: bool,
+    accepts: &'static [OsmGeomType],
+    polygon_point: Option<PolygonPointStrategy>,
+    fields: &'static [AttrKey],
+    matcher: Matcher,
+    paint_rank: Option<PaintRank>,
+}
+
+impl LayerSpec {
+    const fn accepts(&self, geom: OsmGeomType) -> bool {
+        let mut index = 0;
+        while index < self.accepts.len() {
+            if self.accepts[index] as u8 == geom as u8 {
+                return true;
+            }
+            index += 1;
+        }
         false
-    };
-    ($geom_type:expr; $first:ident $(, $rest:ident)*) => {
-        matches!($geom_type, OsmGeomType::$first $(| OsmGeomType::$rest)*)
-    };
+    }
 }
 
 // This list is in archived MVT tile order. The explicit order is checked
@@ -349,7 +375,9 @@ macro_rules! define_layers {
             fanout_cap = $fanout_cap:literal,
             accepts = [$($accepted_geom:ident),*],
             polygon_point = $polygon_point:expr,
-            fields = [$($field:ident),*];
+            fields = [$($field:ident),*],
+            matcher = $matcher:expr,
+            paint_rank = $paint_rank:expr;
         )*
     ) => {
         const LAYER_COUNT: usize = [$(stringify!($variant)),*].len();
@@ -363,43 +391,52 @@ macro_rules! define_layers {
             $($variant = $id,)*
         }
 
+        static PROFILE: [LayerSpec; LAYER_COUNT] = [
+            $(LayerSpec {
+                layer: Layer::$variant,
+                name: $name,
+                tile_order: $tile_order,
+                min_zoom: $min_zoom,
+                fanout_cap: $fanout_cap,
+                accepts: &[$(OsmGeomType::$accepted_geom),*],
+                polygon_point: $polygon_point,
+                fields: &[$(AttrKey::$field),*],
+                matcher: $matcher,
+                paint_rank: $paint_rank,
+            },)*
+        ];
+
         impl Layer {
+            const fn spec(self) -> &'static LayerSpec {
+                &PROFILE[self as usize]
+            }
+
             /// All layers in archived MVT tile order.
             pub const ALL: [Layer; LAYER_COUNT] = [$(Self::$variant),*];
 
             /// MVT tile order. This currently matches the wire ID.
             pub const fn tile_order(self) -> u8 {
-                match self {
-                    $(Self::$variant => $tile_order,)*
-                }
+                self.spec().tile_order
             }
 
             /// Minimum zoom floor for features in this layer.
             pub const fn min_zoom(self) -> u8 {
-                match self {
-                    $(Self::$variant => $min_zoom,)*
-                }
+                self.spec().min_zoom
             }
 
             /// Whether OSM polygon emission consults this layer's fanout cap.
             pub const fn supports_fanout_cap(self) -> bool {
-                match self {
-                    $(Self::$variant => $fanout_cap,)*
-                }
+                self.spec().fanout_cap
             }
 
             /// Whether this layer's matcher accepts this OSM geometry kind.
             pub(crate) const fn accepts(self, geom_type: OsmGeomType) -> bool {
-                match self {
-                    $(Self::$variant => geometry_matches!(geom_type; $($accepted_geom),*),)*
-                }
+                self.spec().accepts(geom_type)
             }
 
             /// Area point placement policy for point features derived from polygons.
             pub(crate) const fn polygon_point_strategy(self) -> Option<PolygonPointStrategy> {
-                match self {
-                    $(Self::$variant => $polygon_point,)*
-                }
+                self.spec().polygon_point
             }
 
             /// Current coarse geometry expectation used by the emitter.
@@ -410,11 +447,18 @@ macro_rules! define_layers {
                 }
             }
 
+            /// The point geometry for a layer accepting both nodes and areas.
+            fn point_geom_expect(self, geom: OsmGeomType) -> GeomExpect {
+                if geom == OsmGeomType::Node {
+                    GeomExpect::Point
+                } else {
+                    self.polygon_point_geom_expect()
+                }
+            }
+
             /// MVT layer name string.
             pub const fn name(self) -> &'static str {
-                match self {
-                    $(Self::$variant => $name,)*
-                }
+                self.spec().name
             }
 
             /// Parse an MVT layer name into a Layer variant.
@@ -426,9 +470,7 @@ macro_rules! define_layers {
             }
 
             pub(crate) const fn allowed_keys(self) -> &'static [AttrKey] {
-                match self {
-                    $(Self::$variant => &[$(AttrKey::$field),*],)*
-                }
+                self.spec().fields
             }
 
             /// Canonical TileJSON field map. Numeric types share Number.
@@ -462,107 +504,176 @@ define_layers! {
     WaterPolygons = 0, "water_polygons",
         tile_order = 0, min_zoom = 4, fanout_cap = true,
         accepts = [ClosedWay, MultiPolygon], polygon_point = None,
-        fields = [Kind];
+        fields = [Kind],
+        matcher = Matcher::Rows(TagMatcher::new(water::WATER_POLYGONS, Shape::Polygon)),
+        paint_rank = None;
     WaterPolygonsLabels = 1, "water_polygons_labels",
         tile_order = 1, min_zoom = 4, fanout_cap = false,
         accepts = [ClosedWay, MultiPolygon], polygon_point = Some(PolygonPointStrategy::Centroid),
-        fields = [Kind, Name, NameEn, NameDe];
+        fields = [Kind, Name, NameEn, NameDe],
+        matcher = Matcher::Rows(
+            TagMatcher::new(water::WATER_POLYGONS, Shape::Point).named().zoom_floor(14),
+        ),
+        paint_rank = None;
     WaterLines = 2, "water_lines",
         tile_order = 2, min_zoom = 9, fanout_cap = false,
         accepts = [OpenWay, ClosedWay], polygon_point = None,
-        fields = [Kind, Tunnel, Bridge];
+        fields = [Kind, Tunnel, Bridge],
+        matcher = Matcher::Rows(
+            TagMatcher::new(water::WATER_LINES, Shape::Line).with_attrs(water::append_flags),
+        ),
+        paint_rank = None;
     WaterLinesLabels = 3, "water_lines_labels",
         tile_order = 3, min_zoom = 9, fanout_cap = false,
         accepts = [OpenWay, ClosedWay], polygon_point = None,
-        fields = [Kind, Tunnel, Bridge, Name, NameEn, NameDe];
+        fields = [Kind, Tunnel, Bridge, Name, NameEn, NameDe],
+        matcher = Matcher::Rows(
+            TagMatcher::new(water::WATER_LINES, Shape::Line)
+                .named().zoom_floor(12).with_attrs(water::append_flags),
+        ),
+        paint_rank = None;
     DamLines = 4, "dam_lines",
         tile_order = 4, min_zoom = 12, fanout_cap = false,
         accepts = [OpenWay, ClosedWay], polygon_point = None,
-        fields = [Kind];
+        fields = [Kind],
+        matcher = Matcher::Rows(TagMatcher::new(water::DAMS, Shape::Line).any_value()),
+        paint_rank = None;
     DamPolygons = 5, "dam_polygons",
         tile_order = 5, min_zoom = 12, fanout_cap = true,
         accepts = [ClosedWay, MultiPolygon], polygon_point = None,
-        fields = [Kind];
+        fields = [Kind],
+        matcher = Matcher::Rows(TagMatcher::new(water::DAMS, Shape::Polygon).any_value()),
+        paint_rank = None;
     PierLines = 6, "pier_lines",
         tile_order = 6, min_zoom = 12, fanout_cap = false,
         accepts = [OpenWay, ClosedWay], polygon_point = None,
-        fields = [Kind];
+        fields = [Kind],
+        matcher = Matcher::Rows(TagMatcher::new(water::PIERS, Shape::Line)),
+        paint_rank = None;
     PierPolygons = 7, "pier_polygons",
         tile_order = 7, min_zoom = 12, fanout_cap = true,
         accepts = [ClosedWay, MultiPolygon], polygon_point = None,
-        fields = [Kind];
+        fields = [Kind],
+        matcher = Matcher::Rows(TagMatcher::new(water::PIERS, Shape::Polygon)),
+        paint_rank = None;
     Boundaries = 8, "boundaries",
         tile_order = 8, min_zoom = 0, fanout_cap = false,
         accepts = [OpenWay, ClosedWay], polygon_point = None,
-        fields = [AdminLevel, Maritime, Disputed];
+        fields = [AdminLevel, Maritime, Disputed],
+        matcher = Matcher::Element(|tags, _, boundary, out| {
+            boundaries::match_boundaries_line(tags, boundary, out);
+        }),
+        paint_rank = None;
     BoundaryLabels = 9, "boundary_labels",
         tile_order = 9, min_zoom = 2, fanout_cap = false,
         accepts = [ClosedWay, MultiPolygon], polygon_point = Some(PolygonPointStrategy::PointOnSurface),
-        fields = [AdminLevel, WayArea, Name, NameEn, NameDe];
+        fields = [AdminLevel, WayArea, Name, NameEn, NameDe],
+        matcher = Matcher::Tags(boundaries::match_boundary_labels),
+        paint_rank = None;
     PlaceLabels = 10, "place_labels",
         tile_order = 10, min_zoom = 4, fanout_cap = false,
         accepts = [Node], polygon_point = None,
-        fields = [Kind, Population, Name, NameEn, NameDe];
+        fields = [Kind, Population, Name, NameEn, NameDe],
+        matcher = Matcher::Tags(place_labels::match_place_labels),
+        paint_rank = None;
     Land = 11, "land",
         tile_order = 11, min_zoom = 7, fanout_cap = true,
         accepts = [OpenWay, ClosedWay, MultiPolygon], polygon_point = None,
-        fields = [Kind];
+        fields = [Kind],
+        matcher = Matcher::Element(|tags, geom, _, out| land::match_land(tags, geom, out)),
+        paint_rank = Some(land::recover_paint_rank);
     Sites = 12, "sites",
         tile_order = 12, min_zoom = 14, fanout_cap = true,
         accepts = [ClosedWay, MultiPolygon], polygon_point = None,
-        fields = [Kind];
+        fields = [Kind],
+        matcher = Matcher::Rows(TagMatcher::new(land::SITES, Shape::Polygon).any_value()),
+        paint_rank = None;
     Buildings = 13, "buildings",
         tile_order = 13, min_zoom = 14, fanout_cap = true,
         accepts = [ClosedWay, MultiPolygon], polygon_point = None,
-        fields = [Height, MinHeight, BuildingLevels];
+        fields = [Height, MinHeight, BuildingLevels],
+        matcher = Matcher::Tags(land::match_buildings),
+        paint_rank = None;
     Addresses = 14, "addresses",
         tile_order = 14, min_zoom = 14, fanout_cap = false,
         accepts = [Node, ClosedWay, MultiPolygon], polygon_point = Some(PolygonPointStrategy::CentroidIfConvex),
-        fields = [Housename, Housenumber];
+        fields = [Housename, Housenumber],
+        matcher = Matcher::Element(|tags, geom, _, out| land::match_addresses(tags, geom, out)),
+        paint_rank = None;
     Streets = 15, "streets",
         tile_order = 15, min_zoom = 5, fanout_cap = false,
         accepts = [OpenWay, ClosedWay], polygon_point = None,
-        fields = [Kind, Link, Rail, Tunnel, Bridge, Oneway, OnewayReverse, Tracktype, Surface, Service, Bicycle, Horse];
+        fields = [Kind, Link, Rail, Tunnel, Bridge, Oneway, OnewayReverse, Tracktype, Surface, Service, Bicycle, Horse],
+        matcher = Matcher::Tags(streets::match_streets_line),
+        paint_rank = Some(streets::recover_paint_rank);
     StreetPolygons = 16, "street_polygons",
         tile_order = 16, min_zoom = 11, fanout_cap = true,
         accepts = [ClosedWay, MultiPolygon], polygon_point = None,
-        fields = [Kind, Bridge, Tunnel, Service, Surface];
+        fields = [Kind, Bridge, Tunnel, Service, Surface],
+        matcher = Matcher::Tags(streets::match_street_polygons),
+        paint_rank = Some(streets::recover_paint_rank);
     StreetLabels = 17, "street_labels",
         tile_order = 17, min_zoom = 10, fanout_cap = false,
         accepts = [OpenWay, ClosedWay], polygon_point = None,
-        fields = [Kind, Ref, RefRows, RefCols, Tunnel, Name, NameEn, NameDe];
+        fields = [Kind, Ref, RefRows, RefCols, Tunnel, Name, NameEn, NameDe],
+        matcher = Matcher::Tags(streets::match_street_labels_line),
+        paint_rank = None;
     StreetLabelsPoints = 18, "street_labels_points",
         tile_order = 18, min_zoom = 12, fanout_cap = false,
         accepts = [Node], polygon_point = None,
-        fields = [Kind, Ref, Name, NameEn, NameDe];
+        fields = [Kind, Ref, Name, NameEn, NameDe],
+        matcher = Matcher::Rows(
+            TagMatcher::new(streets::STREET_LABEL_POINTS, Shape::Point)
+                .any_value().with_attrs(streets::append_junction_attrs),
+        ),
+        paint_rank = None;
     StreetsPolygonsLabels = 19, "streets_polygons_labels",
         tile_order = 19, min_zoom = 14, fanout_cap = false,
         accepts = [ClosedWay, MultiPolygon], polygon_point = Some(PolygonPointStrategy::PointOnSurface),
-        fields = [Kind, Name, NameEn, NameDe];
+        fields = [Kind, Name, NameEn, NameDe],
+        matcher = Matcher::Rows(
+            TagMatcher::new(streets::STREET_POLYGON_LABELS, Shape::Point).any_value().named(),
+        ),
+        paint_rank = None;
     Bridges = 20, "bridges",
         tile_order = 20, min_zoom = 12, fanout_cap = true,
         accepts = [ClosedWay, MultiPolygon], polygon_point = None,
-        fields = [Kind];
+        fields = [Kind],
+        matcher = Matcher::Rows(TagMatcher::new(streets::BRIDGES, Shape::Polygon).any_value()),
+        paint_rank = None;
     Aerialways = 21, "aerialways",
         tile_order = 21, min_zoom = 12, fanout_cap = false,
         accepts = [OpenWay, ClosedWay], polygon_point = None,
-        fields = [Kind];
+        fields = [Kind],
+        matcher = Matcher::Rows(TagMatcher::new(transport::AERIALWAYS, Shape::Line)),
+        paint_rank = None;
     Ferries = 22, "ferries",
         tile_order = 22, min_zoom = 10, fanout_cap = false,
         accepts = [OpenWay, ClosedWay], polygon_point = None,
-        fields = [Kind, Name, NameEn, NameDe];
+        fields = [Kind, Name, NameEn, NameDe],
+        matcher = Matcher::Tags(transport::match_ferries),
+        paint_rank = None;
     PublicTransport = 23, "public_transport",
         tile_order = 23, min_zoom = 11, fanout_cap = false,
         accepts = [Node, ClosedWay, MultiPolygon], polygon_point = Some(PolygonPointStrategy::PointOnSurface),
-        fields = [Kind, Iata, Name, NameEn, NameDe];
+        fields = [Kind, Iata, Name, NameEn, NameDe],
+        matcher = Matcher::Rows(
+            TagMatcher::new(transport::PUBLIC_TRANSPORT, Shape::Point)
+                .any_value().with_attrs(transport::append_public_transport_attrs),
+        ),
+        paint_rank = None;
     Pois = 24, "pois",
         tile_order = 24, min_zoom = 14, fanout_cap = false,
         accepts = [Node, ClosedWay, MultiPolygon], polygon_point = Some(PolygonPointStrategy::PointOnSurface),
-        fields = [Name, NameEn, NameDe, Housename, Housenumber, Amenity, Highway, Office, Leisure, ManMade, Tourism, Cuisine, Vending, Religion, Denomination, Sport, TowerType, Information, Shop, Emergency, Historic, Natural, Ele, Atm, RecyclingGlassBottles, RecyclingPaper, RecyclingClothes, RecyclingScrapMetal];
+        fields = [Name, NameEn, NameDe, Housename, Housenumber, Amenity, Highway, Office, Leisure, ManMade, Tourism, Cuisine, Vending, Religion, Denomination, Sport, TowerType, Information, Shop, Emergency, Historic, Natural, Ele, Atm, RecyclingGlassBottles, RecyclingPaper, RecyclingClothes, RecyclingScrapMetal],
+        matcher = Matcher::Element(|tags, geom, _, out| pois::match_pois(tags, geom, out)),
+        paint_rank = None;
     Ocean = 25, "ocean",
         tile_order = 25, min_zoom = 0, fanout_cap = false,
         accepts = [], polygon_point = None,
-        fields = [];
+        fields = [],
+        matcher = Matcher::External,
+        paint_rank = None;
 }
 
 const fn accepted_layer_set(geom_type: OsmGeomType) -> ([Layer; LAYER_COUNT], usize) {
@@ -570,9 +681,9 @@ const fn accepted_layer_set(geom_type: OsmGeomType) -> ([Layer; LAYER_COUNT], us
     let mut count = 0;
     let mut index = 0;
     while index < LAYER_COUNT {
-        let layer = Layer::ALL[index];
-        if layer.accepts(geom_type) {
-            accepted[count] = layer;
+        let spec = &PROFILE[index];
+        if spec.layer.accepts(geom_type) {
+            accepted[count] = spec.layer;
             count += 1;
         }
         index += 1;
@@ -580,6 +691,7 @@ const fn accepted_layer_set(geom_type: OsmGeomType) -> ([Layer; LAYER_COUNT], us
     (accepted, count)
 }
 
+// Pre-filter the profile once per geometry, preserving table order.
 const NODE_LAYER_SET: ([Layer; LAYER_COUNT], usize) = accepted_layer_set(OsmGeomType::Node);
 const OPEN_WAY_LAYER_SET: ([Layer; LAYER_COUNT], usize) = accepted_layer_set(OsmGeomType::OpenWay);
 const CLOSED_WAY_LAYER_SET: ([Layer; LAYER_COUNT], usize) =
@@ -879,7 +991,9 @@ pub(crate) fn match_element(
 ) -> Hits {
     let mut out = Hits::new();
     for &layer in layers_for_geometry(geom_type) {
-        match_layer(tags, layer, geom_type, boundary, &mut out);
+        let spec = layer.spec();
+        spec.matcher
+            .emit(layer, tags, geom_type, boundary, &mut out);
     }
     #[cfg(test)]
     for hit in &out.0 {
@@ -952,69 +1066,6 @@ fn check_match(matched: &LayerMatch, geom_type: OsmGeomType) {
     );
 }
 
-fn match_layer(
-    tags: &Tags<'_>,
-    layer: Layer,
-    geom_type: OsmGeomType,
-    boundary: Option<boundaries::BoundaryMeta>,
-    out: &mut Hits,
-) {
-    match layer {
-        Layer::WaterPolygons => water::match_water_polygons(tags, out),
-        Layer::WaterPolygonsLabels => water::match_water_polygons_labels(tags, out),
-        Layer::WaterLines => water::match_water_lines(tags, out),
-        Layer::WaterLinesLabels => water::match_water_lines_labels(tags, out),
-        Layer::DamLines => water::match_dam_lines(tags, out),
-        Layer::DamPolygons => water::match_dam_polygons(tags, out),
-        Layer::PierLines => water::match_pier_lines(tags, out),
-        Layer::PierPolygons => water::match_pier_polygons(tags, out),
-        Layer::Boundaries => boundaries::match_boundaries_line(tags, boundary, out),
-        Layer::BoundaryLabels => boundaries::match_boundary_labels(tags, out),
-        Layer::PlaceLabels => place_labels::match_place_labels(tags, out),
-        Layer::Land => match geom_type {
-            OsmGeomType::OpenWay => land::match_land_lines(tags, out),
-            OsmGeomType::ClosedWay => {
-                land::match_land(tags, out);
-                land::match_land_lines(tags, out);
-            }
-            OsmGeomType::MultiPolygon => land::match_land(tags, out),
-            OsmGeomType::Node => unreachable!("Land does not accept nodes"),
-        },
-        Layer::Sites => land::match_sites(tags, out),
-        Layer::Buildings => land::match_buildings(tags, out),
-        Layer::Addresses => match geom_type {
-            OsmGeomType::Node => land::match_addresses_point(tags, out),
-            OsmGeomType::ClosedWay | OsmGeomType::MultiPolygon => {
-                land::match_addresses_polygon(tags, out);
-            }
-            OsmGeomType::OpenWay => unreachable!("Addresses do not accept open ways"),
-        },
-        Layer::Streets => streets::match_streets_line(tags, out),
-        Layer::StreetPolygons => streets::match_street_polygons(tags, out),
-        Layer::StreetLabels => streets::match_street_labels_line(tags, out),
-        Layer::StreetLabelsPoints => streets::match_street_labels_points(tags, out),
-        Layer::StreetsPolygonsLabels => streets::match_streets_polygons_labels(tags, out),
-        Layer::Bridges => streets::match_bridges(tags, out),
-        Layer::Aerialways => transport::match_aerialways(tags, out),
-        Layer::Ferries => transport::match_ferries(tags, out),
-        Layer::PublicTransport => match geom_type {
-            OsmGeomType::Node => transport::match_public_transport_point(tags, out),
-            OsmGeomType::ClosedWay | OsmGeomType::MultiPolygon => {
-                transport::match_public_transport_polygon(tags, out);
-            }
-            OsmGeomType::OpenWay => unreachable!("PublicTransport does not accept open ways"),
-        },
-        Layer::Pois => match geom_type {
-            OsmGeomType::Node => pois::match_pois_point(tags, out),
-            OsmGeomType::ClosedWay | OsmGeomType::MultiPolygon => {
-                pois::match_pois_polygon(tags, out);
-            }
-            OsmGeomType::OpenWay => unreachable!("Pois do not accept open ways"),
-        },
-        Layer::Ocean => unreachable!("Ocean is not an OSM layer"),
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Shared tag predicates
 // ---------------------------------------------------------------------------
@@ -1072,32 +1123,7 @@ impl Layer {
     /// Whether the layer has a deliberate within-layer paint order: smaller
     /// `LayerMatch::paint_rank` values are emitted first and painted below.
     pub(crate) const fn has_paint_order(self) -> bool {
-        match self {
-            Layer::Land | Layer::Streets | Layer::StreetPolygons => true,
-            Layer::Ocean
-            | Layer::WaterPolygons
-            | Layer::WaterPolygonsLabels
-            | Layer::WaterLines
-            | Layer::WaterLinesLabels
-            | Layer::DamLines
-            | Layer::DamPolygons
-            | Layer::PierLines
-            | Layer::PierPolygons
-            | Layer::Boundaries
-            | Layer::BoundaryLabels
-            | Layer::PlaceLabels
-            | Layer::Sites
-            | Layer::Buildings
-            | Layer::Addresses
-            | Layer::StreetLabels
-            | Layer::StreetLabelsPoints
-            | Layer::StreetsPolygonsLabels
-            | Layer::Bridges
-            | Layer::Aerialways
-            | Layer::Ferries
-            | Layer::PublicTransport
-            | Layer::Pois => false,
-        }
+        self.spec().paint_rank.is_some()
     }
 
     /// Recover the producer's paint rank from decoded attributes, through the
@@ -1109,19 +1135,7 @@ impl Layer {
         self,
         attrs: &RankAttributes<'_>,
     ) -> Result<Option<u8>, RankError> {
-        if !self.has_paint_order() {
-            return Ok(None);
-        }
-        if self == Layer::Land {
-            let kind = LandKind::from_name(attrs.kind).ok_or(RankError::UnknownLandKind)?;
-            return Ok(Some(kind.paint_rank()));
-        }
-        let class = StreetClass::from_name(attrs.kind).ok_or(RankError::UnknownStreetKind)?;
-        Ok(Some(class.paint_rank(
-            attrs.link,
-            attrs.tunnel,
-            attrs.bridge,
-        )))
+        self.spec().paint_rank.map(|rank| rank(attrs)).transpose()
     }
 }
 
@@ -1138,6 +1152,9 @@ fn parse_i64(s: &str) -> Option<i64> {
 #[allow(clippy::unwrap_used)]
 #[path = "../shortbread_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod fixture_tests;
 
 #[cfg(test)]
 #[test]

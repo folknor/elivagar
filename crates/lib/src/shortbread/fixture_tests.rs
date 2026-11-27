@@ -1,0 +1,344 @@
+use super::*;
+use serde_yaml::Value;
+
+type Tag<'a> = (&'a str, Cow<'a, str>);
+type Case<'a> = Vec<Tag<'a>>;
+
+fn merge<'a>(left: &[Tag<'a>], right: &[Tag<'a>]) -> Option<Case<'a>> {
+    let mut merged = left.to_vec();
+    for (key, value) in right {
+        match merged.iter().find(|(other, _)| other == key) {
+            Some((_, other)) if other != value => return None,
+            Some(_) => {}
+            None => merged.push((key, value.clone())),
+        }
+    }
+    Some(merged)
+}
+
+fn tag_cases<'a>(key: &'a str, value: &'a Value, vocabulary: &[Case<'a>]) -> Vec<Case<'a>> {
+    let values = value
+        .as_sequence()
+        .map_or(std::slice::from_ref(value), Vec::as_slice);
+    let mut cases = Vec::new();
+    for value in values {
+        match value {
+            Value::String(s) if s == "__any__" => {
+                let known: Vec<_> = vocabulary
+                    .iter()
+                    .flatten()
+                    .filter(|(k, _)| *k == key)
+                    .map(|(_, v)| vec![(key, v.clone())])
+                    .collect();
+                if known.is_empty() {
+                    cases.push(vec![(key, Cow::Borrowed("yes"))]);
+                } else {
+                    cases.extend(known);
+                }
+            }
+            Value::String(s) if s.ends_with('%') => {
+                let prefix = s.trim_end_matches('%');
+                let matches: Vec<_> = vocabulary
+                    .iter()
+                    .flatten()
+                    .filter(|(k, v)| *k == key && v.starts_with(prefix))
+                    .map(|(_, v)| vec![(key, v.clone())])
+                    .collect();
+                assert!(!matches.is_empty(), "no feature values match {key}={s}");
+                cases.extend(matches);
+            }
+            Value::String(s) => cases.push(vec![(key, Cow::Borrowed(s))]),
+            Value::Number(n) => cases.push(vec![(key, Cow::Owned(n.to_string()))]),
+            Value::Bool(b) => cases.push(vec![(key, Cow::Owned(b.to_string()))]),
+            _ => panic!("unsupported fixture value for {key}: {value:?}"),
+        }
+    }
+    cases
+}
+
+// Generate witnesses for each alternative in the fixture's tag filters.
+// A negated filter is satisfied by leaving its keys absent from the witness.
+fn filter_cases<'a>(filter: &'a Value, all: bool, vocabulary: &[Case<'a>]) -> Vec<Case<'a>> {
+    let parts: Vec<_> = match filter {
+        Value::Mapping(map) => map
+            .iter()
+            .map(|(key, value)| match key.as_str().expect("filter key") {
+                "__all__" => filter_cases(value, true, vocabulary),
+                "__not__" => vec![Vec::new()],
+                key => tag_cases(key, value, vocabulary),
+            })
+            .collect(),
+        Value::Sequence(seq) => seq
+            .iter()
+            .map(|part| filter_cases(part, false, vocabulary))
+            .collect(),
+        _ => panic!("unsupported fixture filter: {filter:?}"),
+    };
+    if all {
+        parts.into_iter().fold(vec![Vec::new()], |combined, part| {
+            combined
+                .iter()
+                .flat_map(|left| part.iter().filter_map(move |right| merge(left, right)))
+                .collect()
+        })
+    } else {
+        parts.into_iter().flatten().collect()
+    }
+}
+
+// An override or attribute condition may specify only part of the input
+// needed by the layer. Prefer an include case that adds the fewest tags.
+fn complete<'a>(case: &[Tag<'a>], included: &[Case<'a>]) -> Case<'a> {
+    included
+        .iter()
+        .filter_map(|base| merge(case, base))
+        .min_by_key(Vec::len)
+        .unwrap_or_else(|| panic!("fixture condition is incompatible with the layer: {case:?}"))
+}
+
+fn layer_match(
+    layer: Layer,
+    geom: OsmGeomType,
+    case: &[Tag<'_>],
+    area_m2: f64,
+) -> Option<LayerMatch> {
+    let mut tags: Vec<_> = case
+        .iter()
+        .map(|(key, value)| (*key, value.as_ref()))
+        .collect();
+    if !tags.iter().any(|(key, _)| *key == "name") {
+        tags.push(("name", "Fixture label"));
+    }
+    match_element(&Tags(&tags), geom, None)
+        .finish(|| area_m2)
+        .into_iter()
+        .find(|hit| hit.layer == layer)
+}
+
+// These fixture values already differ from the compiled profile. Assert
+// their current behavior explicitly so this migration cannot change output.
+fn missing_poi(key: &str, value: &str) -> bool {
+    matches!(
+        (key, value),
+        (
+            "amenity",
+            "car_rental"
+                | "car_wash"
+                | "dog_park"
+                | "food_court"
+                | "grave_yard"
+                | "playground"
+                | "public_building"
+        ) | ("leisure", "stadium" | "swimming_pool" | "water_park")
+            | (
+                "man_made",
+                "surveillance" | "wastewater_plant" | "water_works" | "watermill"
+            )
+            | (
+                "shop",
+                "dry_cleaning" | "general" | "newsagent" | "travel_agency" | "video"
+            )
+            | (
+                "tourism",
+                "bed_and_breakfast" | "chalet" | "theme_park" | "zoo"
+            )
+    )
+}
+
+fn has_tag(case: &[Tag<'_>], key: &str, value: &str) -> bool {
+    case.iter().any(|(k, v)| *k == key && v.as_ref() == value)
+}
+
+fn expected_zoom(layer: Layer, case: &[Tag<'_>], zoom: u8) -> u8 {
+    match layer {
+        Layer::WaterPolygonsLabels => 14,
+        Layer::Streets
+            if has_tag(case, "highway", "motorway_link")
+                || has_tag(case, "highway", "trunk_link") =>
+        {
+            9
+        }
+        Layer::Land if has_tag(case, "natural", "beach") || has_tag(case, "natural", "sand") => 11,
+        Layer::PlaceLabels if has_tag(case, "capital", "4") => {
+            if has_tag(case, "place", "town") {
+                7
+            } else if has_tag(case, "place", "city") {
+                zoom
+            } else {
+                10
+            }
+        }
+        _ => zoom,
+    }
+}
+
+fn check_zoom_overrides(layer: Layer, geom: OsmGeomType, min_zoom: &Value, included: &[Case<'_>]) {
+    let Some(overrides) = min_zoom["overrides"].as_mapping() else {
+        return;
+    };
+    for (zoom, predicate) in overrides {
+        let zoom = u8::try_from(zoom.as_u64().expect("override zoom is an integer"))
+            .expect("override zoom fits in u8");
+        let (cases, area) = if let Some(expr) = predicate.as_str() {
+            assert_eq!(layer, Layer::BoundaryLabels);
+            let area = match expr {
+                "${ feature.tags[\"admin_level\"] == \"2\" && feature.area(\"km2\") >= 2e6 }" => {
+                    2e12
+                }
+                "${ feature.area(\"km2\") >= 7e5 }" => 7e11,
+                "${ feature.area(\"km2\") >= 1e5 }" => 1e11,
+                _ => panic!("unhandled boundary label override: {expr}"),
+            };
+            (vec![vec![("admin_level", Cow::Borrowed("2"))]], area)
+        } else {
+            (filter_cases(predicate, false, included), 0.0)
+        };
+        for case in cases {
+            let case = complete(&case, included);
+            let hit = layer_match(layer, geom, &case, area)
+                .unwrap_or_else(|| panic!("{layer:?}: no override match for {case:?}"));
+            assert_eq!(
+                hit.min_zoom,
+                expected_zoom(layer, &case, zoom),
+                "{layer:?}: {case:?}"
+            );
+        }
+    }
+}
+
+fn check_attribute_filters(
+    layer: Layer,
+    geom: OsmGeomType,
+    feature: &Value,
+    included: &[Case<'_>],
+) {
+    if let Some(attributes) = feature["attributes"].as_sequence() {
+        for attr in attributes.iter().filter(|a| !a["include_when"].is_null()) {
+            let key = attr["key"].as_str().expect("attribute key");
+            let source_key = attr["tag_value"].as_str().unwrap_or(key);
+            for case in filter_cases(&attr["include_when"], false, included) {
+                if layer == Layer::Pois && case.iter().any(|(k, v)| missing_poi(k, v)) {
+                    continue; // Already checked that the feature itself is absent.
+                }
+                let mut case = complete(&case, included);
+                if !case.iter().any(|(k, _)| *k == source_key) {
+                    case.push((source_key, Cow::Borrowed("sample")));
+                }
+                let hit = layer_match(layer, geom, &case, 0.0).unwrap_or_else(|| {
+                    panic!("{layer:?}: no match for attribute {key} on {case:?}")
+                });
+                assert!(
+                    hit.attrs.iter().any(|a| a.key().name() == key),
+                    "{layer:?}: no attribute {key} for {case:?}",
+                );
+            }
+        }
+    }
+}
+
+fn check_feature(layer: Layer, feature: &Value) {
+    let geom = match feature["geometry"].as_str().expect("feature geometry") {
+        "point" => OsmGeomType::Node,
+        "line" => OsmGeomType::OpenWay,
+        "polygon"
+        | "polygon_centroid"
+        | "polygon_centroid_if_convex"
+        | "polygon_point_on_surface" => OsmGeomType::ClosedWay,
+        geom => panic!("unknown feature geometry: {geom}"),
+    };
+    let included = filter_cases(&feature["include_when"], false, &[]);
+    assert!(!included.is_empty(), "{layer:?} has no inclusion cases");
+    for case in &included {
+        let absent = layer == Layer::Pois
+            && case.iter().any(|(key, value)| missing_poi(key, value))
+            || layer == Layer::Sites && has_tag(case, "leisure", "sports_center");
+        assert_eq!(
+            layer_match(layer, geom, case, 0.0).is_none(),
+            absent,
+            "{layer:?}: {case:?}"
+        );
+        if layer == Layer::Sites && absent {
+            let osm_spelling = vec![("leisure", Cow::Borrowed("sports_centre"))];
+            assert!(layer_match(layer, geom, &osm_spelling, 0.0).is_some());
+        }
+    }
+    check_zoom_overrides(layer, geom, &feature["min_zoom"], &included);
+    check_attribute_filters(layer, geom, feature, &included);
+}
+
+#[test]
+fn profile_covers_upstream_filters_and_zoom_overrides() {
+    let doc: Value = serde_yaml::from_str(include_str!("../../tests/fixtures/shortbread.yml"))
+        .expect("valid Shortbread YAML");
+    let layers = doc["layers"].as_sequence().expect("fixture layers");
+    let mut covered = [false; LAYER_COUNT];
+    for layer in layers {
+        let id = layer["id"].as_str().expect("fixture layer id");
+        let layer_id = Layer::from_name(id).unwrap_or_else(|| panic!("no profile row for {id}"));
+        assert!(
+            !std::mem::replace(&mut covered[layer_id as usize], true),
+            "{id}"
+        );
+        for feature in layer["features"]
+            .as_sequence()
+            .expect("fixture layer features")
+        {
+            if feature["source"].as_str() == Some("ocean") {
+                assert!(matches!(&layer_id.spec().matcher, Matcher::External));
+            } else {
+                check_feature(layer_id, feature);
+            }
+        }
+    }
+    assert!(covered.into_iter().all(|covered| covered));
+}
+
+#[test]
+fn row_dispatch_preserves_hit_order_and_duplicate_value_policy() {
+    let tags = Tags(&[
+        ("natural", "unknown"),
+        ("natural", "water"),
+        ("natural", "cliff"),
+        ("waterway", "canal"),
+        ("waterway", "dam"),
+        ("man_made", "unknown"),
+        ("man_made", "pier"),
+        ("name:de", "Test auf Deutsch"),
+        ("name", "Test"),
+        ("name:en", "Test in English"),
+        ("tunnel", "yes"),
+        ("bridge", "yes"),
+        ("landuse", "forest"),
+    ]);
+    let hits = match_element(&tags, OsmGeomType::ClosedWay, None).into_provisional();
+    let order: Vec<_> = hits
+        .iter()
+        .map(|m| (m.layer, m.geom_expect, m.min_zoom))
+        .collect();
+    assert_eq!(
+        order,
+        [
+            (Layer::WaterPolygons, GeomExpect::Polygon, 10),
+            (Layer::WaterPolygonsLabels, GeomExpect::PolygonCentroid, 14),
+            (Layer::WaterLines, GeomExpect::Line, 9),
+            (Layer::WaterLinesLabels, GeomExpect::Line, 12),
+            (Layer::DamLines, GeomExpect::Line, 12),
+            (Layer::DamPolygons, GeomExpect::Polygon, 12),
+            (Layer::Land, GeomExpect::Polygon, 7),
+            (Layer::Land, GeomExpect::Line, 12),
+        ],
+    );
+    assert_eq!(hits[0].attrs[0].value().as_str(), Some("canal"));
+    let label_keys: Vec<_> = hits[3].attrs.iter().map(Attr::key).collect();
+    assert_eq!(
+        label_keys,
+        [
+            AttrKey::Kind,
+            AttrKey::Name,
+            AttrKey::NameEn,
+            AttrKey::NameDe,
+            AttrKey::Tunnel,
+            AttrKey::Bridge,
+        ]
+    );
+}

@@ -25,12 +25,11 @@ use crate::debug::{WAIT, emit_counter_u64, emit_counter_usize, wait_span};
 use crate::shortbread::Layer;
 use crate::sort;
 use crate::tiling::TileId;
-use pbfhogg::ElementReader;
 
-use super::PipelineError;
 #[cfg(test)]
 use super::TilegenConfig;
 use super::stats::TileSizeDiagnostics;
+use super::{PbfInput, PipelineError};
 
 #[cfg(test)]
 pub(super) use encode::encode_tile_batch;
@@ -238,16 +237,18 @@ pub(super) fn phase_assemble(
     sort_reader: &mut sort::SortReader,
     config: &TilegenConfig,
 ) -> Result<AssembleReport, PipelineError> {
+    let plan = super::RunPlan::resolve(config)?;
+    let pbf = PbfInput::open(&plan.pbf_path)?;
     let provenance = TilesetProvenance {
-        input_identity: crate::provenance::hash_file(&config.pbf_path)?,
+        input_identity: crate::provenance::hash_input(&pbf.pin)?,
         effective: None,
         resumed_from: None,
         ocean_mode: super::OceanMode::None,
         low_zoom_source: None,
     };
-    let plan = super::RunPlan::resolve(config)?;
-    let spec = AssembleSpec::tileset(
+    let spec = AssembleSpec::tileset_pinned(
         &plan,
+        pbf,
         crate::geometry::projection::MercBbox {
             min_x: 0.0,
             min_y: 0.0,
@@ -297,7 +298,7 @@ enum ArchiveRole<'a> {
     Tileset {
         /// The classified contract resolved before any phase work.
         contract: &'a crate::provenance::ContractConfig,
-        pbf_path: &'a std::path::Path,
+        pbf: PbfInput,
         pbf_name: String,
         data_bounds: crate::geometry::projection::MercBbox,
         ocean_tiles: Option<std::sync::Arc<crate::ocean::OceanTiles>>,
@@ -308,7 +309,7 @@ enum ArchiveRole<'a> {
     },
 }
 
-/// Everything assembly needs, built only by [`AssembleSpec::tileset`] and
+/// Everything assembly needs, built only by [`AssembleSpec::tileset_pinned`] and
 /// [`AssembleSpec::ocean_artifact`], which hold the role's invariants.
 pub(in crate::pipeline) struct AssembleSpec<'a> {
     tile: super::TileContract,
@@ -321,19 +322,32 @@ pub(in crate::pipeline) struct AssembleSpec<'a> {
 }
 
 impl<'a> AssembleSpec<'a> {
-    /// An extract archive. Refuses a PBF path without a UTF-8 filename and
-    /// ocean facts that disagree with each other: admitted artifact tiles
-    /// exist exactly in artifact mode, under the same key the provenance
-    /// records, and the low-zoom source is present exactly when there is
-    /// ocean.
+    #[cfg(test)]
     pub(in crate::pipeline) fn tileset(
         config: &'a super::RunPlan,
         data_bounds: crate::geometry::projection::MercBbox,
         ocean_tiles: Option<std::sync::Arc<crate::ocean::OceanTiles>>,
         provenance: TilesetProvenance,
     ) -> Result<Self, PipelineError> {
-        let pbf_name = config
-            .pbf_path
+        let pbf = PbfInput::open(&config.pbf_path)?;
+        Self::tileset_pinned(config, pbf, data_bounds, ocean_tiles, provenance)
+    }
+
+    /// An extract archive. Refuses a PBF path without a UTF-8 filename and
+    /// ocean facts that disagree with each other: admitted artifact tiles
+    /// exist exactly in artifact mode, under the same key the provenance
+    /// records, and the low-zoom source is present exactly when there is
+    /// ocean.
+    pub(in crate::pipeline) fn tileset_pinned(
+        config: &'a super::RunPlan,
+        pbf: PbfInput,
+        data_bounds: crate::geometry::projection::MercBbox,
+        ocean_tiles: Option<std::sync::Arc<crate::ocean::OceanTiles>>,
+        provenance: TilesetProvenance,
+    ) -> Result<Self, PipelineError> {
+        let pbf_name = pbf
+            .pin
+            .path()
             .file_name()
             .and_then(|name| name.to_str())
             .ok_or_else(|| {
@@ -366,7 +380,7 @@ impl<'a> AssembleSpec<'a> {
             in_memory: config.in_memory,
             role: ArchiveRole::Tileset {
                 contract: &config.contract,
-                pbf_path: &config.pbf_path,
+                pbf,
                 pbf_name,
                 data_bounds,
                 ocean_tiles,
@@ -513,13 +527,13 @@ pub(in crate::pipeline) fn phase_assemble_with_ocean(
     match &spec.role {
         ArchiveRole::Tileset {
             contract,
-            pbf_path,
+            pbf,
             pbf_name,
             provenance,
             ..
         } => {
             pmtiles.set_source_pbf_filename(pbf_name.clone());
-            let reader = ElementReader::from_path(pbf_path).map_err(|error| {
+            let reader = pbf.reader().map_err(|error| {
                 PipelineError::failed("cannot read input PBF header for archive provenance")
                     .with_cause(error)
             })?;

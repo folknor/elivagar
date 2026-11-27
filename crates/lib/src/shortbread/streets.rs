@@ -1,6 +1,7 @@
 // Street infrastructure layers: streets, street_polygons, street_labels,
 // street_labels_points, streets_polygons_labels, bridges.
 
+use super::matcher::{KindRow, kind_rows};
 use super::*;
 use smallvec::smallvec;
 
@@ -132,6 +133,11 @@ impl StreetKind {
     }
 }
 
+pub(super) fn recover_paint_rank(attrs: &RankAttributes<'_>) -> Result<u8, RankError> {
+    let class = StreetClass::from_name(attrs.kind).ok_or(RankError::UnknownStreetKind)?;
+    Ok(class.paint_rank(attrs.link, attrs.tunnel, attrs.bridge))
+}
+
 // ---------------------------------------------------------------------------
 // Streets (line)
 // ---------------------------------------------------------------------------
@@ -140,7 +146,7 @@ impl StreetKind {
 fn street_match(tags: &Tags<'_>) -> Option<(StreetKind, u8)> {
     use StreetClass as C;
     use StreetKind::{Link, Road};
-    let (kind, mut zoom) = transport::first_tag_match(
+    let (kind, mut zoom) = first_tag_match(
         tags,
         &[
             ("highway", "motorway", (Road(C::Motorway), 5)),
@@ -282,7 +288,7 @@ pub(super) fn match_street_polygons(tags: &Tags<'_>, out: &mut Hits) {
 }
 
 fn street_polygon_match(tags: &Tags<'_>) -> Option<(StreetClass, u8)> {
-    transport::first_tag_match(
+    first_tag_match(
         tags,
         &[
             ("area:aeroway", "runway", (StreetClass::Runway, 11)),
@@ -339,7 +345,7 @@ pub(super) fn match_street_labels_line(tags: &Tags<'_>, out: &mut Hits) {
 fn street_label_kind_and_zoom(tags: &Tags<'_>) -> Option<(StreetKind, u8)> {
     use StreetClass as C;
     use StreetKind::{Link, Road};
-    transport::first_tag_match(
+    first_tag_match(
         tags,
         &[
             ("highway", "motorway", (Road(C::Motorway), 10)),
@@ -392,56 +398,29 @@ wire_kinds! {
     }
 }
 
-pub(super) fn match_street_labels_points(tags: &Tags<'_>, out: &mut Hits) {
-    if !tags.has_value("highway", "motorway_junction") {
-        return;
-    }
-    let mut attrs = smallvec![attr_kind(StreetLabelPointKind::MotorwayJunction)];
+pub(super) const STREET_LABEL_POINTS: &[KindRow] = kind_rows![(
+    "highway",
+    "motorway_junction",
+    StreetLabelPointKind::MotorwayJunction
+)];
+
+pub(super) fn append_junction_attrs(tags: &Tags<'_>, attrs: &mut SmallVec<[Attr; 8]>) {
     if let Some(v) = tags.get("ref") {
         attrs.push(attr_dyn(StrKey::Ref, v));
     }
     attrs.extend(name_attrs(tags));
-    out.push(LayerMatch {
-        layer: Layer::StreetLabelsPoints,
-        min_zoom: 12,
-        geom_expect: GeomExpect::Point,
-        paint_rank: 0,
-        attrs,
-    });
 }
 
 // ---------------------------------------------------------------------------
 // Streets polygons labels
 // ---------------------------------------------------------------------------
 
-pub(super) fn match_streets_polygons_labels(tags: &Tags<'_>, out: &mut Hits) {
-    if !has_name(tags) {
-        return;
-    }
-    if let Some(kind) = street_polygon_label_kind(tags) {
-        let mut attrs = smallvec![attr_kind(kind)];
-        attrs.extend(name_attrs(tags));
-        out.push(LayerMatch {
-            layer: Layer::StreetsPolygonsLabels,
-            min_zoom: 14,
-            geom_expect: Layer::StreetsPolygonsLabels.polygon_point_geom_expect(),
-            paint_rank: 0,
-            attrs,
-        });
-    }
-}
-
-fn street_polygon_label_kind(tags: &Tags<'_>) -> Option<StreetClass> {
-    transport::first_tag_match(
-        tags,
-        &[
-            ("aeroway", "runway", StreetClass::Runway),
-            ("aeroway", "taxiway", StreetClass::Taxiway),
-            ("highway", "pedestrian", StreetClass::Pedestrian),
-            ("highway", "service", StreetClass::Service),
-        ],
-    )
-}
+pub(super) const STREET_POLYGON_LABELS: &[KindRow] = kind_rows![
+    ("aeroway", "runway", StreetClass::Runway),
+    ("aeroway", "taxiway", StreetClass::Taxiway),
+    ("highway", "pedestrian", StreetClass::Pedestrian),
+    ("highway", "service", StreetClass::Service),
+];
 
 // ---------------------------------------------------------------------------
 // Bridges
@@ -454,17 +433,7 @@ wire_kinds! {
     }
 }
 
-pub(super) fn match_bridges(tags: &Tags<'_>, out: &mut Hits) {
-    if tags.has_value("man_made", "bridge") {
-        out.push(LayerMatch {
-            layer: Layer::Bridges,
-            min_zoom: 12,
-            geom_expect: GeomExpect::Polygon,
-            paint_rank: 0,
-            attrs: smallvec![attr_kind(BridgeKind::Bridge)],
-        });
-    }
-}
+pub(super) const BRIDGES: &[KindRow] = kind_rows![("man_made", "bridge", BridgeKind::Bridge)];
 
 #[cfg(test)]
 mod street_kind_tests {

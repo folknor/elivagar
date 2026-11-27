@@ -37,10 +37,20 @@ fn estimate_prepared_rel_bytes(r: &PreparedRelation) -> usize {
             .sum::<usize>()
 }
 
+pub(super) fn relation_tags<'a>(
+    rel: &pbfhogg::Relation<'a>,
+) -> Result<SmallVec<[(&'a str, &'a str); 16]>, PipelineError> {
+    rel.tags_checked()
+        .collect::<pbfhogg::Result<_>>()
+        .map_err(|e| {
+            PipelineError::input(format!("invalid tags on PBF relation {}", rel.id())).with_cause(e)
+        })
+}
+
 /// Resolve relation geometry from way_index (serial I/O). Returns None if
 /// the relation is not a multipolygon/boundary or has no resolvable member ways.
-/// Way-index read failures are returned so corrupt data is not counted as a
-/// missing relation reference.
+/// Invalid tags and member roles fail even for relations that do not match.
+/// Way-index reads distinguish corruption from missing references.
 /// Tag matching runs here while PBF borrows are alive, eliminating the need to
 /// clone all relation tags to owned Strings.
 #[hotpath::measure]
@@ -49,10 +59,17 @@ pub(super) fn prepare_relation(
     way_index: &WayIndexReader,
     missing_ref_stats: &MissingRefStatsAtomic,
 ) -> Result<Option<PreparedRelation>, PipelineError> {
-    let tags: SmallVec<[(&str, &str); 16]> = rel.tags().collect();
+    let tags = relation_tags(rel)?;
     let tag_helper = Tags(&tags);
+    let bad_role = |error| {
+        PipelineError::input(format!("invalid member role on PBF relation {}", rel.id()))
+            .with_cause(error)
+    };
     // Match while PBF borrows are alive; copy only relevant attribute values.
     let Some(matches) = shortbread::area_relation_matches(&tag_helper) else {
+        for member in rel.members() {
+            member.role().map_err(bad_role)?;
+        }
         return Ok(None);
     };
 
@@ -60,9 +77,10 @@ pub(super) fn prepare_relation(
     let mut had_missing_way_ref = false;
 
     for member in rel.members() {
+        let role = member.role().map_err(bad_role)?;
         match member.id {
             MemberId::Way(way_id) => {
-                let role = WayRole::from_str(member.role().unwrap_or(""));
+                let role = WayRole::from_str(role);
                 let way_id = WayId::new(way_id);
                 let coords_e7 = way_index.get(way_id).map_err(|error| {
                     PipelineError::io(
@@ -453,6 +471,45 @@ pub(super) fn process_prepared_relation_into(
 mod source_error_tests {
     use super::*;
     use std::error::Error;
+
+    #[test]
+    fn relation_rejects_an_out_of_range_member_role() {
+        // Relation 7 is a forest multipolygon with one way member. Index 5
+        // is just past the string table, whose entries run from 0 to 4.
+        let block = pbfhogg::PrimitiveBlock::from_vec(
+            b"\x0a\x27\x0a\x00\x0a\x04type\x0a\x0cmultipolygon\x0a\x07landuse\x0a\x06forest\
+              \x12\x15\x22\x13\x08\x07\x12\x02\x01\x03\x1a\x02\x02\x04\
+              \x42\x01\x05\x4a\x01\x02\x52\x01\x01"
+                .to_vec(),
+        )
+        .expect("valid relation block structure");
+        let Some(pbfhogg::Element::Relation(rel)) = block.elements().next() else {
+            panic!("expected a relation");
+        };
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir");
+        let way_index = crate::way_index::WayIndexWriter::create(dir.path())
+            .expect("way writer")
+            .finish_writing()
+            .expect("empty way reader");
+        let Err(error) = prepare_relation(&rel, &way_index, &MissingRefStatsAtomic::default())
+        else {
+            panic!("malformed role must fail the relation");
+        };
+        assert_eq!(error.kind(), crate::ErrorKind::InputRefused);
+        assert!(
+            error
+                .to_string()
+                .contains("invalid member role on PBF relation 7")
+        );
+        let cause = error
+            .source()
+            .and_then(|cause| cause.downcast_ref::<pbfhogg::Error>())
+            .expect("original role error");
+        assert!(matches!(
+            cause.kind(),
+            pbfhogg::ErrorKind::StringtableIndexOutOfBounds { index: 5 }
+        ));
+    }
 
     #[test]
     fn relation_source_failure_retains_class_and_cause() {

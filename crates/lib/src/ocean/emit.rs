@@ -12,16 +12,15 @@ use super::plan::OceanPass;
 use super::plan::PassWindow;
 use super::policy::{FULL_FILL_FEATURE_ID, ocean_params};
 use super::shapefile::Shapefile;
-use crate::geometry::int_ocean::{
-    IntEmitScratch, IntRect, Shape, Shapes, intersect_rect_into, normalize_into, quantize_polygon,
-    shape_bbox,
+use crate::geometry::poly::boolean::{intersect_rect_into, normalize_into};
+use crate::geometry::poly::pyramid::{
+    PyramidEmitKind, PyramidParams, PyramidScratch, PyramidZooms, RingCapError, emit_shape_pyramid,
+    emit_shape_pyramid_cell, split_for_parallel,
 };
+use crate::geometry::poly::space::{IntRect, PyramidCell, quantize_polygon, shape_bbox};
+use crate::geometry::poly::{IntEmitScratch, Shape, Shapes};
 use crate::geometry::polygon::Area;
 use crate::geometry::projection::{MercBbox, Point};
-use crate::geometry::pyramid::{
-    PyramidCell, PyramidEmitKind, PyramidParams, PyramidScratch, PyramidZooms, RingCapError,
-    emit_shape_pyramid, emit_shape_pyramid_cell, split_for_parallel,
-};
 use crate::mvt::GeomType;
 use crate::pipeline::PipelineError;
 use crate::shortbread::Layer;
@@ -733,8 +732,8 @@ mod tests {
     use super::super::key::Xxh128;
     use super::super::shapefile::test_files::*;
     use super::*;
-    use crate::geometry::int_ocean::IntPoint;
-    use crate::geometry::pyramid::buffered_cell_rect_base;
+    use crate::geometry::poly::IntPoint;
+    use crate::geometry::poly::space::buffered_cell_rect_base;
     use std::fs;
     use std::path::Path;
 
@@ -887,7 +886,7 @@ mod tests {
 
     #[test]
     fn union_pieces_merges_adjacent_cells_and_cancels_shared_edge() {
-        use crate::geometry::int_ocean::signed_area_2x;
+        use crate::geometry::poly::ring::signed_area_2x;
         // Two cells sharing the x=0.5 edge, as the pre-split source data
         // delivers them. Quantization puts the shared edge on bit-identical
         // coordinates, so the union must merge them into one seam-free shape
@@ -993,7 +992,7 @@ mod tests {
 
     #[test]
     fn union_pieces_partial_shared_edge_with_extra_segmentation() {
-        use crate::geometry::int_ocean::signed_area_2x;
+        use crate::geometry::poly::ring::signed_area_2x;
         // B shares only part of A's right edge and carries an extra collinear
         // vertex on the shared segment - the split source's real shape: cell
         // edges meet with differing vertex segmentation and partial extent.
@@ -1077,7 +1076,7 @@ mod tests {
 
     #[test]
     fn union_pieces_fills_a_hole_with_an_overlapping_piece() {
-        use crate::geometry::int_ocean::signed_area_2x;
+        use crate::geometry::poly::ring::signed_area_2x;
 
         let holed = quantize_polygon(
             &merc_square(0.125, 0.125, 0.625, 0.625),

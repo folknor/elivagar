@@ -3,8 +3,8 @@ use smallvec::SmallVec;
 use std::borrow::Cow;
 
 // The only constructors of `Attr`. Each takes the key enum of its value
-// type, and `kind` is not a `StrKey`: a kind comes only from a
-// `wire_kinds!` family through `attr_kind`.
+// type. A `kind` comes from a `wire_kinds!` family directly or through
+// its interned ID in the profile's tag rows.
 
 fn attr(key: impl Into<AttrKey>, value: AttrValue) -> Attr {
     Attr {
@@ -15,7 +15,11 @@ fn attr(key: impl Into<AttrKey>, value: AttrValue) -> Attr {
 }
 
 pub(crate) fn attr_kind(kind: impl WireKind) -> Attr {
-    attr(AttrKey::Kind, AttrValue::Kind(kind.kind_id()))
+    attr_kind_id(kind.kind_id())
+}
+
+pub(super) fn attr_kind_id(kind: crate::wire_format::KindId) -> Attr {
+    attr(AttrKey::Kind, AttrValue::Kind(kind))
 }
 
 pub(crate) fn attr_str(key: StrKey, val: &'static str) -> Attr {

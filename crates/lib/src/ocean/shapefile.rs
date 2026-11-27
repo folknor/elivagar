@@ -543,7 +543,7 @@ impl RecordSource<'_> {
                 // world-checked, and the projection is monotone in each axis
                 // under IEEE rounding, so a point inside them projects inside
                 // the world. Kept as the explicit premise that the integer
-                // quantizer's `expect` in `int_ocean::quantize_polygon`
+                // quantizer's `expect` in `poly::space::quantize_polygon`
                 // names, so that premise does not ride on that argument.
                 if !in_world_domain(point) {
                     return Err(self.invalid("polygon point lies outside the projected world"));
@@ -824,7 +824,7 @@ mod tests {
             .read_polygons(
                 shapefile.records()[0],
                 |_, _| true,
-                |outer| geometry::int_ocean::quantize_polygon(outer, &[], 14).is_empty(),
+                |outer| geometry::poly::space::quantize_polygon(outer, &[], 14).is_empty(),
                 |_, holes| hole_counts.push(holes.len()),
             )
             .expect("accept a polygon whose outer collapses");

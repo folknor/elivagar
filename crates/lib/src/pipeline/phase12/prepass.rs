@@ -11,10 +11,11 @@
 use rustc_hash::FxHashSet;
 
 use crate::shortbread::{self, Tags};
-use pbfhogg::{BlobFilter, Element, ElementReader, MemberId};
+use pbfhogg::{BlobFilter, MemberId};
 
-use super::super::PipelineError;
 use super::super::boundary_prescan::{BoundaryWayMeta, fold_relation};
+use super::super::relations::relation_tags;
+use super::super::{PbfInput, PipelineError};
 
 pub(super) struct RelationPlan {
     pub(super) needed_ways: FxHashSet<i64>,
@@ -38,11 +39,10 @@ pub(super) struct Prepass {
 }
 
 impl Prepass {
-    pub(super) fn spawn(pbf_path: &std::path::Path, decode_threads: usize) -> Self {
-        let path = pbf_path.to_path_buf();
+    pub(super) fn spawn(pbf: PbfInput, decode_threads: usize) -> Self {
         Self {
             handle: Some(std::thread::spawn(move || {
-                prepass_relation_plan(&path, decode_threads)
+                prepass_relation_plan(&pbf, decode_threads)
             })),
         }
     }
@@ -77,11 +77,12 @@ impl Drop for Prepass {
 
 #[hotpath::measure]
 fn prepass_relation_plan(
-    pbf_path: &std::path::Path,
+    pbf: &PbfInput,
     decode_threads: usize,
 ) -> Result<RelationPlan, PipelineError> {
     let start = std::time::Instant::now();
-    let reader = ElementReader::from_path(pbf_path)
+    let reader = pbf
+        .reader()
         .map_err(|e| PipelineError::failed("relation prepass: failed to open PBF").with_cause(e))?
         .with_blob_filter(BlobFilter::only_relations())
         .decode_threads(decode_threads);
@@ -100,11 +101,8 @@ fn prepass_relation_plan(
         let block = block_result.map_err(|e| {
             PipelineError::failed("relation prepass: PBF read failed").with_cause(e)
         })?;
-        block.for_each_element(|element| {
-            let Element::Relation(rel) = element else {
-                return;
-            };
-            let tags: smallvec::SmallVec<[(&str, &str); 16]> = rel.tags().collect();
+        for rel in block.groups().flat_map(|group| group.relations()) {
+            let tags = relation_tags(&rel)?;
             let tag_helper = Tags(&tags);
             // Boundary metadata deliberately has no type gate: canonical
             // Shortbread resolves boundary=administrative/disputed membership
@@ -118,7 +116,7 @@ fn prepass_relation_plan(
                 &mut boundary_way_meta,
             );
             if !shortbread::is_area_relation(&tag_helper) {
-                return;
+                continue;
             }
             let matched = shortbread::area_relation_matches(&tag_helper).is_some();
             if matched {
@@ -132,7 +130,7 @@ fn prepass_relation_plan(
                     }
                 }
             }
-        });
+        }
     }
     needed_ways.shrink_to_fit();
     let superset_ways_count = superset_ways.len();

@@ -1,5 +1,6 @@
 // Transport layers: aerialways, ferries, public_transport.
 
+use super::matcher::{KindRow, kind_rows};
 use super::*;
 use smallvec::smallvec;
 
@@ -44,24 +45,17 @@ wire_kinds! {
 // Aerialways
 // ---------------------------------------------------------------------------
 
-pub(super) fn match_aerialways(tags: &Tags<'_>, out: &mut Hits) {
-    if let Some(kind) = aerialway_kind(tags) {
-        out.push(LayerMatch {
-            layer: Layer::Aerialways,
-            min_zoom: 12,
-            geom_expect: GeomExpect::Line,
-            paint_rank: 0,
-            attrs: smallvec![attr_kind(kind)],
-        });
-    }
-}
-
-fn aerialway_kind(tags: &Tags<'_>) -> Option<AerialwayKind> {
-    let v = tags.get("aerialway")?;
-    AerialwayKind::ALL
-        .into_iter()
-        .find(|kind| kind.as_str() == v)
-}
+pub(super) const AERIALWAYS: &[KindRow] = kind_rows![
+    ("aerialway", "cable_car", AerialwayKind::CableCar),
+    ("aerialway", "gondola", AerialwayKind::Gondola),
+    ("aerialway", "goods", AerialwayKind::Goods),
+    ("aerialway", "chair_lift", AerialwayKind::ChairLift),
+    ("aerialway", "drag_lift", AerialwayKind::DragLift),
+    ("aerialway", "t-bar", AerialwayKind::TBar),
+    ("aerialway", "j-bar", AerialwayKind::JBar),
+    ("aerialway", "platter", AerialwayKind::Platter),
+    ("aerialway", "rope_tow", AerialwayKind::RopeTow),
+];
 
 // ---------------------------------------------------------------------------
 // Ferries
@@ -91,61 +85,38 @@ pub(super) fn match_ferries(tags: &Tags<'_>, out: &mut Hits) {
 // Public transport
 // ---------------------------------------------------------------------------
 
-pub(super) fn match_public_transport_point(tags: &Tags<'_>, out: &mut Hits) {
-    match_public_transport(tags, GeomExpect::Point, out);
-}
+// Match allowed key/value pairs in coalesce priority. An unrelated value
+// such as aeroway=gate must not mask a match on railway=halt.
+pub(super) const PUBLIC_TRANSPORT: &[KindRow] = kind_rows![
+    ("aeroway", "aerodrome", PublicTransportKind::Aerodrome, 11),
+    ("aeroway", "helipad", PublicTransportKind::Helipad, 13),
+    (
+        "amenity",
+        "bus_station",
+        PublicTransportKind::BusStation,
+        13
+    ),
+    (
+        "amenity",
+        "ferry_terminal",
+        PublicTransportKind::FerryTerminal,
+        12
+    ),
+    ("railway", "station", PublicTransportKind::Station, 13),
+    ("railway", "halt", PublicTransportKind::Halt, 13),
+    ("railway", "tram_stop", PublicTransportKind::TramStop, 14),
+    ("highway", "bus_stop", PublicTransportKind::BusStop, 14),
+    (
+        "aerialway",
+        "station",
+        PublicTransportKind::AerialwayStation,
+        13
+    ),
+];
 
-pub(super) fn match_public_transport_polygon(tags: &Tags<'_>, out: &mut Hits) {
-    match_public_transport(
-        tags,
-        Layer::PublicTransport.polygon_point_geom_expect(),
-        out,
-    );
-}
-
-fn match_public_transport(tags: &Tags<'_>, geom_expect: GeomExpect, out: &mut Hits) {
-    if let Some((kind, min_zoom)) = public_transport_match(tags) {
-        let mut attrs = smallvec![attr_kind(kind)];
-        attrs.extend(name_attrs(tags));
-        if let Some(v) = tags.get("iata") {
-            attrs.push(attr_dyn(StrKey::Iata, v));
-        }
-        out.push(LayerMatch {
-            layer: Layer::PublicTransport,
-            min_zoom,
-            geom_expect,
-            paint_rank: 0,
-            attrs,
-        });
+pub(super) fn append_public_transport_attrs(tags: &Tags<'_>, attrs: &mut SmallVec<[Attr; 8]>) {
+    attrs.extend(name_attrs(tags));
+    if let Some(v) = tags.get("iata") {
+        attrs.push(attr_dyn(StrKey::Iata, v));
     }
-}
-
-// Walk specific key/value rows in priority order. An unlisted value never
-// blocks a later row, and tag storage order does not select the winner.
-pub(super) fn first_tag_match<T: Copy>(tags: &Tags<'_>, rows: &[(&str, &str, T)]) -> Option<T> {
-    rows.iter()
-        .find(|(key, value, _)| tags.has_value(key, value))
-        .map(|(_, _, result)| *result)
-}
-
-fn public_transport_match(tags: &Tags<'_>) -> Option<(PublicTransportKind, u8)> {
-    use PublicTransportKind as K;
-    // The upstream raw coalesce can choose an unrelated present value, such
-    // as aeroway=gate when railway=halt qualified the feature. Match allowed
-    // key/value pairs in the upstream coalesce priority and keep aerialway's
-    // special fallback last.
-    first_tag_match(
-        tags,
-        &[
-            ("aeroway", "aerodrome", (K::Aerodrome, 11)),
-            ("aeroway", "helipad", (K::Helipad, 13)),
-            ("amenity", "bus_station", (K::BusStation, 13)),
-            ("amenity", "ferry_terminal", (K::FerryTerminal, 12)),
-            ("railway", "station", (K::Station, 13)),
-            ("railway", "halt", (K::Halt, 13)),
-            ("railway", "tram_stop", (K::TramStop, 14)),
-            ("highway", "bus_stop", (K::BusStop, 14)),
-            ("aerialway", "station", (K::AerialwayStation, 13)),
-        ],
-    )
 }

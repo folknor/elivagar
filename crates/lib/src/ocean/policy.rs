@@ -7,9 +7,9 @@
 // ring grouping, band rounding, the low-zoom union, piece and feature
 // ordering, the pyramid descent, the overlay engine and the MVT encoder.
 
-use crate::geometry::int_ocean::OCEAN_DP_TOL_PX;
-use crate::geometry::polygon::{Area, ExtentUnits, MIN_POLY_AREA_AREA};
-use crate::geometry::pyramid::{PyramidCell, PyramidParams, PyramidZooms, Simplifier};
+use crate::geometry::poly::pyramid::{PyramidParams, PyramidZooms, Simplifier};
+use crate::geometry::poly::space::PyramidCell;
+use crate::geometry::polygon::{Area, Area2x, ExtentUnits, MIN_POLY_AREA_AREA, RENDER_PX};
 
 /// Bump whenever a change affects durable ocean tile bytes.
 ///
@@ -60,6 +60,12 @@ use crate::geometry::pyramid::{PyramidCell, PyramidParams, PyramidZooms, Simplif
 /// must be rebuilt before use.
 pub const OCEAN_POLICY_VERSION: u32 = 8;
 
+pub(crate) const OCEAN_DP_TOL_PX: i64 = RENDER_PX.get();
+// This remains 256 in doubled-area units, which is true Area(128). The
+// independent min-area drop is Area(256). The existing code and golden fix
+// these values and their output, but no source explains the factor of two.
+pub(crate) const OCEAN_VW_AREA_2X: Area2x = RENDER_PX.squared_area_2x();
+
 // Piece IDs are zero-based Vec indices, so they cannot reach u64::MAX.
 // Keeping full fills identical across pieces preserves payload deduplication
 // and long PMTiles runs in the world artifact.
@@ -68,7 +74,7 @@ pub(super) const FULL_FILL_FEATURE_ID: u64 = u64::MAX;
 /// Everything this block selects - simplifier, tolerance, minimum area, the
 /// zoom span - determines the durable ocean tile bytes `ocean-build` bakes
 /// into the world artifact. Changing any of it, or the engines it dispatches
-/// into (the pyramid descent, the int_ocean simplifiers, the overlay boolean
+/// into (the pyramid descent, the integer polygon simplifiers, the overlay boolean
 /// engine, the MVT encoder), requires bumping OCEAN_POLICY_VERSION: without
 /// the bump every existing artifact keeps key-validating and silently serves
 /// the pre-change geometry. The VW simplifier switch shipped exactly that way

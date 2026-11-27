@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::debug::{BUSY, WAIT, wait_span};
-use crate::geometry::pyramid::RingCapError;
 use crate::geometry::{self, projection::Point};
 use crate::node_index::{LatLonE7, NodeId, NodeStoreReader};
 use crate::pipeline::PipelineError;
@@ -377,7 +376,7 @@ fn run_way_task(
         let pins_marked = match process_planned_way_into(&way, &plan, &ctx, &mut acc) {
             Ok(pins_marked) => pins_marked,
             Err(err) => {
-                cfg.counters.record_failure(err.into());
+                cfg.counters.record_failure(err);
                 return;
             }
         };
@@ -532,10 +531,15 @@ pub(super) fn process_planned_way_into(
     plan: &WayPlan,
     ctx: &WayCtx<'_>,
     acc: &mut WayAcc,
-) -> Result<u64, RingCapError> {
+) -> Result<u64, PipelineError> {
     let way_id = plan.way_id.as_i64();
     let boundary_way_meta = ctx.boundary_way_meta;
-    let tags_ref: Vec<(&str, &str)> = way.tags().collect();
+    let tags_ref: Vec<_> = way
+        .tags_checked()
+        .collect::<pbfhogg::Result<_>>()
+        .map_err(|e| {
+            PipelineError::input(format!("invalid tags on PBF way {way_id}")).with_cause(e)
+        })?;
     if tags_ref.is_empty() && !plan.is_member && !boundary_way_meta.contains_key(&way_id) {
         return Ok(0);
     }

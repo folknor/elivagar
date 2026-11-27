@@ -1,5 +1,7 @@
-use super::decode::{self, Command, CommandKind, CommandSink, GeometryError, Point, Words};
-use super::{GeomType, LayerBuilder, LineMergeScratch, MergeScratch, command, zigzag};
+use super::commands::{
+    self, Command, CommandKind, CommandSink, GeometryError, Point, Words, command, zigzag,
+};
+use super::{GeomType, LayerBuilder, LineMergeScratch, MergeScratch};
 use crate::geometry::line_merge;
 use crate::geometry::overlay::IntPoint;
 
@@ -22,7 +24,7 @@ fn append_geometry(dest: &mut Vec<u32>, src: &[u32], cx: &mut i32, cy: &mut i32)
     impl CommandSink for Append<'_> {
         fn command(&mut self, command: Command) -> Result<(), GeometryError> {
             self.dest
-                .push(super::command(command.kind.id(), command.count));
+                .push(commands::command(command.kind.id(), command.count));
             Ok(())
         }
         fn point(&mut self, point: Point) -> Result<(), GeometryError> {
@@ -50,7 +52,7 @@ fn append_geometry(dest: &mut Vec<u32>, src: &[u32], cx: &mut i32, cy: &mut i32)
         cy,
         rebased: false,
     };
-    decode::decode(Words::slice(src), None, &mut sink)
+    commands::decode(Words::slice(src), None, &mut sink)
         .expect("merged features carry well-formed encoder output");
 }
 
@@ -226,7 +228,7 @@ fn decode_line_segments(commands: &[u32], segments: &mut Vec<Vec<IntPoint>>) {
         }
     }
     segments.clear();
-    decode::decode(Words::slice(commands), None, &mut Segments(segments))
+    commands::decode(Words::slice(commands), None, &mut Segments(segments))
         .expect("line features carry well-formed encoder output");
     segments.retain(|s| s.len() >= 2);
 }
@@ -290,16 +292,16 @@ fn encode_line_segments(segments: &[Vec<IntPoint>], buf: &mut Vec<u32>) {
 }
 
 // ---------------------------------------------------------------------------
-// Test helpers (pub(super) for use in tests.rs)
+// Test helpers (pub(crate) for use in tests.rs)
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-pub(super) fn test_append_geometry(dest: &mut Vec<u32>, src: &[u32], cx: &mut i32, cy: &mut i32) {
+pub(crate) fn test_append_geometry(dest: &mut Vec<u32>, src: &[u32], cx: &mut i32, cy: &mut i32) {
     append_geometry(dest, src, cx, cy);
 }
 
 #[cfg(test)]
-pub(super) fn test_decode_line_segments(commands: &[u32], segments: &mut Vec<Vec<(i32, i32)>>) {
+pub(crate) fn test_decode_line_segments(commands: &[u32], segments: &mut Vec<Vec<(i32, i32)>>) {
     let mut typed = Vec::new();
     decode_line_segments(commands, &mut typed);
     segments.clear();
@@ -312,7 +314,7 @@ pub(super) fn test_decode_line_segments(commands: &[u32], segments: &mut Vec<Vec
 
 /// One merger run on raw segments: (retained, merged, witness, chain ends).
 #[cfg(test)]
-pub(super) type TestMergeRun = (
+pub(crate) type TestMergeRun = (
     Vec<Vec<(i32, i32)>>,
     Vec<Vec<(i32, i32)>>,
     Vec<(usize, bool)>,
@@ -320,7 +322,7 @@ pub(super) type TestMergeRun = (
 );
 
 #[cfg(test)]
-pub(super) fn test_merge(input: &[Vec<(i32, i32)>]) -> TestMergeRun {
+pub(crate) fn test_merge(input: &[Vec<(i32, i32)>]) -> TestMergeRun {
     let mut segments: Vec<Vec<IntPoint>> = input
         .iter()
         .map(|line| line.iter().copied().map(IntPoint::from).collect())
@@ -343,7 +345,7 @@ pub(super) fn test_merge(input: &[Vec<(i32, i32)>]) -> TestMergeRun {
 
 /// Runs the invariant checker; `merged` doubles as the decoded output.
 #[cfg(test)]
-pub(super) fn test_check_merge(
+pub(crate) fn test_check_merge(
     input: &[Vec<(i32, i32)>],
     retained: &[Vec<(i32, i32)>],
     merged: &[Vec<(i32, i32)>],
@@ -367,7 +369,7 @@ pub(super) fn test_check_merge(
 }
 
 #[cfg(test)]
-pub(super) const TEST_CLIP_BOUNDARY: (i32, i32) = line_merge::TEST_CLIP_BOUNDARY;
+pub(crate) const TEST_CLIP_BOUNDARY: (i32, i32) = line_merge::TEST_CLIP_BOUNDARY;
 
 #[cfg(test)]
 mod encoding_tests {

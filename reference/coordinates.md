@@ -201,6 +201,6 @@ uses integer base-grid coordinate pairs. These keys are equality lookup
 coordinates, not persistent feature identifiers or archive hashes.
 
 The implementation for these conversions lives in `geometry/projection.rs`,
-`geometry/tiles.rs`, `geometry/int_ocean.rs`, `geometry/pyramid.rs`,
+`geometry/tiles.rs`, `geometry/poly/` (`space.rs` and `pyramid.rs`),
 `pipeline/emit.rs`, `tiling.rs` (zoom domains, tile ids and the Hilbert
 curve), and `sort/key.rs`.

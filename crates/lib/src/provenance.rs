@@ -30,7 +30,10 @@
 use crate::TilegenConfig;
 use crate::ocean::Xxh128;
 use crate::shortbread::Layer;
+use pbfhogg::read::input::{InputFile, PinnedInput};
 use serde_json::Value;
+use std::fs::File;
+use std::io::{self, Read};
 use std::path::Path;
 
 /// Schema version of the `elivagar` metadata member.
@@ -598,9 +601,35 @@ struct Execution {
 /// would read as a planet-sized RSS spike in the phase whose memory the
 /// 30 GB ledger watches most closely. Buffered reads populate the same page
 /// cache without ever holding more than one buffer resident.
-pub fn hash_file(path: &Path) -> std::io::Result<InputIdentity> {
-    let (xxh3_128, bytes) = Xxh128::hash_file(path)?;
-    Ok(InputIdentity { xxh3_128, bytes })
+pub fn hash_file(path: &Path) -> io::Result<InputIdentity> {
+    hash_reader(File::open(path)?)
+}
+
+pub(crate) fn hash_input(pin: &PinnedInput) -> io::Result<InputIdentity> {
+    let input = InputFile::open(pin)?;
+    hash_reader(input.file().as_ref())
+}
+
+fn hash_reader(mut reader: impl Read) -> io::Result<InputIdentity> {
+    let mut hasher = xxhash_rust::xxh3::Xxh3::new();
+    let mut buffer = vec![0_u8; 8 << 20];
+    let mut bytes = 0_u64;
+    loop {
+        let read = reader.read(&mut buffer)?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buffer[..read]);
+        let read = u64::try_from(read)
+            .map_err(|_| io::Error::other("read size does not fit a u64 byte count"))?;
+        bytes = bytes
+            .checked_add(read)
+            .ok_or_else(|| io::Error::other("file length exceeds the u64 byte count"))?;
+    }
+    Ok(InputIdentity {
+        xxh3_128: Xxh128::from_u128(hasher.digest128()),
+        bytes,
+    })
 }
 
 /// The input-PBF identity hash running on its own thread, overlapped with the
@@ -614,15 +643,24 @@ pub fn hash_file(path: &Path) -> std::io::Result<InputIdentity> {
 /// one to two orders of magnitude slower than the hash reads them; the
 /// hasher's readahead also warms the cache ahead of the pipeline reader.
 pub struct BackgroundHash {
-    handle: std::thread::JoinHandle<std::io::Result<InputIdentity>>,
+    handle: std::thread::JoinHandle<io::Result<InputIdentity>>,
 }
 
 impl BackgroundHash {
     /// Start hashing `path` on a named background thread.
     pub fn spawn(path: std::path::PathBuf) -> Self {
+        Self::spawn_job(move || hash_file(&path))
+    }
+
+    pub(crate) fn spawn_pinned(pin: &PinnedInput) -> Self {
+        let pin = pin.clone();
+        Self::spawn_job(move || hash_input(&pin))
+    }
+
+    fn spawn_job(job: impl FnOnce() -> io::Result<InputIdentity> + Send + 'static) -> Self {
         let handle = std::thread::Builder::new()
             .name("input-hash".to_string())
-            .spawn(move || hash_file(&path))
+            .spawn(job)
             .expect("spawning the input-hash thread");
         Self { handle }
     }
@@ -630,9 +668,9 @@ impl BackgroundHash {
     /// Block until the hash is done and return it. Any residual wait here is
     /// the caller's to instrument; a panic on the hasher thread propagates as
     /// an I/O-shaped error rather than being swallowed.
-    pub fn join(self) -> std::io::Result<InputIdentity> {
+    pub fn join(self) -> io::Result<InputIdentity> {
         self.handle.join().map_err(|_| {
-            std::io::Error::other("input-hash thread panicked while hashing the input PBF")
+            io::Error::other("input-hash thread panicked while hashing the input PBF")
         })?
     }
 }

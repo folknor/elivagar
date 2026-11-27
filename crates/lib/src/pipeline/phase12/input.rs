@@ -6,7 +6,7 @@ use crate::debug::{WAIT, wait_span};
 use crate::node_index::NodeStore;
 use pbfhogg::{BlockType, Element, PrimitiveBlock};
 
-use super::super::{PipelineError, RunPlan};
+use super::super::{PbfInput, PipelineError, RunPlan};
 
 /// A way block plus the membership its plans resolve against.
 pub(super) struct WayBlock {
@@ -300,10 +300,6 @@ pub(super) struct UnorderedBlockSource {
     rx: Option<std::sync::mpsc::Receiver<DecodedBlock>>,
     reader_handle: Option<std::thread::JoinHandle<()>>,
     decode_handles: Vec<std::thread::JoinHandle<()>>,
-    /// The main pass's own handle on the input, kept for the relation
-    /// replay (see `replay`): opened before the first read, so the replay
-    /// reads the file this pass read, not whatever the path names later.
-    replay_file: Option<std::fs::File>,
 }
 
 /// A blob handed to a decode worker, with the byte range its whole frame
@@ -315,35 +311,22 @@ impl UnorderedBlockSource {
     /// range of its frame, so the relation tail can replay exactly the
     /// relation frames instead of re-reading the file.
     pub(super) fn spawn(
-        path: &std::path::Path,
+        input: &PbfInput,
+        file_len: u64,
         decode_threads: usize,
         injected_members: bool,
         injected_pins: bool,
     ) -> Result<Self, PipelineError> {
-        let replay_file =
-            std::fs::File::open(path).map_err(|e| PipelineError::io("failed to open PBF", e))?;
-        let file_len = replay_file
-            .metadata()
-            .map_err(|e| PipelineError::io("failed to stat PBF", e))?
-            .len();
-        let mut reader = pbfhogg::BlobReader::from_path(path)
+        let mut reader = pbfhogg::BlobReader::open_with(&input.pin, false, &input.host)
             .map_err(|e| PipelineError::failed("failed to open PBF").with_cause(e))?;
         reader.set_parse_waymembers(injected_members);
-        // The reader opened the path itself. The path still naming the inode
-        // the replay handle holds, after that open, means both opens reached
-        // the same file - so the replay reads the file the recorded ranges
-        // index. In-place modification is outside this check, as it is
-        // outside every input assumption here.
-        same_file(&replay_file, path)?;
-        let mut source = Self::spawn_reader(
+        Ok(Self::spawn_reader(
             reader,
             Some(file_len),
             decode_threads,
             injected_members,
             injected_pins,
-        );
-        source.replay_file = Some(replay_file);
-        Ok(source)
+        ))
     }
 
     /// A source over the relation frames the main pass recorded, read back
@@ -458,7 +441,6 @@ impl UnorderedBlockSource {
             rx: Some(decoded_rx),
             reader_handle: Some(reader_handle),
             decode_handles,
-            replay_file: None,
         }
     }
 
@@ -484,11 +466,8 @@ impl UnorderedBlockSource {
     }
 
     /// Success-path completion: a source-thread panic is reported here.
-    /// Returns the main pass's input handle for the relation replay (`None`
-    /// for a replay source).
-    pub(super) fn finish(mut self) -> Option<std::fs::File> {
+    pub(super) fn finish(mut self) {
         assert!(!self.shut_down(), "PBF source thread panicked");
-        self.replay_file.take()
     }
 }
 
@@ -529,22 +508,6 @@ fn decode_blob(blob: &pbfhogg::Blob, injected_members: bool, injected_pins: bool
     })
 }
 
-/// Refuse unless `path` names the same inode as `file`.
-fn same_file(file: &std::fs::File, path: &std::path::Path) -> Result<(), PipelineError> {
-    use std::os::unix::fs::MetadataExt;
-    let held = file
-        .metadata()
-        .map_err(|e| PipelineError::io("failed to stat PBF", e))?;
-    let named = std::fs::metadata(path).map_err(|e| PipelineError::io("failed to stat PBF", e))?;
-    if (held.dev(), held.ino()) == (named.dev(), named.ino()) {
-        Ok(())
-    } else {
-        Err(PipelineError::failed(
-            "the input PBF was replaced while it was being opened",
-        ))
-    }
-}
-
 /// The bytes one blob's whole frame (length prefix, `BlobHeader`, body)
 /// occupies in the input: from its offset to the next frame's.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -566,7 +529,83 @@ impl FrameRange {
 
 #[cfg(test)]
 mod tests {
-    use super::{detect_injected_features, validate_and_take_members};
+    use super::{PbfInput, detect_injected_features, validate_and_take_members};
+
+    #[test]
+    fn readers_and_hashes_keep_the_pinned_generation_after_a_rename() {
+        use crate::provenance::{BackgroundHash, hash_file, hash_input};
+        use pbfhogg::block_builder::HeaderBuilder;
+        use pbfhogg::read::input::InputFile;
+        use pbfhogg::writer::{Compression, PbfWriter};
+        use std::fs::File;
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir");
+        let path = dir.path().join("input.osm.pbf");
+        let replacement = dir.path().join("replacement.osm.pbf");
+        let write_pbf = |path: &std::path::Path, header: HeaderBuilder<'_>| {
+            let file = File::create(path).expect("create PBF");
+            let mut writer = PbfWriter::new(file, Compression::None);
+            writer
+                .write_header(&header.build().expect("build PBF header"))
+                .expect("write PBF header");
+            writer.flush().expect("flush PBF");
+        };
+        write_pbf(
+            &path,
+            HeaderBuilder::new().optional_feature("LocationsOnWays"),
+        );
+        write_pbf(&replacement, HeaderBuilder::new());
+
+        let first = File::open(&path).expect("open original PBF");
+        let input = PbfInput::open(&path).expect("pin PBF");
+        let original_hash = hash_file(&path).expect("hash original PBF");
+        std::fs::rename(&replacement, &path).expect("replace PBF");
+        let Err(error) = PbfInput::pin_open_file(&path, &first) else {
+            panic!("pinning a replacement after the first open must fail");
+        };
+        assert_eq!(error.kind(), crate::ErrorKind::InputRefused);
+        assert!(error.to_string().contains("was replaced while pinning it"));
+        let replaced = pbfhogg::ElementReader::from_path(&path).expect("open replacement PBF");
+        assert!(!replaced.header().has_locations_on_ways());
+        assert_ne!(
+            hash_file(&path).expect("hash replacement PBF"),
+            original_hash
+        );
+
+        let foreground = hash_input(&input.pin);
+        let background = BackgroundHash::spawn_pinned(&input.pin).join();
+
+        match input.reader() {
+            Ok(reader) => {
+                assert!(reader.header().has_locations_on_ways());
+                assert_eq!(foreground.expect("hash pinned PBF"), original_hash);
+                assert_eq!(
+                    background.expect("hash pinned PBF in background"),
+                    original_hash
+                );
+                let replay = InputFile::open(&input.pin).expect("open pinned PBF for replay");
+                let metadata = replay.file().metadata().expect("stat replay input");
+                let pinned = input.pin.metadata().expect("stat pinned input");
+                assert_eq!(
+                    (metadata.dev(), metadata.ino()),
+                    (pinned.dev(), pinned.ino())
+                );
+            }
+            Err(e) => {
+                // On Unix hosts without a usable procfs, the pin verifies
+                // opens via the original pathname and refuses the new inode.
+                assert!(matches!(e.kind(), pbfhogg::ErrorKind::InputReplaced), "{e}");
+                let e =
+                    InputFile::open(&input.pin).expect_err("replay must also refuse replacement");
+                assert!(matches!(e.kind(), pbfhogg::ErrorKind::InputReplaced), "{e}");
+                for hash in [foreground, background] {
+                    let err = hash.expect_err("hash must also refuse replacement");
+                    assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+                }
+            }
+        }
+    }
 
     #[test]
     fn detect_injected_features_requires_locations() {

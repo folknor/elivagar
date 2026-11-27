@@ -29,10 +29,8 @@ decision it lives with that decision in `notes/consolidations.md`, not here.
   orchestration - it belongs top-level beside `geometry`.
 - The geometry engine depends on the MVT encoder (`PyramidSink` receives
   encoded command streams; see STR-013) and on the pipeline's telemetry
-  (`pyramid.rs` bumps `crate::debug::RING_CAP` atomics); return per-call
-  stats and let the producer emit counters.
-- `mlt -> mvt`: MLT consumes the tile model through
-  `cfg_attr(not(feature = "mlt"), allow(dead_code))` accessors in `mvt`.
+  (`geometry/poly/pyramid.rs` bumps `crate::debug::RING_CAP` atomics);
+  return per-call stats and let the producer emit counters.
 - `shortbread -> pois -> shortbread`: the attribute constructors and
   `name_attrs` now live in the leaf `shortbread/attrs.rs`, but `pois.rs`
   still takes the shared profile types from its parent module.
@@ -185,32 +183,6 @@ on the same tile-local coordinate in every layer" true.
 
 Reported by the coordinate-spaces hunt.
 
-## STR-015 - Split `int_ocean.rs` and `pyramid.rs` by job
-
-`int_ocean.rs` is misnamed (it serves all polygon emission) and holds
-quantization, rescale, DP and VW simplifiers with scratch, ring hygiene, the
-overlay facade (`normalize_into`, `intersect_rect_into`), point-in-contour,
-tile arithmetic (`tile_origin`, `buffered_tile_rect`, dead
-`tile_range_for_rect`), MVT encoding (`encode_tile_shape`, `emit_full_tile`)
-and ocean-policy constants. `pyramid.rs` (about 1200 non-test lines) holds
-descent and parallel split, ring-cap partition, a complete fast rect clipper
-(`clip_shape_rect_fast`, `clip_ring_half_plane_multi`, `crossing_point`,
-`round_div`) with its own fallback contract but tested only through the
-pyramid, convexity testing, edge-flag building and window thinning.
-
-Proposed `geometry/poly/`: `space.rs` (types, quantize, rescale, localize -
-or into the coords module), `ring.rs` (hygiene, orientation, area),
-`simplify.rs` (DP, VW, window thinning), `boolean.rs` (facade over
-`overlay`), `clip_rect.rs` (with property tests against
-`intersect_rect_into`), `pyramid.rs` (descent only); MVT polygon encoding
-next to `mvt::encode_polygon_ranges`; `OCEAN_DP_TOL_PX`/`OCEAN_VW_AREA_2X` to
-`ocean.rs` beside the policy version and `OSM_DP_TOL_PX` beside
-`polygon_dp_tol`. The remaining float side of `geometry/` shrinks to
-projection, line clipper, line DP and label placement - the real seam
-`geometry::line` / `geometry::poly` / `geometry::overlay`.
-
-Reported by the polygon-engine and coordinate-spaces hunts.
-
 ## STR-017 - Pool ownership in the polygon engine
 
 `IntEmitScratch` owns the `BoolOverlay` and exposes its pool methods;
@@ -260,75 +232,17 @@ on injected-pin input. Two residues remain start-dependent:
 
 ---
 
-# Profile and layers
-
-## STR-021 - A declarative layer table as the profile's single owner
-
-The profile is a hand translation of a declarative document
-(`tests/fixtures/shortbread.yml`, checked in and read by nothing) into about
-40 imperative matcher functions, and per-layer facts leak out of
-`shortbread/` into emit.rs (min-area and subpixel exemptions), assemble (merge
-policy), `pipeline::shortbread_tileset` (vector_layers) and ocean.rs (ocean
-policy). The key schema (`attr_keys!`), the kind families and the area rules
-(`Hits::finish`) already live in `shortbread/`; the layer table would also
-own which keys each layer may carry.
-
-Proposed (Shortbread and layer-identity hunts):
-```
-struct LayerSpec {
-    layer: Layer,
-    tile_order, zooms,
-    accepts: &'static [OsmGeomType],
-    geom: GeomExpect,                      // allowed output kinds
-    classify: fn(&Tags) -> Option<Hit>,    // kind + zoom, no attrs
-    attrs: fn(&Tags, &Hit, &mut Attrs),    // only on real emission
-    attr_schema,                           // typed keys, value types, per-key min zoom
-    paint: Option<fn(&Hit) -> PaintRank>,
-    keep_small / polygon & line policy,
-    merge policy, fanout_cap_applies,
-}
-static PROFILE: [LayerSpec; N];
-```
-Kind enums hold per-kind zoom and rank; simple layers are
-`&[(key, value, kind, zoom)]` rows walked by one helper; `Layer::min_zoom` is
-derived; `match_element` loops over the table filtered by `accepts`. The
-Shortbread hunt estimates a rewrite of about 1500 lines with no output change,
-gated byte-for-byte by the denmark corpus check - "a low-risk large change".
-Going further, `build.rs` could generate the tables from `shortbread.yml`, at
-the cost of an overlay for non-spec decisions (paint ranks, the cliff line,
-numeric parsing); hand-written tables plus a test asserting every upstream
-`include_when` value and `min_zoom` override is represented gets most of the
-benefit. (`vector_layers` already carries `fields` and verify already checks
-observed attributes against the per-layer declarations in `define_layers!`.)
-
-Reported by the Shortbread and layer-identity hunts.
-
----
-
 # Encoding and the sort record
 
-## STR-024 - Separate the tile model from MVT, and the sort-record codec from the tile model
+## STR-024 - Tile model interning and consumer limits
 
-`LayerBuilder`, `Feature`, `Value`, interning tables, merge passes and scratch
-types live in `mvt/`, and MLT consumes them through accessors that exist only
-for it. Proposed: a format-independent `tile_model/` (layers, features,
-attributes, interning, post-processing) with `mvt` and `mlt` as sibling
-sinks. `wire_format::add_feature_to_layer` decodes a sort record directly into
-a `LayerBuilder`, interning as it goes, so the codec depends on the tile
-model; proposed: `wire_format` yields a borrowed
-`FeatureRecord<'a> { id, geom: GeomView<'a>, attrs: AttrIter<'a> }` with a
-`ValueTag` enum and `read -> Result`, encoder and decoder side by side with a
-round-trip property test (today the layout is mirrored by hand: header size
-13 as `13 +` twice and `< 13`, value-type tags 0..4 as literals on both
-sides). Assembly owns "push record into tile model".
-
-`LayerBuilder` keeps three maps for one table (`key_map`, `value_map`,
+The format-neutral `tile_model/` and the borrowed `wire_format`
+`FeatureRecord` view have landed. Remaining: `LayerBuilder` keeps three maps for one table (`key_map`, `value_map`,
 `string_value_map`); strings never reach `value_map` only by routing
 discipline. With typed keys and kinds, keys become a fixed array index and the
-key `FxHashMap` goes. Encoding constants: `extent = 4096` and `version = 2`
-are literals in `LayerBuilder::encode`; `MAX_FEATURE_RINGS`, a MapLibre
-consumer limit binding at emission in pyramid.rs, lives in `mvt/mod.rs` and
-belongs with geometry emission policy or a `consumer_limits` module.
+key `FxHashMap` goes. `MAX_FEATURE_RINGS`, a MapLibre consumer limit binding
+at emission in `geometry/poly/pyramid.rs`, lives in `mvt/mod.rs` and belongs
+with geometry emission policy or a `consumer_limits` module.
 
 Reported by the encoding hunt.
 

@@ -3,15 +3,16 @@ use smallvec::SmallVec;
 use std::num::NonZeroU32;
 
 use super::stats::CapEvent;
-use crate::geometry::int_ocean::{
-    IntRect, OSM_DP_TOL_PX, PinnedRings, Shape, TILE_BUFFER_I32, quantize_polygon_into,
-    quantize_polygon_pinned_into, shape_bbox,
+use crate::geometry::poly::Shape;
+use crate::geometry::poly::pyramid::{
+    PyramidParams, PyramidScratch, PyramidZooms, RingCapError, Simplifier, emit_shape_pyramid,
 };
-use crate::geometry::polygon::{Area, ExtentUnits, MIN_POLY_AREA_AREA};
-use crate::geometry::pyramid::{
-    PyramidCell, PyramidParams, PyramidScratch, PyramidZooms, RingCapError, Simplifier,
-    emit_shape_pyramid, tile_cover,
+use crate::geometry::poly::ring::PinnedRings;
+use crate::geometry::poly::space::{
+    IntRect, PyramidCell, TILE_BUFFER_I32, quantize_polygon_into, quantize_polygon_pinned_into,
+    shape_bbox, tile_cover,
 };
+use crate::geometry::polygon::{Area, ExtentUnits, MIN_POLY_AREA_AREA, RENDER_PX};
 use crate::geometry::{
     self,
     clip::{self, ClipRect},
@@ -405,6 +406,8 @@ fn polygon_min_area(z: u8, layer: Layer) -> Area {
         MIN_POLY_AREA_AREA
     }
 }
+
+const OSM_DP_TOL_PX: i64 = RENDER_PX.get();
 
 fn polygon_dp_tol(z: u8, tol_scale: f64) -> ExtentUnits {
     if z >= OSM_POLYGON_MAX_Z {
@@ -997,7 +1000,7 @@ pub(super) fn emit_line_feature(
 }
 
 /// A polygon copy whose coordinates the integer engine cannot represent emits
-/// nothing and is counted; see `int_ocean::Unrepresentable` for why that is a
+/// nothing and is counted; see `poly::space::Unrepresentable` for why that is a
 /// property of the input rather than of the z14 grid.
 fn count_unrepresentable_copy() {
     crate::debug::OSM_POLYGON

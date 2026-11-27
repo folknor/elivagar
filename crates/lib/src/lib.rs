@@ -86,6 +86,7 @@ pub mod svg;
 #[cfg(test)]
 pub(crate) mod test_support;
 pub mod tile_detail;
+pub(crate) mod tile_model;
 pub mod tiling;
 pub mod verify;
 pub(crate) mod way_index;

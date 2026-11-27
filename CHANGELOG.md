@@ -11,10 +11,14 @@
 
 - Brotli `--compression-level 11` is accepted by the CLI and by tilegen
   blocks. The ocean shapefile reader refuses a hole ring that lies
-  outside its outer. `elivagar verify` now also reports polygon rings
-  that touch themselves or overlap along an edge, which MVT 2.1 forbids,
-  not only rings that cross. The `--sort-budget` documentation states
-  the real peak sort memory as a multiple of the flag.
+  outside its outer. The `--sort-budget` documentation states the real
+  peak sort memory as a multiple of the flag.
+
+- The input PBF is opened once and every reader in a run is checked
+  against that same file, so replacing the file mid-run can no longer
+  mix two versions of it. A PBF block with an out-of-range tag or
+  relation role index now fails the run naming the element, instead of
+  building from a silently truncated tag list.
 
 - Polygon intersection snapping follows i_overlay 9.2.0: a rounded
   crossing that lies close to its exact position is kept instead of being

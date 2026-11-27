@@ -25,7 +25,16 @@ use crate::shortbread;
 use crate::sort;
 use crate::tiling::ZoomRange;
 
-use std::path::PathBuf;
+use pbfhogg::ElementReader;
+use pbfhogg::host::{
+    Diagnostics, Executor, Host, Invocation, MachineProbe, NoProcessActions, PageCachePolicy,
+};
+use pbfhogg::read::file_reader::FileReader;
+use pbfhogg::read::input::PinnedInput;
+use std::fs::File;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::debug::{
     WAIT, emit_alloc_boundary, emit_counter, emit_counter_u64, emit_counter_usize, emit_marker,
@@ -620,6 +629,65 @@ impl RunPlan {
     }
 }
 
+/// The PBF generation retained from admission through archive publication.
+#[derive(Clone)]
+struct PbfInput {
+    pin: PinnedInput,
+    host: Arc<Host>,
+}
+
+impl PbfInput {
+    fn open(path: &Path) -> Result<Self, PipelineError> {
+        // The first open is blocking. In particular, opening a FIFO waits
+        // for a writer before the pin can reject it as a non-regular file.
+        let opened = File::open(path)
+            .map_err(|e| PipelineError::io(format!("failed to open PBF {}", path.display()), e))?;
+        Self::pin_open_file(path, &opened)
+    }
+
+    fn pin_open_file(path: &Path, opened: &File) -> Result<Self, PipelineError> {
+        let host = Arc::new(Host {
+            diagnostics: Diagnostics::discard(),
+            process: Arc::new(NoProcessActions),
+            resources: Arc::new(MachineProbe),
+            page_cache: PageCachePolicy::Keep,
+            executor: Executor::Ambient,
+            invocation: Invocation::new(),
+        });
+        let pin = PinnedInput::pin(path, &host).map_err(|e| {
+            if let pbfhogg::ErrorKind::Io(error) = e.kind()
+                && let Some(errno) = error.raw_os_error()
+            {
+                PipelineError::io(
+                    format!("failed to pin PBF {}", path.display()),
+                    std::io::Error::from_raw_os_error(errno),
+                )
+            } else {
+                PipelineError::failed("failed to pin PBF").with_cause(e)
+            }
+        })?;
+        // Both descriptors stay open during the comparison, so a pathname
+        // replacement between the blocking open and pinning is refused.
+        let first = opened
+            .metadata()
+            .map_err(|e| PipelineError::io("failed to stat open PBF", e))?;
+        let pinned = pin
+            .metadata()
+            .map_err(|e| PipelineError::failed("failed to stat pinned PBF").with_cause(e))?;
+        if (first.dev(), first.ino()) != (pinned.dev(), pinned.ino()) {
+            return Err(PipelineError::input(format!(
+                "input PBF {} was replaced while pinning it",
+                path.display()
+            )));
+        }
+        Ok(Self { pin, host })
+    }
+
+    fn reader(&self) -> pbfhogg::Result<ElementReader<FileReader>> {
+        ElementReader::open_with(&self.pin, false, &self.host)
+    }
+}
+
 /// An admitted entry point. Resumed starts carry the input and checkpoints
 /// they validated before entering the phase sequence.
 enum Start {
@@ -635,19 +703,20 @@ struct ResumeInput {
 }
 
 impl Start {
-    fn admit(config: &RunPlan) -> Result<Self, PipelineError> {
+    fn admit(config: &RunPlan, input: &PbfInput) -> Result<Self, PipelineError> {
         let Some(skip) = config.skip_to else {
             return Ok(Self::Full);
         };
         // Phase12 checks this on full runs; a resume must honor the same
         // explicit header assertion before reusing any chunks.
         if config.locations_on_ways {
-            let reader = pbfhogg::ElementReader::from_path(&config.pbf_path)
+            let reader = input
+                .reader()
                 .map_err(|error| PipelineError::failed("failed to open PBF").with_cause(error))?;
             phase12::resolve_locations_on_ways(true, reader.header().has_locations_on_ways())?;
         }
         // A resume hashes up front to validate the chunks before using them.
-        let identity = crate::provenance::hash_file(&config.pbf_path)
+        let identity = crate::provenance::hash_input(&input.pin)
             .map_err(|e| PipelineError::io("could not read input PBF", e))?;
         let checkpoint = checkpoint::admit(
             &config.tmp_dir,
@@ -694,6 +763,7 @@ struct Phase12Report {
 
 fn process_pbf(
     config: &RunPlan,
+    input: &PbfInput,
 ) -> Result<(PbfSource, Phase12Report, sort::SortWriter), PipelineError> {
     // The cleanup must succeed: a partial one could leave an earlier run's
     // records beside the chunks this run writes, so a later resume would
@@ -716,9 +786,10 @@ fn process_pbf(
     // A full run overlaps the hash with phase12, which reads the file far
     // slower. Hashing serially after phase12 took ~15s on the 19 GB
     // north-america input because the head had already left page cache.
-    let input_hash = crate::provenance::BackgroundHash::spawn(config.pbf_path.clone());
+    let input_hash = crate::provenance::BackgroundHash::spawn_pinned(&input.pin);
     let phase12_start = Instant::now();
-    let (mut sw, bounds, stats) = phase12::phase_read_and_process(config, &config.resources)?;
+    let (mut sw, bounds, stats) =
+        phase12::phase_read_and_process(config, &config.resources, input)?;
     let phase12_elapsed = phase12_start.elapsed();
     emit_marker("PHASE12_END");
     emit_counter(
@@ -838,7 +909,8 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
     let ocean = &config.ocean;
     let ocean_mode = ocean.mode();
     let low_zoom_source = ocean.low_zoom_source(window.first());
-    let start = Start::admit(&config)?;
+    let input = PbfInput::open(&config.pbf_path)?;
+    let start = Start::admit(&config, &input)?;
     emit_allocator_boundary("run_start");
 
     eprintln!(
@@ -865,7 +937,7 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
     let time_sort = !matches!(&start, Start::ResumeAssemble(_));
     let (pbf, phase12, mut sort_writer, resumed_sort_chunks) = match &start {
         Start::Full => {
-            let (pbf, report, writer) = process_pbf(&config)?;
+            let (pbf, report, writer) = process_pbf(&config, &input)?;
             (pbf, Some(report), Some(writer), None)
         }
         Start::ResumeOcean(resume) => {
@@ -971,8 +1043,9 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
     eprintln!("--- Tile assembly ---");
     let assembly = assemble::phase_assemble_with_ocean(
         &mut sort_reader,
-        assemble::AssembleSpec::tileset(
+        assemble::AssembleSpec::tileset_pinned(
             &config,
+            input,
             pbf.bounds,
             active_ocean_artifact,
             assemble::TilesetProvenance {
@@ -1111,8 +1184,7 @@ use emit::{
 #[cfg(test)]
 use phase12::{
     MembersForBlock, NodeStoreMode, PinSource, RawWay, annotate_block_shared_node_refs,
-    build_way_plans, crosses_antimeridian, lon_e7_shifted_360, phase_read_and_process,
-    select_node_store_mode,
+    build_way_plans, crosses_antimeridian, lon_e7_shifted_360, select_node_store_mode,
 };
 #[cfg(test)]
 use stats::{
@@ -1120,6 +1192,15 @@ use stats::{
     TILE_OVERSIZE_TOP_N, TILE_OVERSIZE_WARN_BYTES, TileSizeDiagnostics, insert_top_oversized,
     record_tile_size_diagnostics,
 };
+
+#[cfg(test)]
+fn phase_read_and_process(
+    config: &RunPlan,
+    resources: &crate::resources::Resources,
+) -> Result<(sort::SortWriter, MercBbox, Phase12Stats), PipelineError> {
+    let input = PbfInput::open(&config.pbf_path)?;
+    phase12::phase_read_and_process(config, resources, &input)
+}
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]

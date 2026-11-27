@@ -22,25 +22,6 @@ that added this file. Performance findings are in `notes/performance.md`.
 
 # Ingest
 
-## BUG-002 - Input identity is checked against pathnames, not open handles
-
-Reported by the phase12-actors and ocean hunters. `same_file` compares the
-replay handle with the pathname after the main reader opened it, not the two
-open handles. The background hash, relation prepass, main reader and
-assembly's provenance-header read each open the PBF separately, so a pathname
-replacement mid-run can mix input generations, and the check does not
-establish what its comment claims. Outside normal immutable-input operation.
-pbfhogg's `PinnedInput` is the model for one retained identity.
-
-## BUG-004 - Malformed tag indices silently truncate an element's tags
-
-Reported by the shortbread-matching hunter. Elivagar iterates `tags()`, whose
-iterator stops at the first out-of-range string-table index
-(`research/pbfhogg/src/read/elements.rs` `TagIter::next`), and block
-validation does not reject such indices globally. A corrupt block yields an
-archive built from a partial tag list with no error. Checked iterators exist.
-Decide to reject, or document the tolerance.
-
 ## BUG-005 - pbfhogg's two element iterators visit plain and dense nodes in different orders
 
 Reported by the shortbread-matching hunter. `for_each_element` visits plain

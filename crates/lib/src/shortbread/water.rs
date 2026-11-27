@@ -1,8 +1,8 @@
 // Water layers: water_polygons, water_polygons_labels, water_lines, water_lines_labels,
 // dam_lines, dam_polygons, pier_lines, pier_polygons.
 
+use super::matcher::{KindRow, kind_rows};
 use super::*;
-use smallvec::smallvec;
 
 wire_kinds! {
     /// `kind` of water_polygons and water_polygons_labels.
@@ -43,190 +43,36 @@ wire_kinds! {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Water polygons + labels
-// ---------------------------------------------------------------------------
+pub(super) const WATER_POLYGONS: &[KindRow] = kind_rows![
+    ("natural", "water", WaterPolygonKind::Water),
+    ("natural", "glacier", WaterPolygonKind::Glacier),
+    ("waterway", "riverbank", WaterPolygonKind::Riverbank),
+    ("waterway", "dock", WaterPolygonKind::Dock, 10),
+    ("waterway", "canal", WaterPolygonKind::Canal, 10),
+    ("landuse", "reservoir", WaterPolygonKind::Reservoir),
+    ("landuse", "basin", WaterPolygonKind::Basin),
+];
 
-/// Determine water polygon kind and min_zoom. Returns (kind, min_zoom).
-fn water_polygon_match(tags: &Tags<'_>) -> Option<(WaterPolygonKind, u8)> {
-    use WaterPolygonKind as K;
-    if let Some(v) = tags.get("natural") {
-        match v {
-            "water" => return Some((K::Water, 4)),
-            "glacier" => return Some((K::Glacier, 4)),
-            _ => {}
-        }
-    }
-    if let Some(v) = tags.get("waterway") {
-        match v {
-            "riverbank" => return Some((K::Riverbank, 4)),
-            "dock" => return Some((K::Dock, 10)),
-            "canal" => return Some((K::Canal, 10)),
-            _ => {}
-        }
-    }
-    if let Some(v) = tags.get("landuse") {
-        match v {
-            "reservoir" => return Some((K::Reservoir, 4)),
-            "basin" => return Some((K::Basin, 4)),
-            _ => {}
-        }
-    }
-    None
-}
+pub(super) const WATER_LINES: &[KindRow] = kind_rows![
+    ("waterway", "canal", WaterLineKind::Canal),
+    ("waterway", "river", WaterLineKind::River),
+    ("waterway", "stream", WaterLineKind::Stream, 14),
+    ("waterway", "ditch", WaterLineKind::Ditch, 14),
+];
 
-pub(super) fn match_water_polygons(tags: &Tags<'_>, out: &mut Hits) {
-    if let Some((kind, min_zoom)) = water_polygon_match(tags) {
-        out.push(LayerMatch {
-            layer: Layer::WaterPolygons,
-            min_zoom,
-            geom_expect: GeomExpect::Polygon,
-            paint_rank: 0,
-            attrs: smallvec![attr_kind(kind)],
-        });
-    }
-}
+pub(super) const DAMS: &[KindRow] = kind_rows![("waterway", "dam", DamKind::Dam)];
 
-pub(super) fn match_water_polygons_labels(tags: &Tags<'_>, out: &mut Hits) {
-    if !has_name(tags) {
-        return;
-    }
-    if let Some((kind, _base_zoom)) = water_polygon_match(tags) {
-        let mut attrs = smallvec![attr_kind(kind)];
-        attrs.extend(name_attrs(tags));
-        // All water polygon labels start at z14 per Shortbread spec.
-        let label_zoom = 14;
-        out.push(LayerMatch {
-            layer: Layer::WaterPolygonsLabels,
-            min_zoom: label_zoom,
-            geom_expect: Layer::WaterPolygonsLabels.polygon_point_geom_expect(),
-            paint_rank: 0,
-            attrs,
-        });
-    }
-}
+pub(super) const PIERS: &[KindRow] = kind_rows![
+    ("man_made", "pier", PierKind::Pier),
+    ("man_made", "breakwater", PierKind::Breakwater),
+    ("man_made", "groyne", PierKind::Groyne),
+];
 
-// ---------------------------------------------------------------------------
-// Water lines + labels
-// ---------------------------------------------------------------------------
-
-/// Determine water line kind and min_zoom.
-fn water_line_match(tags: &Tags<'_>) -> Option<(WaterLineKind, u8)> {
-    let v = tags.get("waterway")?;
-    match v {
-        "canal" => Some((WaterLineKind::Canal, 9)),
-        "river" => Some((WaterLineKind::River, 9)),
-        "stream" => Some((WaterLineKind::Stream, 14)),
-        "ditch" => Some((WaterLineKind::Ditch, 14)),
-        _ => None,
+pub(super) fn append_flags(tags: &Tags<'_>, attrs: &mut SmallVec<[Attr; 8]>) {
+    if is_tunnel(tags) {
+        attrs.push(attr_bool(BoolKey::Tunnel, true));
     }
-}
-
-pub(super) fn match_water_lines(tags: &Tags<'_>, out: &mut Hits) {
-    if let Some((kind, min_zoom)) = water_line_match(tags) {
-        let mut attrs = smallvec![attr_kind(kind)];
-        if is_tunnel(tags) {
-            attrs.push(attr_bool(BoolKey::Tunnel, true));
-        }
-        if is_bridge(tags) {
-            attrs.push(attr_bool(BoolKey::Bridge, true));
-        }
-        out.push(LayerMatch {
-            layer: Layer::WaterLines,
-            min_zoom,
-            geom_expect: GeomExpect::Line,
-            paint_rank: 0,
-            attrs,
-        });
-    }
-}
-
-pub(super) fn match_water_lines_labels(tags: &Tags<'_>, out: &mut Hits) {
-    if !has_name(tags) {
-        return;
-    }
-    if let Some((kind, _base_zoom)) = water_line_match(tags) {
-        let mut attrs = smallvec![attr_kind(kind)];
-        attrs.extend(name_attrs(tags));
-        if is_tunnel(tags) {
-            attrs.push(attr_bool(BoolKey::Tunnel, true));
-        }
-        if is_bridge(tags) {
-            attrs.push(attr_bool(BoolKey::Bridge, true));
-        }
-        // Label layer has its own min_zoom per Shortbread spec
-        let label_zoom = match kind {
-            WaterLineKind::Canal | WaterLineKind::River => 12,
-            WaterLineKind::Stream | WaterLineKind::Ditch => 14,
-        };
-        out.push(LayerMatch {
-            layer: Layer::WaterLinesLabels,
-            min_zoom: label_zoom,
-            geom_expect: GeomExpect::Line,
-            paint_rank: 0,
-            attrs,
-        });
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Dam + Pier
-// ---------------------------------------------------------------------------
-
-pub(super) fn match_dam_lines(tags: &Tags<'_>, out: &mut Hits) {
-    if tags.has_value("waterway", "dam") {
-        out.push(LayerMatch {
-            layer: Layer::DamLines,
-            min_zoom: 12,
-            geom_expect: GeomExpect::Line,
-            paint_rank: 0,
-            attrs: smallvec![attr_kind(DamKind::Dam)],
-        });
-    }
-}
-
-pub(super) fn match_dam_polygons(tags: &Tags<'_>, out: &mut Hits) {
-    if tags.has_value("waterway", "dam") {
-        out.push(LayerMatch {
-            layer: Layer::DamPolygons,
-            min_zoom: 12,
-            geom_expect: GeomExpect::Polygon,
-            paint_rank: 0,
-            attrs: smallvec![attr_kind(DamKind::Dam)],
-        });
-    }
-}
-
-pub(super) fn match_pier_lines(tags: &Tags<'_>, out: &mut Hits) {
-    if let Some(kind) = pier_kind(tags) {
-        out.push(LayerMatch {
-            layer: Layer::PierLines,
-            min_zoom: 12,
-            geom_expect: GeomExpect::Line,
-            paint_rank: 0,
-            attrs: smallvec![attr_kind(kind)],
-        });
-    }
-}
-
-pub(super) fn match_pier_polygons(tags: &Tags<'_>, out: &mut Hits) {
-    if let Some(kind) = pier_kind(tags) {
-        out.push(LayerMatch {
-            layer: Layer::PierPolygons,
-            min_zoom: 12,
-            geom_expect: GeomExpect::Polygon,
-            paint_rank: 0,
-            attrs: smallvec![attr_kind(kind)],
-        });
-    }
-}
-
-fn pier_kind(tags: &Tags<'_>) -> Option<PierKind> {
-    let v = tags.get("man_made")?;
-    match v {
-        "pier" => Some(PierKind::Pier),
-        "breakwater" => Some(PierKind::Breakwater),
-        "groyne" => Some(PierKind::Groyne),
-        _ => None,
+    if is_bridge(tags) {
+        attrs.push(attr_bool(BoolKey::Bridge, true));
     }
 }

@@ -214,13 +214,13 @@ impl NodeWorker {
                         node.id(),
                         node.decimicro_lat(),
                         node.decimicro_lon(),
-                        node.tags(),
+                        node.tags_checked(),
                     ),
                     Element::Node(node) => self.handle(
                         node.id(),
                         node.decimicro_lat(),
                         node.decimicro_lon(),
-                        node.tags(),
+                        node.tags_checked(),
                     ),
                     // The block was routed by its group labels, which name
                     // only each group's first element (see `routed_kind`).
@@ -246,7 +246,7 @@ impl NodeWorker {
         id: i64,
         lat_e7: i32,
         lon_e7: i32,
-        tags: impl Iterator<Item = (&'a str, &'a str)>,
+        tags: impl Iterator<Item = pbfhogg::Result<(&'a str, &'a str)>>,
     ) -> Result<(), PipelineError> {
         self.node_count += 1;
         if let Some(ns) = self.node_store.as_mut() {
@@ -255,7 +255,9 @@ impl NodeWorker {
         self.extent.include(lat_e7, lon_e7);
 
         // Collecting an empty iterator does not allocate.
-        let tags_vec: Vec<(&str, &str)> = tags.collect();
+        let tags_vec: Vec<_> = tags.collect::<pbfhogg::Result<_>>().map_err(|e| {
+            PipelineError::input(format!("invalid tags on PBF node {id}")).with_cause(e)
+        })?;
         if tags_vec.is_empty() {
             return Ok(());
         }
@@ -319,4 +321,39 @@ pub(super) fn process_node(
         )?;
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Element, NodeWorker, PrimitiveBlock, ZoomRange};
+
+    #[test]
+    fn nodes_reject_bad_tag_indices_after_a_valid_tag() {
+        // String table ["", "natural", "peak"]. Both nodes start with the
+        // valid natural=peak tag, and their second value is out of range.
+        let block = PrimitiveBlock::from_vec(
+            b"\x0a\x11\x0a\x00\x0a\x07natural\x0a\x04peak\
+              \x12\x10\x0a\x0e\x08\x02\x12\x02\x01\x01\x1a\x02\x02\x03\x40\x00\x48\x00\
+              \x12\x12\x12\x10\x0a\x01\x04\x42\x01\x00\x4a\x01\x00\x52\x05\x01\x02\x01\x03\x00"
+                .to_vec(),
+        )
+        .expect("the block parser checks tag array structure");
+        let mut worker = NodeWorker::new(None, ZoomRange::new(0, 14).expect("valid zooms"));
+        let mut elements = block.elements();
+        let Some(Element::Node(node)) = elements.next() else {
+            panic!("expected a plain node");
+        };
+        let Some(Element::DenseNode(dense)) = elements.next() else {
+            panic!("expected a dense node");
+        };
+        for result in [
+            worker.handle(node.id(), 0, 0, node.tags_checked()),
+            worker.handle(dense.id(), 0, 0, dense.tags_checked()),
+        ] {
+            let err = result.expect_err("partial tags must fail the run");
+            assert_eq!(err.kind(), crate::ErrorKind::InputRefused);
+            assert!(err.to_string().contains("invalid tags on PBF node"));
+        }
+        assert!(worker.sink.records.is_empty());
+    }
 }

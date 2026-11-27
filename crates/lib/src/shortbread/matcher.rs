@@ -1,0 +1,147 @@
+use super::*;
+use crate::wire_format::KindId;
+use smallvec::smallvec;
+
+type TagRow<T> = (&'static str, &'static str, T);
+pub(super) type KindRow = TagRow<(KindId, Option<u8>)>;
+type MatchAttrs = SmallVec<[Attr; 8]>;
+type ElementMatcher = fn(&Tags<'_>, OsmGeomType, Option<boundaries::BoundaryMeta>, &mut Hits);
+
+macro_rules! kind_rows {
+    ($(($key:literal, $value:literal, $kind:path $(, $zoom:literal)?)),+ $(,)?) => {
+        &[$(($key, $value, (($kind).kind_id(), kind_rows!(@zoom $($zoom)?)))),+]
+    };
+    (@zoom $zoom:literal) => { Some($zoom) };
+    (@zoom) => { None };
+}
+pub(super) use kind_rows;
+
+pub(super) enum Matcher {
+    Rows(TagMatcher),
+    Tags(fn(&Tags<'_>, &mut Hits)),
+    Element(ElementMatcher),
+    External,
+}
+
+impl Matcher {
+    pub(super) fn emit(
+        &self,
+        layer: Layer,
+        tags: &Tags<'_>,
+        geom: OsmGeomType,
+        boundary: Option<boundaries::BoundaryMeta>,
+        out: &mut Hits,
+    ) {
+        match self {
+            Self::Rows(matcher) => matcher.emit(layer, tags, geom, out),
+            Self::Tags(matcher) => matcher(tags, out),
+            Self::Element(matcher) => matcher(tags, geom, boundary, out),
+            Self::External => unreachable!("external layers do not accept OSM geometry"),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Shape {
+    Point,
+    Line,
+    Polygon,
+}
+
+pub(super) struct TagMatcher {
+    rows: &'static [KindRow],
+    shape: Shape,
+    any_value: bool,
+    require_name: bool,
+    min_zoom: u8,
+    attrs: Option<fn(&Tags<'_>, &mut MatchAttrs)>,
+}
+
+impl TagMatcher {
+    pub(super) const fn new(rows: &'static [KindRow], shape: Shape) -> Self {
+        Self {
+            rows,
+            shape,
+            any_value: false,
+            require_name: false,
+            min_zoom: 0,
+            attrs: None,
+        }
+    }
+
+    /// Accept listed values even after an earlier tag with the same key.
+    pub(super) const fn any_value(mut self) -> Self {
+        self.any_value = true;
+        self
+    }
+
+    /// Require a nonempty name and append name attributes after kind.
+    pub(super) const fn named(mut self) -> Self {
+        self.require_name = true;
+        self
+    }
+
+    /// Raise the zoom floor when reusing another layer's classification.
+    pub(super) const fn zoom_floor(mut self, zoom: u8) -> Self {
+        self.min_zoom = zoom;
+        self
+    }
+
+    pub(super) const fn with_attrs(mut self, attrs: fn(&Tags<'_>, &mut MatchAttrs)) -> Self {
+        self.attrs = Some(attrs);
+        self
+    }
+
+    fn emit(&self, layer: Layer, tags: &Tags<'_>, geom: OsmGeomType, out: &mut Hits) {
+        if self.require_name && !has_name(tags) {
+            return;
+        }
+        let matched = if self.any_value {
+            first_tag_match(tags, self.rows)
+        } else {
+            first_value_match(tags, self.rows)
+        };
+        if let Some((kind, zoom)) = matched {
+            let mut attrs = smallvec![attrs::attr_kind_id(kind)];
+            if self.require_name {
+                attrs.extend(name_attrs(tags));
+            }
+            if let Some(append) = self.attrs {
+                append(tags, &mut attrs);
+            }
+            let geom_expect = match self.shape {
+                Shape::Point => layer.point_geom_expect(geom),
+                Shape::Line => GeomExpect::Line,
+                Shape::Polygon => GeomExpect::Polygon,
+            };
+            out.push(LayerMatch {
+                layer,
+                min_zoom: zoom.unwrap_or(layer.min_zoom()).max(self.min_zoom),
+                geom_expect,
+                paint_rank: 0,
+                attrs,
+            });
+        }
+    }
+}
+
+/// The first listed pair present anywhere in the element's tags wins.
+pub(super) fn first_tag_match<T: Copy>(tags: &Tags<'_>, rows: &[TagRow<T>]) -> Option<T> {
+    rows.iter()
+        .find(|(key, value, _)| tags.has_value(key, value))
+        .map(|(_, _, result)| *result)
+}
+
+/// The first tag for each key controls whether that key matches. Group equal
+/// keys so each of them requires only one scan of the element's tags.
+fn first_value_match<T: Copy>(tags: &Tags<'_>, rows: &[TagRow<T>]) -> Option<T> {
+    for group in rows.chunk_by(|a, b| a.0 == b.0) {
+        let Some(value) = tags.get(group[0].0) else {
+            continue;
+        };
+        if let Some((_, _, result)) = group.iter().find(|(_, expected, _)| *expected == value) {
+            return Some(*result);
+        }
+    }
+    None
+}

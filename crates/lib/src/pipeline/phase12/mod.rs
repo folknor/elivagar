@@ -24,12 +24,13 @@ use crate::node_index::NodeStore;
 use crate::resources::{Resources, WayAdmission};
 use crate::sort::{SortWriter, SpillCoalescer};
 use crate::way_index::WayIndexWriter;
-use pbfhogg::{BlobFilter, ElementReader, PrimitiveBlock};
+use pbfhogg::read::input::InputFile;
+use pbfhogg::{BlobFilter, PrimitiveBlock};
 use rustc_hash::FxHashSet;
 
 use super::relations::process_relation_blocks;
 use super::stats::{FanoutStats, MissingRefStatsAtomic, Phase12Stats};
-use super::{PipelineError, RunPlan, SORT_CHUNKS_DIR};
+use super::{PbfInput, PipelineError, RunPlan, SORT_CHUNKS_DIR};
 use crate::tiling::ZoomRange;
 use extent::CoordinateExtent;
 use input::{BlockKind, FrameRange, InjectedMembers, UnorderedBlockSource, WayBlock, WayMembers};
@@ -450,6 +451,7 @@ impl Router<'_> {
 pub(super) fn phase_read_and_process(
     config: &RunPlan,
     resources: &Resources,
+    pbf: &PbfInput,
 ) -> Result<(SortWriter, MercBbox, Phase12Stats), PipelineError> {
     let window = config.window;
     eprintln!("\n--- Phase 1+2: Reading PBF + processing features ---");
@@ -465,7 +467,8 @@ pub(super) fn phase_read_and_process(
     // sized separately by the caller. Relation prepass, way dispatch and
     // result drain each have a separate OS thread.
     let decode_threads = resources.decode_threads;
-    let reader = ElementReader::from_path(&config.pbf_path)
+    let reader = pbf
+        .reader()
         .map_err(|e| PipelineError::failed("failed to open PBF").with_cause(e))?
         .decode_threads(decode_threads);
 
@@ -492,9 +495,11 @@ pub(super) fn phase_read_and_process(
     let way_admission = resources.way_admission(locations_on_ways);
     way_admission.emit();
 
-    let pbf_size = std::fs::metadata(&config.pbf_path)
-        .map(|m| m.len())
-        .unwrap_or(0);
+    let pbf_size = pbf
+        .pin
+        .metadata()
+        .map_err(|e| PipelineError::failed("failed to stat PBF").with_cause(e))?
+        .len();
     let header_sorted = header.is_sorted();
     let node_store_mode = input::select_node_store_mode(
         locations_on_ways,
@@ -539,7 +544,7 @@ pub(super) fn phase_read_and_process(
         nodes,
         node_outcome: NodeOutcome::default(),
         node_store_stats: None,
-        prepass: Prepass::spawn(&config.pbf_path, decode_threads),
+        prepass: Prepass::spawn(pbf.clone(), decode_threads),
         way_index: Some(way_index),
         sort_writer,
         ways: None,
@@ -559,13 +564,12 @@ pub(super) fn phase_read_and_process(
         },
     };
 
-    // The input handle the locations pass read, for the relation replay.
-    let mut replay_file = None;
     if locations_on_ways {
         // Elivagar-owned bounded read: see UnorderedBlockSource. Everything
         // downstream of this loop is order-free in locations mode.
         let source = UnorderedBlockSource::spawn(
-            &config.pbf_path,
+            pbf,
+            pbf_size,
             decode_threads,
             injected.members,
             injected.pins,
@@ -575,7 +579,7 @@ pub(super) fn phase_read_and_process(
             let decoded = item?;
             router.route(decoded.block, decoded.kind, decoded.members, decoded.range)?;
         }
-        replay_file = source.finish();
+        source.finish();
     } else {
         let blocks = reader
             .into_blocks_pipelined()
@@ -619,17 +623,18 @@ pub(super) fn phase_read_and_process(
     };
     let rel_blocks_source: Box<dyn Iterator<Item = Result<PrimitiveBlock, PipelineError>> + Send> =
         if let Some(frames) = replay_frames {
-            let file = replay_file.take().ok_or_else(|| {
-                PipelineError::internal("relation replay: the locations pass kept no input handle")
+            let file = InputFile::open(&pbf.pin).map_err(|e| {
+                PipelineError::failed("relation replay: failed to open PBF").with_cause(e)
             })?;
-            let runs = replay::FrameRuns::new(file, replay::merge_runs(frames)?);
+            let runs = replay::FrameRuns::new(Arc::clone(file.file()), replay::merge_runs(frames)?);
             crate::debug::emit_counter_u64("relation_replay_bytes", runs.total_bytes());
             crate::debug::emit_counter_usize("relation_replay_runs", runs.run_count());
             Box::new(RelationReplaySource {
                 source: Some(UnorderedBlockSource::spawn_replay(runs, decode_threads)),
             })
         } else if relations.spilled {
-            let reader = ElementReader::from_path(&config.pbf_path)
+            let reader = pbf
+                .reader()
                 .map_err(|e| {
                     PipelineError::failed("relation re-read: failed to open PBF").with_cause(e)
                 })?

@@ -10,20 +10,12 @@
 // dependency for zero measurable gain.
 
 use super::attrs::{attr_bool, attr_dyn, attr_int, attr_str, name_attrs};
-use super::{Attr, BoolKey, GeomExpect, Hits, IntKey, Layer, LayerMatch, StrKey, Tags, osm_value};
+use super::{Attr, BoolKey, Hits, IntKey, Layer, LayerMatch, OsmGeomType, StrKey, Tags, osm_value};
 use smallvec::{SmallVec, smallvec};
 
 // ---------------------------------------------------------------------------
 // Entry points (called from shortbread dispatch)
 // ---------------------------------------------------------------------------
-
-pub(crate) fn match_pois_point(tags: &Tags<'_>, out: &mut Hits) {
-    match_pois(tags, GeomExpect::Point, out);
-}
-
-pub(crate) fn match_pois_polygon(tags: &Tags<'_>, out: &mut Hits) {
-    match_pois(tags, Layer::Pois.polygon_point_geom_expect(), out);
-}
 
 /// Returns true if the tags would match a POI (used by address layer to exclude POI elements).
 /// Uses the same matching logic as `pois_match` - only specific values are considered POIs,
@@ -35,13 +27,13 @@ pub(crate) fn would_match_poi(tags: &Tags<'_>) -> bool {
     pois_match(tags).is_some()
 }
 
-fn match_pois(tags: &Tags<'_>, geom_expect: GeomExpect, out: &mut Hits) {
+pub(super) fn match_pois(tags: &Tags<'_>, geom: OsmGeomType, out: &mut Hits) {
     if let Some(mut attrs) = pois_match(tags) {
         attrs.extend(pois_common_attrs(tags));
         out.push(LayerMatch {
             layer: Layer::Pois,
-            min_zoom: 14,
-            geom_expect,
+            min_zoom: Layer::Pois.min_zoom(),
+            geom_expect: Layer::Pois.point_geom_expect(geom),
             paint_rank: 0,
             attrs,
         });

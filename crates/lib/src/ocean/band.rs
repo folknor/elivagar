@@ -8,9 +8,11 @@
 //! - the exact complement of [`OceanBand::computed_owns`] at one zoom.
 
 use super::plan::OceanPass;
-use crate::geometry::int_ocean::{IntRect, TILE_BUFFER_I32, TILE_EXTENT_I32};
+use crate::geometry::poly::space::{
+    IntRect, PyramidCell, TILE_BUFFER_I32, TILE_EXTENT_I32, buffered_cell_rect_base, grid_shift,
+    tile_cover,
+};
 use crate::geometry::projection::MercBbox;
-use crate::geometry::pyramid::{PyramidCell, buffered_cell_rect_base, grid_shift, tile_cover};
 use crate::geometry::tiles::grid::EXTENT_LOG2;
 
 /// One pass's integer grid for ownership: the data bounds snapped inward onto

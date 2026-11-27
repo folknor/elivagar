@@ -1,10 +1,11 @@
 #![allow(clippy::unwrap_used)]
 
-use super::merge::{
+use super::*;
+use crate::tile_model::merge::{
     TEST_CLIP_BOUNDARY, test_append_geometry, test_check_merge, test_decode_line_segments,
     test_merge,
 };
-use super::*;
+use crate::tile_model::{LineMergeScratch, MergeScratch};
 use protohoggr::{Cursor, WIRE_LEN, WIRE_VARINT};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -690,8 +691,8 @@ fn decode_commands_to_abs(cmds: &[u32]) -> Vec<(i32, i32)> {
 /// the first in spec-compliant decoders (MapLibre).
 #[test]
 fn test_append_geometry_multi_ring_polygon_spec_cursor_semantics() {
-    // Exterior ring: (100,100) → (200,100) → (200,200) → (100,200) → close
-    // Hole ring:     (120,120) → (180,120) → (180,180) → (120,180) → close
+    // Exterior ring: (100,100) -> (200,100) -> (200,200) -> (100,200) -> close
+    // Hole ring:     (120,120) -> (180,120) -> (180,180) -> (120,180) -> close
     let ext = [(100, 100), (200, 100), (200, 200), (100, 200), (100, 100)];
     let hole = [(120, 120), (180, 120), (180, 180), (120, 180), (120, 120)];
     let mut src = Vec::new();
@@ -887,7 +888,7 @@ fn test_merge_different_attrs_not_merged() {
     let mut scratch = MergeScratch::new();
     layer.merge_same_attr_geometries(&mut scratch);
 
-    // Different attrs → no merge
+    // Different attrs -> no merge
     assert_eq!(layer.test_feature_count(), 2);
 }
 
@@ -952,7 +953,7 @@ fn test_merge_mixed_geom_types_separate() {
     let mut scratch = MergeScratch::new();
     layer.merge_same_attr_geometries(&mut scratch);
 
-    // Different geom types → no merge (even with same tags)
+    // Different geom types -> no merge (even with same tags)
     assert_eq!(layer.test_feature_count(), 2);
 }
 
@@ -978,10 +979,10 @@ fn test_merge_three_lines_same_attrs() {
     let mut scratch = MergeScratch::new();
     layer.merge_same_attr_geometries(&mut scratch);
 
-    // 3 features → 1 merged feature
+    // 3 features -> 1 merged feature
     assert_eq!(layer.test_feature_count(), 1);
     let coords = decode_commands_to_abs(&layer.test_feature(0).geometry);
-    assert_eq!(coords.len(), 6); // 2 points × 3 linestrings
+    assert_eq!(coords.len(), 6); // 2 points x 3 linestrings
 }
 
 #[test]
@@ -1127,7 +1128,7 @@ fn build_multi_line(segments: &[&[(i32, i32)]]) -> Vec<u32> {
 
 #[test]
 fn line_merge_two_segments_degree2() {
-    // A(0,0)→B(10,10) + B(10,10)→C(20,0): B is degree-2, should merge.
+    // A(0,0)->B(10,10) + B(10,10)->C(20,0): B is degree-2, should merge.
     let mut layer = LayerBuilder::new("test");
     let k = layer.intern_key("k");
     let v = layer.intern_value(Value::String("v".into()));
@@ -1140,14 +1141,14 @@ fn line_merge_two_segments_degree2() {
     });
     let mut scratch = LineMergeScratch::new();
     layer.merge_connected_lines(&mut scratch);
-    let segs = decode_segments(&layer.features[0].geometry);
+    let segs = decode_segments(&layer.features()[0].geometry);
     assert_eq!(segs.len(), 1);
     assert_eq!(segs[0], vec![(0, 0), (10, 10), (20, 0)]);
 }
 
 #[test]
 fn line_merge_reverse_direction() {
-    // A→B + C→B: second segment needs reversal to connect.
+    // A->B + C->B: second segment needs reversal to connect.
     let mut layer = LayerBuilder::new("test");
     let k = layer.intern_key("k");
     let v = layer.intern_value(Value::String("v".into()));
@@ -1160,14 +1161,14 @@ fn line_merge_reverse_direction() {
     });
     let mut scratch = LineMergeScratch::new();
     layer.merge_connected_lines(&mut scratch);
-    let segs = decode_segments(&layer.features[0].geometry);
+    let segs = decode_segments(&layer.features()[0].geometry);
     assert_eq!(segs.len(), 1);
     assert_eq!(segs[0], vec![(0, 0), (10, 10), (20, 0)]);
 }
 
 #[test]
 fn line_merge_junction_blocks() {
-    // A→B, B→C, B→D: B is degree-3 (junction), should NOT merge through B.
+    // A->B, B->C, B->D: B is degree-3 (junction), should NOT merge through B.
     let mut layer = LayerBuilder::new("test");
     let k = layer.intern_key("k");
     let v = layer.intern_value(Value::String("v".into()));
@@ -1184,7 +1185,7 @@ fn line_merge_junction_blocks() {
     });
     let mut scratch = LineMergeScratch::new();
     layer.merge_connected_lines(&mut scratch);
-    let segs = decode_segments(&layer.features[0].geometry);
+    let segs = decode_segments(&layer.features()[0].geometry);
     assert_eq!(segs.len(), 3, "junction should prevent any merging");
 }
 
@@ -1204,12 +1205,12 @@ fn line_merge_single_segment_noop() {
     });
     let mut scratch = LineMergeScratch::new();
     layer.merge_connected_lines(&mut scratch);
-    assert_eq!(layer.features[0].geometry, original);
+    assert_eq!(layer.features()[0].geometry, original);
 }
 
 #[test]
 fn line_merge_closed_ring() {
-    // A→B→C→A forms a closed loop (pure cycle).
+    // A->B->C->A forms a closed loop (pure cycle).
     let mut layer = LayerBuilder::new("test");
     let k = layer.intern_key("k");
     let v = layer.intern_value(Value::String("v".into()));
@@ -1226,7 +1227,7 @@ fn line_merge_closed_ring() {
     });
     let mut scratch = LineMergeScratch::new();
     layer.merge_connected_lines(&mut scratch);
-    let segs = decode_segments(&layer.features[0].geometry);
+    let segs = decode_segments(&layer.features()[0].geometry);
     assert_eq!(segs.len(), 1, "cycle should merge into one linestring");
     // Closed: first == last
     assert_eq!(segs[0].first(), segs[0].last());
@@ -1250,14 +1251,15 @@ fn line_merge_skips_polygon_features() {
     let mut scratch = LineMergeScratch::new();
     layer.merge_connected_lines(&mut scratch);
     assert_eq!(
-        layer.features[0].geometry, original,
+        layer.features()[0].geometry,
+        original,
         "polygon should be untouched"
     );
 }
 
 #[test]
 fn line_merge_chain_of_three() {
-    // A→B→C→D: all interior nodes degree-2, should merge into one.
+    // A->B->C->D: all interior nodes degree-2, should merge into one.
     let mut layer = LayerBuilder::new("test");
     let k = layer.intern_key("k");
     let v = layer.intern_value(Value::String("v".into()));
@@ -1274,7 +1276,7 @@ fn line_merge_chain_of_three() {
     });
     let mut scratch = LineMergeScratch::new();
     layer.merge_connected_lines(&mut scratch);
-    let segs = decode_segments(&layer.features[0].geometry);
+    let segs = decode_segments(&layer.features()[0].geometry);
     assert_eq!(segs.len(), 1);
     assert_eq!(segs[0], vec![(0, 0), (10, 0), (20, 10), (30, 0)]);
 }
@@ -1300,7 +1302,7 @@ fn line_merge_deterministic_output() {
         });
         let mut scratch = LineMergeScratch::new();
         layer.merge_connected_lines(&mut scratch);
-        results.push(layer.features[0].geometry.clone());
+        results.push(layer.features()[0].geometry.clone());
     }
     assert_eq!(results[0], results[1], "order A vs B should match");
     assert_eq!(results[1], results[2], "order B vs C should match");
@@ -1308,7 +1310,7 @@ fn line_merge_deterministic_output() {
 
 #[test]
 fn line_merge_self_loop_not_merged_through() {
-    // Segment A→A (self-loop) at point (10,10), plus B→(10,10):
+    // Segment A->A (self-loop) at point (10,10), plus B->(10,10):
     // The self-loop contributes degree 2 at (10,10) but both ends are
     // the same segment - should not merge B through it.
     let geom = build_multi_line(&[
@@ -1326,7 +1328,7 @@ fn line_merge_self_loop_not_merged_through() {
     });
     let mut scratch = LineMergeScratch::new();
     layer.merge_connected_lines(&mut scratch);
-    let segs = decode_segments(&layer.features[0].geometry);
+    let segs = decode_segments(&layer.features()[0].geometry);
     // Self-loop and the other segment should remain separate.
     assert_eq!(segs.len(), 2, "self-loop should prevent merging");
 }
@@ -1351,7 +1353,7 @@ fn merged_segments(geom: Vec<u32>) -> Vec<Vec<(i32, i32)>> {
     });
     let mut scratch = LineMergeScratch::new();
     layer.merge_connected_lines(&mut scratch);
-    decode_segments(&layer.features[0].geometry)
+    decode_segments(&layer.features()[0].geometry)
 }
 
 #[test]

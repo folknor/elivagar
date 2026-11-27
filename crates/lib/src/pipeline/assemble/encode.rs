@@ -4,10 +4,11 @@
 
 #[cfg(feature = "mlt")]
 use crate::mlt;
-use crate::mvt::{self, LayerBuilder};
+use crate::mvt;
 use crate::shortbread::Layer;
+use crate::tile_model::{Feature, LayerBuilder, LineMergeScratch, MergeScratch, Value};
 use crate::tiling::MAX_ZOOM;
-use crate::wire_format::add_feature_to_layer;
+use crate::wire_format::{FeatureRecord, RecordDecodeError, RecordValue};
 
 #[cfg(test)]
 use super::super::TilePayloadFormat;
@@ -30,8 +31,8 @@ const BROTLI_BUFFER_BYTES: usize = 4096;
 /// the layers of one tile, which is the only reuse that ever paid.
 pub(in crate::pipeline) struct AssemblyScratch {
     pub(in crate::pipeline) encode_scratch: mvt::EncodeScratch,
-    pub(in crate::pipeline) merge_scratch: mvt::MergeScratch,
-    pub(in crate::pipeline) line_merge_scratch: mvt::LineMergeScratch,
+    pub(in crate::pipeline) merge_scratch: MergeScratch,
+    pub(in crate::pipeline) line_merge_scratch: LineMergeScratch,
     pub(in crate::pipeline) mvt_buf: Vec<u8>,
     pub(in crate::pipeline) layers: [Option<LayerBuilder>; LAYER_COUNT],
 }
@@ -40,8 +41,8 @@ impl AssemblyScratch {
     pub(in crate::pipeline) fn new() -> Self {
         AssemblyScratch {
             encode_scratch: mvt::EncodeScratch::new(),
-            merge_scratch: mvt::MergeScratch::new(),
-            line_merge_scratch: mvt::LineMergeScratch::new(),
+            merge_scratch: MergeScratch::new(),
+            line_merge_scratch: LineMergeScratch::new(),
             mvt_buf: Vec::new(),
             layers: [const { None }; LAYER_COUNT],
         }
@@ -264,6 +265,46 @@ fn compress_brotli(input: &[u8], level: u32) -> std::io::Result<Vec<u8>> {
     result
 }
 
+impl LayerBuilder {
+    /// Decode and intern a sort record in wire order. On error assembly
+    /// discards the tile, including any keys or values interned so far.
+    #[hotpath::measure]
+    pub(crate) fn add_sort_record(&mut self, data: &[u8]) -> Result<(), RecordDecodeError> {
+        let record = FeatureRecord::read(data)?;
+        let mut geometry = vec![0_u32; record.geom.len()];
+        let geom_bytes = record.geom.as_flattened();
+        // SAFETY: The sort codec requires little-endian. The geometry view
+        // and this Vec have the same byte length, and their storage is disjoint.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                geom_bytes.as_ptr(),
+                geometry.as_mut_ptr().cast::<u8>(),
+                geom_bytes.len(),
+            );
+        }
+
+        let mut tags = Vec::with_capacity(record.attrs.count());
+        record.attrs.try_for_each(|key, value| {
+            let vi = match value {
+                RecordValue::String(s) => self.intern_string_value(s),
+                RecordValue::Int(i) => self.intern_value(Value::Int(i)),
+                RecordValue::Bool(b) => self.intern_value(Value::Bool(b)),
+                RecordValue::Float(f) => self.intern_value(Value::Double(f)),
+            };
+            let ki = self.intern_key(key.name());
+            tags.push((ki, vi));
+        })?;
+        self.add_feature(Feature {
+            id: Some(record.id),
+            geom_type: record.geom_type,
+            geometry,
+            tags,
+        });
+        Ok(())
+    }
+}
+
 /// Both encoders consume this stage so format selection cannot change the
 /// geometry merge policy.
 fn prepare_tile_layers(
@@ -271,16 +312,15 @@ fn prepare_tile_layers(
     tile: &PendingTile<'_>,
 ) -> Result<(), PipelineError> {
     for (layer, data) in tile.features() {
-        add_feature_to_layer(
-            get_or_create_layer(&mut s.layers, usize::from(layer as u8)),
-            data,
-        )
-        .map_err(|err| {
-            let (z, x, y) = tile.tile_id.coord();
-            // Read back from chunk files: persisted state, not proof of a
-            // program fault, so unclassified.
-            PipelineError::failed(format!("tile {z}/{x}/{y} {layer:?} sort record")).with_cause(err)
-        })?;
+        get_or_create_layer(&mut s.layers, usize::from(layer as u8))
+            .add_sort_record(data)
+            .map_err(|err| {
+                let (z, x, y) = tile.tile_id.coord();
+                // Read back from chunk files: persisted state, not proof of a
+                // program fault, so unclassified.
+                PipelineError::failed(format!("tile {z}/{x}/{y} {layer:?} sort record"))
+                    .with_cause(err)
+            })?;
     }
 
     for (li, layer) in s.layers.iter_mut().enumerate() {
@@ -438,7 +478,7 @@ mod tests {
             let layers = prepare_non_empty_layers(&mut scratch, &batch.tile(0)).unwrap();
             assert_eq!(layers.len(), 2);
             let boundaries = scratch.layers[Layer::Boundaries as usize].as_ref().unwrap();
-            assert_eq!(boundaries.features.len(), 1);
+            assert_eq!(boundaries.features().len(), 1);
             let mut expected = Vec::new();
             if z < 14 {
                 mvt::encode_linestring(&mut expected, &[(100, 100), (200, 100), (300, 100)]);
@@ -446,12 +486,12 @@ mod tests {
                 // Two unjoined sub-lines remain in one same-attribute feature.
                 expected = vec![9, 200, 200, 10, 200, 0, 9, 0, 0, 10, 200, 0];
             }
-            assert_eq!(boundaries.features[0].geometry, expected);
+            assert_eq!(boundaries.features()[0].geometry, expected);
             let ocean = scratch.layers[Layer::Ocean as usize].as_ref().unwrap();
-            assert_eq!(ocean.features.len(), 2);
+            assert_eq!(ocean.features().len(), 2);
             assert!(
                 ocean
-                    .features
+                    .features()
                     .iter()
                     .all(|feature| feature.geometry == polygon)
             );

@@ -1,0 +1,257 @@
+use super::ring::{clean_shape_in_place, clean_shapes_in_place};
+use super::space::IntRect;
+use super::{Contour, IntEmitScratch, IntPoint, Shape, Shapes};
+use crate::geometry::overlay::{BoolRule, ShapeType};
+use crate::geometry::polygon::Area;
+
+#[cfg(test)]
+#[allow(clippy::needless_pass_by_value)]
+pub(crate) fn normalize(shape: Shape, min_area: Area) -> Shapes {
+    let mut scratch = IntEmitScratch::new();
+    let mut out = Vec::new();
+    normalize_into(&mut scratch, shape, min_area, &mut out);
+    out
+}
+
+#[hotpath::measure]
+pub(crate) fn normalize_into(
+    scratch: &mut IntEmitScratch,
+    mut shape: Shape,
+    min_area: Area,
+    out: &mut Shapes,
+) {
+    scratch.overlay.recycle(out);
+    if shape.is_empty() {
+        scratch.overlay.recycle_owned_shape(shape);
+        return;
+    }
+    scratch.overlay.min_output_area = min_area;
+    if shape.len() == 1 {
+        // The port fast path omits its threshold filter. Both paths below
+        // re-check through Area::meets, preserving that deliberate handoff.
+        if scratch.overlay.simplify_contour_into(&shape[0], out) {
+            scratch.overlay.recycle_owned_shape(shape);
+            clean_shapes_in_place(scratch, out, min_area);
+            return;
+        }
+        clean_shape_in_place(scratch, &mut shape, min_area);
+        if shape.first().is_some_and(|outer| outer.len() >= 3) {
+            out.push(shape);
+        } else {
+            // The cleaned shape is dead (clean keeps only >= 3-point rings,
+            // so this means it is empty): return the pooled shell instead of
+            // dropping it.
+            scratch.overlay.recycle_owned_shape(shape);
+        }
+        return;
+    }
+
+    scratch.overlay.clear();
+    scratch.overlay.add_shape(&shape, ShapeType::Subject);
+    scratch.overlay.recycle_owned_shape(shape);
+    scratch.overlay.overlay_nested(BoolRule::Subject, out);
+    clean_shapes_in_place(scratch, out, min_area);
+}
+
+#[cfg(test)]
+pub(super) fn intersect_rect(shape: &Shape, rect: IntRect, min_area: Area) -> Shapes {
+    let mut scratch = IntEmitScratch::new();
+    let mut out = Vec::new();
+    intersect_rect_into(&mut scratch, shape, rect, min_area, &mut out);
+    out
+}
+
+#[hotpath::measure]
+pub(crate) fn intersect_rect_into(
+    scratch: &mut IntEmitScratch,
+    shape: &Shape,
+    rect: IntRect,
+    min_area: Area,
+    out: &mut Shapes,
+) {
+    scratch.overlay.recycle(out);
+    if shape.is_empty() || rect.min_x >= rect.max_x || rect.min_y >= rect.max_y {
+        return;
+    }
+
+    fill_rect_contour(&mut scratch.rect_contour, rect);
+    scratch.overlay.min_output_area = min_area;
+    scratch.overlay.clear();
+    scratch.overlay.add_shape(shape, ShapeType::Subject);
+    scratch
+        .overlay
+        .add_contour(&scratch.rect_contour, ShapeType::Clip);
+    scratch.overlay.overlay_nested(BoolRule::Intersect, out);
+    clean_shapes_in_place(scratch, out, min_area);
+}
+
+/// Shape-vs-shape Intersect. Production clipping is rect-vs-shape
+/// (`intersect_rect_into` and friends); this general form survives only for
+/// the coverage arithmetic in the simplifier property tests.
+#[cfg(test)]
+pub(super) fn intersect_shapes_into(
+    scratch: &mut IntEmitScratch,
+    subject: &Shape,
+    clip: &Shape,
+    out: &mut Shapes,
+) {
+    scratch.overlay.recycle(out);
+    if subject.is_empty() || clip.is_empty() {
+        return;
+    }
+    scratch.overlay.clear();
+    scratch.overlay.add_shape(subject, ShapeType::Subject);
+    scratch.overlay.add_shape(clip, ShapeType::Clip);
+    scratch.overlay.overlay_nested(BoolRule::Intersect, out);
+    clean_shapes_in_place(scratch, out, Area::ZERO);
+}
+
+fn fill_rect_contour(out: &mut Contour, rect: IntRect) {
+    out.clear();
+    out.push(IntPoint::new(rect.min_x, rect.min_y));
+    out.push(IntPoint::new(rect.max_x, rect.min_y));
+    out.push(IntPoint::new(rect.max_x, rect.max_y));
+    out.push(IntPoint::new(rect.min_x, rect.max_y));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ring::point_in_contour;
+    use super::super::space::shape_bbox;
+    use super::super::test_support::{assert_winding, p, square_shape};
+    use super::*;
+
+    #[test]
+    fn normalize_figure_8_input_to_two_simple_polygons() {
+        let shape = vec![vec![p(0, 0), p(20, 20), p(0, 20), p(20, 0)]];
+        let shapes = normalize(shape, Area::ZERO);
+        assert_eq!(shapes.len(), 2);
+        for shape in &shapes {
+            assert_winding(shape);
+        }
+    }
+
+    #[test]
+    fn normalize_sub_min_area_contour_dropped() {
+        let shapes = normalize(square_shape(0, 10), Area::from_u64(256));
+        assert!(shapes.is_empty());
+    }
+
+    #[test]
+    fn intersect_rect_concave_polygon_crossing_rect_edge_twice_splits() {
+        let shape = vec![vec![
+            p(0, 0),
+            p(10, 0),
+            p(10, 2),
+            p(2, 2),
+            p(2, 8),
+            p(10, 8),
+            p(10, 10),
+            p(0, 10),
+        ]];
+        let out = intersect_rect(
+            &shape,
+            IntRect {
+                min_x: 5,
+                min_y: 0,
+                max_x: 12,
+                max_y: 10,
+            },
+            Area::ZERO,
+        );
+        assert_eq!(out.len(), 2);
+    }
+
+    #[test]
+    fn intersect_rect_hole_entirely_inside_rect_outputs_rect_outer_and_hole() {
+        let shape = vec![
+            vec![p(0, 0), p(10, 0), p(10, 10), p(0, 10)],
+            vec![p(3, 3), p(3, 7), p(7, 7), p(7, 3)],
+        ];
+        let out = intersect_rect(
+            &shape,
+            IntRect {
+                min_x: 0,
+                min_y: 0,
+                max_x: 10,
+                max_y: 10,
+            },
+            Area::ZERO,
+        );
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].len(), 2);
+        assert_winding(&out[0]);
+    }
+
+    #[test]
+    fn intersect_rect_hole_partially_crossing_rect() {
+        let shape = vec![
+            vec![p(0, 0), p(10, 0), p(10, 10), p(0, 10)],
+            vec![p(4, -2), p(4, 5), p(6, 5), p(6, -2)],
+        ];
+        let out = intersect_rect(
+            &shape,
+            IntRect {
+                min_x: 0,
+                min_y: 0,
+                max_x: 10,
+                max_y: 10,
+            },
+            Area::ZERO,
+        );
+        assert!(!out.is_empty());
+        assert!(out.iter().all(|shape| {
+            !point_in_contour(5, 2, &shape[0])
+                || shape[1..].iter().any(|hole| point_in_contour(5, 2, hole))
+        }));
+    }
+
+    #[test]
+    fn intersect_rect_output_winding_satisfies_invariant() {
+        let shape = square_shape(0, 10);
+        let out = intersect_rect(
+            &shape,
+            IntRect {
+                min_x: 2,
+                min_y: 2,
+                max_x: 8,
+                max_y: 8,
+            },
+            Area::ZERO,
+        );
+        assert_eq!(out.len(), 1);
+        assert_winding(&out[0]);
+    }
+
+    #[test]
+    fn bounds_boolean_skipped_when_bbox_contained() {
+        // A shape whose ring rotation i_overlay would canonicalize: if the
+        // containment fast path is taken, the ring comes back VERBATIM.
+        let ring: Contour = vec![p(500, 500), p(900, 500), p(900, 900), p(500, 900)];
+        let shape: Shape = vec![ring.clone()];
+        let bb = shape_bbox(&shape).expect("bbox");
+        let data = IntRect {
+            min_x: 0,
+            min_y: 0,
+            max_x: 4096,
+            max_y: 4096,
+        };
+        assert!(bb.min_x >= data.min_x && bb.max_x <= data.max_x);
+        // The skip is in ocean/emit.rs push_quantized_pieces; its observable
+        // contract is verbatim passthrough - assert the geometric identity
+        // the skip relies on: intersect of a contained shape equals itself
+        // up to ring rotation, so passthrough is legal.
+        let out = intersect_rect(&shape, data, Area::ZERO);
+        assert_eq!(out.len(), 1);
+        let mut got: Vec<(i32, i32)> = out[0][0].iter().map(|q| (q.x, q.y)).collect();
+        let want: Vec<(i32, i32)> = ring.iter().map(|q| (q.x, q.y)).collect();
+        // rotation-normalize both
+        fn rot_min(v: &[(i32, i32)]) -> Vec<(i32, i32)> {
+            let n = v.len();
+            let m = (0..n).min_by_key(|&i| v[i]).unwrap_or(0);
+            (0..n).map(|i| v[(m + i) % n]).collect()
+        }
+        got = rot_min(&got);
+        assert_eq!(got, rot_min(&want));
+    }
+}

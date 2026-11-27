@@ -1,9 +1,10 @@
 use crate::geometry;
-use crate::mvt::decode::{
-    self, Command, CommandKind, CommandSink, GeometryError, Grammar, Point as CommandPoint, Words,
-};
-use crate::mvt::{Feature, GeomType, LayerBuilder, Value};
 use crate::shortbread::{AttrKey, ValueType};
+use crate::tile_model::commands::{
+    self as decode, Command, CommandKind, CommandSink, GeometryError, Grammar,
+    Point as CommandPoint, Words,
+};
+use crate::tile_model::{Feature, GeomType, LayerBuilder, Value};
 
 use geo_types::{
     Coord, Geometry, LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon,
@@ -239,8 +240,8 @@ fn feature_value_for_key<'a>(
     key: &str,
 ) -> Option<&'a Value> {
     for &(k_idx, v_idx) in &feature.tags {
-        if layer.key(k_idx) == Some(key) {
-            return layer.value(v_idx);
+        if layer.keys().get(k_idx as usize).map(String::as_str) == Some(key) {
+            return layer.values().get(v_idx as usize);
         }
     }
     None
@@ -397,7 +398,10 @@ pub(crate) fn build_tile_model(layers: &[&LayerBuilder]) -> Result<MltTileModel,
                 problem,
             };
             for &(k_idx, v_idx) in &feature.tags {
-                let (Some(key), Some(value)) = (layer.key(k_idx), layer.value(v_idx)) else {
+                let (Some(key), Some(value)) = (
+                    layer.keys().get(k_idx as usize).map(String::as_str),
+                    layer.values().get(v_idx as usize),
+                ) else {
                     return Err(refuse(PropertyProblem::DanglingTag));
                 };
                 let declared = AttrKey::from_name(key)
@@ -446,7 +450,6 @@ fn value_type(value: &Value) -> ValueType {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mvt::{Feature, GeomType, LayerBuilder};
     use geo_types::Geometry;
     use mlt_core::LendingIterator as _;
     use serde::Deserialize;
@@ -797,8 +800,8 @@ mod tests {
     ) -> BTreeMap<String, JsonValue> {
         let mut props = BTreeMap::new();
         for &(k_idx, v_idx) in &feature.tags {
-            let key = layer.key(k_idx).expect("key index should resolve");
-            let value = layer.value(v_idx).expect("value index should resolve");
+            let key = layer.test_key(k_idx);
+            let value = layer.test_value(v_idx);
             props.insert(key.to_string(), mvt_value_to_json(value));
         }
         props.insert(

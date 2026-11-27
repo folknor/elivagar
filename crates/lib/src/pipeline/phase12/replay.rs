@@ -22,6 +22,7 @@
 use std::fs::File;
 use std::io::{self, Read};
 use std::os::unix::fs::FileExt;
+use std::sync::Arc;
 
 use super::input::FrameRange;
 use crate::pipeline::PipelineError;
@@ -54,7 +55,7 @@ pub(super) fn merge_runs(mut frames: Vec<FrameRange>) -> Result<Vec<FrameRange>,
 /// never a short clean end - `BlobReader` would read that as the end of the
 /// stream and the tail would silently lose relations.
 pub(super) struct FrameRuns {
-    file: File,
+    file: Arc<File>,
     runs: Vec<FrameRange>,
     /// Index of the run being read.
     run: usize,
@@ -63,7 +64,7 @@ pub(super) struct FrameRuns {
 }
 
 impl FrameRuns {
-    pub(super) fn new(file: File, runs: Vec<FrameRange>) -> Self {
+    pub(super) fn new(file: Arc<File>, runs: Vec<FrameRange>) -> Self {
         let pos = runs.first().map_or(0, |run| run.start);
         Self {
             file,
@@ -154,11 +155,11 @@ mod tests {
         assert!(FrameRange::new(6, 5).is_none());
     }
 
-    fn scratch_file(dir: &tempfile::TempDir, bytes: &[u8]) -> File {
+    fn scratch_file(dir: &tempfile::TempDir, bytes: &[u8]) -> Arc<File> {
         let path = dir.path().join("input.bin");
         let mut file = File::create(&path).unwrap();
         file.write_all(bytes).unwrap();
-        File::open(&path).unwrap()
+        Arc::new(File::open(&path).expect("open replay input"))
     }
 
     #[test]

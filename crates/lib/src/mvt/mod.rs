@@ -8,30 +8,19 @@
 // OCEAN_POLICY_VERSION (src/ocean/policy.rs). Without the bump, artifact-served
 // tiles keep the old encoding while run-computed band tiles get the new one.
 
-// FxHashMap (rustc-hash) is load-bearing twice over, and only one of the two is
-// about speed.
-//
-// Determinism: Fx is fixed-seed, so iteration order is a function of the
-// insertion sequence alone. std's HashMap seeds RandomState per process, so
-// iterating one can reorder output between two runs of the same binary on the
-// same input - which would break the byte-identity that regress depends on.
-// Swapping back to std::collections::HashMap is therefore NOT a safe revert; it
-// is banned in clippy.toml for this reason.
-//
-// Speed: non-cryptographic hash ~3x faster than std SipHash for small keys.
-// Safe here because keys are short strings and interned integers - no
-// adversarial input. Tradeoff: weaker collision resistance, irrelevant for tile
-// encoding.
+use crate::geometry::tiles::grid::EXTENT as MVT_EXTENT;
+#[cfg(test)]
+pub(crate) use crate::tile_model::Feature;
+pub(crate) use crate::tile_model::commands as decode;
+use crate::tile_model::commands::{command, zigzag};
+pub(crate) use crate::tile_model::{GeomType, LayerBuilder, Value};
 use protohoggr::{
     WIRE_64BIT, encode_bytes_field_always, encode_packed_uint32, encode_tag,
     encode_varint_field_always,
 };
-use rustc_hash::FxHashMap;
-use std::hash::{Hash, Hasher};
-
-pub(crate) mod decode;
-mod merge;
 pub(crate) mod message;
+
+const MVT_VERSION: u64 = 2;
 
 /// The most rings one CLASSIFIED POLYGON may carry - MapLibre's
 /// classifyRings clamps `EARCUT_MAX_RINGS = 500` per polygon (an outer plus
@@ -44,85 +33,12 @@ pub(crate) mod message;
 /// therefore harmless: each outer starts a new polygon with its own budget.
 /// The cap binds at emission, where a single normalized shape (one outer plus
 /// N holes) becomes one classified polygon - see the rect-bisection partition
-/// in `src/geometry/pyramid.rs`.
+/// in the geometry pyramid.
 ///
 /// The mirror instrument is `scripts/validate/ring-cap-census.mjs`, which
 /// groups rings with the same verbatim classifyRings and gates at 0 polygons
 /// over this number.
 pub const MAX_FEATURE_RINGS: usize = 500;
-
-// ---------------------------------------------------------------------------
-// Public types
-// ---------------------------------------------------------------------------
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-#[repr(u8)]
-pub enum GeomType {
-    Point = 1,
-    LineString = 2,
-    Polygon = 3,
-}
-
-#[derive(Clone, Debug)]
-pub enum Value {
-    String(String),
-    Double(f64),
-    Int(i64),
-    Bool(bool),
-}
-
-// Manual PartialEq+Eq+Hash: can't derive because f32/f64 don't impl Eq/Hash.
-// Using to_bits() for floats gives bitwise equality, which is correct for
-// MVT value interning (we want exact dedup, not fuzzy float comparison).
-// This also makes PartialEq consistent with Hash (both use to_bits()),
-// satisfying the Eq contract even for NaN values.
-impl PartialEq for Value {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Value::String(a), Value::String(b)) => a == b,
-            (Value::Double(a), Value::Double(b)) => a.to_bits() == b.to_bits(),
-            (Value::Int(a), Value::Int(b)) => a == b,
-            (Value::Bool(a), Value::Bool(b)) => a == b,
-            _ => false,
-        }
-    }
-}
-
-impl Eq for Value {}
-
-impl Hash for Value {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        std::mem::discriminant(self).hash(state);
-        match self {
-            Value::String(s) => s.hash(state),
-            Value::Double(f) => f.to_bits().hash(state),
-            Value::Int(i) => i.hash(state),
-            Value::Bool(b) => b.hash(state),
-        }
-    }
-}
-
-/// Sort key for Value: groups by type discriminant, then by canonical value.
-/// Clusters same-type values together in the protobuf value table so gzip
-/// sees longer runs of similar byte patterns.
-/// Active type ranks stay unchanged when unsupported variants are removed.
-fn value_sort_key(v: &Value) -> (u8, u64, &str) {
-    match v {
-        Value::String(s) => (0, 0, s.as_str()),
-        Value::Double(d) => (2, d.to_bits(), ""),
-        #[allow(clippy::cast_sign_loss)]
-        Value::Int(i) => (3, *i as u64, ""),
-        Value::Bool(b) => (6, u64::from(*b), ""),
-    }
-}
-
-pub struct Feature {
-    pub id: Option<u64>,
-    pub geom_type: GeomType,
-    pub geometry: Vec<u32>,
-    pub tags: Vec<(u32, u32)>,
-}
-const _: () = assert!(std::mem::size_of::<Feature>() == 72);
 
 /// Reusable scratch buffers for MVT encoding, avoiding per-feature allocations.
 pub struct EncodeScratch {
@@ -157,227 +73,101 @@ impl EncodeScratch {
     }
 }
 
-/// Scratch buffers for geometry merging, reused across the merged runs and
-/// layers of one tile. Assembly builds one per tile and drops it with the
-/// tile: a per-thread pool grew to the fattest tile each worker ever saw.
-pub struct MergeScratch {
-    pub(super) indices: Vec<usize>,
-    pub(super) geom: Vec<u32>,
-}
-
-impl MergeScratch {
-    pub fn new() -> Self {
-        Self {
-            indices: Vec::new(),
-            geom: Vec::new(),
-        }
+/// Sort key for Value: groups by type discriminant, then by canonical value.
+/// Clusters same-type values together in the protobuf value table so gzip
+/// sees longer runs of similar byte patterns.
+/// Active type ranks stay unchanged when unsupported variants are removed.
+fn value_sort_key(v: &Value) -> (u8, u64, &str) {
+    match v {
+        Value::String(s) => (0, 0, s.as_str()),
+        Value::Double(d) => (2, d.to_bits(), ""),
+        #[allow(clippy::cast_sign_loss)]
+        Value::Int(i) => (3, *i as u64, ""),
+        Value::Bool(b) => (6, u64::from(*b), ""),
     }
 }
 
-/// Reusable scratch buffers for line merging.
-pub struct LineMergeScratch {
-    pub(super) segments: Vec<Vec<crate::geometry::overlay::IntPoint>>,
-    pub(super) merge: crate::geometry::line_merge::LineMergeBuffers,
-    pub(super) encode_buf: Vec<u32>,
-}
+fn encode_layer(layer: &LayerBuilder, buf: &mut Vec<u8>, s: &mut EncodeScratch) {
+    s.layer_buf.clear();
+    let keys = layer.keys();
+    let values = layer.values();
 
-impl LineMergeScratch {
-    pub fn new() -> Self {
-        Self {
-            segments: Vec::new(),
-            merge: crate::geometry::line_merge::LineMergeBuffers::default(),
-            encode_buf: Vec::new(),
+    // Build sorted key permutation (alphabetical) and inverse remap.
+    s.sorted_keys.clear();
+    s.sorted_keys
+        .extend((0..keys.len()).map(|i| u32::try_from(i).expect("MVT key index exceeds uint32")));
+    s.sorted_keys
+        .sort_by(|&a, &b| keys[a as usize].cmp(&keys[b as usize]));
+    s.key_remap.clear();
+    s.key_remap.resize(keys.len(), 0);
+    for (new_idx, &old_idx) in s.sorted_keys.iter().enumerate() {
+        s.key_remap[old_idx as usize] =
+            u32::try_from(new_idx).expect("MVT canonical index exceeds uint32");
+    }
+
+    // Build sorted value permutation (by type then canonical value) and inverse remap.
+    s.sorted_vals.clear();
+    s.sorted_vals.extend(
+        (0..values.len()).map(|i| u32::try_from(i).expect("MVT value index exceeds uint32")),
+    );
+    s.sorted_vals.sort_by(|&a, &b| {
+        value_sort_key(&values[a as usize]).cmp(&value_sort_key(&values[b as usize]))
+    });
+    s.val_remap.clear();
+    s.val_remap.resize(values.len(), 0);
+    for (new_idx, &old_idx) in s.sorted_vals.iter().enumerate() {
+        s.val_remap[old_idx as usize] =
+            u32::try_from(new_idx).expect("MVT canonical index exceeds uint32");
+    }
+
+    // field 1: name
+    encode_bytes_field_always(&mut s.layer_buf, 1, layer.name().as_bytes());
+
+    // field 2: features (tag indices remapped to sorted positions)
+    for f in layer.features() {
+        s.feat_buf.clear();
+        if let Some(id) = f.id {
+            encode_varint_field_always(&mut s.feat_buf, 1, id);
         }
-    }
-}
-
-pub struct LayerBuilder {
-    name: String,
-    pub(super) features: Vec<Feature>,
-    keys: Vec<String>,
-    key_map: FxHashMap<String, u32>,
-    values: Vec<Value>,
-    value_map: FxHashMap<Value, u32>,
-    string_value_map: FxHashMap<String, u32>,
-}
-
-// ---------------------------------------------------------------------------
-// LayerBuilder
-// ---------------------------------------------------------------------------
-
-impl LayerBuilder {
-    pub fn new(name: &str) -> Self {
-        Self {
-            name: name.to_string(),
-            features: Vec::new(),
-            keys: Vec::new(),
-            key_map: FxHashMap::default(),
-            values: Vec::new(),
-            value_map: FxHashMap::default(),
-            string_value_map: FxHashMap::default(),
+        if !f.tags.is_empty() {
+            s.tag_vals.clear();
+            s.tag_vals.extend(
+                f.tags
+                    .iter()
+                    .flat_map(|&(k, v)| [s.key_remap[k as usize], s.val_remap[v as usize]]),
+            );
+            encode_packed_uint32(&mut s.feat_buf, &mut s.packed, 2, &s.tag_vals);
         }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.features.is_empty()
-    }
-
-    // The read side of LayerBuilder (name/features/key/value) has exactly one
-    // consumer, the MLT encoder's tile model, so it is dead code in a default
-    // build. Kept compiled rather than cfg'd out: these are trivial accessors
-    // on a type the MVT path owns, and gating them would spread the mlt
-    // feature into mvt for no benefit.
-    #[cfg_attr(not(feature = "mlt"), allow(dead_code))]
-    pub(crate) fn name(&self) -> &str {
-        &self.name
-    }
-
-    #[cfg_attr(not(feature = "mlt"), allow(dead_code))]
-    pub(crate) fn features(&self) -> &[Feature] {
-        &self.features
-    }
-
-    #[cfg_attr(not(feature = "mlt"), allow(dead_code))]
-    pub(crate) fn key(&self, idx: u32) -> Option<&str> {
-        self.keys.get(idx as usize).map(String::as_str)
-    }
-
-    #[cfg_attr(not(feature = "mlt"), allow(dead_code))]
-    pub(crate) fn value(&self, idx: u32) -> Option<&Value> {
-        self.values.get(idx as usize)
-    }
-
-    // MVT tag indices are uint32 on the wire. Keep the intern tables, tags
-    // and canonical remaps at that width, and reject an unrepresentable index
-    // before inserting it rather than aliasing an existing entry.
-    pub fn intern_key(&mut self, key: &str) -> u32 {
-        if let Some(&idx) = self.key_map.get(key) {
-            return idx;
+        encode_varint_field_always(&mut s.feat_buf, 3, f.geom_type as u64);
+        if !f.geometry.is_empty() {
+            encode_packed_uint32(&mut s.feat_buf, &mut s.packed, 4, &f.geometry);
         }
-        let idx = u32::try_from(self.keys.len()).expect("MVT key index exceeds uint32");
-        let owned = key.to_string();
-        self.key_map.insert(owned.clone(), idx);
-        self.keys.push(owned);
-        idx
+        encode_bytes_field_always(&mut s.layer_buf, 2, &s.feat_buf);
     }
 
-    pub fn intern_value(&mut self, val: Value) -> u32 {
-        // Route string values through the borrowed-str path to keep
-        // string_value_map and value_map consistent.
-        if let Value::String(ref s) = val {
-            return self.intern_string_value(s);
-        }
-        if let Some(&idx) = self.value_map.get(&val) {
-            return idx;
-        }
-        let idx = u32::try_from(self.values.len()).expect("MVT value index exceeds uint32");
-        self.value_map.insert(val.clone(), idx);
-        self.values.push(val);
-        idx
+    // field 3: keys (sorted alphabetically)
+    for &old_idx in &s.sorted_keys {
+        encode_bytes_field_always(&mut s.layer_buf, 3, keys[old_idx as usize].as_bytes());
     }
 
-    /// Intern a string value by borrowed `&str`, avoiding allocation on cache hit.
-    /// Same pattern as `intern_key`: `HashMap<String, u32>` supports `get(&str)`
-    /// because `String: Borrow<str>`.
-    // Two owned Strings needed on miss: HashMap key + Value enum. Can't avoid
-    // without redesigning the interning data structure.
-    pub fn intern_string_value(&mut self, s: &str) -> u32 {
-        if let Some(&idx) = self.string_value_map.get(s) {
-            return idx;
-        }
-        let idx = u32::try_from(self.values.len()).expect("MVT value index exceeds uint32");
-        let owned = s.to_string();
-        self.values.push(Value::String(owned.clone()));
-        self.string_value_map.insert(owned, idx);
-        idx
+    // field 4: values (sorted by type then value)
+    for &old_idx in &s.sorted_vals {
+        s.val_buf.clear();
+        encode_value(&mut s.val_buf, &values[old_idx as usize]);
+        encode_bytes_field_always(&mut s.layer_buf, 4, &s.val_buf);
     }
 
-    pub fn add_feature(&mut self, feature: Feature) {
-        self.features.push(feature);
-    }
+    // field 5: extent
+    encode_varint_field_always(
+        &mut s.layer_buf,
+        5,
+        u64::try_from(MVT_EXTENT).expect("tile extent is positive"),
+    );
+    // field 15: version
+    encode_varint_field_always(&mut s.layer_buf, 15, MVT_VERSION);
 
-    fn encode(&self, buf: &mut Vec<u8>, s: &mut EncodeScratch) {
-        s.layer_buf.clear();
-
-        // Build sorted key permutation (alphabetical) and inverse remap.
-        s.sorted_keys.clear();
-        s.sorted_keys.extend(
-            (0..self.keys.len()).map(|i| u32::try_from(i).expect("MVT key index exceeds uint32")),
-        );
-        s.sorted_keys
-            .sort_by(|&a, &b| self.keys[a as usize].cmp(&self.keys[b as usize]));
-        s.key_remap.clear();
-        s.key_remap.resize(self.keys.len(), 0);
-        for (new_idx, &old_idx) in s.sorted_keys.iter().enumerate() {
-            s.key_remap[old_idx as usize] =
-                u32::try_from(new_idx).expect("MVT canonical index exceeds uint32");
-        }
-
-        // Build sorted value permutation (by type then canonical value) and inverse remap.
-        s.sorted_vals.clear();
-        s.sorted_vals.extend(
-            (0..self.values.len())
-                .map(|i| u32::try_from(i).expect("MVT value index exceeds uint32")),
-        );
-        s.sorted_vals.sort_by(|&a, &b| {
-            value_sort_key(&self.values[a as usize]).cmp(&value_sort_key(&self.values[b as usize]))
-        });
-        s.val_remap.clear();
-        s.val_remap.resize(self.values.len(), 0);
-        for (new_idx, &old_idx) in s.sorted_vals.iter().enumerate() {
-            s.val_remap[old_idx as usize] =
-                u32::try_from(new_idx).expect("MVT canonical index exceeds uint32");
-        }
-
-        // field 1: name
-        encode_bytes_field_always(&mut s.layer_buf, 1, self.name.as_bytes());
-
-        // field 2: features (tag indices remapped to sorted positions)
-        for f in &self.features {
-            s.feat_buf.clear();
-            if let Some(id) = f.id {
-                encode_varint_field_always(&mut s.feat_buf, 1, id);
-            }
-            if !f.tags.is_empty() {
-                s.tag_vals.clear();
-                s.tag_vals.extend(
-                    f.tags
-                        .iter()
-                        .flat_map(|&(k, v)| [s.key_remap[k as usize], s.val_remap[v as usize]]),
-                );
-                encode_packed_uint32(&mut s.feat_buf, &mut s.packed, 2, &s.tag_vals);
-            }
-            encode_varint_field_always(&mut s.feat_buf, 3, f.geom_type as u64);
-            if !f.geometry.is_empty() {
-                encode_packed_uint32(&mut s.feat_buf, &mut s.packed, 4, &f.geometry);
-            }
-            encode_bytes_field_always(&mut s.layer_buf, 2, &s.feat_buf);
-        }
-
-        // field 3: keys (sorted alphabetically)
-        for &old_idx in &s.sorted_keys {
-            encode_bytes_field_always(&mut s.layer_buf, 3, self.keys[old_idx as usize].as_bytes());
-        }
-
-        // field 4: values (sorted by type then value)
-        for &old_idx in &s.sorted_vals {
-            s.val_buf.clear();
-            encode_value(&mut s.val_buf, &self.values[old_idx as usize]);
-            encode_bytes_field_always(&mut s.layer_buf, 4, &s.val_buf);
-        }
-
-        // field 5: extent = 4096
-        encode_varint_field_always(
-            &mut s.layer_buf,
-            5,
-            u64::try_from(crate::geometry::tiles::grid::EXTENT).expect("tile extent is positive"),
-        );
-        // field 15: version = 2
-        encode_varint_field_always(&mut s.layer_buf, 15, 2);
-
-        // Write as field 3 (Tile.layers) length-delimited
-        encode_bytes_field_always(buf, 3, &s.layer_buf);
-    }
+    // Write as field 3 (Tile.layers) length-delimited
+    encode_bytes_field_always(buf, 3, &s.layer_buf);
 }
 
 // ---------------------------------------------------------------------------
@@ -398,7 +188,7 @@ pub fn encode_tile_into(buf: &mut Vec<u8>, layers: &[&LayerBuilder], scratch: &m
     buf.clear();
     for layer in layers {
         if !layer.is_empty() {
-            layer.encode(buf, scratch);
+            encode_layer(layer, buf, scratch);
         }
     }
 }
@@ -535,50 +325,6 @@ fn encode_value(buf: &mut Vec<u8>, val: &Value) {
         #[allow(clippy::cast_sign_loss)]
         Value::Int(i) => encode_varint_field_always(buf, 4, *i as u64),
         Value::Bool(b) => encode_varint_field_always(buf, 7, u64::from(*b)),
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Helpers
-// ---------------------------------------------------------------------------
-
-#[inline]
-pub(crate) fn zigzag(v: i32) -> u32 {
-    #[allow(clippy::cast_sign_loss)]
-    {
-        ((v << 1) ^ (v >> 31)) as u32
-    }
-}
-
-#[inline]
-pub(crate) fn command(id: u32, count: u32) -> u32 {
-    id | (count << 3)
-}
-
-// ---------------------------------------------------------------------------
-// Test accessors (expose private fields for cross-module test assertions)
-// ---------------------------------------------------------------------------
-
-#[cfg(test)]
-impl LayerBuilder {
-    /// Number of features added to this layer.
-    pub fn test_feature_count(&self) -> usize {
-        self.features.len()
-    }
-
-    /// Access the i-th feature (panics if out of range).
-    pub fn test_feature(&self, i: usize) -> &Feature {
-        &self.features[i]
-    }
-
-    /// Resolve a key index to its string.
-    pub fn test_key(&self, idx: u32) -> &str {
-        &self.keys[idx as usize]
-    }
-
-    /// Resolve a value index to its `Value`.
-    pub fn test_value(&self, idx: u32) -> &Value {
-        &self.values[idx as usize]
     }
 }
 
