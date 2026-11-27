@@ -10,7 +10,7 @@
 
 use super::ring::{
     PinnedRingMut, PinnedRings, orient_ring, push_nonduplicate, remove_closing_duplicate,
-    ring_is_valid,
+    ring_has_noncollinear_points, ring_is_valid,
 };
 use super::{Contour, IntEmitScratch, IntPoint, Shape, Shapes};
 use crate::geometry::projection::Point;
@@ -79,6 +79,9 @@ fn check_representable(
 /// production caller is ocean, whose shapefile reader refuses any point
 /// outside normalized `[-1, 2]`; on its z7 and z14 grids that bounds base
 /// coordinates at `2^27`, inside the overlay interval.
+///
+/// Keep the area check here because the low-zoom union combines pieces
+/// before individual normalization and requires nonnegative winding per piece.
 pub(crate) fn quantize_polygon(outer: &[Point], inners: &[Vec<Point>], maxz: u8) -> Shape {
     check_representable(outer, inners, maxz)
         .expect("ocean points are reader-checked to normalized [-1, 2] on a grid of at most z14");
@@ -95,10 +98,11 @@ pub(crate) fn quantize_polygon(outer: &[Point], inners: &[Vec<Point>], maxz: u8)
     shape
 }
 
-/// `quantize_polygon` writing into a reused Shape: each ring slot's Vec is
+/// Quantize an OSM polygon into a reused Shape: each ring slot's Vec is
 /// recycled (cleared, refilled) so a warm scratch quantizes with zero heap
-/// allocations. Behavior identical to `quantize_polygon`; on an invalid
-/// outer the output is left empty. Part of the H6 churn reduction -
+/// allocations. The pyramid normalizes before clipping, so rings whose
+/// signed areas cancel can reach it in input order. On outer collapse the
+/// output is left empty. Part of the H6 churn reduction -
 /// `emit_polygon_feature` quantized 4.5M polygons per denmark build at one
 /// fresh Shape each (5.2 GB exclusive).
 ///
@@ -182,7 +186,7 @@ fn quantize_ring_at(
         );
     }
     remove_closing_duplicate(ring);
-    if !ring_is_valid(ring) {
+    if !ring_has_noncollinear_points(ring) {
         return false;
     }
     orient_ring(ring, outer);
@@ -222,7 +226,7 @@ where
         );
     }
     paired.remove_closing_duplicate();
-    if !ring_is_valid(paired.points()) {
+    if !ring_has_noncollinear_points(paired.points()) {
         return false;
     }
     paired.orient(outer);
@@ -664,6 +668,67 @@ mod tests {
         let outer = merc_ring(&[(0.0, 0.0), (0.25, 0.0), (0.25, 0.0), (0.0, 0.0)]);
         let shape = quantize_polygon(&outer, &[], 0);
         assert!(shape.is_empty());
+    }
+
+    #[test]
+    fn osm_quantization_preserves_zero_area_crossing_for_normalization() {
+        let outer = merc_ring(&[(0.25, 0.25), (0.5, 0.5), (0.25, 0.5), (0.5, 0.25)]);
+        let expected = vec![vec![
+            p(1024, 1024),
+            p(2048, 2048),
+            p(1024, 2048),
+            p(2048, 1024),
+        ]];
+        assert_eq!(signed_area_2x(&expected[0]).get(), 0);
+        assert!(quantize_polygon(&outer, &[], 0).is_empty());
+
+        let mut shape = Shape::new();
+        quantize_polygon_into(&outer, &[], 0, &mut shape).expect("in-world");
+        assert_eq!(shape, expected);
+
+        let mut flags = PinnedRings::default();
+        quantize_polygon_pinned_into(
+            &outer,
+            &[],
+            0,
+            |point| point.x < 0.5 && point.y >= 0.5,
+            &mut shape,
+            &mut flags,
+        )
+        .expect("in-world");
+        assert_eq!(shape, expected);
+        assert!(flags.pinned_points_for(&shape).copied().eq([p(1024, 2048)]));
+
+        let lobes = normalize(shape, Area::ZERO);
+        assert_eq!(lobes.len(), 2);
+        for lobe in &lobes {
+            assert_eq!(lobe.len(), 1);
+            assert_eq!(lobe[0].len(), 3);
+            assert_winding(lobe);
+        }
+    }
+
+    #[test]
+    fn osm_quantization_keeps_simple_ring_winding_and_drops_degenerate_holes() {
+        let outer = merc_ring(&[(0.25, 0.25), (0.25, 0.5), (0.5, 0.5), (0.5, 0.25)]);
+        let collinear = merc_ring(&[(0.3125, 0.3125), (0.375, 0.375), (0.4375, 0.4375)]);
+        let two_distinct = merc_ring(&[
+            (0.3125, 0.3125),
+            (0.375, 0.375),
+            (0.3125, 0.3125),
+            (0.375, 0.375),
+        ]);
+        let mut shape = Shape::new();
+        quantize_polygon_into(&outer, &[collinear, two_distinct], 0, &mut shape).expect("in-world");
+        assert_eq!(
+            shape,
+            vec![vec![
+                p(2048, 1024),
+                p(2048, 2048),
+                p(1024, 2048),
+                p(1024, 1024)
+            ]]
+        );
     }
 
     #[test]

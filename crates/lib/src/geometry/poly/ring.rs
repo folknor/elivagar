@@ -176,6 +176,22 @@ pub(super) fn remove_closing_duplicate(ring: &mut Contour) {
     }
 }
 
+/// A raw OSM ring can enclose fill even when its signed shoelace sum
+/// cancels. Only rings with a noncollinear triple can enclose fill.
+pub(super) fn ring_has_noncollinear_points(ring: &Contour) -> bool {
+    let mut points = ring.iter();
+    let Some(first) = points.next() else {
+        return false;
+    };
+    let Some(second) = points.find(|point| *point != first) else {
+        return false;
+    };
+    points.any(|point| {
+        polygon::triangle_area_2x((first.x, first.y), (second.x, second.y), (point.x, point.y))
+            != Area2x::ZERO
+    })
+}
+
 pub(super) fn ring_is_valid(ring: &Contour) -> bool {
     if ring.len() < 3 || polygon::ring_role(signed_area_2x(ring)).is_none() {
         return false;
@@ -432,6 +448,14 @@ mod tests {
         ];
         clean_shape_in_place(&mut IntEmitScratch::new(), &mut shape, Area::from_u64(2));
         assert!(shape.is_empty());
+    }
+
+    #[test]
+    fn clean_shape_still_rejects_zero_area_contours() {
+        let mut shape = square_shape(0, 20);
+        shape.push(vec![p(5, 5), p(15, 15), p(5, 15), p(15, 5)]);
+        clean_shape_in_place(&mut IntEmitScratch::new(), &mut shape, Area::ZERO);
+        assert_eq!(shape, square_shape(0, 20));
     }
 
     #[test]

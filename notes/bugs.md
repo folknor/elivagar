@@ -54,10 +54,3 @@ ticket's credit until the memory it admitted is actually released.
 ---
 
 # Polygon engine
-
-## BUG-017 - Quantization rejects self-crossing rings with cancelling signed area
-
-Reported by the pyramid hunter. `ring_is_valid` (`int_ocean.rs`) rejects zero
-signed shoelace area, but a self-crossing ring can cancel to zero while
-enclosing nonempty NonZero regions, so it is discarded before normalization
-could repair it.

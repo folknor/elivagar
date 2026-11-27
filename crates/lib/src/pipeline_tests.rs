@@ -3245,9 +3245,12 @@ fn emit_polygon_zoom_dependent_attrs() {
 }
 
 #[test]
-fn emit_polygon_skips_self_intersecting_ring_below_z14() {
+fn emit_polygon_normalizes_self_intersecting_ring_below_z14() {
     let m = test_layer_match(Layer::Buildings, GeomExpect::Polygon);
-    // Bow-tie ring (self-intersecting).
+    // Bow-tie ring (self-intersecting). Its lobes cancel in the shoelace sum,
+    // but under NonZero fill both are filled - which is also what MapLibre
+    // draws for the raw ring - so normalization emits the lobes instead of
+    // the feature vanishing.
     let coords = [
         Point { x: 0.3, y: 0.3 },
         Point { x: 0.7, y: 0.7 },
@@ -3271,8 +3274,15 @@ fn emit_polygon_skips_self_intersecting_ring_below_z14() {
         1.0,
     )
     .unwrap();
-    assert_eq!(count, 0);
-    assert!(records.is_empty());
+    // Normalization yields two disjoint lobes, each emitted as its own polygon.
+    assert_eq!(count, 2, "count {count}, records {}", records.len());
+    assert_eq!(records.len(), 2);
+    for rec in &records {
+        let (osm_id, geom_type, cmd_count) = decode_data_header(&rec.data);
+        assert_eq!(osm_id, 500);
+        assert_eq!(geom_type, 3);
+        assert!(cmd_count > 0);
+    }
 }
 
 #[test]
@@ -3948,7 +3958,7 @@ fn emit_multipolygon_large_shape_clips_to_multiple_tiles() {
 }
 
 #[test]
-fn emit_multipolygon_drops_degenerate_or_invalid_inner_rings() {
+fn emit_multipolygon_drops_degenerate_inner_rings() {
     let m = test_layer_match(Layer::Buildings, GeomExpect::Polygon);
     let outer = vec![
         Point { x: 0.20, y: 0.20 },
@@ -3959,14 +3969,17 @@ fn emit_multipolygon_drops_degenerate_or_invalid_inner_rings() {
     ];
     let inners = vec![
         vec![Point { x: 0.30, y: 0.30 }, Point { x: 0.50, y: 0.30 }], // too short
+        // A collinear ring encloses nothing under any fill rule.
         vec![
             Point { x: 0.35, y: 0.35 },
-            Point { x: 0.65, y: 0.65 },
-            Point { x: 0.35, y: 0.65 },
-            Point { x: 0.65, y: 0.35 },
+            Point { x: 0.45, y: 0.45 },
+            Point { x: 0.55, y: 0.55 },
             Point { x: 0.35, y: 0.35 },
-        ], // self-intersecting
+        ],
     ];
+    // A self-intersecting inner is no longer dropped: NonZero normalization
+    // cuts the lobe that winds against the outer and keeps the other filled,
+    // which is what a NonZero renderer draws for the raw rings.
 
     let mut outer_only = Vec::new();
     let mut with_bad_holes = Vec::new();
@@ -4006,7 +4019,7 @@ fn emit_multipolygon_drops_degenerate_or_invalid_inner_rings() {
     let (_, _, bad_holes_cmd_count) = decode_data_header(&with_bad_holes[0].data);
     assert_eq!(
         bad_holes_cmd_count, outer_cmd_count,
-        "invalid/degenerate inners should be dropped and not change emitted geometry"
+        "degenerate inners should be dropped and not change emitted geometry"
     );
 }
 
