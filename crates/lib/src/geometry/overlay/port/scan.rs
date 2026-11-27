@@ -231,7 +231,8 @@ impl<V: Copy> KeyExpTree<V> {
 
     #[inline]
     pub(crate) fn reserve_capacity(&mut self, capacity: usize) {
-        let additional = capacity.saturating_sub(self.store.buffer.capacity());
+        // Only initialized nodes have indices in the pool.
+        let additional = capacity.saturating_sub(self.store.buffer.len());
         if additional > 0 {
             self.store.reserve(additional);
         }
@@ -808,8 +809,8 @@ impl<V: Copy> KeyExpTree<V> {
 }
 
 #[cfg(test)]
-mod list_tests {
-    use super::KeyExpList;
+mod tests {
+    use super::{KeyExpList, KeyExpTree};
 
     #[test]
     fn reserve_capacity_grows_an_empty_scan_list() {
@@ -818,5 +819,17 @@ mod list_tests {
         list.reserve_capacity(target);
         assert!(list.buffer.capacity() >= target);
         assert!(list.buffer.is_empty());
+    }
+
+    #[test]
+    fn reserve_capacity_initializes_scan_tree_slots_within_allocation() {
+        let mut tree = KeyExpTree::<u32>::new(8);
+        let target = tree.store.buffer.len() + 4;
+        tree.store.buffer.reserve(4);
+
+        tree.reserve_capacity(target);
+
+        assert_eq!(tree.store.buffer.len(), target);
+        assert_eq!(tree.store.unused.len(), target - 1); // One slot holds NIL.
     }
 }

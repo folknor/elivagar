@@ -117,8 +117,8 @@ struct RunArgs {
     #[arg(long)]
     in_memory: bool,
 
-    /// Gzip compression level (0-10).
-    #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u32).range(0..=10))]
+    /// MVT base compression level (gzip 0-9, Brotli 0-11). Ignored for MLT.
+    #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u32).range(0..=11))]
     compression_level: u32,
 
     /// Force compact node store even without PBF header flag.
@@ -133,7 +133,8 @@ struct RunArgs {
     #[arg(short = 'j', long = "threads", value_parser = parse_threads)]
     threads: Option<std::num::NonZeroUsize>,
 
-    /// Sort chunk memory budget (e.g. 256M, 1G). Minimum 64M.
+    /// Sort spill threshold per buffer (e.g. 256M, 1G). Minimum 64M. Peak
+    /// sort memory is a multiple of this; see reference/cli.md.
     #[arg(long, value_parser = parse_byte_size_min_64m)]
     sort_budget: Option<ByteBudget>,
 
@@ -210,7 +211,8 @@ struct OceanBuildArgs {
     output: PathBuf,
     #[arg(long, default_value = "data/ocean-build_tmp")]
     tmp_dir: PathBuf,
-    #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u32).range(0..=10))]
+    /// Gzip base compression level (0-9).
+    #[arg(long, default_value_t = 6, value_parser = clap::value_parser!(u32).range(0..=11))]
     compression_level: u32,
     #[arg(short = 'j', long, value_parser = parse_threads)]
     threads: Option<std::num::NonZeroUsize>,
@@ -587,6 +589,32 @@ fn run(args: RunArgs) {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn run_parser_accepts_the_full_brotli_level_range() {
+        let parse = |level| {
+            Cli::try_parse_from([
+                "elivagar",
+                "run",
+                "input.osm.pbf",
+                "-o",
+                "output.pmtiles",
+                "--tile-compression",
+                "brotli",
+                "--compression-level",
+                level,
+            ])
+        };
+
+        for (value, expected) in [("0", 0), ("11", 11)] {
+            let cli = parse(value).expect("valid Brotli compression level");
+            let Command::Run(args) = cli.command else {
+                panic!("expected run subcommand");
+            };
+            assert_eq!(args.compression_level, expected);
+        }
+        assert!(parse("12").is_err());
+    }
 
     #[test]
     fn test_parse_byte_size_megabytes() {

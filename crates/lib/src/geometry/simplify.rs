@@ -100,10 +100,13 @@ pub fn simplify_into(
 /// Simplify with required vertex indices that must survive simplification.
 ///
 /// `required_indices` are indices into `points`; out-of-range indices are ignored.
-/// An open line always keeps both endpoints. A closed line (first equals last,
-/// more than three points) keeps only its required vertices and its
-/// farthest-pair anchors, independent of which vertex it starts at; see
-/// `simplify_closed`.
+/// An open line always keeps both endpoints. A closed line (bit-identical
+/// endpoints, more than three points) uses its required vertices and two-sweep
+/// anchors as span endpoints. Douglas-Peucker also keeps interior vertices
+/// when it splits a span at a distance greater than the tolerance. The choice
+/// of retained vertices is independent of the source start (see
+/// `simplify_closed`). The result is closed again, and a constant loop is
+/// removed.
 pub fn simplify_into_with_required(
     points: &[Point],
     tolerance: f64,

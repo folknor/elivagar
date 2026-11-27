@@ -57,13 +57,6 @@ Reported by the shortbread-matching hunter; in pbfhogg, not elivagar.
 first id per literal and matching compares ids, so a later dictionary entry
 with identical text is missed.
 
-## BUG-007 - Prepared-relation memory estimate omits match-owned allocations
-
-Reported by the shortbread-matching hunter. `estimate_prepared_rel_bytes`
-(`pipeline/relations.rs`) counts the inline struct and member geometry but not
-attribute strings or spilled match and attribute vectors, so reported
-in-flight bytes understate retained memory.
-
 ## BUG-008 - Memory budgets are checked only after the unit of work completes
 
 Reported by the relations, emission, ocean, phase12-actors and
@@ -107,17 +100,12 @@ clipping uses buffered rectangles and polygon coverage includes the buffer
 neighbour whose buffer contains it. The code establishes the omission; a
 visible rendering defect was not established. Fixing it changes output.
 
-## BUG-012 - `MAX_LINE_VERTICES` does not bound a single input segment
+## BUG-012 - `MAX_LINE_VERTICES` does not bound lines that skip the merger
 
-Reported by the line-kernels hunter. The cap applies to concatenation; an
-oversized first segment is accepted whole (`geometry/line_merge.rs`), so it is
-no hard bound on chain allocation or tile geometry size.
-
-## BUG-013 - `ring_is_simple` detects proper crossings only
-
-Reported by the line-kernels hunter. `geometry/polygon.rs` misses touches and
-collinear overlaps; a diagnostic limitation (verify), not a generation path,
-and not proof of simplicity.
+Reported by the line-kernels hunter. The merger now splits oversized
+segments at shared vertices, but single-segment features skip it in
+`mvt/merge.rs` and assembly skips it at z14 (`assemble/encode.rs`), so the
+cap is still no hard bound on tile geometry size on those paths.
 
 ---
 
@@ -155,16 +143,3 @@ Reported by the pyramid hunter. `ring_is_valid` (`int_ocean.rs`) rejects zero
 signed shoelace area, but a self-crossing ring can cancel to zero while
 enclosing nonempty NonZero regions, so it is discarded before normalization
 could repair it.
-
----
-
-# Ocean
-
-## BUG-019 - The low-zoom union assumes winding the reader does not establish
-
-Reported by the ocean hunter. The union relies on NonZero composition
-equalling union, but the shapefile reader groups rings by orientation and
-record order without proving hole containment, and the comment states disjoint
-interiors as the requirement when the real danger is contributions with
-negative winding (consistently oriented, correctly nested polygons may
-overlap safely). No evidence the shipped sources violate it.

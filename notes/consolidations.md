@@ -102,19 +102,3 @@ layer names or which producer it serves; ocean-policy constants move beside
 
 Reported by the pipeline, Shortbread, layer-identity, coordinate-spaces and
 polygon-engine hunts.
-
----
-
-# Storage, sort and resources
-
-## CON-034 - What is the sort budget a budget of?
-
-`--sort-budget` is charged independently by the `SortWriter` buffer, the
-`SpillCoalescer` buffer (which keeps filling while a swapped-out full buffer
-is sorted and written; its doc concedes two producers can trip it
-concurrently), and the 2x pre-serialization on
-compressed writes. Real peak sort-side memory is a small multiple of the flag,
-stated nowhere. Owner proposed: one budget shared through the chunk store,
-buffers drawing from it.
-
-Reported by the storage hunt.

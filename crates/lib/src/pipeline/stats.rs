@@ -2,8 +2,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use smallvec::SmallVec;
 
+use crate::debug::{emit_counter_u64, emit_counter_usize, layer_stats_enabled};
+use crate::shortbread::Layer;
 use crate::sort::{self, LayerZoom, PerLayerZoom};
-use crate::tiling::TileId;
+use crate::tiling::{MAX_ZOOM, TileId};
 
 pub(super) const TILE_OVERSIZE_WARN_BYTES: u64 = 500 * 1024;
 pub(super) const TILE_OVERSIZE_SEVERE_BYTES: u64 = 1024 * 1024;
@@ -127,6 +129,104 @@ pub(super) struct Phase12Stats {
     pub(super) fanout_stats: FanoutStats,
 }
 
+impl Phase12Stats {
+    pub(super) fn emit_node_store_counters(&self) {
+        if let Some((nodes, groups)) = self.node_store_stats {
+            emit_counter_u64("node_store_nodes", nodes);
+            emit_counter_usize("node_store_groups", groups);
+        }
+    }
+
+    pub(super) fn emit_counters(&self) {
+        emit_counter_u64("sort_records", self.sort_records);
+        emit_counter_u64("sort_record_bytes", self.sort_record_bytes);
+        emit_counter_u64("phase12_nodes", self.node_count);
+        emit_counter_u64("phase12_ways", self.way_count);
+        emit_counter_u64("phase12_relations", self.rel_count);
+        if let Some(records_per_way_x10) = self
+            .sort_records
+            .saturating_mul(10)
+            .checked_div(self.way_count)
+        {
+            emit_counter_u64("records_per_way_x10", records_per_way_x10);
+        }
+        let layer_stats = layer_stats_enabled();
+        for (i, (&recs, &bytes)) in self
+            .layer_records
+            .iter()
+            .zip(self.layer_bytes.iter())
+            .enumerate()
+        {
+            if recs > 0
+                && let Some(&layer) = Layer::ALL.get(i)
+            {
+                let name = layer.name();
+                emit_counter_u64(&format!("sort_layer_{name}_records"), recs);
+                emit_counter_u64(&format!("sort_layer_{name}_bytes"), bytes);
+                if !layer_stats {
+                    continue;
+                }
+                for z in 0..=MAX_ZOOM {
+                    let idx = LayerZoom::new(layer, z).expect("profile zoom");
+                    let zr = self.layer_zoom_records[idx];
+                    let zb = self.layer_zoom_bytes[idx];
+                    if zr > 0 {
+                        emit_counter_u64(&format!("sort_layer_{name}_z{z}_records"), zr);
+                    }
+                    if zb > 0 {
+                        emit_counter_u64(&format!("sort_layer_{name}_z{z}_bytes"), zb);
+                    }
+                    self.fanout_stats.emit_zoom_counters(idx, zr, zb);
+                }
+                self.fanout_stats.emit_threshold_counters(layer);
+            }
+        }
+        self.fanout_stats.emit_top_capped_counters();
+    }
+
+    pub(super) fn emit_resource_counters(&self) {
+        emit_counter_usize("max_way_inflight_bytes", self.max_way_inflight_bytes);
+        emit_counter_usize("max_rel_inflight_bytes", self.max_rel_inflight_bytes);
+        emit_counter_usize("relation_blocks_buffered", self.relation_blocks_buffered);
+        emit_counter_usize("relation_blocks_bytes", self.relation_blocks_bytes);
+        emit_counter_usize(
+            "relation_blocks_spilled",
+            usize::from(self.relation_blocks_spilled),
+        );
+        emit_counter_usize("relation_plan_needed_ways", self.relation_plan_needed_ways);
+        emit_counter_usize(
+            "relation_plan_superset_ways",
+            self.relation_plan_superset_ways,
+        );
+        emit_counter_u64("way_members_marked", self.way_members_marked);
+        emit_counter_u64("way_pins_marked", self.way_pins_marked);
+        emit_counter_u64(
+            "missing_way_node_refs",
+            self.missing_refs.missing_way_node_refs,
+        );
+        emit_counter_u64(
+            "ways_with_missing_node_refs",
+            self.missing_refs.ways_with_missing_node_refs,
+        );
+        emit_counter_u64(
+            "missing_relation_way_refs",
+            self.missing_refs.missing_relation_way_refs,
+        );
+        emit_counter_u64(
+            "relations_with_missing_way_refs",
+            self.missing_refs.relations_with_missing_way_refs,
+        );
+        emit_counter_u64(
+            "relation_non_way_members",
+            self.missing_refs.relation_non_way_members,
+        );
+        emit_counter_u64(
+            "relation_nested_members",
+            self.missing_refs.relation_nested_members,
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fanout distribution stats - tiles touched per feature per (layer, zoom)
 // ---------------------------------------------------------------------------
@@ -186,11 +286,10 @@ impl FanoutStats {
         }
         self.feature_count[idx] += 1;
         self.sum_tiles[idx] += u64::from(tiles);
-        // Log2 bucket: 0→0, 1→1, 2..3→2, 4..7→3, ...
+        // ceil(log2(tiles)), with counts above 1024 sharing the last bucket.
         let bucket = if tiles <= 2 {
             (tiles - 1) as usize
         } else {
-            // floor(log2(tiles)) + 1, capped at FANOUT_HIST_BUCKETS - 1
             let b = (u32::BITS - (tiles - 1).leading_zeros()) as usize;
             b.min(FANOUT_HIST_BUCKETS - 1)
         };
@@ -280,19 +379,19 @@ impl FanoutStats {
         max
     }
 
-    /// Count features with tiles_touched >= threshold for a given (layer, zoom).
+    /// Sum from the bucket containing `threshold` through the final bucket.
+    /// The count includes the entire starting bucket. Thresholds above 2048
+    /// select no bucket, even though the final bucket includes larger counts.
     pub(super) fn features_above(&self, idx: LayerZoom, threshold: u32) -> u64 {
         if self.feature_count[idx] == 0 {
             return 0;
         }
-        // Find the first bucket that contains values >= threshold.
+        // Use the threshold's ceil(log2) bucket index without the cap.
         let start_bucket = if threshold <= 1 {
             0
         } else if threshold <= 2 {
             1
         } else {
-            // Bucket b covers [2^(b-1)+1, 2^b] for b>=2. We want the bucket
-            // where the lower bound >= threshold.
             (u32::BITS - (threshold - 1).leading_zeros()) as usize
         };
         self.hist[idx]
@@ -301,6 +400,67 @@ impl FanoutStats {
             .skip(start_bucket)
             .map(|&n| u64::from(n))
             .sum()
+    }
+
+    fn emit_zoom_counters(&self, idx: LayerZoom, records: u64, bytes: u64) {
+        let name = idx.layer().name();
+        let z = idx.zoom();
+        let max = self.max_tiles[idx];
+        if max > 0 {
+            emit_counter_u64(
+                &format!("sort_layer_{name}_z{z}_fanout_p50"),
+                u64::from(self.percentile(idx, 0.50)),
+            );
+            emit_counter_u64(
+                &format!("sort_layer_{name}_z{z}_fanout_p95"),
+                u64::from(self.percentile(idx, 0.95)),
+            );
+            emit_counter_u64(
+                &format!("sort_layer_{name}_z{z}_fanout_p99"),
+                u64::from(self.percentile(idx, 0.99)),
+            );
+            emit_counter_u64(
+                &format!("sort_layer_{name}_z{z}_fanout_max"),
+                u64::from(max),
+            );
+        }
+        let cf = self.capped_features[idx];
+        let ct = self.capped_tiles[idx];
+        if cf > 0 {
+            emit_counter_u64(&format!("fanout_capped_features_{name}_z{z}"), cf);
+            emit_counter_u64(&format!("fanout_capped_tiles_{name}_z{z}"), ct);
+            let avg_bytes = bytes.checked_div(records).unwrap_or(0);
+            emit_counter_u64(
+                &format!("fanout_capped_bytes_estimated_{name}_z{z}"),
+                ct.saturating_mul(avg_bytes),
+            );
+        }
+    }
+
+    fn emit_threshold_counters(&self, layer: Layer) {
+        let name = layer.name();
+        for thresh in [128u32, 512, 2048] {
+            for z in 0..=MAX_ZOOM {
+                let idx = LayerZoom::new(layer, z).expect("profile zoom");
+                let n = self.features_above(idx, thresh);
+                if n > 0 {
+                    emit_counter_u64(&format!("sort_layer_{name}_z{z}_above_{thresh}"), n);
+                }
+            }
+        }
+    }
+
+    fn emit_top_capped_counters(&self) {
+        for (rank, event) in self.top_capped.iter().enumerate() {
+            let prefix = format!("fanout_capped_top_{}", rank + 1);
+            emit_counter_u64(&format!("{prefix}_osm_id"), event.osm_id);
+            emit_counter_u64(
+                &format!("{prefix}_layer"),
+                u64::from(event.at.layer() as u8),
+            );
+            emit_counter_u64(&format!("{prefix}_zoom"), u64::from(event.at.zoom()));
+            emit_counter_u64(&format!("{prefix}_bbox_tiles"), event.bbox_tiles);
+        }
     }
 }
 
@@ -356,6 +516,38 @@ pub(super) struct TileSizeDiagnostics {
     pub(super) top_oversized: [OversizeTile; TILE_OVERSIZE_TOP_N],
 }
 
+impl TileSizeDiagnostics {
+    pub(super) fn emit_counters(&self, tiles_written: u64) {
+        emit_counter_u64("tile_bytes_total", self.total_tile_bytes);
+        emit_counter_u64(
+            "tile_bytes_avg",
+            self.total_tile_bytes
+                .checked_div(tiles_written)
+                .unwrap_or(0),
+        );
+        emit_counter_u64("tile_max_bytes", self.max_tile.bytes);
+        if self.max_tile.bytes > 0 {
+            let (z, x, y) = self.max_tile.tile_id.coord();
+            emit_counter_u64("tile_max_z", u64::from(z));
+            emit_counter_u64("tile_max_x", u64::from(x));
+            emit_counter_u64("tile_max_y", u64::from(y));
+        }
+        emit_counter_u64("oversize_tiles_warn", self.oversize_warn_count);
+        emit_counter_u64("oversize_tiles_severe", self.oversize_severe_count);
+        for (i, t) in self.top_oversized.iter().enumerate() {
+            if t.bytes == 0 {
+                continue;
+            }
+            let (z, x, y) = t.tile_id.coord();
+            let prefix = format!("oversize_top_{}", i + 1);
+            emit_counter_u64(&format!("{prefix}_z"), u64::from(z));
+            emit_counter_u64(&format!("{prefix}_x"), u64::from(x));
+            emit_counter_u64(&format!("{prefix}_y"), u64::from(y));
+            emit_counter_u64(&format!("{prefix}_bytes"), t.bytes);
+        }
+    }
+}
+
 pub(super) fn insert_top_oversized(
     top: &mut [OversizeTile; TILE_OVERSIZE_TOP_N],
     tile: OversizeTile,
@@ -404,7 +596,20 @@ pub(super) fn record_tile_size_diagnostics(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shortbread::Layer;
+
+    #[test]
+    fn fanout_histogram_uses_upper_power_of_two_bucket_bounds() {
+        let idx = LayerZoom::new(Layer::Buildings, MAX_ZOOM).expect("profile zoom");
+        let mut stats = FanoutStats::new();
+        for tiles in [0, 1, 2, 3, 4, 5, 8, 9, 1024, 1025, 2048, 2049] {
+            stats.record(idx, tiles);
+        }
+
+        assert_eq!(stats.hist[idx], [1, 1, 2, 2, 1, 0, 0, 0, 0, 0, 1, 3]);
+        assert_eq!(stats.feature_count[idx], 11);
+        assert_eq!(stats.percentile(idx, 1.0), 2049);
+        assert_eq!(stats.features_above(idx, 2048), 3);
+    }
 
     #[test]
     fn fanout_counts_distinct_tiles_per_feature_layer_and_zoom() {

@@ -20,7 +20,7 @@ mod encode;
 mod report;
 mod schedule;
 
-use crate::archive::{self, BlobRef, LonLatBbox, MapCenter, PmtilesConfig, PmtilesWriter};
+use crate::archive::{BlobRef, DedupStats, LonLatBbox, MapCenter, PmtilesConfig, PmtilesWriter};
 use crate::debug::{WAIT, emit_counter_u64, emit_counter_usize, wait_span};
 use crate::shortbread::Layer;
 use crate::sort;
@@ -207,24 +207,37 @@ const _: () = {
     assert!(Layer::ALL[LAYER_COUNT - 1] as u8 == Layer::Ocean as u8);
 };
 
-/// What assemble hands back to the orchestrator: features read, tiles
-/// addressed, unique payloads, the largest raw batch, writer dedup stats and
-/// tile size diagnostics.
-type AssembleTotals = (
-    u64,
-    u64,
-    u64,
-    usize,
-    archive::DedupStats,
-    TileSizeDiagnostics,
-);
+/// Tile assembly totals and diagnostics for the completed archive.
+pub(super) struct AssembleReport {
+    pub(super) features_read: u64,
+    pub(super) tiles_written: u64,
+    pub(super) unique_tiles: u64,
+    max_batch_bytes: usize,
+    dedup_stats: DedupStats,
+    tile_size_diag: TileSizeDiagnostics,
+}
+
+impl AssembleReport {
+    pub(super) fn emit_diagnostics(&self) {
+        emit_counter_usize("max_assemble_batch_bytes", self.max_batch_bytes);
+        let dedup = &self.dedup_stats;
+        emit_counter_u64("dedup_candidates", dedup.candidates);
+        emit_counter_u64("dedup_tiles_reused", dedup.tiles_reused);
+        emit_counter_u64("dedup_bytes_saved", dedup.bytes_saved);
+        emit_counter_u64("dedup_reject_len_mismatch", dedup.reject_len_mismatch);
+        emit_counter_u64("dedup_reject_fp_mismatch", dedup.reject_fp_mismatch);
+        emit_counter_u64("dedup_insert_skipped_cap", dedup.insert_skipped_cap);
+        emit_counter_u64("dedup_hash_bucket_collisions", dedup.hash_bucket_collisions);
+        self.tile_size_diag.emit_counters(self.tiles_written);
+    }
+}
 
 #[cfg(test)]
 #[hotpath::measure]
 pub(super) fn phase_assemble(
     sort_reader: &mut sort::SortReader,
     config: &TilegenConfig,
-) -> Result<AssembleTotals, PipelineError> {
+) -> Result<AssembleReport, PipelineError> {
     let provenance = TilesetProvenance {
         input_identity: crate::provenance::hash_file(&config.pbf_path)?,
         effective: None,
@@ -442,7 +455,7 @@ pub(in crate::pipeline) fn phase_assemble_with_ocean(
     sort_reader: &mut sort::SortReader,
     spec: AssembleSpec<'_>,
     resources: &crate::resources::Resources,
-) -> Result<AssembleTotals, PipelineError> {
+) -> Result<AssembleReport, PipelineError> {
     let pmtiles_config = archive_config(&spec)?;
     let mut pmtiles = if spec.in_memory {
         PmtilesWriter::new(pmtiles_config)
@@ -545,14 +558,14 @@ pub(in crate::pipeline) fn phase_assemble_with_ocean(
 
     tally.print_per_zoom(spec.zooms.first(), spec.zooms.last());
 
-    Ok((
+    Ok(AssembleReport {
         features_read,
-        tally.tiles_written,
+        tiles_written: tally.tiles_written,
         unique_tiles,
         max_batch_bytes,
         dedup_stats,
-        tally.size_diag,
-    ))
+        tile_size_diag: tally.size_diag,
+    })
 }
 
 /// Write the resolved comparability contract with the run's observed input

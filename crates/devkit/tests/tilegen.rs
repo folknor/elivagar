@@ -254,7 +254,7 @@ fn block_value_refusals() {
             "ocean = [\"z0-z9:a.shp\"]",
             "unknown zoom band",
         ),
-        ("tg-r-level", "compression_level = 11", "between 0 and 10"),
+        ("tg-r-level", "compression_level = 12", "between 0 and 11"),
         (
             "tg-r-sort-min",
             "sort_budget = \"63M\"",

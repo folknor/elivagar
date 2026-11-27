@@ -331,6 +331,9 @@ fn merge_offset_chunks(chunk_paths: &[PathBuf], sorted_path: &Path) -> io::Resul
 }
 
 /// External sort of the unsorted offsets file by way_id.
+/// The phase12 drain appends offsets as parallel way tasks send their results,
+/// so even Sort.Type_then_ID input can produce out-of-order offsets. Locations
+/// mode can also deliver decoded blocks out of file order before dispatch.
 /// Uses a 256 MB memory budget: reads chunks, sorts in RAM, writes temp files,
 /// then k-way merges. Fast path for single-chunk datasets (no temp files).
 fn sort_offsets_file(unsorted_path: &Path, sorted_path: &Path) -> io::Result<usize> {

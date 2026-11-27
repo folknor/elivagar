@@ -2105,8 +2105,7 @@ fn phase_assemble_propagates_source_pbf_filename_to_metadata() {
     };
 
     write_assembly_pbf(&config.pbf_path);
-    let (_features_read, _tiles_written, _unique_tiles, _batch_hwm, _dedup_stats, _size_diag) =
-        phase_assemble(&mut sort_reader, &config).expect("assemble should succeed");
+    phase_assemble(&mut sort_reader, &config).expect("assemble should succeed");
 
     let reader = crate::archive::Archive::open(&output_path).expect("open generated pmtiles");
     let metadata = reader.metadata().expect("read metadata");
@@ -2159,8 +2158,7 @@ fn phase_assemble_propagates_replication_timestamp_to_metadata() {
         polygon_simplify_factor: crate::SimplifyFactor::default(),
     };
 
-    let (_features_read, _tiles_written, _unique_tiles, _batch_hwm, _dedup_stats, _size_diag) =
-        phase_assemble(&mut sort_reader, &config).expect("assemble should succeed");
+    phase_assemble(&mut sort_reader, &config).expect("assemble should succeed");
 
     let reader = crate::archive::Archive::open(&output_path).expect("open generated pmtiles");
     let metadata = reader.metadata().expect("read metadata");

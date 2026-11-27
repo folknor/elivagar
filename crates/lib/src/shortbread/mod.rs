@@ -765,6 +765,26 @@ impl Hits {
         self.0.is_empty()
     }
 
+    /// Bytes reserved by match-owned heap allocations.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let mut bytes = 0;
+        if self.0.spilled() {
+            bytes += self.0.capacity() * std::mem::size_of::<Hit>();
+        }
+        for hit in &self.0 {
+            let attrs = &hit.matched.attrs;
+            if attrs.spilled() {
+                bytes += attrs.capacity() * std::mem::size_of::<Attr>();
+            }
+            for attr in attrs {
+                if let AttrValue::Str(Cow::Owned(value)) = attr.value() {
+                    bytes += value.capacity();
+                }
+            }
+        }
+        bytes
+    }
+
     /// Finish every match. `area_m2` is the element's area in square metres
     /// (projected), called at most once and only when a match needs it.
     pub(crate) fn finish(self, area_m2: impl FnOnce() -> f64) -> SmallVec<[LayerMatch; 4]> {
@@ -1118,6 +1138,39 @@ fn parse_i64(s: &str) -> Option<i64> {
 #[allow(clippy::unwrap_used)]
 #[path = "../shortbread_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[test]
+fn hits_heap_bytes_counts_owned_capacity() {
+    let mut hits = Hits::new();
+    hits.push(LayerMatch {
+        layer: Layer::WaterPolygonsLabels,
+        min_zoom: 0,
+        geom_expect: GeomExpect::PolygonPointOnSurface,
+        paint_rank: 0,
+        attrs: smallvec::smallvec![Attr::for_test(
+            "name",
+            AttrValue::Str(Cow::Borrowed("lake")),
+            0,
+        )],
+    });
+    assert_eq!(hits.heap_bytes(), 0);
+
+    let mut name = String::with_capacity(64);
+    name.push_str("lake");
+    let string_bytes = name.capacity();
+    hits.0[0].matched.attrs[0] = Attr::for_test("name", AttrValue::Str(Cow::Owned(name)), 0);
+    assert_eq!(hits.heap_bytes(), string_bytes);
+
+    hits.0.reserve(4);
+    let hit_bytes = hits.0.capacity() * std::mem::size_of::<Hit>();
+    assert_eq!(hits.heap_bytes(), string_bytes + hit_bytes);
+
+    let attrs = &mut hits.0[0].matched.attrs;
+    attrs.reserve(8);
+    let attr_bytes = attrs.capacity() * std::mem::size_of::<Attr>();
+    assert_eq!(hits.heap_bytes(), string_bytes + hit_bytes + attr_bytes);
+}
 
 impl std::str::FromStr for Layer {
     type Err = String;

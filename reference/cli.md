@@ -215,7 +215,7 @@ Example, the production shape:
 |---|---|
 | `--skip-to <ocean\|sort\|assemble>` | resume from a checkpoint |
 | `--in-memory` | keep the tile blob in RAM. Faster for small extracts |
-| `--compression-level <0-10>` | MVT base compression level. Default 6; library callers are also restricted to 0-10. Ignored for MLT. |
+| `--compression-level <0-11>` | MVT base compression level. Default 6. The library validates the selected codec's range (gzip 0-9, Brotli 0-11). Ignored for MLT. |
 | `--tile-format <mvt\|mlt>` | payload format. Default `mvt` |
 | `--tile-compression <gzip\|brotli>` | MVT only. Default `gzip`; MLT ignores this default and stores uncompressed payloads. MLT with brotli is rejected by the library. |
 | `--compress-sort-chunks <lz4\|snappy>` | compress sort chunks: less disk I/O, more CPU. Wanted at planet scale, where scratch exceeds RAM |
@@ -317,10 +317,26 @@ missing node refs, like an unresolved ref on the raw path.
 
 | flag | default | meaning |
 |---|---|---|
-| `--sort-budget <SIZE>` | 1G | per-chunk sort buffer. Min 64M. Lower cuts phase12 RSS, costs merge chunks |
+| `--sort-budget <SIZE>` | 1G | flush threshold per sort spill buffer, in payload bytes plus record sizes. Min 64M. Lower values reduce buffering and produce more chunks to merge |
 | `--way-budget <SIZE>` | 128M, or 4G under `--locations-on-ways` | in-flight way processing, in raw bytes (decompressed block size plus measured plan bytes). Min 1M. The count ceiling (`threads.max(8)` blocks in flight) is the primary admission control; this budget is a safety net against individually huge blocks and never binds on normal input, whatever the blob packing. See the constant's comment in `crates/lib/src/resources.rs` |
 | `--dedup-cap <N>` | 1000000 when omitted; 0 is rejected | positive entry cap for the PMTiles payload dedup map. Tile content is identical under any cap; past it duplicate payloads are stored instead of referenced, costing archive bytes, and the map costs ~56 bytes/entry of RAM. Deliberately outside the provenance contract, like the budgets: it cannot change what a consumer decodes |
 | `--assemble-budget <SIZE>` | 32M | tile assembly batch. Min 1M |
+
+With `--sort-budget` set to `B`, one spill buffer fills while producers sort
+and write detached buffers. If `N` producers can append concurrently and the
+largest append is `A` bytes (payload plus record sizes), these buffers can
+hold up to `(N + 1) * B + N * A` bytes by length. Each spill can exceed `B`
+by the append that triggered it. Way, relation and ocean producers share
+the Rayon pool of `T` threads (`--threads`). With inline way locations, up
+to `(T / 4).clamp(2, 6)` node workers can also append while way producers
+are active. In raw mode the single node worker finishes before way
+producers start. The serial sort writer's record buffer stays empty on
+both paths.
+
+Actual memory also includes vector capacity beyond length, producer-side
+buffers, equal-key sort scratch, and per-write partition metadata. Each writer
+uses a 1 MiB file buffer. `--compress-sort-chunks` adds up to 1 MiB of
+serialization staging plus codec buffers per write.
 
 Sizes accept `256M`, `1G`, or raw bytes. Values whose scaled size overflows
 the platform byte-size integer are rejected.
@@ -370,7 +386,7 @@ release, not per run.
 | `--ocean <SPEC>` | repeatable, same spelling as `run --ocean`, shapefiles only. Required |
 | `-o`, `--output <PATH>` | output artifact path (required) |
 | `--tmp-dir <PATH>` | default `data/ocean-build_tmp` |
-| `--compression-level <0-10>` | default 6; the library rejects values above 10 before accessing inputs or retaining the outgoing artifact |
+| `--compression-level <0-9>` | gzip base compression level, default 6. The library rejects values above 9 before accessing inputs or retaining the outgoing artifact |
 | `-j`, `--threads <N>` | default: logical CPUs. Zero is rejected |
 
 The `--ocean` spelling is shared with `run` deliberately: the shapefiles and

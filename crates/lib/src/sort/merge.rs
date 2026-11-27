@@ -535,6 +535,63 @@ mod tests {
     }
 
     #[test]
+    fn spill_threshold_preserves_merged_records() {
+        let key = make_sort_key(7, 11, 2);
+        let other = make_sort_key(8, 11, 2);
+        // Equal keys and equal payload prefixes exercise the full byte
+        // comparison. An exact duplicate must survive either chunk layout.
+        let batches = [
+            [(key, b"abcdefghd"), (other, b"abcdefghz")],
+            [(key, b"abcdefghb"), (key, b"abcdefgha")],
+            [(key, b"abcdefghc"), (key, b"abcdefghb")],
+        ];
+        let expected = [
+            (key, b"abcdefgha"),
+            (key, b"abcdefghb"),
+            (key, b"abcdefghb"),
+            (key, b"abcdefghc"),
+            (key, b"abcdefghd"),
+            (other, b"abcdefghz"),
+        ]
+        .map(|(key, data)| (key, data.as_slice()));
+
+        for compression in [
+            ChunkCompression::None,
+            ChunkCompression::Lz4,
+            ChunkCompression::Snappy,
+        ] {
+            for (budget, expected_chunks) in [(1, batches.len()), (1024, 1)] {
+                let dir = tempfile::Builder::new()
+                    .prefix("spill-threshold")
+                    .tempdir_in(".")
+                    .expect("test directory");
+                let mut writer = SortWriter::new(dir.path(), budget, compression).expect("writer");
+                let spill = SpillCoalescer::new(writer.chunk_sink(), budget);
+                for batch in batches {
+                    let mut payload = Vec::new();
+                    let records = batch.map(|(key, data)| {
+                        let record = payload_ref(key, payload.len(), data.len());
+                        payload.extend_from_slice(data);
+                        record
+                    });
+                    spill.append(&records, &payload);
+                }
+                let paths = spill.finish().expect("finish spill");
+                assert_eq!(paths.len(), expected_chunks);
+                writer.adopt_chunk_files(paths);
+
+                let reader = writer.finish().expect("finish writer");
+                let records = collect_records(reader, compression);
+                let actual: Vec<_> = records
+                    .iter()
+                    .map(|record| (record.key, record.data.as_ref()))
+                    .collect();
+                assert_eq!(actual.as_slice(), expected.as_slice());
+            }
+        }
+    }
+
+    #[test]
     fn index_heap_merge_equals_a_global_record_sort() {
         // Many chunks, few distinct keys (heavy ties resolved by payload),
         // payload lengths that rise and fall so each source buffer is

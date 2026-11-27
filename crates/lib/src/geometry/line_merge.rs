@@ -2,9 +2,8 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::overlay::IntPoint;
 
-/// Maximum vertex count for a merged linestring. Prevents pathological cases
-/// from blowing up tile size. When exceeded, the current segment is finished
-/// (no mid-segment truncation) and a new chain starts.
+/// Maximum vertex count per output linestring. Oversized input segments are
+/// split at shared vertices so all edges survive.
 const MAX_LINE_VERTICES: usize = 6000;
 
 // Use the same integer boundary that defines the float line clip buffer.
@@ -55,13 +54,13 @@ pub(crate) struct LineMergeBuffers {
 
 /// Merge connected line segments through degree-2 nodes.
 ///
-/// `segments` is deduplicated in place and afterwards holds the retained
-/// segments the witness indexes into.
+/// `segments` is deduplicated in place and oversized retained segments are
+/// split. The witness indexes into the resulting segments.
 ///
 /// Pass 1: build chains starting from degree != 2 endpoints (dead ends,
 /// junctions) and from every endpoint on the clip boundary, whatever its
 /// degree - a chain may start or end there but never continue through it.
-/// Pass 2: collect remaining unvisited segments as pure cycles.
+/// Pass 2: collect remaining unvisited segments, including pure cycles.
 /// Traversal order is deterministic (sorted start points and candidate indices).
 pub(crate) fn merge_line_segments(segments: &mut Vec<Vec<IntPoint>>, buf: &mut LineMergeBuffers) {
     buf.merged.clear();
@@ -69,13 +68,19 @@ pub(crate) fn merge_line_segments(segments: &mut Vec<Vec<IntPoint>>, buf: &mut L
     buf.chain_ends.clear();
     dedup_parallel_segments(segments);
     if segments.len() < 2 {
-        for (i, segment) in segments.iter().enumerate() {
-            buf.merged.push(segment.clone());
-            buf.witness.push((i, false));
-            buf.chain_ends.push(buf.witness.len());
+        if let Some(segment) = segments.first() {
+            if segment.len() > MAX_LINE_VERTICES {
+                emit_oversized_segment(segments, buf, 0, false);
+            } else {
+                buf.merged.push(segment.clone());
+                buf.witness.push((0, false));
+                buf.chain_ends.push(buf.witness.len());
+            }
         }
         return;
     }
+
+    let segment_count = segments.len();
 
     // Build endpoint graph
     let mut endpoints: FxHashMap<IntPoint, Vec<SegEnd>> = FxHashMap::default();
@@ -93,7 +98,7 @@ pub(crate) fn merge_line_segments(segments: &mut Vec<Vec<IntPoint>>, buf: &mut L
     }
 
     buf.visited.clear();
-    buf.visited.resize(segments.len(), false);
+    buf.visited.resize(segment_count, false);
 
     // Pass 1: chains starting from degree != 2 endpoints and from clip
     // boundary endpoints. A boundary endpoint of degree 2 must be a start
@@ -124,9 +129,9 @@ pub(crate) fn merge_line_segments(segments: &mut Vec<Vec<IntPoint>>, buf: &mut L
     }
     buf.starts = starts;
 
-    // Pass 2: pure cycles (all unvisited segments).
-    // Process in segment-index order for determinism.
-    for i in 0..segments.len() {
+    // Pass 2: all unvisited original segments, in index order. Pieces appended
+    // while splitting oversized segments have already been emitted.
+    for i in 0..segment_count {
         if buf.visited[i] {
             continue;
         }
@@ -151,17 +156,65 @@ fn dedup_parallel_segments(segments: &mut Vec<Vec<IntPoint>>) {
     });
 }
 
-/// Build one chain starting from `seg_idx` entered at `entering_back`.
+fn segment_pieces(segment: &[IntPoint]) -> impl Iterator<Item = &[IntPoint]> {
+    // Share one vertex with the previous piece, and stop before a start that
+    // would yield only the final vertex. Short inputs yield one piece.
+    (0..=segment.len().saturating_sub(2))
+        .step_by(MAX_LINE_VERTICES - 1)
+        .map(move |start| &segment[start..(start + MAX_LINE_VERTICES).min(segment.len())])
+}
+
+/// Emit pieces directly so the cut points never participate in endpoint joins.
+/// Keep the first piece at the original index and append the rest for the witness.
+fn emit_oversized_segment(
+    segments: &mut Vec<Vec<IntPoint>>,
+    buf: &mut LineMergeBuffers,
+    index: usize,
+    reversed: bool,
+) {
+    let segment = std::mem::take(&mut segments[index]);
+    let mut pieces = segment_pieces(&segment);
+    segments[index] = pieces
+        .next()
+        .expect("oversized segment has a first piece")
+        .to_vec();
+    let first_extra = segments.len();
+    segments.extend(pieces.map(<[IntPoint]>::to_vec));
+
+    let indices = std::iter::once(index).chain(first_extra..segments.len());
+    let emit = |piece_index: usize| {
+        let mut piece = segments[piece_index].clone();
+        if reversed {
+            piece.reverse();
+        }
+        buf.merged.push(piece);
+        buf.witness.push((piece_index, reversed));
+        buf.chain_ends.push(buf.witness.len());
+    };
+    if reversed {
+        indices.rev().for_each(emit);
+    } else {
+        indices.for_each(emit);
+    }
+}
+
+/// Build one chain starting from `start_seg` entered at `entering_back`.
 /// Walks through degree-2 nodes, respecting the vertex cap and never
 /// continuing through a clip boundary point. Emits the chain into
 /// `buf.merged` and its constituents into the witness.
 fn build_chain(
-    segments: &[Vec<IntPoint>],
+    segments: &mut Vec<Vec<IntPoint>>,
     endpoints: &FxHashMap<IntPoint, Vec<SegEnd>>,
     buf: &mut LineMergeBuffers,
     start_seg: usize,
     entering_back: bool,
 ) {
+    if segments[start_seg].len() > MAX_LINE_VERTICES {
+        buf.visited[start_seg] = true;
+        emit_oversized_segment(segments, buf, start_seg, entering_back);
+        return;
+    }
+
     let chain = &mut buf.chain;
     let visited = &mut buf.visited;
     chain.clear();
@@ -176,8 +229,8 @@ fn build_chain(
 
         let seg = &segments[current_seg];
 
-        // Vertex cap: finish current segment then stop.
-        if !chain.is_empty() && chain.len() + seg.len() > MAX_LINE_VERTICES {
+        // Count the shared vertex to preserve the existing chain breaks.
+        if seg.len() > MAX_LINE_VERTICES - chain.len() {
             // Don't mark as visited - will be picked up as a new chain start.
             break;
         }
@@ -341,8 +394,8 @@ impl std::error::Error for MergeViolation {}
 
 /// Checks what one [`merge_line_segments`] call did, from its witness:
 ///
-/// - consumption: the chains together use every retained segment exactly
-///   once, and the retained set equals an independent dedup of the input;
+/// - consumption: the chains together use every piece exactly once, matching
+///   the pieces of the independently deduplicated input;
 /// - reconstruction: each chain equals its constituents concatenated in the
 ///   recorded orientation;
 /// - forbidden continuation: no join between consecutive constituents lies
@@ -366,7 +419,11 @@ pub(crate) fn check_merge(
         let reversed: Vec<IntPoint> = line.iter().rev().copied().collect();
         line.to_vec().min(reversed)
     };
-    let mut expected_lines: Vec<_> = expected.iter().map(|l| canonical(l)).collect();
+    let mut expected_lines: Vec<_> = expected
+        .iter()
+        .flat_map(|line| segment_pieces(line))
+        .map(canonical)
+        .collect();
     let mut consumed: Vec<_> = witness
         .iter()
         .map(|&(idx, _)| {
@@ -381,7 +438,13 @@ pub(crate) fn check_merge(
         .collect::<Result<_, _>>()?;
     expected_lines.sort();
     consumed.sort();
-    if consumed != expected_lines {
+    // Pieces of different input segments can have identical coordinates.
+    let mut seen = vec![false; retained.len()];
+    if consumed != expected_lines
+        || witness
+            .iter()
+            .any(|&(idx, _)| std::mem::replace(&mut seen[idx], true))
+    {
         return Err(MergeViolation::Consumption {
             consumed: consumed.len(),
             expected: expected_lines.len(),
@@ -436,6 +499,83 @@ pub(crate) const TEST_CLIP_BOUNDARY: (i32, i32) = (CLIP_BOUNDARY_LO, CLIP_BOUNDA
 #[cfg(test)]
 mod violation_tests {
     use super::*;
+
+    fn line_with_vertices(count: usize) -> Vec<IntPoint> {
+        let count = i32::try_from(count).expect("test vertex count fits in i32");
+        (0..count)
+            .map(|i| IntPoint::new(i / 100, i % 100))
+            .collect()
+    }
+
+    #[test]
+    fn oversized_segment_is_split_after_deduplication() {
+        let line = line_with_vertices(2 * MAX_LINE_VERTICES - 1);
+        let reversed = line.iter().rev().copied().collect();
+        let input = vec![line.clone(), reversed];
+        let mut segments = input.clone();
+        let mut buf = LineMergeBuffers::default();
+        merge_line_segments(&mut segments, &mut buf);
+
+        assert_eq!(
+            buf.merged,
+            vec![
+                line[..MAX_LINE_VERTICES].to_vec(),
+                line[MAX_LINE_VERTICES - 1..].to_vec(),
+            ]
+        );
+        check_merge(
+            &input,
+            &segments,
+            &buf.merged,
+            &buf.merged,
+            &buf.witness,
+            &buf.chain_ends,
+        )
+        .expect("split preserves the deduplicated line");
+    }
+
+    #[test]
+    fn reversed_oversized_segment_preserves_joins_at_its_cut() {
+        let line = line_with_vertices(MAX_LINE_VERTICES + 3);
+        let a = IntPoint::new(100, 0);
+        let b = IntPoint::new(100, 1);
+        let input = vec![
+            line.iter().rev().copied().collect(),
+            vec![a, line[3]],
+            vec![line[3], b],
+        ];
+        let mut segments = input.clone();
+        let mut buf = LineMergeBuffers::default();
+        merge_line_segments(&mut segments, &mut buf);
+
+        assert_eq!(
+            buf.merged,
+            vec![line[..4].to_vec(), line[3..].to_vec(), vec![a, line[3], b]]
+        );
+        check_merge(
+            &input,
+            &segments,
+            &buf.merged,
+            &buf.merged,
+            &buf.witness,
+            &buf.chain_ends,
+        )
+        .expect("split preserves edges and traversal direction");
+    }
+
+    #[test]
+    fn chain_cap_still_charges_the_shared_vertex() {
+        let line = line_with_vertices(MAX_LINE_VERTICES);
+        let join = MAX_LINE_VERTICES - 2;
+        let mut segments = vec![line[..=join].to_vec(), line[join..].to_vec()];
+        let mut buf = LineMergeBuffers::default();
+        merge_line_segments(&mut segments, &mut buf);
+
+        assert_eq!(
+            buf.merged,
+            vec![line[..=join].to_vec(), vec![line[join + 1], line[join]]]
+        );
+    }
 
     #[test]
     fn checker_reports_each_witness_violation() {

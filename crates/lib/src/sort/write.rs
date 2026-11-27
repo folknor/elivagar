@@ -51,8 +51,13 @@ pub struct SortWriter {
 }
 
 impl SortWriter {
-    /// Create a new sort writer. `chunk_size_bytes` is the target memory
-    /// budget per chunk (typically ~1 GB).
+    /// Create a new sort writer. `chunk_size_bytes` is the flush threshold in
+    /// payload bytes plus record sizes. A `push` can overshoot by one record,
+    /// and a flush retains the record vector's capacity for reuse.
+    ///
+    /// PBF and ocean producers send records through [`SpillCoalescer`] and
+    /// leave this writer's record buffer unused. See [`SpillCoalescer::new`]
+    /// for the memory cost when several spills overlap.
     pub fn new(
         tmp_dir: &Path,
         chunk_size_bytes: usize,
@@ -354,6 +359,20 @@ enum SpillFailure {
 }
 
 impl SpillCoalescer {
+    /// `budget` is the per-buffer flush threshold in payload bytes plus
+    /// `size_of::<PayloadRef>()` per record. One buffer fills while each
+    /// concurrent spill can hold a detached buffer until its write returns.
+    /// With at most N concurrent appends and a largest append of A bytes,
+    /// those buffers account for at most `(N + 1) * budget + N * A` bytes by
+    /// length. Each spill can overshoot the threshold by its triggering
+    /// append, and an append still filling the buffer uses one of the N slots.
+    ///
+    /// Actual memory also includes spare vector capacity, the producer
+    /// buffers copied by `append`, and per-spill scratch. Sorting arena
+    /// records uses a `(u64, PayloadRef)` vector sized by the largest
+    /// equal-key run. Each write uses a 1 MiB file buffer and partition
+    /// metadata. Compression adds at most 1 MiB of serialization staging
+    /// plus the codec's block buffers per write.
     pub fn new(sink: ChunkSink, budget: usize) -> Self {
         Self {
             buf: std::sync::Mutex::new(CoalesceBuf::default()),
@@ -385,10 +404,9 @@ impl SpillCoalescer {
 
     /// Bulk-append one producer sink. Record offsets are rebased onto the
     /// shared payload. If the append trips the budget, the full buffer is
-    /// swapped out and written as a sorted chunk OUTSIDE the lock, so other
-    /// producers only ever wait for memcpys, never disk writes. Two producers
-    /// tripping the budget concurrently both write (each a full-ish buffer);
-    /// the shared store-owned sink keeps the files distinct.
+    /// swapped out and written as a sorted chunk outside the lock. Each
+    /// producer that trips the threshold can write concurrently with the
+    /// others. The shared store-owned sink keeps the files distinct.
     pub fn append(&self, records: &[PayloadRef], payload: &[u8]) {
         if records.is_empty() || self.failed.load(std::sync::atomic::Ordering::Acquire) {
             return;

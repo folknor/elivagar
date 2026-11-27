@@ -147,14 +147,16 @@ impl Shapefile {
     /// and negative rings are holes of the latest outer. The checked-in full
     /// OSMCD input has four zero-area contours, one after the first; zero
     /// stays an outer to preserve that grouping and the ocean bytes built on
-    /// it. Each ring is read and validated before it closes the previous
-    /// polygon, so an error can follow earlier `polygon` calls for the same
-    /// record: callers must treat a record's output as provisional until it
-    /// returns `Ok`.
+    /// it. Each polygon's hole bounds and first vertices are checked against
+    /// its outer before delivery. If that check fails on a zero-area outer,
+    /// `outer_collapses` can confirm the whole polygon contributes nothing.
+    /// An error can follow earlier `polygon` calls for the same record, so
+    /// its output is provisional until `Ok`.
     pub(super) fn read_polygons(
         &self,
         record: ShxRecord,
         accept: impl FnOnce(Point, Point) -> bool,
+        outer_collapses: impl Fn(&[Point]) -> bool,
         mut polygon: impl FnMut(&[Point], &[Vec<Point>]),
     ) -> Result<bool> {
         let header_end = record
@@ -223,7 +225,21 @@ impl Shapefile {
             rec,
             header: &header,
         };
-        source.read_polygons(&mut polygon)?;
+        source.read_polygons(&mut |outer, inners| {
+            if let Err(error) = source.validate_holes(outer, inners) {
+                // The full water shapefile has a tiny ring classified as
+                // a zero-area outer by the legacy shoelace sum. Its assigned
+                // holes lie outside it, but the whole group already drops
+                // when the outer collapses on the caller's grid.
+                #[allow(clippy::float_cmp)]
+                let zero_area = geometry::polygon::signed_area(outer) == 0.0;
+                if !zero_area || !outer_collapses(outer) {
+                    return Err(error);
+                }
+            }
+            polygon(outer, inners);
+            Ok(())
+        })?;
         Ok(true)
     }
 
@@ -343,7 +359,10 @@ impl RecordSource<'_> {
         self.shapefile.invalid(self.record, reason)
     }
 
-    fn read_polygons(&self, polygon: &mut impl FnMut(&[Point], &[Vec<Point>])) -> Result<()> {
+    fn read_polygons(
+        &self,
+        polygon: &mut impl FnMut(&[Point], &[Vec<Point>]) -> Result<()>,
+    ) -> Result<()> {
         let num_parts_i32 = le_i32_at(self.header, 36);
         let num_points_i32 = le_i32_at(self.header, 40);
         if num_parts_i32 < 0 || num_points_i32 < 0 {
@@ -408,7 +427,7 @@ impl RecordSource<'_> {
 
             if is_outer {
                 if let Some(outer) = current_outer.take() {
-                    polygon(&outer, &std::mem::take(&mut current_inners));
+                    polygon(&outer, &std::mem::take(&mut current_inners))?;
                 }
                 current_outer = Some(ring);
             } else if current_outer.is_some() {
@@ -417,7 +436,50 @@ impl RecordSource<'_> {
         }
 
         if let Some(outer) = current_outer {
-            polygon(&outer, &current_inners);
+            polygon(&outer, &current_inners)?;
+        }
+        Ok(())
+    }
+
+    fn validate_holes(&self, outer: &[Point], inners: &[Vec<Point>]) -> Result<()> {
+        if inners.is_empty() {
+            return Ok(());
+        }
+        let bounds = geometry::tiles::merc_bbox(outer);
+        let mut probes = Vec::with_capacity(inners.len());
+        for hole in inners {
+            let hole_bounds = geometry::tiles::merc_bbox(hole);
+            if hole_bounds.min_x < bounds.min_x
+                || hole_bounds.min_y < bounds.min_y
+                || hole_bounds.max_x > bounds.max_x
+                || hole_bounds.max_y > bounds.max_y
+            {
+                return Err(self.invalid("hole bounds extend outside its assigned outer ring"));
+            }
+            probes.push((hole[0], false));
+        }
+
+        // Batch the ray casts by y so each edge only visits probes in its
+        // half-open y range. Some full-resolution outers have thousands of
+        // holes. One probe per hole can still miss a crossing of the outer.
+        probes.sort_unstable_by(|(a, _), (b, _)| a.y.total_cmp(&b.y));
+        for edge in outer.windows(2) {
+            let (a, b) = (edge[1], edge[0]);
+            let (low_y, high_y) = (a.y.min(b.y), a.y.max(b.y));
+            if low_y >= high_y {
+                continue;
+            }
+            let start = probes.partition_point(|(point, _)| point.y < low_y);
+            for (point, inside) in &mut probes[start..] {
+                if point.y >= high_y {
+                    break;
+                }
+                let x = a.x + (point.y - a.y) / (b.y - a.y) * (b.x - a.x);
+                *inside ^= point.x < x;
+            }
+        }
+        if probes.iter().any(|&(_, inside)| !inside) {
+            return Err(self.invalid("polygon hole starts outside its assigned outer ring"));
         }
         Ok(())
     }
@@ -678,6 +740,7 @@ mod tests {
             let hit = shapefile.read_polygons(
                 record,
                 |_, _| true,
+                |_| false,
                 |outer, inners| polygons.push((outer.to_vec(), inners.to_vec())),
             )?;
             hits += usize::from(hit);
@@ -699,6 +762,73 @@ mod tests {
         let half_c = 20_037_508.343;
         let expected = geometry::projection::from_epsg3857(-half_c, -half_c);
         assert_eq!((outer[0].x, outer[0].y), (expected.x, expected.y));
+    }
+
+    #[test]
+    fn rejects_holes_outside_the_assigned_outer() {
+        let dir = tempfile::tempdir().expect("create test directory");
+        let path = dir.path().join("misplaced_hole.shp");
+        let outer = vec![
+            (0.0, 0.0),
+            (0.0, 4000.0),
+            (1000.0, 4000.0),
+            (1000.0, 1000.0),
+            (4000.0, 1000.0),
+            (4000.0, 0.0),
+            (0.0, 0.0),
+        ];
+        let starts_inside = vec![
+            (500.0, 500.0),
+            (-500.0, 500.0),
+            (-500.0, 250.0),
+            (500.0, 250.0),
+            (500.0, 500.0),
+        ];
+        let in_notch = vec![
+            (2000.0, 2000.0),
+            (2500.0, 2000.0),
+            (2500.0, 2500.0),
+            (2000.0, 2500.0),
+            (2000.0, 2000.0),
+        ];
+        for (hole, reason) in [
+            (starts_inside, "hole bounds extend outside"),
+            (in_notch, "hole starts outside"),
+        ] {
+            write_single_record_polygon_shapefile(&path, &[outer.clone(), hole]);
+            let error = read_all(&path).expect_err("misplaced hole must fail the read");
+            assert!(matches!(error, ShapefileError::Malformed(_)), "{error}");
+            assert!(error.to_string().contains(reason), "{error}");
+        }
+    }
+
+    #[test]
+    fn keeps_legacy_grouping_for_a_zero_area_outer_that_collapses() {
+        let dir = tempfile::tempdir().expect("create test directory");
+        let path = dir.path().join("collapsed_outer.shp");
+        let outer = vec![(0.0, 0.0); 4];
+        let hole = vec![
+            (1000.0, 1000.0),
+            (2000.0, 1000.0),
+            (2000.0, 2000.0),
+            (1000.0, 2000.0),
+            (1000.0, 1000.0),
+        ];
+        write_single_record_polygon_shapefile(&path, &[outer, hole]);
+        let error = read_all(&path).expect_err("containment fails without confirming collapse");
+        assert!(error.to_string().contains("hole bounds extend outside"));
+
+        let shapefile = Shapefile::open(&path).expect("open test shapefile");
+        let mut hole_counts = Vec::new();
+        shapefile
+            .read_polygons(
+                shapefile.records()[0],
+                |_, _| true,
+                |outer| geometry::int_ocean::quantize_polygon(outer, &[], 14).is_empty(),
+                |_, holes| hole_counts.push(holes.len()),
+            )
+            .expect("accept a polygon whose outer collapses");
+        assert_eq!(hole_counts, [1]);
     }
 
     #[test]
@@ -733,11 +863,11 @@ mod tests {
         let shapefile = Shapefile::open(&path).unwrap();
         let record = shapefile.records()[0];
         let hit = shapefile
-            .read_polygons(record, |_, _| false, |_, _| panic!("rejected"))
+            .read_polygons(record, |_, _| false, |_| false, |_, _| panic!("rejected"))
             .unwrap();
         assert!(!hit);
         let err = shapefile
-            .read_polygons(record, |_, _| true, |_, _| {})
+            .read_polygons(record, |_, _| true, |_| false, |_, _| {})
             .expect_err("accepted record reads the bad part index");
         assert!(err.to_string().contains("part indices"));
     }
@@ -754,7 +884,7 @@ mod tests {
         let record = shapefile.records()[0];
         assert!(
             shapefile
-                .read_polygons(record, |_, _| false, |_, _| {})
+                .read_polygons(record, |_, _| false, |_| false, |_, _| {})
                 .is_err()
         );
     }

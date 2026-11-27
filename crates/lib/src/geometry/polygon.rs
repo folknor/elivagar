@@ -316,9 +316,8 @@ pub fn point_in_polygon(p: &Point, ring: &[Point]) -> bool {
     inside
 }
 
-/// Check if a closed ring (first == last) has any self-intersections.
-/// Returns true if the ring is simple (no crossings). O(n²) but rings are
-/// typically small after DP simplification.
+/// Check a closed ring (first == last) for intersections between non-adjacent
+/// edges, including endpoint touches and collinear overlaps. O(n^2).
 pub(crate) fn ring_is_simple(ring: &[(i32, i32)]) -> bool {
     if ring.len() < 4 {
         return true;
@@ -327,11 +326,12 @@ pub(crate) fn ring_is_simple(ring: &[(i32, i32)]) -> bool {
     for i in 0..n {
         let a1 = ring[i];
         let a2 = ring[i + 1];
-        // Check against non-adjacent edges
-        for j in (i + 2)..n {
+        // The first and last edges are adjacent across the closure.
+        let end = if i == 0 { n - 1 } else { n };
+        for j in (i + 2)..end {
             let b1 = ring[j];
-            let b2 = ring[(j + 1) % ring.len()];
-            if segments_cross(a1, a2, b1, b2) {
+            let b2 = ring[j + 1];
+            if segments_intersect(a1, a2, b1, b2) {
                 return false;
             }
         }
@@ -339,17 +339,25 @@ pub(crate) fn ring_is_simple(ring: &[(i32, i32)]) -> bool {
     true
 }
 
-/// Test if two line segments (a1-a2) and (b1-b2) properly cross (not just touch).
-fn segments_cross(a1: (i32, i32), a2: (i32, i32), b1: (i32, i32), b2: (i32, i32)) -> bool {
+fn segments_intersect(a1: (i32, i32), a2: (i32, i32), b1: (i32, i32), b2: (i32, i32)) -> bool {
     let d1 = cross_sign(a1, a2, b1);
     let d2 = cross_sign(a1, a2, b2);
     let d3 = cross_sign(b1, b2, a1);
     let d4 = cross_sign(b1, b2, a2);
-    // Proper crossing: endpoints of each segment on opposite sides of the other
-    d1 != d2 && d3 != d4 && d1 != 0 && d2 != 0 && d3 != 0 && d4 != 0
+    // A proper crossing straddles both supporting lines. For a touch or
+    // overlap, at least one endpoint lies on the other closed segment.
+    (d1 * d2 < 0 && d3 * d4 < 0)
+        || (d1 == 0 && in_segment_bounds(b1, a1, a2))
+        || (d2 == 0 && in_segment_bounds(b2, a1, a2))
+        || (d3 == 0 && in_segment_bounds(a1, b1, b2))
+        || (d4 == 0 && in_segment_bounds(a2, b1, b2))
 }
 
-/// Sign of the cross product (p2-p1) × (p3-p1).
+fn in_segment_bounds(p: (i32, i32), a: (i32, i32), b: (i32, i32)) -> bool {
+    (a.0.min(b.0)..=a.0.max(b.0)).contains(&p.0) && (a.1.min(b.1)..=a.1.max(b.1)).contains(&p.1)
+}
+
+/// Sign of the cross product of (p2-p1) and (p3-p1).
 fn cross_sign(p1: (i32, i32), p2: (i32, i32), p3: (i32, i32)) -> i8 {
     // Full-range i32 differences need 33 bits; their determinant needs i128.
     let dx2 = i128::from(p2.0) - i128::from(p1.0);
@@ -392,5 +400,40 @@ mod tests {
             (i32::MIN, i32::MIN),
         ];
         assert!(!ring_is_simple(&ring));
+    }
+
+    #[test]
+    fn vertex_touching_non_adjacent_edge_is_not_simple() {
+        let ring = [(0, 0), (6, 0), (6, 4), (3, 0), (0, 4), (0, 0)];
+        assert!(!ring_is_simple(&ring));
+    }
+
+    #[test]
+    fn repeated_non_adjacent_vertex_is_not_simple() {
+        let ring = [(0, 0), (4, 0), (0, 4), (0, 0), (-4, 0), (0, -4), (0, 0)];
+        assert!(!ring_is_simple(&ring));
+    }
+
+    #[test]
+    fn overlapping_non_adjacent_edges_are_not_simple() {
+        let ring = [(0, 0), (6, 0), (6, 4), (4, 0), (2, 0), (0, 4), (0, 0)];
+        assert!(!ring_is_simple(&ring));
+        assert!(super::segments_intersect((0, 0), (6, 0), (4, 0), (2, 0)));
+    }
+
+    #[test]
+    fn separated_collinear_edges_are_simple() {
+        let ring = [
+            (0, 0),
+            (2, 0),
+            (2, 2),
+            (4, 2),
+            (4, 0),
+            (6, 0),
+            (6, 4),
+            (0, 4),
+            (0, 0),
+        ];
+        assert!(ring_is_simple(&ring));
     }
 }

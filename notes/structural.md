@@ -22,28 +22,6 @@ decision it lives with that decision in `notes/consolidations.md`, not here.
 
 # Run configuration and orchestration
 
-## STR-002 - Make `run()` a phase state machine with typed hand-offs
-
-`run()` is a roughly 620-line function doing resume and contract validation,
-phase sequencing with `Option` juggling (`ocean_elapsed`, `phase12_rss`,
-nested-option writer states, the artifact opened in one of two places
-depending on the skip), stderr reporting, and about 300 lines of sidecar
-counter emission that knows the internals of `Phase12Stats`, `FanoutStats`,
-`DedupStats` and `TileSizeDiagnostics`. Assemble returns a 6-tuple
-`(u64, u64, u64, usize, DedupStats, TileSizeDiagnostics)` with three adjacent
-`u64`s (features, tiles, unique tiles) and the writer thread another.
-
-Proposed (the crate-private `RunPlan` already performs every refusal before
-work): `enum Start { Full, ResumeOcean(ChunkSet), ResumeSort(ChunkSet),
-ResumeAssemble(ChunkSet) }`, each phase producing the next typed artifact
-(`ChunkSet` -> `SortReader` -> `AssembleReport`); the artifact opens in
-exactly one place; phase12 returns a `ChunkSet { bounds, chunk_count, .. }`
-that a resume loads as the same type. Counter emission moves to
-`impl Phase12Stats { fn emit }` and friends, so a struct's owner owns its
-counter names.
-
-Reported by the pipeline hunt.
-
 ## STR-008 - Fix the dependency edges that point the wrong way
 
 - `emit` is `pub(crate) mod` with `pub(super)` items, but it is the
@@ -357,20 +335,6 @@ Reported by the encoding hunt.
 ---
 
 # Storage, sort and resources
-
-## STR-028 - One external sorter, or none for way offsets
-
-Three hand-rolled external sorts: `sort.rs` records; `way_index.rs`
-(`sort_offsets_file`, `merge_offset_chunks`, `OffsetChunkReader`,
-`OffsetHeapEntry` - a complete second k-way merge with its own fixed 256 MB
-budget outside the budget system); and the coalescer's in-memory sort. Way
-ids arrive sorted in a Type_then_ID PBF (the property the sorted node store
-relies on), also in locations mode, so the way index could write offsets in
-arrival order and check monotonicity, making the external sort a fallback or
-replacing it with the same sorted-only rule as nodes. Otherwise reuse one
-generic sorter.
-
-Reported by the storage hunt.
 
 ## STR-030 - `debug.rs` is the telemetry channel and should be named and typed as one
 

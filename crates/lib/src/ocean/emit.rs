@@ -144,13 +144,10 @@ const LARGE_PIECE_VERTICES: usize = 1024;
 /// bit-identical shared-edge coordinates, so interior cell edges cancel
 /// exactly.
 ///
-/// INVARIANT: nonzero composition of a contour soup equals set union only
-/// when piece interiors are disjoint - the mosaic property the split source
-/// data guarantees (cells partition the plane; each piece's holes lie inside
-/// its own outer). If two records' interiors overlapped, an outer from one
-/// could cancel against a hole from the other under summed winding where a
-/// Boolean OR would stay filled. Overlapping source records are an input
-/// defect, not a case this function handles.
+/// Each piece must contribute zero or positive winding everywhere. A positive
+/// outer with negative holes inside it and disjoint hole interiors satisfies
+/// this invariant. Piece interiors may overlap: the summed winding is positive
+/// exactly where at least one piece contributes positive winding.
 fn union_pieces(pieces: Vec<Shape>) -> Vec<Shape> {
     if pieces.len() <= 1 {
         return pieces;
@@ -394,6 +391,7 @@ fn process_ocean_shapefile_inner(
             let hit = shapefile.read_polygons(
                 record,
                 |merc_min, merc_max| record_wanted(merc_min, merc_max, data_bounds, band, pass),
+                |outer| quantize_polygon(outer, &[], grid_zoom).is_empty(),
                 |outer, inners| {
                     push_quantized_pieces(
                         scratch,
@@ -1075,6 +1073,27 @@ mod tests {
         let mut ring_counts: Vec<usize> = merged.iter().map(Vec::len).collect();
         ring_counts.sort_unstable();
         assert_eq!(ring_counts, vec![1, 2], "the hole must survive the union");
+    }
+
+    #[test]
+    fn union_pieces_fills_a_hole_with_an_overlapping_piece() {
+        use crate::geometry::int_ocean::signed_area_2x;
+
+        let holed = quantize_polygon(
+            &merc_square(0.125, 0.125, 0.625, 0.625),
+            &[merc_square(0.25, 0.25, 0.5, 0.5)],
+            7,
+        );
+        assert_eq!(holed.len(), 2);
+        let cover = quantize_polygon(&merc_square(0.1875, 0.1875, 0.5625, 0.5625), &[], 7);
+        let expected_area = signed_area_2x(&holed[0]).get().unsigned_abs();
+        let merged = union_pieces(vec![holed, cover]);
+        assert_eq!(merged.len(), 1);
+        assert_eq!(merged[0].len(), 1, "the overlapping piece fills the hole");
+        assert_eq!(
+            signed_area_2x(&merged[0][0]).get().unsigned_abs(),
+            expected_area
+        );
     }
 
     #[test]

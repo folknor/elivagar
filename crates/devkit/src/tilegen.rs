@@ -116,7 +116,7 @@ impl fmt::Display for ByteSize {
     }
 }
 
-/// A gzip compression level whose config value has already been range checked.
+/// A base compression level whose config value has already been range checked.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CompressionLevel(u8);
 
@@ -129,9 +129,9 @@ impl<'de> Deserialize<'de> for CompressionLevel {
 
         let level = u32::deserialize(deserializer)?;
         match u8::try_from(level) {
-            Ok(level) if level <= 10 => Ok(Self(level)),
+            Ok(level) if level <= 11 => Ok(Self(level)),
             _ => Err(D::Error::custom(
-                "tilegen compression_level must be between 0 and 10",
+                "tilegen compression_level must be between 0 and 11",
             )),
         }
     }
@@ -277,8 +277,9 @@ pub struct TilegenConfig {
     /// Ocean inputs. Absent or empty means no ocean.
     #[serde(default)]
     pub ocean: Vec<OceanSpec>,
-    /// Gzip level 0-10. A *base*: elivagar clamps low zooms up and caps
-    /// z13/z14 down, per `config.tile.compression_policy` in provenance.
+    /// MVT base level. The config parser caps it at 11. Elivagar validates
+    /// gzip 0-9 or Brotli 0-11, then applies the zoom policy recorded in
+    /// `config.tile.compression_policy` in provenance.
     pub compression_level: Option<CompressionLevel>,
     pub tile_format: Option<TileFormat>,
     pub tile_compression: Option<TileCompression>,
