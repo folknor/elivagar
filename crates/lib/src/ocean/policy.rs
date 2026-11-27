@@ -65,7 +65,13 @@ use crate::geometry::polygon::{Area, Area2x, ExtentUnits, MIN_POLY_AREA_AREA, RE
 /// artifacts built before and after it shared one key with different
 /// content - found when a rebuilt v8 artifact disagreed with the
 /// artifact-active corpus baseline it key-matched. Rebuild, then rotate.
-pub const OCEAN_POLICY_VERSION: u32 = 9;
+///
+/// v10: the fast rectangle clipper keeps contours down to the exact path's
+/// zero-area floor instead of dropping doubled area 1, and singleton
+/// pyramid roots are clipped to their buffered rect when their bbox leaves
+/// it (world-edge geometry). Confirmed by rebuilding: the world artifact
+/// gained one unique z13 and six unique z14 tiles over v9.
+pub const OCEAN_POLICY_VERSION: u32 = 10;
 
 pub(crate) const OCEAN_DP_TOL_PX: i64 = RENDER_PX.get();
 // This remains 256 in doubled-area units, which is true Area(128). The

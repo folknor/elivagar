@@ -6,11 +6,12 @@
   buffer, as polygons already did, so strokes join cleanly across tile
   seams. Tiles carry slightly more line geometry; points are unchanged.
 
-- The ocean artifact policy version is now 9. Rebuild any world ocean
-  artifact with `elivagar ocean-build`: v8 artifacts are refused. The
-  polygon snapping change below altered ocean tiles without a version
-  bump, so v8 artifacts built before and after it could not be told
-  apart.
+- The ocean artifact policy version is now 10. Rebuild any world ocean
+  artifact with `elivagar ocean-build`: older artifacts are refused.
+  Version 9 covers the polygon snapping change below, which altered ocean
+  tiles without a version bump, so v8 artifacts built before and after it
+  could not be told apart. Version 10 covers the polygon fixes that keep
+  tiny contours and clip world-edge geometry to its tile buffer.
 
 - `--compression-level` above 9 with gzip is now a configuration error
   instead of a panic, and brotli encoder failures are reported instead
