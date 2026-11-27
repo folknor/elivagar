@@ -130,6 +130,7 @@ pub(super) struct Phase12Stats {
 }
 
 impl Phase12Stats {
+    /// Emit the node-store node and group counts when a store was built.
     pub(super) fn emit_node_store_counters(&self) {
         if let Some((nodes, groups)) = self.node_store_stats {
             emit_counter_u64("node_store_nodes", nodes);
@@ -137,6 +138,10 @@ impl Phase12Stats {
         }
     }
 
+    /// Emit PBF element counts, sort volume, and record and payload-byte
+    /// totals for layers with records. Those layer totals are independent
+    /// of the optional per-zoom breakdown. See `ELIVAGAR_LAYER_STATS` in
+    /// `reference/cli.md`.
     pub(super) fn emit_counters(&self) {
         emit_counter_u64("sort_records", self.sort_records);
         emit_counter_u64("sort_record_bytes", self.sort_record_bytes);
@@ -184,6 +189,9 @@ impl Phase12Stats {
         self.fanout_stats.emit_top_capped_counters();
     }
 
+    /// Emit the way and relation in-flight byte high-water marks, relation
+    /// buffering and spill metrics, relation-plan and way-marking counts,
+    /// and missing references and other relation member diagnostics.
     pub(super) fn emit_resource_counters(&self) {
         emit_counter_usize("max_way_inflight_bytes", self.max_way_inflight_bytes);
         emit_counter_usize("max_rel_inflight_bytes", self.max_rel_inflight_bytes);
@@ -402,6 +410,8 @@ impl FanoutStats {
             .sum()
     }
 
+    /// Emit fanout percentiles, maxima, and cap totals by layer and zoom.
+    /// The cap totals include estimated tiles and payload bytes avoided.
     fn emit_zoom_counters(&self, idx: LayerZoom, records: u64, bytes: u64) {
         let name = idx.layer().name();
         let z = idx.zoom();
@@ -437,6 +447,7 @@ impl FanoutStats {
         }
     }
 
+    /// Emit histogram-based counts at fanout thresholds by layer and zoom.
     fn emit_threshold_counters(&self, layer: Layer) {
         let name = layer.name();
         for thresh in [128u32, 512, 2048] {
@@ -450,6 +461,7 @@ impl FanoutStats {
         }
     }
 
+    /// Emit the largest capped features even with the zoom breakdown disabled.
     fn emit_top_capped_counters(&self) {
         for (rank, event) in self.top_capped.iter().enumerate() {
             let prefix = format!("fanout_capped_top_{}", rank + 1);
@@ -517,6 +529,8 @@ pub(super) struct TileSizeDiagnostics {
 }
 
 impl TileSizeDiagnostics {
+    /// Emit total and mean tile bytes, the largest tile's size and location,
+    /// counts above the two size thresholds, and a ranked sample by size.
     pub(super) fn emit_counters(&self, tiles_written: u64) {
         emit_counter_u64("tile_bytes_total", self.total_tile_bytes);
         emit_counter_u64(

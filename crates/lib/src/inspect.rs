@@ -1,7 +1,7 @@
 //! PMTiles v3 archive inspector.
 //!
-//! Reads the 127-byte header and optional gzip-compressed metadata from a
-//! PMTiles file and prints a human-readable summary.
+//! Reads the 127-byte header and optional metadata through
+//! [`Archive`] and prints a human-readable summary.
 
 use std::io::{self, Write};
 use std::path::Path;

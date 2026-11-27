@@ -1,3 +1,27 @@
+//! Sidecar emission for the tile generation pipeline.
+//!
+//! Brokkr creates a FIFO for each bench child and passes its path in
+//! `BROKKR_MARKER_FIFO`. Markers use `{timestamp_us} {NAME}\n` and counters
+//! use `{timestamp_us} @{name}={value}\n`. Brokkr drops counter lines whose
+//! value fails to parse as `i64`. The channel carries integers only.
+//!
+//! The emitter caches the descriptor by path in a `OnceLock` and opens it
+//! with `O_NONBLOCK`. An unset `BROKKR_MARKER_FIFO` silently disables writes.
+//!
+//! Reserve markers for [`crate::pipeline::run`]'s four phases (`PHASE12`,
+//! `OCEAN`, `SORT`, and `ASSEMBLE`), each with `_START` and `_END`. Each
+//! marker opens a segment in Brokkr's phase summaries. `--durations` pairs
+//! matching starts and ends. Report other observations as counters.
+//!
+//! [`wait_span`] adds elapsed nanoseconds to its accumulator on drop.
+//! [`WAIT`] accumulates blocking time as `*_wait_ns`. `brokkr sidecar --stalls`
+//! takes the maximum observed value per name and reports it against wall
+//! time. [`BUSY`] accumulates work spans as `*_ns` without `_wait`, which
+//! keeps them out of that rollup. [`emit_wait_counters`] flushes both at
+//! run end and drains the accumulators to zero.
+//!
+//! `pipeline::run` resets the process-global debug, ocean, and sort
+//! accumulators at entry. Run pipeline calls sequentially.
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Whether `ELIVAGAR_LAYER_STATS` is set, read once per process: the one

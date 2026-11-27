@@ -1,11 +1,10 @@
-// Ocean output policy: the artifact policy version and the pyramid
-// parameters ocean emission selects.
-//
-// This module centralizes the selected policy; it is not the whole
-// version-bump boundary. Anything that changes durable ocean tile bytes
-// needs a bump, wherever it lives: the shapefile reader's projection and
-// ring grouping, band rounding, the low-zoom union, piece and feature
-// ordering, the pyramid descent, the overlay engine and the MVT encoder.
+//! Ocean pyramid parameters and durable artifact version policy.
+//!
+//! [`OCEAN_POLICY_VERSION`] records the policy history, including the v3
+//! low-zoom union and the v4 ring-cap partition. The version covers changes
+//! throughout the producer path, including
+//! shapefile projection and ring grouping, band rounding, the low-zoom
+//! union, feature ordering, pyramid descent, overlay and MVT encoding.
 
 use crate::geometry::poly::pyramid::{PyramidParams, PyramidZooms, Simplifier};
 use crate::geometry::poly::space::PyramidCell;

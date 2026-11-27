@@ -1,21 +1,25 @@
 // Rings-per-polygon census against MapLibre's EARCUT_MAX_RINGS=500 clamp.
-//
-// classifyRings silently drops all but the 500 largest rings of a polygon, so
-// a merged multi-hole feature that crosses the cap loses holes with no error
-// anywhere - the earcut oracle validates only the retained rings. This census
-// groups every polygon feature's rings exactly as MapLibre does (verbatim
-// classifyRings, NO clamp) and reports the per-zoom maximum ring count per
-// polygon plus every polygon over the cap. Gate: 0 polygons over 500.
-//
-// Built for the low-zoom ocean union landing (OCEAN_POLICY_VERSION v3), which
-// consolidates thousands of per-cell features into few many-holed shapes.
-//
 // Usage: node ring-cap-census.mjs <file.pmtiles> [layer|all] [--unique]
 //
-// `all` scans every layer that carries polygon features and prints one table
-// per layer, each block formatted exactly as the single-layer run's - so the
-// ocean block of an `all` scan is line-identical to `... ocean`. The
-// per-polygon math is shared; `all` only widens which layers reach it.
+// MapLibre's classifyRings silently drops excess holes when a polygon
+// crosses the cap, and the earcut oracle checks only the rings it retains.
+// This census follows the same winding-based grouping with no clamp.
+// Run it on changes that consolidate features. Pass requires 0 polygons
+// over 500 rings. Any over-cap polygon exits 1. A missing path exits 2.
+//
+// The default layer is ocean. Use all to scan every polygon-carrying
+// layer. With --unique, each payload (offset and length) counts only at
+// its first encountered tile. The scan skips payloads that fail gzip
+// decompression. Each layer gets a table of per-zoom polygon counts,
+// maximum rings and location, and over-cap counts. The report lists the
+// total number of offenders and names the first 50 if any exceed the cap.
+// The per-layer tables use the same format in single-layer and all scans.
+//
+// Built for the low-zoom ocean union (OCEAN_POLICY_VERSION v3), which
+// consolidated thousands of per-cell features into a few shapes with many
+// holes. The census found three offenders at z9 and z10 in the full ocean
+// pass. The v4 ring-cap partition cleared the rebuilt Denmark archive and
+// world artifact. See the before/after readings in reference/performance.md.
 import { readFileSync } from "node:fs";
 import { PMTiles, tileIdToZxy } from "pmtiles";
 import { VectorTile } from "@mapbox/vector-tile";

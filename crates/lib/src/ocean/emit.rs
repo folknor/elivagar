@@ -1,9 +1,12 @@
-// Ocean emission: one pass over one shapefile into sort chunks.
-//
-// Reads records through `shapefile`, keeps those the data bounds and band
-// want, quantizes them on the pass grid and clips them to the data bounds,
-// unions the low-zoom pass, then descends the shared integer pyramid in
-// parallel with rayon into the sort writer's spill coalescer.
+//! One ocean pass over one shapefile into sort chunks, with emission counters.
+//!
+//! Reads through [`super::shapefile`], selects records by bounds and band,
+//! quantizes on the pass grid and clips to the data bounds. The low-zoom pass
+//! unions the pre-split pieces before descent. Parallel pyramid traversal
+//! sends its records to the sort writer's spill coalescer.
+//!
+//! When the low-zoom union runs, it emits elapsed nanoseconds, input piece
+//! and vertex counts, and output shape and vertex counts.
 
 use super::band::{self, OceanBand, data_bounds_rect, rect_contains};
 use super::key::OceanShapefileHashes;
@@ -91,8 +94,11 @@ pub(crate) fn reset_ocean_counters() {
     }
 }
 
-/// Drain accumulated ocean input counters to the sidecar. Called once at
-/// OCEAN_END; emits nothing when no shapefile records were processed.
+/// At `OCEAN_END`, drain the `ocean_*` shapefile counts (shapes read, shapes
+/// selected by the bounds and band filter, pre-union pieces, and mapped
+/// bytes). For emitted records, report the ocean layer's record and
+/// payload-byte totals. For the optional per-zoom breakdown, see
+/// `ELIVAGAR_LAYER_STATS` in `reference/cli.md`.
 pub(crate) fn emit_ocean_counters() {
     use crate::debug::emit_counter_u64;
     let shapes = OCEAN_STATS.shapes.swap(0, Ordering::Relaxed);

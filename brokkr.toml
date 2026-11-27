@@ -1,8 +1,12 @@
+# Project-wide settings live here (`project`, `capture_env`, `[bin]` and
+# `[cargo_env]`). The include list points to the rest of the project config.
+# `brokkr.d/checks.toml` defines check and test sweeps, `brokkr.d/lints.toml`
+# defines text lints and script checks, and `brokkr.d/benches.toml` registers
+# script benches. Each `brokkr.d/hosts/<host>.toml` holds that host's paths,
+# drives, tilegen blocks and datasets.
+
 project = "elivagar"
 
-# The rest of the config lives in brokkr.d/: check sweeps and test settings,
-# text lints and script checks, the script bench registry, and one file per host holding its paths,
-# drives, tilegen contract and datasets.
 include = [
     "brokkr.d/checks.toml",
     "brokkr.d/lints.toml",

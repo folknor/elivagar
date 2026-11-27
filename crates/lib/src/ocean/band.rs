@@ -2,6 +2,9 @@
 //! artifact: the extract's own computed pass (the boundary band near its data
 //! bounds) or the artifact (the interior).
 //!
+//! World bounds leave the computed band empty. A regional extract touching
+//! the antimeridian can still own its edge column.
+//!
 //! Every reader of that answer goes through [`OceanBand`]: the producer's
 //! pyramid traversal filter and record prefilter, assembly's splice decision,
 //! and assembly's run-copy ranges, which are [`OceanBand::artifact_tile_rect`]

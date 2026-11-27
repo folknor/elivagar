@@ -1,10 +1,16 @@
-// Extract the vertices and edges of SVG path geometry inside a bbox ROI.
-// Built for seam/spike triage: dump the same tile from several archives via
-// `brokkr run elivagar -- svg <archive> -z Z -x X -y Y -o <out.svg>`, then compare what each build emits in the defect region
-// without reading whole files. Prints, per path, every edge with at least
-// one endpoint inside the ROI; long edges that only CROSS the ROI are
-// caught by also printing edges whose segment intersects the bbox.
+// ADVISORY extraction of SVG path edges touching a bbox. No dependencies.
 // Usage: node svg-roi.mjs <minx> <miny> <maxx> <maxy> <file.svg> [more.svg...]
+//
+// Built for the 2026-07-15 stale-ocean-artifact hunt. For seam or spike
+// triage, dump the same tile from several archives using
+// `brokkr run elivagar -- svg <archive> -z Z -x X -y Y -o <out.svg>`.
+// Extract the same bbox from each SVG and diff the edge lists.
+//
+// Under each file name, print path ID, edge index, endpoints, and length
+// for nonzero edges with an endpoint in the bbox or that cross it with
+// both endpoints outside. The crossing test can skip tangencies with
+// both endpoints outside. Missing files in the argument list or NaN bbox
+// coordinates exit 2.
 import { readFileSync } from "node:fs";
 
 const [, , x0a, y0a, x1a, y1a, ...files] = process.argv;

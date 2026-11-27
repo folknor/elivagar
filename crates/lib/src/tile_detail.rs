@@ -1,17 +1,14 @@
 //! MVT tile decoder producing structural detail for out-of-crate adjudication.
 //!
-//! elivagar is the only decoder of a PMTiles archive in this system; brokkr
-//! links the crate and decodes tiles through this module. Decoding stops at
-//! structure: a [`DetailTile`] carries its layers, features, geometry
-//! components and rings in **wire order**, with no canonicalization and no
-//! hashing. Polygon rings use the first nonzero-area ring's orientation as
-//! the exterior orientation; zero-area rings are skipped unless a feature's
-//! only ring, which is kept as MapLibre's classifyRings keeps it. Deciding what
-//! counts as "the same tile" - ordering, digests, the comparison - is the
-//! caller's, per the corpus redesign contract. The one knob here is
-//! [`Strictness`]: the gate decodes strict so foreign structure
-//! can never silently skip past it; a cross-producer comparison decodes
-//! tolerant.
+//! `elivagar-corpus` links this crate and uses [`decode_detail_tile`] for
+//! canonical hashing. Decoding stops at structure. A [`DetailTile`] carries
+//! its layers, features, geometry components and rings in **wire order**.
+//! Polygon rings use the first nonzero-area ring's orientation as the
+//! exterior orientation. Zero-area rings are skipped except when a feature
+//! has a single ring, which is kept to match MapLibre's `classifyRings`.
+//! The caller owns canonicalization, hashing and comparison. The corpus gate
+//! uses strict [`Strictness`] to reject unexpected structure, and
+//! cross-producer comparison uses tolerant decoding.
 
 use crate::DecodeError;
 use std::sync::Arc;

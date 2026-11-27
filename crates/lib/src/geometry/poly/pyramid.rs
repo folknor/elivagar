@@ -1,3 +1,23 @@
+//! Shared polygon emission for OSM and ocean geometry.
+//!
+//! [`emit_shape_pyramid`] starts from a quantized shape. [`root_bisect`]
+//! recursively halves the longer axis of its top-zoom tile range and clips
+//! each half to its buffered rectangle. [`split_for_parallel`] can prepare
+//! fragments for the cell entry point, [`emit_shape_pyramid_cell`]. Descent
+//! clips fragments to buffered child cells on the base grid. [`emit_cell`]
+//! rescales and emits per-zoom fragments, while [`emit_full_subtree`] handles
+//! a cell and its descendants when the buffered cell is fully covered.
+//!
+//! MapLibre's `classifyRings` clamps each classified polygon at
+//! [`MAX_FEATURE_RINGS`] (500) and silently drops excess rings. Before
+//! encoding, a normalized shape over the cap is partitioned by bisecting its
+//! buffered tile rectangle. The halves share the integer cut coordinate so
+//! their pieces abut under NonZero fill. The cut retains small fragments
+//! because area filtering has already run. The ring-cap census measures the
+//! contour limit, and `scripts/validate/earcut-oracle.mjs` gates geometry and
+//! MVT encoding changes on zero deviant polygons and misattached holes in
+//! every polygon layer.
+
 use super::boolean::{intersect_rect_into, normalize_into};
 use super::clip_rect::intersect_shapes_with_rect;
 use super::encode::{emit_full_tile, encode_tile_shape};

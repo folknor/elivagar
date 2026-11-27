@@ -1,3 +1,19 @@
+// ADVISORY decode/re-encode diagnostic for MVT payloads.
+// Usage: node roundtrip.mjs <input.pmtiles> <output-dir>
+//
+// Scan tiles in the archive bounds, padded by one tile at each zoom.
+// Bounds fall back to west 7, south 54, east 16, and north 58.5 degrees
+// where a header value is zero or missing. The script is intended to
+// decode with @mapbox/vector-tile, re-encode with vt-pbf, and write gzip
+// files under <output-dir>/<z>/<x>/<y>.mvt. It prints up to 20 per-tile
+// errors and final tile and error totals. Counted errors do not set the
+// exit status. Missing required arguments exit 1 if imports load.
+//
+// The lockfile pins pbf 5, which exports PbfReader as a named class. The
+// current code expects a default or CommonJS constructor, so this decode
+// fails with the pinned pbf even where require() can load its ESM module.
+// A single-decoder round trip cannot catch a symmetric encoder/decoder
+// convention error such as R23. Use earcut-oracle.mjs for that gate.
 import { createRequire } from 'module';
 const require = createRequire(import.meta.url);
 import { PMTiles } from 'pmtiles';

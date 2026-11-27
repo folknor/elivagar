@@ -1,7 +1,12 @@
-// Dump one feature's ring structure exactly as MapLibre sees it:
-// per ring: vertex count, calculateSignedArea sign, bbox; then the
-// classifyRings grouping and per-polygon earcut deviation.
+// ADVISORY drill-down for a polygon feature named by earcut-oracle.mjs.
 // Usage: node feature-probe.mjs <file.pmtiles> <z> <x> <y> <layer> <featIdx>
+//
+// Decode with @mapbox/vector-tile. Print the feature ID and ring count,
+// then each ring's vertex count, MapLibre signed-area sum, bbox, and
+// first vertex. Group by the first nonzero-area ring's winding and print
+// each polygon's ring count, outer-ring size and bbox, and earcut deviation.
+// The probe skips zero-area rings and displays groups without the 500-ring
+// clamp. The output is diagnostic even when a deviation is reported.
 import { readFileSync } from "node:fs";
 import { PMTiles } from "pmtiles";
 import { VectorTile } from "@mapbox/vector-tile";

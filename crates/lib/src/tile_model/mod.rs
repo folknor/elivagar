@@ -1,5 +1,7 @@
 //! Shared layer and feature storage used by tile assembly and both encoders.
-//! Geometry uses the existing delta-encoded command stream.
+//! Layer builders intern attribute keys and values. Geometry uses the
+//! delta-encoded stream handled by [`commands`]. The [`merge`] module
+//! combines same-attribute geometries and merges eligible lines.
 
 // FxHashMap (rustc-hash) is load-bearing twice over, and only one of the two is
 // about speed.

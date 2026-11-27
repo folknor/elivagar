@@ -1,3 +1,10 @@
+//! Integer polygon simplification and tile-window edge thinning.
+//!
+//! Douglas-Peucker chooses anchors by coordinate and distance, so rotating
+//! a ring's starting point does not change the choice for a simple ring.
+//! It simplifies the two chains between the anchors while preserving pins.
+//! Visvalingam-Whyatt and window thinning provide the other reduction steps.
+
 use super::pyramid::PyramidParams;
 use super::ring::{
     PinnedRing, PinnedRingMut, PinnedRings, orient_ring, push_nonduplicate,

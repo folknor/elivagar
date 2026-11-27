@@ -1,15 +1,18 @@
-// Low-zoom generalization adjudicator: renders one tile's polygons as fill
-// and superimposes the SAME archive's higher-zoom geometry for the same
-// region as a stroked outline, rescaled into the target tile's pixel space.
-//
-// A correct generalization tracks the fine outline within a few target-zoom
-// pixels everywhere, deviating evenly; the low-zoom ocean defect classes
-// (seam wedges, dropped cell fragments, half-peninsula spikes) show as fill
-// diverging from the outline in one spot. This answers "is what I'm seeing
-// at z2 how it SHOULD look" without an external ground truth: the detail
-// zoom is the ground truth, at N times the resolution.
-//
+// ADVISORY visual check of low-zoom polygon generalization.
 // Usage: node zoom-overlay.mjs <file.pmtiles> <z> <x> <y> <detailZ> [layer] [-o out.svg]
+//
+// Draw one tile's polygons as fill under the same archive's higher-zoom
+// outlines, rescaled into the target tile's space. The default layer is
+// ocean. SVG goes to stdout or to -o, with the detail-tile count on stderr
+// when writing a file. Missing detail tiles or layers are skipped. A missing
+// target layer exits 1. Missing required arguments or detailZ <= z exit 2.
+//
+// Built for the 2026-07-19 low-zoom ocean union adjudication. Render the
+// same composite from a known-bad archive first to calibrate the visual
+// check. Look for even tracking within a few target-zoom pixels. Seam
+// wedges, dropped cell fragments, and half-peninsula spikes show up as
+// local departures from the finer outline. The detail zoom is a visual
+// reference from the same source archive.
 import { readFileSync, writeFileSync } from "node:fs";
 import { PMTiles } from "pmtiles";
 import { VectorTile } from "@mapbox/vector-tile";

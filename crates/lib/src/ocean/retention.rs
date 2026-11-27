@@ -1,6 +1,5 @@
-// Outgoing ocean artifact retention: before `ocean-build` replaces the
-// artifact at its path, the outgoing generation is kept one generation deep
-// beside it (reference/cli.md, Retention).
+//! Retain one outgoing generation beside the active world-ocean artifact
+//! before `ocean-build` replaces it. See Retention in `reference/cli.md`.
 
 use super::key::Xxh128;
 use std::path::{Path, PathBuf};

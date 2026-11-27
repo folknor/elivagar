@@ -1,3 +1,6 @@
+//! NonZero polygon normalization and intersection through the in-tree
+//! overlay engine. Normalization uses its Subject operation (Simplify).
+
 use super::ring::{clean_shape_in_place, clean_shapes_in_place};
 use super::space::IntRect;
 use super::{Contour, IntEmitScratch, IntPoint, Shape, Shapes};

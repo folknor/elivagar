@@ -1,7 +1,7 @@
+# See the module doc in `crates/devkit/src/tilegen.rs` for the host schema.
+
 [plantasjen]
 data = "data"
-# Not data/tilegen_tmp: that is elivagar's --tmp-dir, which every full run
-# wipes, and bench iterations live under scratch.
 scratch = "data/scratch"
 target = "target"
 
@@ -14,20 +14,6 @@ data = "nvme"
 scratch = "nvme"
 target = "nvme"
 
-# The tilegen contract. `elivagar-devkit tilegen` and the tilegen bench are
-# configured entirely from here -
-# there are no override flags, and nothing is auto-detected. brokkr used to
-# stat data/ for the ocean shapefiles and pass whichever it found, which meant
-# two runs of the same binary on the same PBF could produce different ocean
-# geometry with nothing in the recorded invocation saying which; on 2026-07-14
-# a denmark archive was built, verified and blessed as the regress baseline
-# while ocean-tiles.pmtiles was absent, taking the computed path throughout
-# while every gate passed.
-#
-# Paths are relative to `data` above, like every other path in this file.
-# Omitting `ocean` entirely means no ocean - the statement the removed
-# --no-ocean flag used to make. Drop the .pmtiles line for an
-# artifact-absent arm; `brokkr results --grep-v ocean-tiles` selects it.
 [plantasjen.tilegen.default]
 ocean = [
     "z0-z7:simplified-water-polygons-split-3857/simplified_water_polygons.shp",

@@ -1,17 +1,27 @@
 #!/usr/bin/env node
-// Summarizes what changed in a `brokkr run elivagar-corpus -- regress --overlay` SVG.
-//
+// ADVISORY comparison of `brokkr run elivagar-corpus -- regress --overlay` SVGs.
 // Usage: node overlay-diff.mjs [--rings] <overlay.svg | overlay-dir>...
 //
-// Each overlay carries every structural_moved feature twice, current
-// (pink, #e91e63) then comparand (blue, #2196f3). For each pair this
-// prints ring counts and totals, the vertices present on only one side
-// with their bounding box, and the edges present on only one side - with
-// how many of those touch the visible tile square [0, EXTENT]^2. A change
-// whose every differing edge misses that square cannot alter what a
-// clipping fill renderer draws inside the tile; a single touching edge
-// means it can, and the tile needs a visual look. --rings adds per-ring
-// vertex counts and areas. No dependencies.
+// Pair structural_moved polygon and line paths by side and order within
+// each SVG (current pink #e91e63, comparand blue #2196f3). Each pair gets
+// ring and vertex totals, side-only vertex counts and bboxes, and counts
+// and bboxes of side-only undirected edges, including extra occurrences.
+// The report counts how many changed edges touch the visible tile square
+// [0, 4096]^2, per side and in total. --rings adds per-ring vertex counts
+// and signed areas. Directories expand to their immediate .svg entries.
+// An empty input list prints zero totals. No dependencies.
+//
+// Zero touching edges locates the measured edge changes in the buffer for
+// a fill renderer that clips at the tile. The comparison uses undirected
+// edges and cannot assess winding changes. Strokes, translated layers,
+// and consumers that draw the buffer can still show differences. Inspect
+// any touching edge visually.
+//
+// Built for the 2026-09-30 OCEAN_POLICY_VERSION v5 adjudication. A synthetic
+// in-tile edge move counted 4 and a buffer-only move counted 0. Across the
+// 40 real comparison tiles every changed edge was in the right-hand buffer.
+// The line comparison was also calibrated: a moved vertex fires and a
+// pure split reads 0. See reference/performance.md.
 
 import { readFileSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';

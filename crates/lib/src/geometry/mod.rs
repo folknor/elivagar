@@ -1,7 +1,8 @@
-// Geometry engine: projection, simplification, clipping for vector tile generation.
-//
-// All operations work in Mercator [0,1] coordinate space unless stated otherwise.
-// Pure Rust aside from smallvec for inline small-vec returns.
+//! Mercator projection, clipping and simplification for vector tile generation.
+//!
+//! Line geometry uses the projection, clipping and Douglas-Peucker helpers.
+//! Polygon emission uses the shared integer path in [`poly`]. See
+//! `reference/coordinates.md` for coordinate spaces and conversions.
 
 pub mod clip;
 pub(crate) mod line_merge;

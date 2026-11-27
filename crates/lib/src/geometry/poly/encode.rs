@@ -1,3 +1,6 @@
+//! Translate pyramid fragments into tile-local coordinates and encode their
+//! rings as MVT commands. Full cells use a buffered rectangular ring.
+
 use super::space::{TILE_BUFFER_I32, TILE_EXTENT_I32, localize_contour, tile_origin};
 use super::{Contour, IntEmitScratch, Shape};
 use crate::geometry::polygon::{self, Area2x, RingOrientation};

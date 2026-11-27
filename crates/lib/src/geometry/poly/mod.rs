@@ -1,4 +1,12 @@
 //! Integer polygon emission on the base and zoom grids.
+//!
+//! OSM and ocean shapes use the same [`pyramid`] for polygon emission.
+//! [`space`] quantizes once on the chosen base grid in MVT extent units and
+//! rescales to lower zooms. [`ring`] handles ring cleanup, orientation, area
+//! and pin masks. [`simplify`] provides integer simplification and thinning.
+//! [`boolean`] wraps the in-tree [`super::overlay`] engine for Simplify and
+//! Intersect with NonZero fill. [`clip_rect`] supplies a rectangle fast path,
+//! and [`encode`] writes tile-local MVT polygon commands.
 
 pub(crate) mod boolean;
 mod clip_rect;

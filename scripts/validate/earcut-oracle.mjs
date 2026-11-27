@@ -1,27 +1,32 @@
-// Headless MapLibre-tessellation oracle - FAITHFUL to maplibre-gl's fill
-// bucket pipeline (verified against maplibre-gl dist source):
-//   1. feature.loadGeometry() -> rings in tile coords
-//   2. classifyRings(rings, EARCUT_MAX_RINGS=500) - SELF-CALIBRATING winding:
-//      the first nonzero-area ring defines "outer" for the feature; rings
-//      matching its winding start new polygons, opposite-wound rings become
-//      holes of the current polygon. Single-ring features bypass entirely.
-//      All but the 500 largest rings per polygon are dropped.
-//   3. earcut(flatten(polygon)) per polygon.
-// We measure earcut.deviation per polygon (triangulated vs true area) and
-// count structural anomalies MapLibre would render wrongly:
-//   - lead_holes: rings before the first same-winding ring after ring 0
-//     exist only when winding flips mid-feature in unexpected ways (the
-//     self-calibrating algorithm never drops rings, but a hole that ARRIVES
-//     before its outer attaches to the WRONG polygon; we count holes whose
-//     bbox is not contained in their assigned outer's bbox as misattached).
-//
+// Headless tessellation gate for geometry and MVT encoding changes.
 // Usage: node earcut-oracle.mjs <file.pmtiles> [layer|all] [deviation-threshold] [--unique]
 //
-// `all` runs the same per-polygon tessellation over every layer that carries
-// polygon features and prints one table per layer, each block formatted
-// exactly as the single-layer run's - so the ocean block of an `all` scan is
-// line-identical to `... ocean`. Only layer selection widens; the math is
-// untouched.
+// Defaults are ocean and a deviation threshold of 0.01. Use all for the
+// gate. The scan walks every addressed tile by default and skips tiles
+// that fail initial MVT parsing. With --unique, each archive payload
+// (offset and length) contributes only at its first encountered tile.
+//
+// Decode rings with @mapbox/vector-tile. As in MapLibre classifyRings,
+// the first nonzero-area ring sets the outer winding. Matching rings
+// start polygons and opposite-wound rings attach as holes to the current
+// polygon. Features with at most one ring bypass grouping. For polygons
+// over 500 rings this script sorts the whole group by absolute area and
+// keeps 500. MapLibre keeps the outer in place and quickselects the holes.
+// Use ring-cap-census.mjs to detect any polygons subject to that clamp.
+//
+// Tessellate each retained polygon with earcut and measure its relative
+// area deviation. Count a retained hole as misattached if its bbox
+// extends outside its assigned outer's bbox. The per-layer tables show
+// per-zoom feature and polygon counts, over_thresh, misattached and the
+// worst deviation and location, followed by up to 15 deviation offenders.
+// All layers use the same table format. The scan count is shared across
+// the tables and reflects layer selection.
+// Pass requires zero over_thresh and zero misattached on every polygon
+// layer. Exit 1 when any polygon is over threshold or any hole is
+// misattached, 0 on a pass, 2 on a missing archive argument. Run feature-probe.mjs to inspect an offender.
+//
+// Caught the R23 ClosePath cursor bug after internal validators accepted
+// the same misplaced rings for three months. See reference/rendering-postmortem.md.
 import { readFileSync } from "node:fs";
 import { PMTiles, tileIdToZxy } from "pmtiles";
 import { VectorTile } from "@mapbox/vector-tile";
@@ -34,7 +39,7 @@ const unique = args.includes("--unique");
 const positional = args.filter(arg => arg !== "--unique");
 const [path, layerName = "ocean", thresholdArg = "0.01"] = positional;
 if (!path) {
-  console.error("usage: node earcut-oracle.mjs <file.pmtiles> [layer|all] [threshold]");
+  console.error("usage: node earcut-oracle.mjs <file.pmtiles> [layer|all] [threshold] [--unique]");
   process.exit(2);
 }
 const allLayers = layerName === "all";
@@ -222,3 +227,10 @@ if (offenders.length) {
 } else {
   console.log("\nNo polygon exceeded the deviation threshold.");
 }
+let misattached = 0;
+for (const perZoom of perLayer.values()) {
+  for (const s of perZoom.values()) misattached += s.misattached;
+}
+if (misattached) console.log(`\n${misattached} misattached hole(s).`);
+// A gate that exits 0 on failure passes any caller that reads only the status.
+if (offenders.length || misattached) process.exit(1);

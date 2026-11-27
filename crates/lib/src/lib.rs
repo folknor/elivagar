@@ -41,24 +41,30 @@
 //! derives the pbfhogg decode worker count from it, along with other worker
 //! counts and in-flight ceilings, so it is not a process-wide thread cap.
 //!
-//! # Pipeline phases
-//!
-//! 1. **PBF read** - single-pass read building node/way indices and emitting
-//!    sort records for matched features.
-//! 2. **Ocean** - ocean shapefile processing (optional). Generates water polygon
-//!    tiles from an ESRI shapefile.
-//! 3. **Sort** - external merge sort of all records by Hilbert tile ID.
-//! 4. **Assembly** - MVT protobuf encode, gzip compress, and write PMTiles archive.
-//!
-//! The [`SkipTo`] enum allows resuming from a checkpoint, reusing sort chunks
-//! from a previous run.
-//!
-//! # PMTiles archives
+//! # Archive and corpus APIs
 //!
 //! The [`archive`] module is also public for standalone use: the one reader
 //! ([`archive::Archive`]), the header codec, and the writer
 //! ([`archive::PmtilesWriter`]), which writes clustered PMTiles v3 archives
-//! with Hilbert-ordered tile IDs and content deduplication.
+//! with Hilbert-ordered tile IDs and content deduplication. `elivagar-corpus`
+//! uses these APIs and [`tile_detail`] to read, write and decode archives.
+//! It reads the [`provenance`] contract from archive metadata and owns the
+//! canonicalization, digest and comparison policy.
+//!
+//! # Module map
+//!
+//! - `pipeline` drives PBF processing, ocean emission, sort and assembly.
+//!   [`SkipTo`] selects a checkpoint to resume from, and [`ocean_build()`]
+//!   builds the world-ocean artifact.
+//! - [`shortbread`] defines the profile. `geometry`, `multipolygon` and
+//!   `ocean` build its geometry. [`node_index`] and `way_index` supply OSM
+//!   coordinates and way geometry.
+//! - [`tiling`] owns tile IDs and zoom ranges, [`resources`] sizes the work,
+//!   and [`sort`] orders feature records encoded by `wire_format`.
+//! - `tile_model` supplies the shared representation and geometry command
+//!   codec used by `mvt` and the feature-gated `mlt` encoder.
+//! - [`inspect`], [`verify`], [`diag`] and [`svg`] expose archive inspection,
+//!   validation, tile diagnostics and previews.
 
 extern crate alloc;
 

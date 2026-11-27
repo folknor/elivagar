@@ -1,8 +1,19 @@
 #!/usr/bin/env node
-// Independent MapLibre ring-grouping dump.  It deliberately does not invoke
-// the gate's decoder: PMTiles traversal, MVT decoding, and classifyRings all
-// happen in Node so cmp against `elivagar-corpus rings` is a real
-// differential check.
+// Independent MapLibre-style ring-grouping dump for corpus rendering.
+// Usage: node ring-grouping-oracle.mjs <file.pmtiles> -o <out.txt>
+//
+// Node walks the PMTiles directory, decodes MVT with @mapbox/vector-tile,
+// and groups rings by winding. Over-cap groups are sorted by absolute
+// ring area and truncated to 500, matching earcut-oracle.mjs's cap. The
+// output file has lexically sorted z/x/y, layer, feature-index and group
+// records. Within a polygon, + joins ring vertex counts. A | separates
+// polygons and a - denotes an empty grouping. Invalid arguments exit 2.
+//
+// For changes to corpus ring grouping, compare the full Denmark dump with
+// `brokkr run elivagar-corpus -- rings <archive> -o <dump>`. The differential
+// gate is byte equality checked by cmp. This script only writes its dump.
+// The 2026-07-15 comparison matched over all 1,296,999 tiles.
+// See reference/corpus.md and reference/performance.md.
 import {readFileSync, writeFileSync} from 'node:fs';
 import {gunzipSync} from 'node:zlib';
 import {PMTiles, tileIdToZxy} from 'pmtiles';

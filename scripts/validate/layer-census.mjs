@@ -1,12 +1,14 @@
 #!/usr/bin/env node
-// layer-census.mjs <file.pmtiles> <z> <x> <y> [layer]
+// Usage: node layer-census.mjs <file.pmtiles> <z> <x> <y> [layer]
 //
-// Lists every MVT layer in one tile with its feature count and geometry-type
-// breakdown, decoded the way MapLibre does (@mapbox/vector-tile). Answers
-// "which layers does this tile actually contain" - e.g. when adjudicating
-// whether a corpus SVG is missing a layer or the tile genuinely lacks it.
-// With a layer argument, additionally prints that layer's per-attribute
-// value histogram (e.g. which land kinds are present and need styling).
+// ADVISORY inventory of every MVT layer in one tile, decoded with
+// @mapbox/vector-tile as in MapLibre. Use it to check whether a layer
+// absent from a corpus SVG is present in the tile. Each line gives the
+// layer name, feature count, and point/line/polygon/unknown breakdown.
+// A layer argument adds that layer's key=value counts, highest first.
+// This can show which land kinds need styling. A missing named layer
+// simply yields no histogram. Missing required arguments exit 2 and a
+// missing tile exits 1.
 import fs from 'node:fs';
 import zlib from 'node:zlib';
 import { PMTiles } from 'pmtiles';

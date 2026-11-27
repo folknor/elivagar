@@ -1,17 +1,29 @@
-// Shortbread vector tile schema - compiled Rust profile.
-//
-// Reference: <https://shortbread.geofabrik.de/>
-// PROFILE declares dispatch and metadata. Layer modules define the tag rows
-// and the classification and attribute functions used by the table.
-//
-// Layer matching is split by domain:
-//   water.rs      - water polygons/lines/labels, dam, pier
-//   boundaries.rs - boundaries, boundary_labels
-//   place_labels.rs - place_labels
-//   land.rs       - land, sites, buildings, addresses
-//   streets.rs    - streets, street_polygons, street_labels, bridges
-//   transport.rs  - aerialways, ferries, public_transport
-//   pois.rs       - points of interest
+//! Compiled Rust profile for the [Shortbread vector tile schema](https://shortbread.geofabrik.de/).
+//!
+//! `PROFILE` declares dispatch and metadata for the 26 layers. The layer
+//! family modules supply the tag rows, classifiers and attribute functions:
+//!
+//! - `water` handles water polygons, lines and labels, dams and piers.
+//! - `boundaries` handles boundaries and boundary labels.
+//! - `place_labels` handles place labels.
+//! - `land` handles land, sites, buildings and addresses.
+//! - `streets` handles streets, street polygons, their labels and bridges.
+//! - `transport` handles aerialways, ferries and public transport.
+//! - `pois` handles points of interest.
+//! - The ocean producer emits the ocean layer.
+//!
+//! `wire_kinds!` gives each `kind` variant its wire name and resolves its
+//! sort-record dictionary ID at compile time. Land and street kinds also
+//! supply the paint ranks used by matchers and recovered by [`crate::verify`].
+//! `attr_keys!` declares each attribute key's wire ID, name and value type.
+//! Typed constructors enforce the schema when the profile builds attributes.
+//!
+//! Matching produces provisional `Hits`. `Hits::finish` applies pending area
+//! rules before handing `LayerMatch` values to emission. Boundary labels use
+//! the projected area for `way_area` and the minimum zoom. The callback is
+//! evaluated at most once per element and only when a rule needs it.
+//!
+//! `shortbread_tests.rs` is loaded through `#[path]` for profile tests.
 
 #[cfg(test)]
 use crate::tiling::MAX_ZOOM;

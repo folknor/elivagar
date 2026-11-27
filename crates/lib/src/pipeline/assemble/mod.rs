@@ -217,6 +217,8 @@ pub(super) struct AssembleReport {
 }
 
 impl AssembleReport {
+    /// Emit the largest reader batch's accounted byte size, payload dedup
+    /// outcomes from [`DedupStats`], and tile size diagnostics.
     pub(super) fn emit_diagnostics(&self) {
         emit_counter_usize("max_assemble_batch_bytes", self.max_batch_bytes);
         let dedup = &self.dedup_stats;

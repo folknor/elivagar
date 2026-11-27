@@ -1,10 +1,39 @@
-// Tile generation pipeline orchestrator.
-//
-// Reads an OSM PBF file and produces a Shortbread-schema PMTiles v3 archive.
-// Pipeline:
-//   Phase 1+2: Single-pass PBF read - build node/way indices AND process features
-//   Phase 3:   External merge sort by Hilbert tile ID
-//   Phase 4:   Tile assembly (MVT encode + gzip) + PMTiles write
+//! Tile generation from an OSM PBF to a Shortbread PMTiles v3 archive.
+//!
+//! [`run()`] resolves the run configuration and executes four phases in order.
+//!
+//! 1. **phase12** reads the PBF, builds node and way indices as needed, and
+//!    emits matched OSM features into partitioned sort chunks. The relation
+//!    tail finishes emission before the PBF checkpoint is written.
+//! 2. **ocean** emits ocean features from the configured shapefiles into the
+//!    same chunk store. A named world artifact limits computed emission to
+//!    the extract boundary band. See [`crate::ocean::artifact`] for the
+//!    artifact contract and assembly access.
+//! 3. **sort** flushes remaining buffers, records chunk completion and
+//!    prepares the partition source table. The k-way merge is deferred to
+//!    assembly.
+//! 4. **assemble** streams the merge through parallel partition readers,
+//!    encodes MVT with gzip or Brotli (or uncompressed MLT with the `mlt`
+//!    feature), and writes PMTiles in Hilbert order. Merge and decompression
+//!    time is included in the partition reader counters. `assemble_reader_ns`
+//!    is the maximum reader time across partitions.
+//!
+//! With a matching checkpoint, `--skip-to ocean` ([`SkipTo::Ocean`]) reuses
+//! PBF chunks and regenerates ocean chunks. `--skip-to sort` ([`SkipTo::Sort`])
+//! and `--skip-to assemble` ([`SkipTo::Assemble`]) reuse the completed chunk
+//! set, including any computed ocean. Both prepare the partition source
+//! table. `Assemble` skips the sort timing report.
+//!
+//! The pipeline emits run and phase timings in milliseconds, assembly
+//! feature-record and tile counts (including unique payloads), archive
+//! bytes, and the sort writer's chunk count when available. Computed ocean
+//! reports its total feature count. Tile format is 0 for MVT and 1 for MLT.
+//! Tile compression is 0 for gzip, 1 for Brotli, and 2 for uncompressed MLT.
+//!
+//! The phase-end `*_rss_kb` counters sample the process-lifetime `VmHWM`
+//! from `/proc/self/status`. `peak_rss_kb` is the maximum of the available
+//! phase readings. The pipeline also snapshots glibc heap accounting via
+//! [`crate::debug::emit_alloc_boundary`] at run and phase boundaries.
 
 mod assemble;
 mod boundary_prescan;

@@ -1,4 +1,6 @@
-//! Render a single MVT tile from a PMTiles archive as SVG.
+//! Render MVT tiles from a PMTiles archive as an SVG preview, for a single
+//! tile or a grid. The preview is for visual inspection. Corpus adjudication
+//! uses the canonical renders committed by `elivagar-corpus`.
 
 use std::io::{self, Write};
 use std::path::Path;

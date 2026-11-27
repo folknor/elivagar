@@ -1,4 +1,5 @@
 //! Zooms, tile addresses and PMTiles Hilbert tile ids.
+//! Hilbert conversion and per-zoom ID range arithmetic live here.
 //!
 //! Two zoom domains meet here and must not be confused:
 //!
@@ -32,7 +33,7 @@
 //!
 //! A range of profile zooms is different: its ordering and its bound are an
 //! invariant the bare pair cannot hold, and the rule "the part of this range
-//! a run emits" was written out once per consumer. [`ZoomRange`] is that one
+//! a run emits" was written out once per consumer. `ZoomRange` is that one
 //! rule. `run` builds the window from the config numbers, which stay plain
 //! `u8` because they are the entry point and the serialized contract; layer
 //! ranges and the ocean passes intersect with it.

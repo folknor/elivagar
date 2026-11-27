@@ -1,5 +1,13 @@
-// Dump one boundaries sub-line exactly as MapLibre decodes it, with spur apexes.
+// ADVISORY drill-down for a boundaries sub-line named by boundary-line-oracle.mjs.
 // Usage: node line-probe.mjs <file.pmtiles> <z> <x> <y> <featIdx> <subIdx>
+//
+// Decode with @mapbox/vector-tile as in MapLibre. Print feature type,
+// extent, properties, and sub-line vertex counts, then the requested
+// sub-line's coordinates by vertex index. List any interior apex with
+// matching vertices equally far away by index, including the closure
+// pair on a closed line. The boundary-line oracle excludes that pair.
+// A missing tile, layer, or sub-line exits 1. Missing usage arguments
+// detected by the script exit 2.
 import { readFileSync } from "node:fs";
 import { PMTiles } from "pmtiles";
 import { VectorTile } from "@mapbox/vector-tile";

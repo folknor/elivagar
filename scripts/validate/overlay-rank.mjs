@@ -1,16 +1,25 @@
 #!/usr/bin/env node
-// Ranks `regress --overlay` SVGs by how much fill area changed.
-//
+// ADVISORY area ranking for corpus `regress --overlay` SVGs. No dependencies.
 // Usage: node overlay-rank.mjs <overlay-dir> [top]
+//        node overlay-rank.mjs --rings <overlay.svg> [pair]
 //
-// For each structural_moved pair (current pink, comparand blue, as in
-// overlay-diff.mjs) this computes the nonzero-signed area of each side and
-// the absolute difference, then prints the `top` (default 30) pairs by that
-// difference, with the change as a fraction of the comparand's area. A
-// one-unit vertex snap moves area by a few square units; a dropped
-// fragment, wedge or spike moves it by far more, so the head of this list
-// is where to look. ADVISORY: area can stay equal under a visible change
-// (a moved notch), so it ranks, it does not clear. No dependencies.
+// For each structural_moved polygon pair (current pink, comparand blue),
+// sum the signed ring areas per side and take the absolute value. Print
+// the top pairs (default 30) by absolute change, with the change relative
+// to comparand area and the file and pair index. Finish with a count of
+// pairs whose change is at most 16 square units. Inspect the largest
+// changes for dropped fragments, wedges, or spikes. A one-unit move on a
+// long buffer edge can change area by thousands of square units, and a
+// moved notch can leave area equal.
+//
+// --rings prints area, vertex count, and bbox for each ring with no close
+// counterpart. This mode indexes polygon paths only (zero-based, default
+// 0), so its index can differ from the ranking on an SVG with lines. A
+// counterpart has each bbox side within 2 units and absolute area difference
+// at most the larger of 8 square units or 2% of the larger ring's area.
+//
+// Built for the 2026-11-17 i_overlay 9.2.0 snapping adjudication. Every
+// appearing or vanishing ring was at the 256-square-unit minimum area.
 
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';

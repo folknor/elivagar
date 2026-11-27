@@ -1,13 +1,9 @@
-// POI (Point of Interest) matching for the Shortbread schema.
-//
-// Value arrays (AMENITY_VALUES, etc.) are searched via linear `.contains()`.
-// Investigated binary_search and phf - not worth it. These arrays are only
-// reached when the element has the relevant key (amenity, shop, etc.), which
-// is a tiny fraction of all elements. Hotpath profiling confirms tag matching
-// is NOT a bottleneck. The largest array (AMENITY_VALUES, 51 entries, ~400 B)
-// fits in L1 cache; sequential scan with first-byte short-circuit is fast.
-// binary_search saves ~19 comparisons per hit but hits are rare; phf adds a
-// dependency for zero measurable gain.
+//! Point of interest tag matching for the Shortbread schema.
+//!
+//! Value lists such as `AMENITY_VALUES` are searched with linear `.contains()`
+//! after the element's relevant tag key is found. Profiling found tag matching
+//! was a small part of the run. The lists fit in L1 cache, and hits are rare
+//! enough that binary search or a perfect hash would save little.
 
 use super::attrs::{attr_bool, attr_dyn, attr_int, attr_str, name_attrs};
 use super::{Attr, BoolKey, Hits, IntKey, Layer, LayerMatch, OsmGeomType, StrKey, Tags, osm_value};

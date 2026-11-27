@@ -10,8 +10,9 @@
 //! Lossless decoding is deliberate: `inspect` is a diagnostic and must still
 //! print the sections, counts and bounds of an archive whose tile type or
 //! compression it cannot read. Whether an archive is READABLE for a workflow
-//! is a separate question, answered by [`TileDecoder::for_contract`] and by
-//! the reader's layout and section checks.
+//! is a separate question. [`TileDecoder::for_contract`] is the shared
+//! decision for workflows that decode MVT + gzip. The reader checks layout
+//! and section bounds separately.
 
 use crate::{DecodeError, DecodeErrorKind};
 use std::io;

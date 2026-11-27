@@ -1,3 +1,7 @@
+//! Tile-model merge passes for features with the same attributes and for
+//! line geometries. Command-stream concatenation rebases the first point
+//! of each appended geometry against the running delta cursor.
+
 use super::commands::{
     self, Command, CommandKind, CommandSink, GeometryError, Point, Words, command, zigzag,
 };

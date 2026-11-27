@@ -1,9 +1,9 @@
-//! The shared tile geometry command codec.
+//! The shared tile geometry command codec and sole MVT command-stream decoder.
 //!
-//! Every reader of an MVT command stream in the crate - the `tile_detail`
-//! surface brokkr hashes, `verify`, `svg`, `diag`, the line merger, the MLT
-//! encoder and the tests - decodes through [`decode`]. Two decisions live here
-//! and nowhere else:
+//! Every reader of an MVT command stream in the crate decodes through
+//! [`decode`], including the [`crate::tile_detail`] surface the corpus gate
+//! hashes, verify, svg, diag, the line merger, the MLT encoder and the tests.
+//! The decoder owns two parts of the format:
 //!
 //! - **Wire mechanics.** Command header split, unknown command ids, parameter
 //!   truncation, zigzag, and the cursor. ClosePath does NOT move the cursor

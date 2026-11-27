@@ -674,7 +674,7 @@ was tunable from any shell and recorded nowhere.
 | `ELIVAGAR_ASSEMBLE_PARK_BUDGET` | positive decimal integer; bytes of encoded-but-unwritten tiles workers may run ahead of the writer, default 2 GiB. The RAM ceiling on assemble, and the term the planet ledger's 6-9 GB assemble estimate is derived from |
 | `ELIVAGAR_ASSEMBLE_SPLIT_TARGET` | positive decimal integer; piece size in record bytes for hot-partition splitting, default 64 MiB; a partition over twice this splits into contiguous tile-range pieces read by independent workers (H8b - one dense z14-block partition otherwise puts hundreds of encoded MB behind one ordered slot). Output is byte-identical split or unsplit; set a tiny value to force splits on a small extract for that gate |
 | `ELIVAGAR_REL_BLOCKS_CAP` | non-negative decimal integer; relation-block buffer cap in bytes. Past it the tail re-reads relation blobs instead of holding them; zero forces the spill path |
-| `ELIVAGAR_LAYER_STATS=1` | per-layer per-zoom sort-stats firehose (~800 counters). Emitted at end of run, so it never affects timing. The per-layer totals are always emitted |
+| `ELIVAGAR_LAYER_STATS=1` | per-layer per-zoom sort-stats firehose. Counters are emitted at end of run, but collection adds per-record work (ocean included), so leave it unset for timing runs. The per-layer totals are always emitted |
 | `BROKKR_MARKER_FIFO` | set by brokkr. Phase markers and counters go here; unset means every counter in `crates/lib/src/debug.rs` is a silent no-op |
 
 For the four integer knobs above, only an unset variable selects the default.

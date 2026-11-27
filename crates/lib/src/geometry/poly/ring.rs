@@ -1,3 +1,6 @@
+//! Integer polygon ring cleanup, orientation and area checks. Pin masks
+//! pair each vertex with its protection flag through cleanup and rescaling.
+
 use super::space::Axis;
 use super::{Contour, IntEmitScratch, IntPoint, Shape, Shapes};
 use crate::geometry::polygon::{self, Area, Area2x, RingOrientation};

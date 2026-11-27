@@ -1,27 +1,25 @@
 #!/usr/bin/env node
-// seam-probe.mjs <file.pmtiles> <z> <x> <y> [layer] [tolPx]
+// ADVISORY shared-edge probe for polygon rings in one tile.
+// Usage: node seam-probe.mjs <file.pmtiles> <z> <x> <y> [layer|all] [tolPx]
 //
-// Cross-feature shared-edge adjudicator for polygon layers, consumer-path
-// decode. The question it answers: when two polygon features in one tile
-// abut, do they hold the shared boundary as bit-identical vertex chains
-// (the pinned-DP guarantee - no seam possible), or as nearly-coincident
-// but diverging edges (the seam class: background slivers/overlaps open
-// between the fills at render time)?
+// Decode with @mapbox/vector-tile. Omit layer or use all to scan every
+// layer. Compare nonzero-length polygon segments in the same midpoint
+// grid cell and in distinct rings, including rings in one merged feature.
+// Exact pairs have identical endpoints in either direction and show shared
+// edges preserved by pinned DP. Near misses have both endpoints within
+// tolPx in either direction and both lengths at least that tolerance.
+// tolPx defaults to 2 display pixels on a 256-pixel tile, scaled by the
+// layer extent for comparison. Short exact pairs still count.
 //
-// Method: decode every polygon feature's rings, break them into segments,
-// then for every pair of segments from DIFFERENT features classify:
-//   - exact:   same two endpoints (either direction) - a shared chain edge,
-//              seam-free by construction;
-//   - near:    endpoints within tolPx of each other but not equal, and the
-//              segments are roughly antiparallel - the seam signature.
-// Reported per feature-pair with coordinates, worst first. Advisory
-// diagnostic per the oracle discipline in AGENTS.md: it has NOT been
-// calibrated on a known-bad artifact, so it is not a gate - a zero "near"
-// count supports the no-seam reading, a nonzero count names concrete
-// coordinates for feature-probe / zoom-overlay drill-down.
+// Print per-layer totals for features, rings, exact segments, near misses
+// and affected ring pairs, then feature IDs and endpoints for the first
+// 20 near misses. A missing tile exits 1 and missing required args exit 2.
 //
-// tolPx is in tile pixels at extent scale (default 2). Segments shorter
-// than tolPx are skipped (vertex dust cannot render as a seam).
+// Built for shared-edge seam analysis during the 2026-08-07 reconciliation
+// adjudication. The known-good Denmark z7/67/40 reading found 62 exact
+// shared segments. The near-miss count lacks known-bad calibration and
+// close geography can look like a seam. Inspect reported coordinates with
+// feature-probe.mjs or zoom-overlay.mjs.
 
 import { readFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";

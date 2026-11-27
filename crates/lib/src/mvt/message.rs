@@ -1,20 +1,22 @@
 //! The one MVT protobuf message reader: tile, layer, feature and value.
 //!
-//! Every in-crate consumer of an encoded tile walks its messages here, so
-//! there is one error policy: a read error (truncated tag, length or varint)
+//! The tile-detail decoder, verify, svg, diag and the ocean artifact splice
+//! read their MVT envelopes here. A read error (truncated tag, length or varint)
 //! fails in both modes. [`Strictness::Strict`] additionally rejects fields the
 //! MVT schema does not name, duplicate singular fields (layer name, extent
 //! and version; feature id and type), features without a geometry field and
 //! value messages carrying more than one value. `Tolerant` skips unknown
-//! fields and lets the last duplicate win, for archives from producers that
-//! carry structure elivagar never emits.
+//! fields and keeps the last occurrence of a singular field or recognized
+//! value. Verify and the splice use strict parsing. `svg` and `diag` use
+//! tolerant parsing, and `tile_detail` takes the caller's choice.
 //!
 //! The parsers are envelopes: a layer keeps its features and value table as
 //! raw bytes and a feature keeps its packed tags and geometry raw. Parsing a
 //! tile strictly therefore says the tile and layer messages are well formed,
-//! not that every feature and value is; a consumer promising more (verify)
-//! parses every feature and decodes every value itself. Geometry command
-//! streams are decoded by `mvt::decode`, never here.
+//! while feature and value bodies are still unchecked. Verify parses each
+//! feature and decodes each value. Packed fields can have multiple occurrences,
+//! each of which must end on a varint boundary. Geometry command streams
+//! are decoded by [`crate::tile_model::commands::decode`].
 
 use crate::DecodeError;
 use std::borrow::Cow;

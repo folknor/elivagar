@@ -1,20 +1,16 @@
-// Ocean shapefile processing.
-//
-// Reads a water-polygons-split-3857 shapefile and emits tiles through the
-// shared integer polygon pyramid: quantize-early to max-zoom pixel space,
-// then per-tile integer boolean clipping. No scanline fill, no
-// point-in-polygon, no Sutherland-Hodgman, no LandMask.
-//
-// One job per module:
-// - `policy`: the artifact policy version and the pyramid parameters ocean
-//   selects.
-// - `key`: artifact identity - the digest type, shapefile pairs, the source
-//   and artifact keys and their wire shapes.
-// - `shapefile`: the ESRI Polygon reader, free of sort and pyramid deps.
-// - `emit`: one pass over one shapefile into sort chunks, and its counters.
-// - `plan`: the pass structure; `band`: band ownership between an extract
-//   and the world artifact; `artifact`: artifact admission and directory
-//   access; `retention`: keeping the outgoing artifact one generation deep.
+//! Ocean tile production from split Web Mercator water polygon shapefiles.
+//!
+//! [`emit`] quantizes source polygons on each pass's base grid and clips
+//! them through the shared [`crate::geometry::poly`] pipeline. [`plan`] owns
+//! the pass structure, and [`policy`] owns the pyramid settings and artifact
+//! policy history. [`shapefile`] reads ESRI Polygon records independently of
+//! emission and sorting.
+//!
+//! [`key`] defines source and artifact identity. [`band`] defines which
+//! tiles a run computes when a world artifact is active. [`artifact`] owns
+//! admission and directory access, and [`retention`] keeps the outgoing
+//! generation. The [`crate::ocean_build()`] driver lives in the pipeline
+//! because it also orchestrates assembly.
 
 pub(crate) mod artifact;
 pub(crate) mod band;

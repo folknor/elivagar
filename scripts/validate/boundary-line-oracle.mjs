@@ -1,24 +1,36 @@
-// Detect boundary-line retraces and duplicate sub-lines after MVT decoding.
+// Check MoveTo-delimited sub-lines in the boundaries layer after MVT decoding.
 // Usage: node boundary-line-oracle.mjs <file.pmtiles> [--only categories]
 //          [--census] [--min-extent N] [--strict]
 //
-// Exit status is driven by intra-duplicate and cross-duplicate only. Those
-// are categorical: 0 on correct output of every dataset measured. Palindrome
-// and spur are ADVISORY: as output shapes they cannot tell a fabricated
-// out-and-back from legitimate geometry that quantization made degenerate
-// (a sub-unit-wide islet ring rounding both sides onto the same points, a
-// narrow spit sharing one vertex at its neck), and denmark carries hundreds
-// of those on correct output. The merger defects these categories were built
-// for are gated in code instead, by the witness-based invariant checker in
-// src/geometry/line_merge.rs. --strict restores exit 1 on every category.
+// A palindrome equals its reverse. A spur has matching vertices on
+// either side of an interior apex, excluding the first/last closure pair.
+// Intra-duplicate and cross-duplicate match whole sub-lines in either
+// direction within one feature or across features in the same tile. The
+// latter catches maritime=true/false double draws across attributes that
+// merge_same_attr_geometries does not merge.
+// The scan skips tiles that fail initial MVT parsing or lack boundaries.
 //
-// --census adds, per zoom, a histogram of retrace extent for palindromes and
-// spurs: the largest distance (extent units) from the retrace pivot out to
-// the apex. Extent says how large a retrace is, not what made it: a 1-unit
-// jog can be rounding, and a long one can be a merger splice (the norway
-// z13/4319/2421 case was 982 units).
-// --min-extent N restricts the named offender list (not the counts) to
-// retraces of at least N units, to drill into the tail.
+// Reports all four counts per zoom with findings and names up to 15
+// offenders. --only selects comma-separated names (palindrome, spur,
+// intra-duplicate, cross-duplicate) for the offender list and exit status.
+// All categories are selected by default. --min-extent N filters named
+// retraces below N extent units (default 0). Duplicate names are unaffected.
+// --census prints per-zoom retrace extent histograms for palindromes and
+// spurs. Extent is the Euclidean pivot-to-apex distance, taking the largest
+// match for a spur. The counts and histograms are independent of both filters.
+//
+// The default gate passes with zero duplicates in both categories. Exit 1
+// means a selected duplicate category has findings, or any selected category
+// with --strict. A missing path or unknown category exits 2. Run on changes
+// to boundary-line emission, the line merger, or closed-line simplification.
+//
+// Palindrome and spur are ADVISORY after the 2026-09-30 recalibration.
+// Correct Denmark output has hundreds of retraces from quantization, such
+// as sub-unit-wide islets, narrow spit necks, and one-unit jogs. A merger
+// splice in Norway z13/4319/2421 measured 982 units. Extent measures size
+// alone. The debug/test witness checker in crates/lib/src/geometry/line_merge.rs
+// catches those merger defects. See reference/performance.md and use
+// line-probe.mjs for individual coordinates.
 import { readFileSync } from "node:fs";
 import { PMTiles, tileIdToZxy } from "pmtiles";
 import { VectorTile } from "@mapbox/vector-tile";

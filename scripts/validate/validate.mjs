@@ -1,3 +1,12 @@
+// ADVISORY MVT structural validation with @mapbox/vtvalidate.
+// Usage: node validate.mjs <file.pmtiles>
+//
+// Visit the full tile coordinate grid over the archive's zoom range and
+// validate each nonempty payload. The report prints the first 50 invalid
+// tiles or validator errors by z/x/y and totals for checked and invalid
+// tiles. Findings do not set the exit status. A missing path exits 1.
+// Structural validation can accept a misplaced ring such as the R23
+// ClosePath cursor defect. Use earcut-oracle.mjs for that geometry gate.
 import { createRequire } from 'module';
 const require = createRequire(import.meta.url);
 const vtvalidate = require('@mapbox/vtvalidate');

@@ -1,6 +1,12 @@
-// Print MapLibre's classifyRings signedArea for each ring of each polygon
-// feature in one tile, per layer. Empirically settles winding conventions.
+// ADVISORY winding summary for one tile. Use it to inspect an earcut offender.
 // Usage: node winding-probe.mjs <file.pmtiles> <z> <x> <y> [layer]
+//
+// Scan all layers by default, showing the first six polygon features per
+// layer. Each ring is printed as vertex count, label, and signed-area sum.
+// The sum has the opposite sign to MapLibre's classifyRings calculation.
+// Labels use a fixed sign convention: OUTER for positive, hole for
+// negative, and ZERO for zero. MapLibre groups rings using the feature's
+// first nonzero-area ring as its winding reference. A missing tile exits 1.
 import { readFileSync } from "node:fs";
 import { PMTiles } from "pmtiles";
 import { VectorTile } from "@mapbox/vector-tile";

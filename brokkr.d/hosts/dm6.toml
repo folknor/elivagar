@@ -1,7 +1,7 @@
+# See the module doc in `crates/devkit/src/tilegen.rs` for the host schema.
+
 [dm6]
 data = "data"
-# Not data/tilegen_tmp: that is elivagar's --tmp-dir, which every full run
-# wipes, and bench iterations live under scratch.
 scratch = "data/scratch"
 target = "target"
 

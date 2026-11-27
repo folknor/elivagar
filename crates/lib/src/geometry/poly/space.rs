@@ -1,3 +1,13 @@
+//! Polygon coordinates on the base grid, per-zoom grids and tile-local grid.
+//!
+//! Base units are MVT extent units at the chosen grid zoom. OSM polygons
+//! use the profile's top zoom. Ocean polygons use the top zoom of their
+//! pass. Quantization preserves unwrapped antimeridian coordinates within
+//! the overlay engine's representable interval. Zoom rescaling uses exact
+//! integer shifts with rounding to nearest, ties away from zero. This
+//! module also owns buffered tile and range rectangles and tile coverage
+//! arithmetic. See `reference/coordinates.md` for the coordinate contracts.
+
 use super::ring::{
     PinnedRingMut, PinnedRings, orient_ring, push_nonduplicate, remove_closing_duplicate,
     ring_is_valid,

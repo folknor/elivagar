@@ -1,13 +1,24 @@
 //! Admission of the durable world-ocean artifact and the view assembly reads.
 //!
-//! The artifact serves one tile contract: MVT + gzip over the whole profile
-//! zoom range, at the compression level it was built with. A run that names
-//! it is admitted once, at run entry and before phase12, by
-//! [`OceanArtifact::admit`]; a run it cannot serve is an error, never a
-//! silent fallback to computed ocean. The admitted view's directory is read
-//! only when assembly binds it to the extract's band
-//! ([`OceanArtifact::into_tiles`]), so the world directory (millions of runs)
-//! is not held through phase12.
+//! [`crate::ocean_build()`] builds a reusable world artifact from the named
+//! shapefiles. A tilegen run activates it only when explicitly named as an
+//! ocean input (`--ocean` on the CLI). It serves MVT + gzip over exactly
+//! z0-z14 at a matching base compression level.
+//! [`OceanArtifact::admit`] opens and checks it once at run entry,
+//! before phase12. A named artifact that cannot serve the run is an error.
+//! [`OceanArtifact::into_tiles`] loads the directory when assembly needs it,
+//! so phase12 runs without retaining the world's millions of tile runs.
+//!
+//! The producer computes the [extract boundary band](super::band). Assembly
+//! splices the artifact ocean layer into tiles with other features and
+//! copies runs for artifact-owned ocean-only tiles.
+//!
+//! Artifact interiors can differ from extract-computed tiles because the
+//! source piece's clipped extent affects pyramid descent and its seams.
+//! The Denmark comparison was judged visually equivalent on 2026-07-12.
+//! The committed Denmark corpus contract records the artifact key, so the
+//! gate must use an artifact with that key. A key change makes `corpus check`
+//! refuse comparison until the baseline is re-blessed with `--rotate`.
 
 use super::OceanArtifactKey;
 use super::band::OceanBand;

@@ -141,6 +141,11 @@ pub(super) fn detect_injected_features(
     })
 }
 
+/// Select inline way coordinates from the input PBF header's `LocationsOnWays`
+/// declaration. `--locations-on-ways` asserts that this declaration is present.
+/// The header declares a property of the explicitly named input. Archive
+/// provenance records the hash of that input's bytes along with its features.
+/// `elivagar inspect` reports the recorded PBF header features.
 pub(in crate::pipeline) fn resolve_locations_on_ways(
     requested: bool,
     declared: bool,

@@ -2,12 +2,15 @@
 //! defaults, minimums and derivations live.
 //!
 //! [`crate::TilegenConfig`] carries what the caller chose: an `Option` budget
-//! is "use the default", never a zero sentinel. [`Resources::resolve`] turns
+//! is "use the default", never a zero sentinel. `Resources::resolve` turns
 //! that into the values the run uses, once, at the top of the pipeline. Two
 //! derivations depend on facts discovered later, so they are methods here
 //! rather than fields: the way-admission shape needs the locations mode phase12
 //! reads from the PBF header, and the assembly worker count needs the
 //! partition count. The rule still lives here; only its input arrives late.
+//!
+//! The resolved limits are emitted as `res_*` sidecar counters when
+//! instrumentation is active.
 //!
 //! None of these values is part of the provenance contract: they shape memory
 //! and concurrency, never what a consumer decodes.

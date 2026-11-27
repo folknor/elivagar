@@ -1,3 +1,8 @@
+//! Way geometry lookup for the relation tail. The writer appends compressed
+//! coordinates and a flat table of ID-to-offset entries. After the offsets
+//! are sorted by way ID, the reader maps both files and uses binary search
+//! to find the coordinates to decode.
+
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::fs::File;

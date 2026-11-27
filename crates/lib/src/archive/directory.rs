@@ -2,9 +2,10 @@
 //! reader hands out.
 //!
 //! On the wire a directory entry with run length zero is a pointer to a leaf
-//! directory. That sentinel lives only in [`WireEntry`], which is private to
-//! the codec, the reader's traversal and the writer's spill; everything a
-//! consumer sees is a [`TileRun`], whose run length is non-zero by type.
+//! directory. The codec, reader traversal and writer spill use the internal
+//! `WireEntry` representation for that sentinel. Archive consumers see
+//! [`TileRun`]s whose run lengths are nonzero by type, and [`TileRuns`] for
+//! run lookup.
 
 use crate::{DecodeError, DecodeErrorKind};
 use std::io;

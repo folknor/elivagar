@@ -1,16 +1,18 @@
 //! The one PMTiles v3 reader.
 //!
-//! Every consumer - verify, inspect, svg, diag, the ocean artifact, brokkr's
-//! corpus gate - reads through [`Archive`], so opening, header decoding,
-//! section bounds, directory traversal and metadata follow one set of rules.
-//! Only the byte source differs: [`FileSource`] (positional reads into owned
-//! buffers, the public default) or the crate-internal memory map the ocean
-//! artifact uses to borrow tile blobs without copying.
+//! Consumers including verify, inspect, svg, diag, the ocean artifact and
+//! the corpus gate read through [`Archive`]. It centralizes header decoding,
+//! section bounds, directory traversal and metadata access.
+//! The public default, [`FileSource`], seeks and reads into owned buffers.
+//! The ocean artifact uses a crate-internal memory map to borrow tile blobs
+//! without copying.
 //!
 //! Opening decodes the header and nothing else, so a diagnostic can still
 //! describe an archive whose sections or compression it cannot read. Every
 //! later access is bounded on its own; [`Archive::check_layout`] is the
 //! explicit whole-layout check for workflows that want to refuse up front.
+//! Directory traversal checks that leaf pointers and tile runs stay within
+//! their parent routing intervals.
 
 use crate::{DecodeError, DecodeErrorKind};
 use std::borrow::Cow;

@@ -1,12 +1,28 @@
-//! The tilegen contract, `[<host>.tilegen.<name>]`, the selected PBF entry,
-//! and the elivagar argv they expand to. Ported from brokkr's
-//! `elivagar/mod.rs`, `commands.rs`, `tilegen_config.rs` and the elivagar
-//! project-config schema, so the same block yields the same argv.
+//! Host files under `brokkr.d/hosts/` put `data` and `scratch` in `[<host>]`.
+//! Relative host paths start at the project root. Relative PBF and ocean
+//! input paths start at the host's `data` directory.
 //!
-//! The block is the whole of what a tilegen run is configured by. Nothing is
-//! inferred from the filesystem and there are no override flags - a run's
-//! behaviour is a function of the named block and its input, and of nothing
-//! else.
+//! `[<host>.tilegen.<block>]` holds the pipeline options in [`TilegenConfig`].
+//! `brokkr bench tilegen` defaults to `default` and accepts
+//! `--tilegen <block>` to choose another block. `elivagar-devkit tilegen`
+//! always uses `default`. The block supplies pipeline options explicitly,
+//! with no command-line overrides or filesystem inference. An omitted
+//! option leaves its elivagar flag unset.
+//!
+//! `ocean` lists repeatable `--ocean` values from `reference/cli.md`, with
+//! zoom-ranged shapefiles and an optional `.pmtiles` artifact. Omit `ocean`
+//! for a run without ocean. For an artifact-absent bench arm, remove the
+//! `.pmtiles` entry and keep the shapefiles. `brokkr results --grep` and
+//! `--grep-v` can distinguish the arms by the artifact filename in the
+//! resolved `--ocean` arguments recorded for the child process.
+//!
+//! `[<host>.datasets.<dataset>]` can record `origin`, `download_date`, and
+//! `bbox` (a string in `lon_min,lat_min,lon_max,lat_max` order). Tilegen
+//! resolves the input from `[<host>.datasets.<dataset>.pbf.<variant>]`,
+//! selected by `--dataset` and `--variant` (`raw` by default). Each variant
+//! names a `file` and can pin its `xxhash` (32 hex digits of XXH3-128) and
+//! record its replication sequence as `seq`. The variant table also owns
+//! the optional input assertions `locations_on_ways` and `force_sorted`.
 
 use std::collections::BTreeMap;
 use std::fmt;

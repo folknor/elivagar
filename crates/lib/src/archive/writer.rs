@@ -1,8 +1,13 @@
 //! PMTiles v3 archive writer.
 //!
-//! Writes clustered, gzip-compressed PMTiles archives with Hilbert-ordered
-//! tile IDs and content deduplication. Supports both in-memory and streaming
-//! modes for the tile blob and directory entries.
+//! Writes clustered PMTiles archives with gzip-compressed directories and
+//! metadata, Hilbert-ordered tile IDs and content deduplication. Tile
+//! payloads arrive already encoded under the configured tile contract.
+//! Supports in-memory and streaming modes for the tile blob and directories.
+//!
+//! Assembly reports the writer's [`DedupStats`] as `dedup_*` counters. At
+//! finalization, the writer emits the dedup index's entry count and estimated
+//! bytes, plus directory entry counts and compressed directory sizes.
 //!
 //! # Archive layout
 //!

@@ -1,7 +1,10 @@
-// Node coordinate storage has two private backends. The public NodeStore and
-// NodeStoreReader wrappers dispatch to the selected backend.
-//
-// The flat mmap backend currently sets no madvise hints.
+//! OSM node coordinate lookup for resolving way node references.
+//!
+//! [`NodeStore`] and [`NodeStoreReader`] dispatch to one of two private
+//! backends. Sorted input uses the compact in-memory store and requires
+//! ascending node IDs. The pipeline uses the flat mmap store for unsorted
+//! input only with `--allow-unsafe-flat-index`. The mapping uses default
+//! advice. With `LocationsOnWays`, the pipeline skips the node index.
 
 use std::cell::UnsafeCell;
 use std::fs::File;

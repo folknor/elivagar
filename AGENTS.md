@@ -189,96 +189,17 @@ measured child when that sidecar marker fires, for benchmarking one phase.
 
 ### Sidecar profiler
 
-Every child of a `brokkr bench` run (timing, `--hotpath` or `--alloc`) has
-`/proc/{pid}/{stat,io,status}` sampled at 100ms intervals AND its phase
-markers plus application counters read from a FIFO. All of it is stored with
-the bench run in brokkr's bench store, not in the git-tracked
-`.brokkr/results.db`, and is preserved even if the child is OOM-killed.
-`brokkr sidecar <uuid>` reads one child's record through the views below.
-(Runs of the superseded typed commands keep theirs in the local-only
-`.brokkr/sidecar.db`, read by the same command.)
+- Measured children of `brokkr bench` emit sidecar metrics. Read them with
+  `brokkr sidecar <uuid>`. A plain `elivagar run` or devkit `tilegen` emits
+  and stores no sidecar metrics.
+- Reserve markers for the start and end of the four phases. Report other
+  observations as counters, with `*_wait_ns` for stalls and `*_ns` for busy
+  time. See `crates/lib/src/debug.rs` for the emitter contract.
+- See `reference/performance.md` for how to read the numbers.
 
-brokkr creates the FIFO, sets `BROKKR_MARKER_FIFO` in the child's environment,
-and drains it on a background thread. Two line formats share the FIFO:
-- Markers: `{timestamp_us} {NAME}\n`
-- Counters: `{timestamp_us} @{name}={value}\n` (value must parse as i64 or the
-  line is dropped - there is no string/categorical counter channel)
-
-Emission lives in `crates/lib/src/debug.rs` (`emit_marker`, `emit_counter`,
-`emit_counter_u64`/`_usize`, `emit_alloc_boundary`) - OnceLock fd
-caching, O_NONBLOCK, silent no-op when `BROKKR_MARKER_FIFO` is unset. That means
-the metrics are visible ONLY through `brokkr sidecar <uuid>` after a measured
-run: a bare `elivagar run` or devkit `tilegen` emits none of them (a plain
-run stores nothing and attaches no sidecar).
-
-What elivagar emits:
-- Phase boundary markers, and ONLY these: `PHASE12_START/END`, `OCEAN_START/END`,
-  `SORT_START/END`, `ASSEMBLE_START/END`. Markers are reserved for phase
-  boundaries - the marker-consuming views (default summary, `--durations`,
-  `--phase`) each treat a marker as a segment boundary, so keeping the stream to
-  ~4 boundaries is what keeps those views compact.
-- `<category>_wait_ns` cumulative stall counters (`crates/lib/src/debug.rs`: the `WAIT`
-  static plus the `wait_span` RAII guard). One per blocking category
-  (`sort_chunk_write`, `assemble_partition_batch`, `assemble_encode_input`,
-  `pmtiles_write`, ...); each `wait_span` adds its measured nanoseconds to the
-  category atomic on drop, and `emit_wait_counters()` flushes the totals once at
-  end of run, draining them to zero. `pipeline::run` also resets the debug and
-  ocean counter sets at entry so a failed sequential call cannot leave totals
-  for its successor. These counters remain process-global; concurrent calls
-  are unsupported. Blocking time is an accumulated quantity, not a boundary, so it
-  belongs in the counter channel - a per-event marker would flood the phase
-  views. brokkr's `--stalls` rolls up every `*_wait_ns` counter (max per name,
-  since they are cumulative) as a fraction of wall.
-- `phase12_*_ns` actor busy counters (`crates/lib/src/debug.rs`: the `BUSY` static,
-  same `wait_span` guard, flushed by the same `emit_wait_counters()`). Busy
-  time on phase12's actors - ordered-consumer node-block work and
-  drain-thread result handling are serial-stage time; plan build and the
-  relation tail run inside rayon, so read those two as summed thread-time.
-  The `_ns`-without-`_wait` suffix keeps them out of `--stalls`; paired with
-  the wait counters they split each actor into busy vs blocked.
-- `malloc_held_<boundary>` / `malloc_live_<boundary>` at each phase boundary:
-  glibc heap accounting via `mallinfo2` (held = arena + hblkhd, live =
-  uordblks + hblkhd; held minus live is allocator retention). RSS/peak
-  RSS/faults are already covered per phase by the /proc sampler, so the one
-  number worth pulling from the allocator is what it holds versus what the
-  program holds. Sidecar rows from before 2026-07-15 carry
-  `mi_commit_<boundary>` / `mi_peak_commit_<boundary>` instead: the binary
-  was mimalloc-allocated then (mallinfo2 was a dead signal under it), and
-  those counters read mimalloc's committed bytes via `mi_process_info` -
-  the signal that exposed the 07-14 scratch-retention regression before
-  mimalloc lost the post-fix allocator A/B and was removed.
-- Coarse metric counters: `total_ms`, `phase12_ms`, `ocean_ms`, `phase3_ms`,
-  `assemble_ms`, `features`, `tiles`, `unique_tiles`, `output_bytes`,
-  `peak_rss_kb` + per-phase rss, `tile_format`/`tile_compression` (enum ints:
-  format 0=mvt/1=mlt, compression 0=gzip/1=brotli), ocean input
-  (`ocean_shapes`/`_shapes_hit`/`_pieces`/`_shapefile_bytes`) plus the
-  low-zoom union gauge (`ocean_union_ns`, `ocean_union_input_pieces`/
-  `_input_vertices`, `ocean_union_shapes`/`_output_vertices`), sort merge
-  (`sort_merge_bytes`, `sort_merge_max_fanin`), plus dedup, oversize, and
-  missing-ref stats. This is the ~100-counter set that a bare measured run emits.
-- The per-layer per-zoom firehose (`sort_layer_<layer>_z<z>_records`/`_bytes`
-  /`_fanout_p50`/`p95`/`p99`/`max`/`above_N`, ~800 counters) is gated behind
-  `ELIVAGAR_LAYER_STATS`. Left off, `--counters` stays readable; set it when
-  doing layer or fanout-cap analysis. The per-layer totals
-  (`sort_layer_<name>_records`/`_bytes`) are always emitted.
-
-pbfhogg, used as the PBF reader, emits its OWN counters into the same FIFO
-(`pipeline_decode_tasks`, `pipeline_reorder_high_water`, and its own
-`pipeline_*_wait_ns` stall counters). They show up in `--counters` alongside
-elivagar's, and because `--stalls` rolls up any `*_wait_ns` counter, pbfhogg's
-decode-pipeline stalls appear there too - one stall view, both projects.
-
-Query with `brokkr sidecar <uuid>` (JSONL by default, `--human` for tables):
-- (no selector) - per-phase summary: duration, peak RSS/anon, disk IO, avg cores
-- `--durations` - phase START/END pair timings (the four phases; no WAIT noise)
-- `--stalls` - `*_wait_ns` counters as a fraction of wall, biggest first. The
-  fraction may exceed 100%: a category's counter is summed across concurrent
-  threads, so e.g. 430% reads as "on average ~4.3 threads blocked here."
-- `--counters` - application counter values over time
-- `--markers` / `--samples` - raw marker or /proc-sample JSONL
-- `--stat <field>` - min/max/avg/p50/p95 for one sample field (`rss`, `anon`,
-  `majflt`, `rd`, `wr`, ...)
-- `--compare <a> <b>` - phase-aligned comparison of two runs
+With no selector, sidecar shows the per-phase summary. `--stalls` rolls up
+blocking time, `--counters` shows application counters, and `--markers` shows
+raw marker JSONL.
 
 ### Common flags
 
@@ -292,95 +213,36 @@ param that prints the child's captured output.
 
 ### brokkr.toml and brokkr.d/
 
-The root `brokkr.toml` holds only project-wide settings (`capture_env`,
-`[bin]`, `[cargo_env]`) and an `include` list. The rest is split under
-`brokkr.d/`: `checks.toml` (check sweeps and test settings), `lints.toml`
-(text lints and script checks), and one `hosts/<host>.toml` per host holding
-its paths, drives, tilegen contract and datasets. A host file looks like:
-
-```toml
-[<host>]
-data = "data"
-scratch = "data/scratch"
-
-# The tilegen contract. Everything the tilegen bench and devkit `tilegen`
-# pass to elivagar comes from here; there are no override flags. Paths are
-# relative to `data`.
-[<host>.tilegen.default]
-ocean = [
-    "z0-z7:simplified-water-polygons-split-3857/simplified_water_polygons.shp",
-    "z8-z14:water-polygons-split-3857/water_polygons.shp",
-    "ocean-tiles.pmtiles",
-]
-
-[<host>.datasets.denmark]
-origin = "Geofabrik"
-download_date = "2026-02-20"
-bbox = "8.0,54.5,13.0,58.0"
-
-[<host>.datasets.denmark.pbf.raw]
-file = "denmark-raw.osm.pbf"
-xxhash = "aa5bb865..."
-seq = 4704
-```
-
-- `tilegen.default` - the pipeline contract, per host. `ocean` is the repeatable
-  `--ocean` spelling from `reference/cli.md`: zoom-ranged shapefiles plus an
-  optional `.pmtiles` artifact. Omit `ocean` entirely and the run has no ocean.
-  Drop the `.pmtiles` line for an artifact-absent arm; `brokkr results --grep`
-  separates the arms afterwards, because the resolved value is in `cli_args`.
-- `pbf.<variant>` - PBF files keyed by variant name. `--variant` selects (default: `raw`).
-- `--dataset denmark --variant locations` - elivagar auto-detects `LocationsOnWays` from the PBF header. That detection reads the header, not the filesystem, and survives on purpose: it is a property of an input that is itself named explicitly and hashed into provenance. `elivagar inspect` prints the header features it found.
-- `xxhash` - XXH128 file hash. Run `brokkr env` to see computed values.
-
-- Datasets are registered with `elivagar-datasets download <region>`, which
-  writes the raw, indexed and locations tables with `xxhash` and `seq`
-  filled in; `elivagar-datasets register` pins a hand-made variant.
-- `scratch` is the host's brokkr scratch drive, `data/scratch` on every host.
-  Bench iterations live under it (`bench-iterations/` there, each removed when
-  its iteration ends), deliberately outside elivagar's own `--tmp-dir`
-  (`data/tilegen_tmp`, the default for plain runs), which every full run wipes.
-
-Bench results go to brokkr's bench store - the per-user `bench.db`, or the
-results server when `results_server` is set - not to the git-tracked
-`.brokkr/results.db`, which holds the typed-command history. `brokkr results`
-reads both. A bench run stores, per arm, its bound params (the whole tilegen
-block included), its measurement (the fastest iteration's elivagar child
-wall, launch to reap, or the hotpath/alloc report), every child's argv,
-ending, /proc samples and marker FIFO records, and its stderr's tail. Every
-attempted run is stored, failed and dirty ones included; dirty runs are
-marked and never compared. Timing, `--hotpath` and `--alloc` runs pair only
-within their own class.
-
-**NEVER run two elivagar processes at the same time.** Plain runs share `data/tilegen_tmp/` (causes crashes), and hotpath uses conflicting cargo feature flags (causes build conflicts). Bench iterations pass their own `--tmp-dir`, but still contend for the machine and the build. Always run sequentially.
+- The config is the root `brokkr.toml` plus its `brokkr.d/` includes. See
+  their header comments for the layout.
+- Set tilegen pipeline options in `[<host>.tilegen.<block>]`. Tilegen infers
+  no settings from the filesystem. See the module doc in
+  `crates/devkit/src/tilegen.rs` for the host schema. Run elivagar processes
+  one at a time.
+- Register datasets and pin their hashes through `elivagar-datasets`.
 
 ## Scripts
 
-Build and bench tooling is in `brokkr`, gate and devkit tooling in `crates/`; the scripts that matter are the
-Node validation oracles below. (`scripts/ocean-coverage.sh` and the
-`ocean-coverage` subcommand were deleted 2026-07-24: the verbatim baseline
-they needed required `--no-ocean-simplify`, removed 2026-07-14, and the
-diagnostic they drove - demoted from gate to triage after a confirmed
-false negative - is covered baseline-free by `zoom-overlay.mjs`,
-`svg-roi.mjs`, and tier-3 `regress --overlay`.)
+Use `brokkr` for builds and benches, `crates/` for gate and devkit tooling, and run the Node oracles from `scripts/validate/` with dependencies installed by pnpm from its own lockfile.
 
-**Node (`scripts/validate/`, pnpm; run from that directory):**
-- `earcut-oracle.mjs <file.pmtiles> [layer|all] [threshold]` - **the MapLibre tessellation-fidelity gate.** Decodes every tile with @mapbox/vector-tile, groups rings with maplibre-gl's verbatim self-calibrating `classifyRings` (maxRings=500), tessellates each polygon with earcut, and reports per-zoom `earcut.deviation` plus misattached-hole counts (hole bbox outside its assigned outer). Pass = 0 over threshold, 0 misattached, on every polygon layer - which is what the `all` layer argument is for; a single-layer run covers only that layer. This is the oracle that caught the R23 ClosePath cursor bug after every internal validator passed for three months - run it on any change that touches geometry or MVT encoding.
-- `feature-probe.mjs <file.pmtiles> <z> <x> <y> <layer> <featIdx>` - dumps one feature exactly as MapLibre sees it: per-ring vertex count, signed area, bbox, then classifyRings grouping and per-polygon deviation. For drilling into an oracle offender.
-- `winding-probe.mjs <file.pmtiles> <z> <x> <y> [layer]` - per-ring signed-area/winding summary for every polygon feature in one tile.
-- `layer-census.mjs <file.pmtiles> <z> <x> <y> [layer]` - lists every layer in one tile with feature count and geometry-type breakdown (plus a per-attribute value histogram for the named layer), consumer-path decode. For adjudicating "is this layer missing from the render or from the tile".
-- `ring-cap-census.mjs <file.pmtiles> [layer|all]` - archive-wide rings-per-polygon census against MapLibre's 500-ring classifyRings clamp, which silently drops hole rings the earcut oracle then never sees. Gate: 0 polygons over the cap. Run on anything that consolidates features (the ocean union landing was the trigger; the three full-pass offenders at z9 and z10 were closed by the OCEAN_POLICY_VERSION v4 ring-cap partition, readings in reference/performance.md). `all` scans every polygon-carrying layer, printing one table per layer.
-- `zoom-overlay.mjs <file.pmtiles> <z> <x> <y> <detailZ> [layer] [-o out.svg]` - low-zoom generalization adjudicator: one tile's polygons as fill with the same archive's detailZ geometry superimposed as a rescaled outline. A correct generalization tracks the outline within a few pixels evenhandedly; seam wedges, dropped fragments and spikes show as fill leaving the line locally. Render the same composite from a known-bad archive first to calibrate the eyeball.
-- `ring-grouping-oracle.mjs <file.pmtiles> -o <out.txt>` - emits the canonical polygon ring grouping dump used to differentially inspect corpus rendering.
-- `validate.mjs` / `roundtrip.mjs` - vtvalidate structural checks and decode/re-encode round-trip (NOTE: a round-trip through any single decoder cannot catch symmetric encoder/decoder convention bugs - that is what the earcut oracle is for).
-- `boundary-line-oracle.mjs <file.pmtiles> [--only categories] [--census] [--min-extent N] [--strict]` - the `boundaries`-layer line-fidelity instrument. Decodes every line feature into its MoveTo-delimited sub-lines and counts, per zoom, palindromes (a sub-line equal to its own reverse), spurs (a retrace apex not at the sub-line ends, closure pair excluded for closed loops), intra-feature duplicates, and cross-feature duplicates (exact and reversed) - the last catches the maritime=true/false double-draw that `merge_same_attr_geometries` cannot merge across differing attributes. Only the two duplicate categories gate (exit 1): they read 0 on correct output. Palindrome and spur are ADVISORY: as output shapes they cannot separate a fabricated out-and-back from real geometry that quantization made degenerate, and denmark carries hundreds of those on correct output (2026-09-30 recalibration, reference/performance.md). The merger defects they were built for are gated in code by the witness-based invariant checker in `crates/lib/src/geometry/line_merge.rs`. `--census` adds a per-zoom histogram of retrace extent, `--min-extent N` names only offenders at least N units long, `--strict` gates every category. Run on any change touching boundary-line emission, the line merger, or closed-line simplification.
-- `line-probe.mjs <file.pmtiles> <z> <x> <y> <featIdx> <subIdx>` - dumps one `boundaries` sub-line exactly as MapLibre decodes it (per-vertex coordinates) plus any spur apexes, for drilling into a boundary-line-oracle offender.
-- `seam-probe.mjs <file.pmtiles> <z> <x> <y> [layer|all] [tolPx]` - cross-ring shared-edge adjudicator for polygon layers, consumer-path decode: classifies segment pairs from different rings as exact (bit-identical shared chain - the pinned-DP guarantee holding on the wire) or near-miss (nearly coincident but diverging - the seam signature). ADVISORY, not a gate: the near-miss count is a continuous measure that cannot separate close geography from a seam without source knowledge, so it names drill-down coordinates for feature-probe/zoom-overlay rather than rendering verdicts. Written for shared-edge seam analysis; use feature-probe/zoom-overlay for drill-down.
-- `line-hausdorff.mjs <a.pmtiles> <b.pmtiles> <zmax> <minx,miny,maxx,maxy>` - per zoom and line layer, over tiles whose bytes differ inside a normalized-Mercator bbox, the distance from each side's in-tile vertices to the other side's nearest line SEGMENT (regress's displacement is vertex-to-vertex, so removing one interior vertex can read as thousands of units). ADVISORY, uncalibrated. Written for the 2026-11-15 per-zoom line simplification landing, where changed ferries, water_lines and land lines stayed within one tolerance (16 units) and the outliers were dropped sub-pixel features plus tiny loops in the tile buffer.
-- `svg-roi.mjs <minx> <miny> <maxx> <maxy> <file.svg...>` - prints every path edge touching a bbox ROI in SVG dumps made with `brokkr run elivagar -- svg <path> ... -o`, so one defect region can be compared across many archives without reading whole tiles (no deps, plain node). Built for the 2026-07-15 stale-ocean-artifact hunt; the archive-bracketing idiom is: dump the same tile from each archive, scan the same ROI, diff the edges.
-- `overlay-diff.mjs [--rings] <overlay.svg...>` - summarizes `regress --overlay` SVGs (`brokkr run elivagar-corpus -- regress ... --overlay`): per changed feature pair, the vertices and edges present on only one side, and how many differing edges touch the visible tile square [0, 4096]^2 (no deps, plain node). ADVISORY: 0 touching edges proves a change cannot alter what a tile-clipping fill renderer draws, but says nothing about strokes, translated layers or consumers that draw the buffer. Calibrated both ways on a synthetic pair; written for the 2026-09-30 OCEAN_POLICY_VERSION v5 adjudication, where every changed edge in 40 tiles sat in the right-hand buffer.
+Each script's header comment is its manual: output format, calibration
+history, known limitations.
 
-- `overlay-rank.mjs <overlay-dir> [top]` / `overlay-rank.mjs --rings <overlay.svg> [pair]` - ranks every `regress --overlay` polygon pair by absolute fill-area change, so the head of the list is where a dropped fragment or wedge would show; `--rings` lists the rings on each side of one pair that have no near-identical counterpart (bbox within 2 units, area within 2%). ADVISORY: area ranks, it cannot clear - a long buffer edge whose endpoint moves one unit reads as thousands of square units, and a moved notch can keep area equal. No deps, plain node. Written for the 2026-11-17 i_overlay 9.2.0 snapping adjudication, where every appearing or vanishing ring sat at the 256-unit minimum polygon area.
+- `earcut-oracle.mjs <file.pmtiles> [layer|all] [threshold] [--unique]` - GATE for MapLibre tessellation. Run with `all`: pass is 0 over threshold and 0 misattached on every polygon layer, and the script exits 1 otherwise. Run on any change touching geometry or MVT encoding.
+- `ring-cap-census.mjs <file.pmtiles> [layer|all] [--unique]` - GATE for the MapLibre 500-ring clamp. Pass is 0 polygons over the cap. Run on changes that consolidate features.
+- `boundary-line-oracle.mjs <file.pmtiles> [--only categories] [--census] [--min-extent N] [--strict]` - GATE for boundary lines: only the intra-feature and cross-feature duplicate categories gate (exit 1). Palindromes and spurs are ADVISORY.
+- `feature-probe.mjs <file.pmtiles> <z> <x> <y> <layer> <featIdx>` - ADVISORY. One polygon feature as MapLibre sees it, for drilling into an earcut offender.
+- `winding-probe.mjs <file.pmtiles> <z> <x> <y> [layer]` - ADVISORY. Per-ring winding in one tile.
+- `layer-census.mjs <file.pmtiles> <z> <x> <y> [layer]` - ADVISORY. Layers, geometry types and attribute values in one tile.
+- `zoom-overlay.mjs <file.pmtiles> <z> <x> <y> <detailZ> [layer] [-o out.svg]` - ADVISORY. Low-zoom fill against higher-zoom outline.
+- `ring-grouping-oracle.mjs <file.pmtiles> -o <out.txt>` - GATE for the corpus classifyRings port: its dump must byte-match `brokkr run elivagar-corpus -- rings <archive> -o <dump>` over a full denmark archive whenever ring-grouping code is touched (reference/corpus.md).
+- `validate.mjs` / `roundtrip.mjs` - ADVISORY. vtvalidate structure checks and decode/re-encode round-trip; `roundtrip.mjs` is currently broken against the pinned `pbf` package (see its header).
+- `line-probe.mjs <file.pmtiles> <z> <x> <y> <featIdx> <subIdx>` - ADVISORY. One boundary sub-line's vertices and spur apexes.
+- `seam-probe.mjs <file.pmtiles> <z> <x> <y> [layer|all] [tolPx]` - ADVISORY. Exact versus near-miss shared edges between rings.
+- `line-hausdorff.mjs <a.pmtiles> <b.pmtiles> <zmax> <minx,miny,maxx,maxy>` - ADVISORY, uncalibrated. Vertex-to-segment distance between two archives' line layers.
+- `svg-roi.mjs <minx> <miny> <maxx> <maxy> <file.svg...>` - ADVISORY. SVG path edges touching a bbox, for comparing one region across archives.
+- `overlay-diff.mjs [--rings] <overlay.svg...>` - ADVISORY. Edges changed per `regress --overlay` pair, and how many touch the visible tile.
+- `overlay-rank.mjs <overlay-dir> [top]` / `overlay-rank.mjs --rings <overlay.svg> [pair]` - ADVISORY. Ranks `regress --overlay` pairs by fill-area change.
 
 ## Oracle discipline
 
@@ -410,65 +272,59 @@ removal; the lesson outlives it.)
 
 ## Architecture
 
-Cargo workspace. `crates/lib` is the `elivagar` library crate; `crates/cli` is `elivagar-cli`, which owns the `elivagar` binary and the tests that drive it (cargo hands `CARGO_BIN_EXE_elivagar` only to the package that owns the bin). Module paths below are relative to `crates/lib/src/`. Public API is `elivagar::run(&TilegenConfig)` plus the decode/write surface the corpus gate in `crates/corpus` links (`archive`, `tile_detail`, `provenance`). CLI uses clap derive with subcommands (`run`, `ocean-build`, `inspect`, `verify`, `svg`, `diag`); corpus, regress and compare-tiles live in `crates/corpus` (`elivagar-corpus`), and the brokkr.toml-aware tilegen and ocean-build drivers in `crates/devkit` (`elivagar-devkit`).
+Cargo workspace with six crates:
+
+- `crates/lib` (`elivagar`) - tile generation and archive library.
+- `crates/cli` (`elivagar-cli`) - clap CLI, the `elivagar` binary and its integration tests.
+- `crates/corpus` (`elivagar-corpus`) - corpus gate, regression and tile comparison tools.
+- `crates/devkit` (`elivagar-devkit`) - brokkr.toml-aware tilegen and ocean-build drivers, archive resolution and cleanup.
+- `crates/datasets` (`elivagar-datasets`) - dataset download, derivation and registration.
+- `crates/tools` (`elivagar-tools`) - toolchain and ocean-input setup for comparison benches.
 
 ### Modules
 
-**Pipeline orchestrator:**
-- `pipeline.rs` - PBF → ocean → sort → assemble → PMTiles
+Paths are relative to `crates/lib/src/`.
 
-**Shortbread profile:**
-- `shortbread/` - tag matching, layer definitions, 26 layers, one module per layer family. Every `kind` value is declared in a `wire_kinds!` enum (`LandKind`, `StreetClass`, `LinkClass` and the other families) owning its wire name and its sort-record dictionary id, computed at compile time; land and street kinds also own their paint rank, which the matchers and verify both read. Attribute keys are one typed schema (`attr_keys!`): each key's wire id, name and value type, with typed constructors so a wrong-typed value does not compile. Matching yields provisional `Hits`; `Hits::finish` applies the area rules (boundary label zoom and `way_area`) with a lazily measured area, and emission reads only the finished `LayerMatch`
-- `shortbread_tests.rs` - spec test cases (65+), loaded via `#[path]` from shortbread/mod.rs
-- `shortbread/pois.rs` - POI tag matching
-- `wire_format.rs` - sort record binary serialization; the reader yields a borrowed `FeatureRecord` view that assembly pushes into the tile model
-
-**Geometry + encoding:**
-- `geometry/` - Mercator projection, line clipping, and Douglas-Peucker simplification helpers. Polygon clipping uses the shared integer geometry engine described below.
-- `geometry/poly/` - shared integer polygon path, split by job: `space.rs` (quantize, rescale, tile arithmetic), `ring.rs` (hygiene, orientation, area, pin masks), `simplify.rs` (DP, VW, window thinning), `boolean.rs` (facade over `geometry/overlay/`), `clip_rect.rs` (fast rectangle clipper), `encode.rs` (MVT polygon command encoding), `pyramid.rs` (descent, parallel split, ring-cap partition). It is the shared integer polygon path for ocean and OSM geometry: early quantization to max_zoom pixel space (MVT extent units, unclamped and antimeridian-safe), exact shift-round per-zoom rescale, rotation-invariant pin-aware integer DP, and Simplify/Intersect topology operations with NonZero fill through the in-tree `geometry/overlay/` engine (ported from i_overlay, which remains only a dev-dependency differential oracle). Root selection uses recursive buffered-range bisection (`root_bisect`, halving the longer axis, the successor to row-band bisection); buffered child-cell clipping drives descent. ALL polygon emission goes through this shared pyramid engine (`emit_shape_pyramid` and its cell entry point, with per-zoom fragment emission in `emit_cell`, replacing the old `emit_shape_for_zoom`; full fills use `emit_full_subtree`). Coordinate spaces and conversions are described in `reference/coordinates.md`.
-  `geometry/poly/pyramid.rs` partitions any normalized shape carrying more than `mvt::MAX_FEATURE_RINGS` (500) contours by recursive bisection of its buffered tile rect, because MapLibre's classifyRings clamps EACH classified polygon at 500 rings and silently drops the rest. The halves share their integer cut coordinate so pieces abut exactly under nonzero fill. The ring-cap census and earcut oracle (scripts/validate/) are the geometry checks for polygon output; the earcut oracle is the standing gate with zero deviant polygons and zero misattached holes on every polygon layer for every build that touches geometry or MVT encoding.
-- `mvt/` - MVT protobuf encoder. CRITICAL: ClosePath does NOT move the delta cursor (MVT spec 4.3.3.3) - a symmetric encoder/decoder violation of this was invisible to all internal round-trips for three months (ledger R23)
-- `tile_model/` - the format-neutral tile model MVT and MLT both encode from: features, attribute interning, and the same-attribute and line merge passes (`tile_model/merge.rs`)
-- `tile_model/commands.rs` - THE geometry command decoder: wire mechanics (command ids, truncation, zigzag, the ClosePath cursor rule) and the strict spec 4.3.4 grammar, implemented once. tile_detail, verify, svg, diag, the line merger, MLT and the tests all decode through it, each building its own output from its events. Do not add another command-stream decoder; one in-crate decoder still round-trips symmetrically with the encoder, so the earcut oracle stays the independent check
-- `mvt/message.rs` - THE MVT protobuf message reader (tile, layer, feature, value envelopes) with the one error policy: read errors fail in both modes, `Strictness::Strict` rejects unknown and duplicate singular fields. tile_detail, verify (strict), svg and diag (tolerant) and the ocean artifact splice walk messages through it; do not hand-walk a tile with a protobuf cursor elsewhere. Ring grouping lives once too, `geometry::polygon::group_rings`, shared by tile_detail and MLT
-- `multipolygon.rs` - relation ring assembly
-- `ocean/` - ocean shapefile processing (quantize-early integer boolean clipping via the shared `geometry/poly` pyramid; no scanline fill, no point-in-polygon, no S-H, no LandMask). `ocean/policy.rs` holds `OCEAN_POLICY_VERSION` and the pyramid parameters ocean selects; `ocean/key.rs` the artifact identity types and their wire shapes; `ocean/shapefile.rs` the ESRI Polygon reader (index validation, mmap, staged record validation, ring roles), free of sort and pyramid deps; `ocean/emit.rs` one pass into sort chunks plus the ocean counters; `ocean/retention.rs` keeps the outgoing artifact one generation deep. `ocean_build` itself lives in `pipeline/ocean_build.rs`, since it drives assembly. `ocean/plan.rs` is the one owner of the pass structure: always two passes, z0-z7 on the z7 grid and z8-z14 on the z14 grid, with the full shapefile serving both when no simplified one is named; a run's zoom window only truncates emission. `ocean/band.rs` owns extract-versus-artifact tile ownership (`OceanBand`), read by the producer's traversal filter and by assembly's splice and run-copy ranges. `ocean/artifact.rs` admits the world artifact once at run entry and reads its directory only at assembly. The z0-z7 pass unions the pre-split source cells before descent (OCEAN_POLICY_VERSION v3) - per-cell descent rendered seam wedges and min-area-dropped half-peninsulas at low zoom. Since OCEAN_POLICY_VERSION v4, emission partitions any polygon over MapLibre's 500-ring classifyRings clamp (see the geometry engine line above)
-
-**Infrastructure:**
-- `sort.rs` - external sort partitioned by Hilbert tile-id range at write time (z7-calibrated partitions, `PARTITION_SPLIT_Z`; chunk files uncompressed by default, LZ4/Snappy via `--compress-sort-chunks`; per-partition k-way merge via binary heap, consumed lazily by the assemble partition readers)
-- `tiling.rs` - the two zoom domains (profile top `MAX_ZOOM` = z14, archive ceiling z31), the validated `TileId`, and the only Hilbert and per-zoom id-range arithmetic
-- `resources.rs` - budget types, defaults and minimums, thread splits and env knobs, resolved once per run into `Resources` (emitted as `res_*` sidecar counters)
-- `archive/` - PMTiles v3: `header.rs` (the 127-byte header, decoded losslessly, and `TileDecoder`, the one MVT+gzip readability decision), `directory.rs` (directory codec; `TileRun`/`TileRuns`, the leaf sentinel never leaves the codec), `reader.rs` (`Archive`, the only reader: positional reads publicly, a crate-internal mmap for the ocean artifact; validates directory routing and section bounds), `writer.rs` (the writer)
-- `inspect.rs` - PMTiles v3 archive inspector (header + metadata reader)
-- `svg.rs` - single-tile SVG renderer (decodes MVT geometry from PMTiles, outputs SVG). Viewer-flavored and for the eyeball only - corpus tiles are adjudicated from the canonical renders `elivagar-corpus` commits, never from this output
-- `tile_detail.rs` - wire-order MVT decoder for out-of-crate adjudication: structural detail, no canonicalization, no hashing, selectable unknown-field strictness (strict for the corpus gate, tolerant for cross-producer comparison). The one decode surface the corpus canonical hash consumes
-- `node_index.rs` - node coordinate index (SortedNodeStore for sorted PBFs, flat mmap fallback)
-- `way_index.rs` - flat mmap'd way geometry index
+- `archive/` - PMTiles v3 I/O.
+- `config.rs` - tile generation configuration types.
+- `debug.rs` - pipeline instrumentation.
+- `decode_error.rs` - shared decode errors.
+- `diag.rs` - tile diagnostics.
+- `geometry/` - projection, clipping, simplification and polygon emission.
+- `inspect.rs` - archive inspection.
+- `mlt.rs` - MapLibre Tile encoding.
+- `multipolygon.rs` - OSM relation ring assembly.
+- `mvt/` - Mapbox Vector Tile encoding and message reading.
+- `node_index.rs` - node coordinate lookup.
+- `ocean/` - ocean shapefile processing and artifact support.
+- `pipeline/` - tile generation and ocean artifact build orchestration.
+- `provenance.rs` - archive build and input metadata.
+- `resources.rs` - memory and concurrency budgets.
+- `shortbread/` - Shortbread schema and tag matching.
+- `sort/` - external sort of feature records.
+- `svg.rs` - SVG tile previews.
+- `test_support.rs` - shared test helpers.
+- `tile_detail.rs` - structural MVT decoding.
+- `tile_model/` - shared tile representation and geometry command codec.
+- `tiling.rs` - zoom ranges and Hilbert tile addressing.
+- `verify/` - archive and tile validation.
+- `way_index.rs` - way geometry lookup.
+- `wire_format.rs` - sort record payload codec.
 
 ### Pipeline phases
 
-Sequential, same PBF input:
-- **phase12**: PBF read + OSM feature emission → partitioned sort chunks + checkpoint
-- **ocean**: shapefile read + ocean feature emission → more sort chunks.
-  When `--ocean` names the durable world-ocean artifact (built once per
-  shapefile release by `elivagar ocean-build`), this phase computes only
-  the boundary band near the extract bbox edge (empty at world bounds)
-  and assemble merges the artifact as run copies for the interior. The
-  artifact is used because it was named, never because it was found: it
-  serves only the MVT+gzip z0-14 contract at a matching compression
-  level, and naming it for any other run is an error, not a silent
-  fallback to computed ocean. Artifact-served tiles differ benignly from
-  extract-computed ones (descent seams depend on the piece clip extent;
-  adjudicated equivalent in the viewer 2026-07-12) - so the committed corpus
-  baseline is artifact-active (its contract records the artifact key), the gate
-  machine must pass the same artifact, and rotating the artifact forces a corpus
-  rotation: `corpus check` refuses on the key until the baseline is re-blessed
-  with `--rotate`.
-- **sort**: partition bookkeeping only (near-zero; the merge is deferred)
-- **assemble**: streamed per-partition merge → MVT encode + gzip + PMTiles write (parallel partition readers; merge/decompress cost lands in `assemble_reader_ns`)
+- **phase12** - Read the PBF and checkpoint the OSM feature chunks.
+- **ocean** - Produce ocean feature chunks from the configured shapefiles.
+- **sort** - Flush chunks and prepare partition readers.
+- **assemble** - Merge partitions, encode tiles and write the PMTiles archive.
 
-`--skip-to ocean` reuses PBF chunks from a previous full run.
-`--skip-to sort` reuses all chunks (PBF + ocean).
+### Rules that span modules
+
+- Use the one MVT command-stream decoder in `tile_model/commands.rs` and the one MVT message reader in `mvt/message.rs`. Do not add another of either.
+- Route all polygon emission through the `geometry/poly` pyramid.
+- `ClosePath` leaves the delta cursor unchanged. In-crate round trips cannot catch a symmetric encoder and decoder violation, so the earcut oracle gates any geometry or MVT encoding change.
+- Partition polygons over 500 rings because MapLibre clamps `classifyRings` at 500 rings per polygon.
+- Use the ocean artifact only when explicitly named. Rotating it forces a corpus rotation.
 
 ## CLI
 
@@ -624,8 +480,7 @@ Diagnoses ocean polygon ring winding for a specific tile. Decodes MVT protobuf, 
 - Test fixtures live in `tests/fixtures/` (YAML files for Shortbread spec)
 - **Test geometry must fit in one tile at the test zoom level.** World-spanning polygons (e.g. [0.1-0.9] Mercator) at z14 iterate 268M tiles and OOM the machine. If a test needs high zoom, use geometry confined to a single tile at that zoom.
 - Env vars: no variable duplicates a flag or overrides one - a knob is a flag or an env var, never both. brokkr's `capture_env` in brokkr.toml matches `ELIVAGAR*`/`MALLOC*` and stores what it finds with the run, so an env-configured run is reconstructable from the results row. The set is `ELIVAGAR_ASSEMBLE_WORKERS`, `ELIVAGAR_ASSEMBLE_PARK_BUDGET`, `ELIVAGAR_ASSEMBLE_SPLIT_TARGET`, `ELIVAGAR_REL_BLOCKS_CAP`, `ELIVAGAR_LAYER_STATS`; full detail in `reference/cli.md`. In-session, `VAR=x brokkr ...` is blocked by the harness permission matcher, so use `scripts/envrun.sh VAR=x brokkr ...`.
-- `ELIVAGAR_LAYER_STATS=1` - emits the per-layer per-zoom sort-stats firehose (`sort_layer_<name>_z<z>_records`/`_bytes`/`_fanout_p50`/`p95`/`p99`/`max`/`above_N`, ~800 counters). Off by default so `brokkr sidecar --counters` stays readable; the per-layer totals (`sort_layer_<name>_records`/`_bytes`) are always emitted. Emitted at end of run, so it never affects timing. Set it (it is inherited by the child through `brokkr`) for layer or fanout-cap analysis.
-- Memory instrumentation (`3a729ab`) - always-on, not feature-gated. Emits per-phase peak RSS (`phase12_rss_kb`, `ocean_rss_kb`, `sort_rss_kb`, `assemble_rss_kb`), `sort_chunks`, and in-flight HWM counters (`max_way_inflight_bytes`, `max_rel_inflight_bytes`, `max_assemble_batch_bytes`). Overhead is negligible: 4 `/proc` reads total, per-block byte estimation, per-feature counter increment. Nothing in hot inner loops.
+- `ELIVAGAR_LAYER_STATS=1` - emits the per-layer per-zoom sort-stats firehose (`sort_layer_<name>_z<z>_records`/`_bytes`/`_fanout_p50`/`p95`/`p99`/`max`/`above_N`, ~800 counters). Off by default so `brokkr sidecar --counters` stays readable; the per-layer totals (`sort_layer_<name>_records`/`_bytes`) are always emitted. Leave it unset for timing runs because ocean processing does extra per-record collection before emitting the counters. Set it (it is inherited by the child through `brokkr`) for layer or fanout-cap analysis.
 
 ## Benchmarks
 

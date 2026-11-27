@@ -9,6 +9,13 @@
 //! `[host.<name>]` or the legacy `[<name>]`. An unconfigured host gets
 //! brokkr's defaults. The user-wide brokkr config is not read: brokkr refuses
 //! host tables there, so it cannot change anything resolved here.
+//!
+//! All checked-in hosts set `scratch` to `data/scratch`. Brokkr puts each
+//! bench iteration under `<scratch>/bench-iterations/` and releases its
+//! directory when the iteration ends. The tilegen bench gives elivagar a
+//! `--tmp-dir` inside that iteration. This keeps iteration files clear of
+//! the shared plain-run `--tmp-dir` (`<data>/tilegen_tmp`, here
+//! `data/tilegen_tmp`), which elivagar clears at the start of every full run.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

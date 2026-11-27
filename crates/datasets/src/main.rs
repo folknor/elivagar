@@ -6,11 +6,23 @@
 //! for the whole run; this program never calls brokkr. The shapefile
 //! commands are ported from brokkr's elivagar `download-ocean` and
 //! `download-natural-earth`, same URLs, pins, destinations and completeness
-//! rules; `download` replaces brokkr's generic `download <region>` (see
-//! `download.rs` for what it no longer does) and derives the indexed and
-//! locations variants in-process through pbfhogg's library. The data dir comes from the
-//! host table via `elivagar_devkit::config`, so it matches what tilegen
-//! resolves.
+//! rules. The data dir comes from the host table via
+//! `elivagar_devkit::config`, so it matches what tilegen resolves.
+//!
+//! `download <region>` fetches a Geofabrik extract and uses pbfhogg's library
+//! to derive the `indexed` and `locations` variants in-process. It registers
+//! `raw`, `indexed`, and `locations`, or just `raw` with `--no-derive`. Each
+//! entry gets an `xxhash` pin. It also gets a `seq` when the raw PBF header
+//! supplies a replication sequence for the expected Geofabrik stream.
+//! `register <dataset> <variant> <file>` pins a hand-made variant in the data
+//! dir for an existing dataset and copies the `raw` entry's `seq` when
+//! present. `brokkr env` displays the computed hash for files with a missing
+//! or mismatched pin. See `download.rs` for differences from brokkr's former
+//! generic downloader.
+//!
+//! Both registration commands append whole tables to the existing
+//! `brokkr.d/hosts/<host>.toml` as text. They preserve existing bytes,
+//! including header comments, and roll back the append if verification fails.
 
 mod download;
 mod fetch;

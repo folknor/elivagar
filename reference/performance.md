@@ -116,9 +116,7 @@ of the minor faults:
 
 jemalloc measured at par with sys-alloc on germany (60s at pre-fix
 76492b8) and does not pay for its dependency. mimalloc, libmimalloc-sys
-and tikv-jemallocator are removed with their feature arms; the sidecar
-emits `malloc_held_<boundary>` / `malloc_live_<boundary>` from glibc
-`mallinfo2` where pre-2026-07-15 rows carry `mi_commit_*`.
+and tikv-jemallocator were removed with their feature arms.
 
 Stored baselines at the rip-out commit `4cd8496` (plantasjen, locations,
 artifact-active, system allocator; sidecar values transcribed):
@@ -457,6 +455,31 @@ coastal-multipolygon cost is not proven on denmark alone.
   which only the raw path builds, and printed to a stderr that `--bench`
   discards - so it charged the runs whose output it could not reach. Numbers
   from runs with it set are still suspect for that reason.
+
+### Reading sidecar counters
+
+- `malloc_held_<boundary>` minus `malloc_live_<boundary>` is the number of
+  bytes glibc retained for reuse at that boundary, according to `mallinfo2`.
+  Historical mimalloc builds before the 2026-07-15 removal report current
+  and peak committed bytes as `mi_commit_<boundary>` and
+  `mi_peak_commit_<boundary>` via `mi_process_info`. `mallinfo2` saw only
+  allocations handled directly by glibc in those builds. The committed-byte
+  readings exposed the 2026-07-14 scratch-retention regression. Mimalloc
+  was removed after losing the post-fix allocator A/B described above.
+- `--stalls` divides cumulative blocked thread time in each category by
+  run wall time. Concurrent waits can push the fraction above 100%. A
+  reading of 430% means about 4.3 threads blocked on average in that category.
+- With pbfhogg 0.5, its ordered reader could write `pipeline_decode_tasks`,
+  `pipeline_reorder_high_water`, and `pipeline_*_wait_ns` into Elivagar's
+  FIFO. Those decode waits appear alongside Elivagar's in `--stalls` on
+  runs that recorded them. Elivagar uses a pbfhogg 0.6 invocation without
+  an instrumentation sink, so its current sidecar omits those counters.
+- In phase12, `phase12_drain_ns` is serial time spent handling results on
+  the drain thread. `phase12_node_blocks_ns` measures node worker time,
+  from one worker on the raw path or summed across workers in locations
+  mode. `phase12_plan_build_ns` sums plan build time across Rayon tasks.
+  `phase12_relation_tail_ns` measures elapsed wall time around the full
+  relation pass, including its parallel work.
 
 ## Reference profiles (2026-07-06 campaign, commit 95d6d52)
 

@@ -1,12 +1,13 @@
-// MVT (Mapbox Vector Tile) protobuf encoder.
-//
-// Hand-rolled protobuf encoding - the MVT schema is simple enough that codegen
-// is unnecessary. Produces spec-compliant tiles with extent=4096.
-//
-// Encoded ocean tiles are cached in the durable world-ocean artifact, so an
-// encoding change here alters durable ocean bytes and requires bumping
-// OCEAN_POLICY_VERSION (src/ocean/policy.rs). Without the bump, artifact-served
-// tiles keep the old encoding while run-computed band tiles get the new one.
+//! Mapbox Vector Tile protobuf encoding from the shared tile model, with
+//! extent 4096. [`message`] owns protobuf message reading.
+//!
+//! Polygon encoding preserves the delta cursor across `ClosePath` as
+//! required by MVT spec section 4.3.3.3. See [`decode`] for the matching
+//! command decoder and the need for a consumer-path check.
+//!
+//! The world-ocean artifact caches these encoded tiles. Changes to durable
+//! ocean tile bytes require bumping `OCEAN_POLICY_VERSION` in `ocean/policy.rs`
+//! so artifact interiors and computed boundary tiles use the same encoding.
 
 use crate::geometry::tiles::grid::EXTENT as MVT_EXTENT;
 #[cfg(test)]

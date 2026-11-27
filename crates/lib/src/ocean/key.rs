@@ -1,8 +1,8 @@
-// Ocean artifact identity: the XXH3-128 digest type, shapefile path pairs,
-// and the two keys built from them. `OceanSourceKey` gates resume reuse of
-// computed ocean chunks; `OceanArtifactKey` adds the compression level and
-// is the durable artifact invalidation key. Their JSON wire shapes are flat,
-// field-ordered and carry explicit nulls (reference/metadata.md).
+//! Ocean input and artifact identity, including the XXH3-128 digest type
+//! and shapefile path pairs. [`OceanSourceKey`] gates reuse of computed
+//! ocean chunks on resume. [`OceanArtifactKey`] adds the base compression
+//! level and identifies the durable artifact. Their JSON wire shapes are
+//! flat, field-ordered and carry explicit nulls. See `reference/metadata.md`.
 
 use super::policy::OCEAN_POLICY_VERSION;
 use serde::{Deserialize, Serialize};

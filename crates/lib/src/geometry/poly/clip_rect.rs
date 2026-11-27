@@ -1,3 +1,7 @@
+//! Rectangle clipping for pyramid descent. The integer fast path reconnects
+//! multiple crossings along each cut and assigns clipped holes to their
+//! containing outer. Ambiguous cuts fall back to the general overlay.
+
 use super::boolean::intersect_rect_into;
 use super::ring::{contour_area_is_below, point_in_contour, signed_area_2x};
 use super::space::{Axis, IntRect, copy_shape_into, shape_bbox};

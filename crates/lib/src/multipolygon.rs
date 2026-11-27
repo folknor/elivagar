@@ -1,10 +1,9 @@
-// Multipolygon assembly from OSM relation member ways.
-//
-// Takes a set of member ways (with roles "outer", "inner", or "") and joins
-// them end-to-end into closed rings, then pairs inner rings with their
-// containing outer ring to produce complete multipolygon geometry.
-//
-// All coordinates are in Mercator [0,1] space.
+//! Multipolygon assembly from OSM relation member ways in Mercator space.
+//!
+//! Joins ways end to end into closed rings, infers missing roles by
+//! containment and assigns inner rings to their containing outer rings.
+//! The wrapped path unwraps rings after joining the original endpoints so
+//! containment works across the antimeridian.
 
 use rustc_hash::FxHashMap;
 

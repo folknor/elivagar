@@ -1,3 +1,5 @@
+//! Shortbread profile specification tests, loaded by `shortbread/mod.rs`.
+
 use super::*;
 use std::borrow::Cow;
 

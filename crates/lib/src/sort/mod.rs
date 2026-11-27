@@ -1,9 +1,15 @@
-// External merge sort for tile feature records.
-//
-// Designed for planet-scale data (~100+ GB of sort records). Records are
-// buffered in memory up to a configurable chunk size, flushed as sorted chunk
-// files, then merged per partition by a k-way merge over a binary heap of
-// source indices (merge.rs).
+//! External merge sort for planet-scale tile feature records.
+//!
+//! Writers buffer records to a configurable chunk size, then sort and
+//! partition them by Hilbert tile ID range at spill time. At and above
+//! `PARTITION_SPLIT_Z` (z7), each partition covers one z7 Hilbert prefix
+//! within its zoom. Below z7, each tile is its own partition. Chunk
+//! sections are uncompressed by default. `--compress-sort-chunks` selects
+//! LZ4 or Snappy.
+//!
+//! [`SortReader`] prepares the partition source table from the chunk headers.
+//! Assembly opens [`SortPartitionReader`]s lazily and does a k-way merge per
+//! partition with a binary min-heap of source indices.
 
 use std::cmp::Ordering;
 use std::fs::{self, File};
@@ -37,9 +43,9 @@ pub(crate) fn reset_sort_counters() {
     SORT_MERGE_MAX_FANIN.store(0, Relaxed);
 }
 
-/// Flush accumulated k-way merge counters to the sidecar. Call after the
-/// `SortReader` has been dropped (so all chunk readers have flushed their
-/// tallies); a no-op when nothing was merged.
+/// Emit decompressed record bytes consumed by the merge and its maximum
+/// fan-in. Call after the `SortReader` is dropped so all readers have flushed
+/// their tallies. A merge that read zero bytes emits nothing.
 pub fn emit_sort_counters() {
     use std::sync::atomic::Ordering::Relaxed;
     let bytes = SORT_MERGE_BYTES.load(Relaxed);

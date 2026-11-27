@@ -1,21 +1,21 @@
-// Feature data wire format (sort record payload).
-//
-// Binary serialization/deserialization of feature data that flows through
-// the external merge sort between PBF processing and tile assembly.
-//
-// No version byte: this is an internal ephemeral format used within a single
-// pipeline run (in data/tilegen_tmp/). Never persisted across versions or shared.
-//
-// Format:
-//   u64   osm_id
-//   u8    geom_type (1=point, 2=line, 3=polygon)
-//   u32   geometry command count
-//   u32[] geometry commands
-//   u8    attribute count
-//   per attribute:
-//     u8   key_id (`shortbread::AttrKey` discriminant)
-//     u8   value_type (0=string, 1=int, 2=bool, 3=float, 4=interned string)
-//     value bytes
+//! Binary feature payloads carried by external sort chunks from producers to
+//! tile assembly. [`FeatureRecord`] borrows geometry and attribute bytes so
+//! assembly can validate and intern attributes as it pushes into the tile model.
+//!
+//! The payload has no version byte. It is an internal format for scratch
+//! chunks, including chunks reused after checkpoint validation on resume.
+//!
+//! ```text
+//! u64   osm_id
+//! u8    geom_type (1=point, 2=line, 3=polygon)
+//! u32   geometry command count
+//! u32[] geometry commands
+//! u8    attribute count
+//! per attribute:
+//!   u8  key_id (shortbread::AttrKey discriminant)
+//!   u8  value_type (0=string, 1=int, 2=bool, 3=float, 4=interned string)
+//!   value bytes
+//! ```
 
 use crate::shortbread::{self, AttrKey, AttrValue, ValueType};
 use crate::tile_model::GeomType;

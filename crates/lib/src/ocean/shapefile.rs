@@ -1,17 +1,17 @@
-// ESRI Polygon shapefile reader.
-//
-// Opens a `.shp`/`.shx` pair, validates the index, maps the shape file and
-// hands each record's polygons to the caller as projected Web Mercator
-// [0,1] rings. It knows nothing about sorting, the pyramid, band ownership
-// or quantization: the caller decides from each record's bounds whether the
-// record is wanted, and what to do with its polygons.
-//
-// Validation is deliberately lazy and staged, and the stages are a contract:
-// `open` validates only the index; `read_polygons` validates a record's
-// framing, shape type and bounds before asking the caller, and its part and
-// point arrays only after the caller accepted it. A record the caller rejects
-// may therefore carry malformed geometry without failing the run, while a
-// malformed type or bounds always fails.
+//! ESRI Polygon shapefile reader.
+//!
+//! Opens a `.shp`/`.shx` pair, validates the index and maps the shape file.
+//! Projects coordinates to normalized Web Mercator and groups rings by the
+//! split-water convention. The first ring is an outer, later nonnegative
+//! rings start new outers, and negative rings are holes of the current outer.
+//! The caller selects records by bounds and handles quantization, band
+//! ownership, pyramid descent and sorting.
+//!
+//! Validation is staged. [`Shapefile::open`] validates the index.
+//! [`Shapefile::read_polygons`] validates a record's framing, type and bounds
+//! before asking the caller to accept it, and validates the part and point
+//! arrays only after acceptance. A skipped record can therefore carry
+//! malformed geometry, while invalid framing, type or bounds still fails.
 
 use super::key::{OceanShapefileHashes, ShapefilePair, Xxh128};
 use crate::geometry::{self, projection::Point};

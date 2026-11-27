@@ -1,3 +1,8 @@
+//! Shared polygon measurements, coordinate units and ring helpers.
+//!
+//! [`group_rings`] is the ring grouping implementation used by the MVT
+//! detail decoder and the MLT encoder.
+
 use std::f64::consts::PI;
 
 use super::projection::Point;

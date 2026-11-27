@@ -1,12 +1,20 @@
-// Segment-interior Hausdorff distance between two archives' line layers, per
-// zoom and layer, over the tiles whose bytes differ. Unlike regress's
-// vertex-to-vertex displacement, this measures how far each side's vertices
-// sit from the OTHER side's segments (union of every line in the layer), so a
-// simplifier that removes an interior vertex scores its true perpendicular
-// change rather than the distance to the nearest surviving vertex.
-// ADVISORY: uncalibrated; written to bound the line-simplification change of
-// 2026-11-15 (cascade replaced by per-zoom simplification from the source).
-// Usage: node line-hausdorff.mjs <a.pmtiles> <b.pmtiles> <zmax> <minx,miny,maxx,maxy merc>
+// ADVISORY, uncalibrated comparison of line geometry across archives.
+// Usage: node line-hausdorff.mjs <a.pmtiles> <b.pmtiles> <zmax> <minx,miny,maxx,maxy>
+//
+// Scan z0 through zmax over tile coordinates covered by the normalized
+// Mercator bbox. Compare tiles present on both sides with different payload
+// bytes. In each line layer, measure each vertex in [0, 4096]^2 to the
+// nearest segment of any line in that layer on the other side. This sampled
+// Hausdorff measure avoids the large nearest-vertex distances that regress
+// can report for removed interior vertices. The tile score is the worst
+// distance in either direction, or infinity if a measured vertex has no
+// segment to compare with. Print tile count, p50, p95, max and worst
+// location/direction per zoom and layer. A missing bbox argument exits 2.
+//
+// Built for the 2026-11-15 switch from cascading simplification to
+// simplifying each zoom from the source. Changed ferries, water_lines and
+// land lines stayed within one tolerance (16 units) in that comparison.
+// The outliers were dropped sub-pixel features and tiny tile-buffer loops.
 import { readFileSync } from "node:fs";
 import { PMTiles } from "pmtiles";
 import { VectorTile } from "@mapbox/vector-tile";

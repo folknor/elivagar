@@ -1,7 +1,6 @@
-// The world-ocean artifact build. It orchestrates the ocean passes, the
-// external sort and partitioned assembly, so it lives beside `run` in the
-// pipeline rather than under `ocean/`, which the pipeline depends on and
-// which must not depend back on assembly.
+//! Builds the world-ocean artifact from the ocean passes, external sort and
+//! partitioned assembly. This driver lives beside [`super::run()`] so the
+//! ocean producer can remain independent of assembly.
 
 use super::{PipelineError, SORT_CHUNKS_DIR, assemble, validate_compression_level};
 use crate::geometry::projection::MercBbox;
