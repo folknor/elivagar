@@ -36,6 +36,52 @@ impl fmt::Display for PaintOrderError {
 }
 impl std::error::Error for PaintOrderError {}
 
+/// A command stream exceeded a verifier-specific geometry limit.
+#[derive(Debug)]
+pub enum GeometryLimitError {
+    CommandCount {
+        command: &'static str,
+        count: u32,
+        limit: u32,
+    },
+    Delta {
+        dx: i64,
+        dy: i64,
+        limit: i64,
+    },
+    Coordinate {
+        x: i64,
+        y: i64,
+        limit: i64,
+    },
+}
+
+impl fmt::Display for GeometryLimitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CommandCount {
+                command,
+                count,
+                limit,
+            } => write!(f, "{command} count too large ({count} > {limit})"),
+            Self::Delta { dx, dy, limit } => {
+                write!(
+                    f,
+                    "suspicious geometry delta ({dx},{dy}) exceeds limit {limit}"
+                )
+            }
+            Self::Coordinate { x, y, limit } => {
+                write!(
+                    f,
+                    "geometry coordinate ({x},{y}) exceeds absolute limit {limit}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for GeometryLimitError {}
+
 #[derive(Debug)]
 pub enum Finding {
     Payload(DecodeError),

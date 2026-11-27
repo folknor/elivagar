@@ -27,12 +27,8 @@ decision it lives with that decision in `notes/consolidations.md`, not here.
 - `emit` is `pub(crate) mod` with `pub(super)` items, but it is the
   feature-to-sort-record layer shared by way and relation paths, not
   orchestration - it belongs top-level beside `geometry`.
-- The geometry engine depends on the MVT encoder (`PyramidSink` receives
-  encoded command streams; see STR-013) and on the pipeline's telemetry
-  (`geometry/poly/pyramid.rs` bumps the `RING_CAP` telemetry atomics);
-  return per-call stats and let the producer emit counters. The ring-cap
-  limit itself now lives in `tile_model/consumer_limits.rs`, so geometry
-  depends on the tile model for it rather than on `mvt`.
+- The geometry engine depends on the MVT encoder: `PyramidSink` receives
+  encoded command streams (see STR-013).
 - `shortbread -> pois -> shortbread`: the attribute constructors and
   `name_attrs` now live in the leaf `shortbread/attrs.rs`, but `pois.rs`
   still takes the shared profile types from its parent module.
@@ -241,12 +237,13 @@ on injected-pin input. Two residues remain start-dependent:
 - `shortbread_tests.rs` (`#[path]` from `shortbread/mod.rs`) still mixes ad
   hoc cases, the now-strict spec harness and a dated "2026-03-03 audit" block
   (B1-B7); per-layer tests beside the layer table would read better.
-- `mvt/tests.rs` (about 1.6k lines) mixes encoder tests, a private protobuf
-  fixture parser, `append_geometry`, same-attr merge and line-merger/checker
-  tests, reaching internals through `test_*` shims (`test_append_geometry`,
-  `test_merge`, `TestMergeRun`, `TEST_CLIP_BOUNDARY`); `LayerBuilder` grows
-  `test_feature`/`test_key` accessors duplicating the `pub(crate)` ones MLT
-  uses.
-- verify tests assert on error-string prefixes.
+- `LayerBuilder` still carries `test_feature_count`/`test_feature`/
+  `test_key`/`test_value` shims, because tests outside mvt and tile_model
+  (pipeline_tests among them) call them; `TEST_CLIP_BOUNDARY` remains because
+  the bounds it exposes are private.
+- The shared geometry command decoder (`tile_model/commands.rs`) reports
+  every grammar violation as one variant with a string payload, so verify's
+  grammar tests still match text to tell rules apart; a variant per rule
+  would let them assert the kind.
 
 Reported by every hunt.

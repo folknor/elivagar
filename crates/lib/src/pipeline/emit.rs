@@ -1,11 +1,14 @@
 use rustc_hash::FxHashSet;
 use smallvec::SmallVec;
 use std::num::NonZeroU32;
+use std::sync::atomic::Ordering;
 
 use super::stats::CapEvent;
+use crate::debug::RING_CAP;
 use crate::geometry::poly::Shape;
 use crate::geometry::poly::pyramid::{
-    PyramidParams, PyramidScratch, PyramidZooms, RingCapError, Simplifier, emit_shape_pyramid,
+    PyramidParams, PyramidScratch, PyramidStats, PyramidZooms, RingCapError, Simplifier,
+    emit_shape_pyramid,
 };
 use crate::geometry::poly::ring::PinnedRings;
 use crate::geometry::poly::space::{
@@ -1009,7 +1012,18 @@ pub(super) fn emit_line_feature(
 fn count_unrepresentable_copy() {
     crate::telemetry::OSM_POLYGON
         .copy_unrepresentable
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        .fetch_add(1, Ordering::Relaxed);
+}
+
+fn record_ring_cap_stats(stats: PyramidStats) {
+    if stats != PyramidStats::default() {
+        RING_CAP
+            .partitions
+            .fetch_add(stats.ring_cap_partitions, Ordering::Relaxed);
+        RING_CAP
+            .pieces
+            .fetch_add(stats.ring_cap_pieces, Ordering::Relaxed);
+    }
 }
 
 #[hotpath::measure]
@@ -1121,7 +1135,9 @@ pub(super) fn emit_polygon_feature(
         );
         count += 1;
     };
-    emit_shape_pyramid(&scratch.shape_base, &params, pyramid, &mut sink)?;
+    let emission = emit_shape_pyramid(&scratch.shape_base, &params, pyramid, &mut sink);
+    record_ring_cap_stats(emission.stats);
+    emission.result?;
     Ok(count)
 }
 
@@ -1235,7 +1251,9 @@ pub(super) fn emit_multipolygon_feature(
         );
         count += 1;
     };
-    emit_shape_pyramid(&emit_scratch.shape_base, &params, pyramid, &mut sink)?;
+    let emission = emit_shape_pyramid(&emit_scratch.shape_base, &params, pyramid, &mut sink);
+    record_ring_cap_stats(emission.stats);
+    emission.result?;
     Ok(count)
 }
 

@@ -319,5 +319,8 @@ fn encode_value(buf: &mut Vec<u8>, val: &Value) {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
+pub(crate) mod fixture;
+
+#[cfg(test)]
 #[path = "tests.rs"]
 mod tests;

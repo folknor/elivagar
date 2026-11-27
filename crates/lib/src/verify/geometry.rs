@@ -1,7 +1,8 @@
 //! Per-layer extent and geometry command limits.
 
 use super::tile::CheckedLayer;
-use super::{Finding, ValidationClass};
+use super::{Finding, GeometryLimitError, ValidationClass};
+use crate::DecodeError;
 use crate::mvt::decode::{
     self, Command, CommandKind, CommandSink, GeometryError, Grammar, Point, Words,
 };
@@ -36,7 +37,7 @@ pub(super) fn check_layer(
         .map_err(|cause| Finding::Geometry {
             layer: layer_name.to_string(),
             feature: feat_idx,
-            cause: cause.into(),
+            cause,
         })?;
     }
     Ok(())
@@ -48,6 +49,16 @@ struct GeometryLimits {
     max_count: u32,
     delta_limit: i64,
     coord_limit: i64,
+    violation: Option<GeometryLimitError>,
+}
+
+impl GeometryLimits {
+    fn reject(&mut self, violation: GeometryLimitError) -> GeometryError {
+        // The shared decoder stops at the first sink error. Keep the typed
+        // violation here since its consumer error only carries a string.
+        self.violation = Some(violation);
+        GeometryError::Consumer(String::new())
+    }
 }
 
 impl CommandSink for GeometryLimits {
@@ -58,10 +69,11 @@ impl CommandSink for GeometryLimits {
             CommandKind::ClosePath => return Ok(()),
         };
         if command.count > self.max_count {
-            return Err(GeometryError::Consumer(format!(
-                "{name} count too large ({} > {})",
-                command.count, self.max_count
-            )));
+            return Err(self.reject(GeometryLimitError::CommandCount {
+                command: name,
+                count: command.count,
+                limit: self.max_count,
+            }));
         }
         Ok(())
     }
@@ -69,16 +81,18 @@ impl CommandSink for GeometryLimits {
     fn point(&mut self, point: Point) -> Result<(), GeometryError> {
         let (dx, dy) = (i64::from(point.dx), i64::from(point.dy));
         if dx.abs() > self.delta_limit || dy.abs() > self.delta_limit {
-            return Err(GeometryError::Consumer(format!(
-                "suspicious geometry delta ({dx},{dy}) exceeds limit {}",
-                self.delta_limit
-            )));
+            return Err(self.reject(GeometryLimitError::Delta {
+                dx,
+                dy,
+                limit: self.delta_limit,
+            }));
         }
         if point.x.abs() > self.coord_limit || point.y.abs() > self.coord_limit {
-            return Err(GeometryError::Consumer(format!(
-                "geometry coordinate ({},{}) exceeds absolute limit {}",
-                point.x, point.y, self.coord_limit
-            )));
+            return Err(self.reject(GeometryLimitError::Coordinate {
+                x: point.x,
+                y: point.y,
+                limit: self.coord_limit,
+            }));
         }
         Ok(())
     }
@@ -89,7 +103,7 @@ pub(super) fn validate_geometry(
     geom_type: u8,
     class: ValidationClass,
     raw_byte_len: usize,
-) -> Result<(), GeometryError> {
+) -> Result<(), DecodeError> {
     let delta_limit = if class.seam {
         MVT_DELTA_LIMIT_SEAM / MVT_EXTENT * class.extent
     } else {
@@ -102,7 +116,12 @@ pub(super) fn validate_geometry(
         max_count: u32::try_from(raw_byte_len / 2).unwrap_or(u32::MAX),
         delta_limit,
         coord_limit: MVT_COORD_ABS_LIMIT / MVT_EXTENT * class.extent,
+        violation: None,
     };
-    decode::decode(words, Some(Grammar::for_geom_type(geom_type)), &mut limits)?;
-    Ok(())
+    decode::decode(words, Some(Grammar::for_geom_type(geom_type)), &mut limits).map_err(|error| {
+        match limits.violation {
+            Some(violation) => DecodeError::caused("MVT geometry", violation),
+            None => error.into(),
+        }
+    })
 }

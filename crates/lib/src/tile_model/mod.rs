@@ -215,35 +215,69 @@ impl LayerBuilder {
 }
 
 // ---------------------------------------------------------------------------
-// Test accessors (expose private fields for cross-module test assertions)
+// Compatibility accessors for tests outside the tile model
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
 impl LayerBuilder {
     /// Number of features added to this layer.
     pub fn test_feature_count(&self) -> usize {
-        self.features.len()
+        self.features().len()
     }
 
     /// Access the i-th feature (panics if out of range).
     pub fn test_feature(&self, i: usize) -> &Feature {
-        &self.features[i]
+        &self.features()[i]
     }
 
     /// Resolve a key index to its string.
     pub fn test_key(&self, idx: u32) -> &str {
-        &self.keys[idx as usize]
+        &self.keys()[usize::try_from(idx).expect("key index fits usize")]
     }
 
     /// Resolve a value index to its `Value`.
     pub fn test_value(&self, idx: u32) -> &Value {
-        &self.values[idx as usize]
+        &self.values()[usize::try_from(idx).expect("value index fits usize")]
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn numeric_value_indices_cross_u16_boundary() {
+        let mut layer = LayerBuilder::new("numeric");
+        for i in 0..65_537_u32 {
+            let value = Value::Int(i64::from(i));
+            assert_eq!(layer.intern_value(value.clone()), i);
+            let index = usize::try_from(i).expect("fixture index fits usize");
+            assert_eq!(layer.values()[index], value);
+        }
+        assert_eq!(layer.intern_value(Value::Int(65_536)), 65_536);
+    }
+
+    #[test]
+    fn repeated_keys_reuse_their_first_index() {
+        let mut layer = LayerBuilder::new("test");
+        let k1 = layer.intern_key("name");
+        let k2 = layer.intern_key("highway");
+        let k3 = layer.intern_key("name");
+        assert_eq!(k1, 0);
+        assert_eq!(k2, 1);
+        assert_eq!(k3, 0); // dedup
+    }
+
+    #[test]
+    fn repeated_values_reuse_their_first_index() {
+        let mut layer = LayerBuilder::new("test");
+        let v1 = layer.intern_value(Value::String("residential".into()));
+        let v2 = layer.intern_value(Value::Bool(true));
+        let v3 = layer.intern_value(Value::String("residential".into()));
+        assert_eq!(v1, 0);
+        assert_eq!(v2, 1);
+        assert_eq!(v3, 0); // dedup
+    }
 
     #[test]
     fn key_indices_follow_first_use_across_entry_points() {

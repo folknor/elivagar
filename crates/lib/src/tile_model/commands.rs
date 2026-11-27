@@ -427,6 +427,22 @@ fn unzigzag(n: u32) -> i32 {
 mod tests {
     use super::*;
 
+    #[test]
+    fn zigzag_interleaves_negative_and_nonnegative_values() {
+        assert_eq!(zigzag(0), 0);
+        assert_eq!(zigzag(-1), 1);
+        assert_eq!(zigzag(1), 2);
+        assert_eq!(zigzag(-2), 3);
+        assert_eq!(zigzag(2), 4);
+    }
+
+    #[test]
+    fn command_packs_opcode_below_count() {
+        assert_eq!(command(1, 1), 9); // MoveTo, count=1
+        assert_eq!(command(2, 3), 26); // LineTo, count=3
+        assert_eq!(command(7, 1), 15); // ClosePath, count=1
+    }
+
     #[allow(clippy::cast_sign_loss)]
     fn zz(v: i32) -> u32 {
         ((v << 1) ^ (v >> 31)) as u32

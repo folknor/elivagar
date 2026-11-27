@@ -47,11 +47,19 @@ local tilegen = require("tilegen")
 -- everything that resume reads is saved.
 local SETUP_STOP = { ocean = "OCEAN_START", sort = "SORT_END", assemble = "SORT_END" }
 
--- Markers a resumed run never emits.
+-- Markers a resumed run never emits: elivagar marks only the phase it
+-- resumes at and the phases after it, both START and END of each.
 local SKIPPED = {
-    ocean = { PHASE12_END = true },
-    sort = { PHASE12_END = true, OCEAN_START = true },
-    assemble = { PHASE12_END = true, OCEAN_START = true },
+    ocean = { PHASE12_START = true, PHASE12_END = true },
+    sort = {
+        PHASE12_START = true, PHASE12_END = true,
+        OCEAN_START = true, OCEAN_END = true,
+    },
+    assemble = {
+        PHASE12_START = true, PHASE12_END = true,
+        OCEAN_START = true, OCEAN_END = true,
+        SORT_START = true, SORT_END = true,
+    },
 }
 
 local function flags(params, keys)

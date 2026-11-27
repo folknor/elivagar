@@ -22,7 +22,8 @@
 //! PBF chunks and regenerates ocean chunks. `--skip-to sort` ([`SkipTo::Sort`])
 //! and `--skip-to assemble` ([`SkipTo::Assemble`]) reuse the completed chunk
 //! set, including any computed ocean. Both prepare the partition source
-//! table. `Assemble` skips the sort timing report.
+//! table. `Assemble` does this as preparation for assembly and skips the
+//! sort phase markers and timing report.
 //!
 //! The pipeline emits run and phase timings in milliseconds, assembly
 //! feature-record and tile counts (including unique payloads), archive
@@ -731,6 +732,33 @@ struct ResumeInput {
     identity: InputIdentity,
 }
 
+enum PhaseMarker {
+    Start(Phase),
+    End(Phase),
+}
+
+impl PhaseMarker {
+    fn emit(self) {
+        match self {
+            Self::Start(phase) => phase.start(),
+            Self::End(phase) => phase.end(),
+        }
+    }
+}
+
+// Pair every entered phase even when it returns an error. END closes the
+// interval in the failed run's sidecar. The run result reports success.
+struct PhaseSpan<'a> {
+    phase: Phase,
+    emit: &'a dyn Fn(PhaseMarker),
+}
+
+impl Drop for PhaseSpan<'_> {
+    fn drop(&mut self) {
+        (self.emit)(PhaseMarker::End(self.phase));
+    }
+}
+
 impl Start {
     fn admit(config: &RunPlan, input: &PbfInput) -> Result<Self, PipelineError> {
         let Some(skip) = config.skip_to else {
@@ -767,6 +795,19 @@ impl Start {
             SkipTo::Assemble => Self::ResumeAssemble(resume),
         })
     }
+
+    fn phase_span<'a>(&self, phase: Phase, emit: &'a dyn Fn(PhaseMarker)) -> Option<PhaseSpan<'a>> {
+        let runs = match self {
+            Self::Full => true,
+            Self::ResumeOcean(_) => matches!(phase, Phase::Ocean | Phase::Sort | Phase::Assemble),
+            Self::ResumeSort(_) => matches!(phase, Phase::Sort | Phase::Assemble),
+            Self::ResumeAssemble(_) => matches!(phase, Phase::Assemble),
+        };
+        runs.then(|| {
+            emit(PhaseMarker::Start(phase));
+            PhaseSpan { phase, emit }
+        })
+    }
 }
 
 struct PbfSource {
@@ -793,6 +834,7 @@ struct Phase12Report {
 fn process_pbf(
     config: &RunPlan,
     input: &PbfInput,
+    phase_span: Option<PhaseSpan<'_>>,
 ) -> Result<(PbfSource, Phase12Report, sort::SortWriter), PipelineError> {
     // The cleanup must succeed: a partial one could leave an earlier run's
     // records beside the chunks this run writes, so a later resume would
@@ -820,7 +862,7 @@ fn process_pbf(
     let (mut sw, bounds, stats) =
         phase12::phase_read_and_process(config, &config.resources, input)?;
     let phase12_elapsed = phase12_start.elapsed();
-    Phase::Phase12.end();
+    drop(phase_span);
     emit_counter(
         "phase12_ms",
         i64::try_from(phase12_elapsed.as_millis()).unwrap_or(i64::MAX),
@@ -874,8 +916,6 @@ fn process_ocean(
     // The plan fixes the passes: z0-z7 from the simplified file when one
     // is named and from the full file otherwise, z8-z14 from the full
     // file. The window only decides what each pass emits.
-    Phase::Ocean.start();
-    emit_allocator_boundary("ocean_start");
     let (Some(plan), Some(source_key)) = (ocean.plan(), ocean.source_key()) else {
         return Ok(None);
     };
@@ -940,6 +980,7 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
     let low_zoom_source = ocean.low_zoom_source(window.first());
     let input = PbfInput::open(&config.pbf_path)?;
     let start = Start::admit(&config, &input)?;
+    let emit_marker = PhaseMarker::emit;
     emit_allocator_boundary("run_start");
 
     eprintln!(
@@ -961,12 +1002,11 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
     }
 
     // --- Phase 1+2: PBF read + feature processing ---
-    Phase::Phase12.start();
-    emit_allocator_boundary("phase12_start");
-    let time_sort = !matches!(&start, Start::ResumeAssemble(_));
     let (pbf, phase12, mut sort_writer, resumed_sort_chunks) = match &start {
         Start::Full => {
-            let (pbf, report, writer) = process_pbf(&config, &input)?;
+            let span = start.phase_span(Phase::Phase12, &emit_marker);
+            emit_allocator_boundary("phase12_start");
+            let (pbf, report, writer) = process_pbf(&config, &input, span)?;
             (pbf, Some(report), Some(writer), None)
         }
         Start::ResumeOcean(resume) => {
@@ -984,7 +1024,7 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
             (resume.pbf_source(), None, Some(writer), None)
         }
         Start::ResumeSort(resume) | Start::ResumeAssemble(resume) => {
-            if time_sort {
+            if matches!(&start, Start::ResumeSort(_)) {
                 eprintln!("--- Skipping to sort (using existing chunks) ---");
             } else {
                 eprintln!("--- Skipping to assemble (using existing chunks) ---");
@@ -997,15 +1037,19 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
 
     let (ocean_band, ocean_report) = if let Some(ref mut writer) = sort_writer {
         let band = OceanBand::for_bounds(&pbf.bounds);
+        // Bench setup uses this boundary to stop after the PBF checkpoint,
+        // including when there are no ocean inputs.
+        let span = start.phase_span(Phase::Ocean, &emit_marker);
+        emit_allocator_boundary("ocean_start");
         let report = process_ocean(ocean, window, &pbf.bounds, &band, writer)?;
+        drop(span);
+        emit_allocator_boundary("ocean_end");
+        crate::ocean::emit_ocean_counters();
         (Some(band), report)
     } else {
         (None, None)
     };
 
-    Phase::Ocean.end();
-    emit_allocator_boundary("ocean_end");
-    crate::ocean::emit_ocean_counters();
     if let Some(ref report) = ocean_report {
         emit_counter(
             "ocean_ms",
@@ -1018,8 +1062,11 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
     }
 
     // --- Phase 3: Sort ---
-    Phase::Sort.start();
-    emit_allocator_boundary("sort_start");
+    let sort_span = start.phase_span(Phase::Sort, &emit_marker);
+    let time_sort = sort_span.is_some();
+    if time_sort {
+        emit_allocator_boundary("sort_start");
+    }
     // Flush any trailing buffer so chunk_count() reflects all chunks on disk,
     // then save the completion count for later resumes.
     if let Some(ref mut sw) = sort_writer {
@@ -1035,6 +1082,8 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
     if time_sort {
         eprintln!("--- Sort ---");
     }
+    // An assemble resume still opens the checkpointed chunk readers as
+    // preparation for assembly. Its sort span is absent.
     let mut sort_reader = if let Some(sw) = sort_writer {
         let _wait = wait_span(&WAIT.sort_finish);
         sw.finish()?
@@ -1047,10 +1096,12 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
         )?
     };
     let phase3_elapsed = phase3_start.map(|start| start.elapsed());
-    let sort_rss = peak_rss_kb();
-
-    Phase::Sort.end();
-    emit_allocator_boundary("sort_end");
+    let sort_rss = sort_span.and_then(|span| {
+        let rss = peak_rss_kb();
+        drop(span);
+        emit_allocator_boundary("sort_end");
+        rss
+    });
 
     // The band the ocean phase produced under, or on a resume past it the
     // same function of the same checkpoint bounds.
@@ -1066,7 +1117,7 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
     };
 
     // --- Phase 4: Tile assembly + PMTiles write ---
-    Phase::Assemble.start();
+    let assemble_span = start.phase_span(Phase::Assemble, &emit_marker);
     emit_allocator_boundary("assemble_start");
     let phase4_start = Instant::now();
     eprintln!("--- Tile assembly ---");
@@ -1092,7 +1143,7 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
     drop(sort_reader);
     sort::emit_sort_counters();
     let phase4_elapsed = phase4_start.elapsed();
-    Phase::Assemble.end();
+    drop(assemble_span);
     emit_allocator_boundary("assemble_end");
     emit_counter(
         "assemble_ms",
@@ -1181,6 +1232,133 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
     }
     assembly.emit_diagnostics();
     Ok(())
+}
+
+#[cfg(test)]
+mod phase_marker_tests {
+    use std::cell::RefCell;
+
+    use super::{
+        Effective, InputIdentity, MercBbox, Phase, PhaseMarker, ResumeInput, Start, checkpoint,
+        sort,
+    };
+    use crate::provenance::{CoordinateSource, MembershipSource, PinScope};
+
+    fn resume_input(completion: Option<checkpoint::ChunkCompletion>) -> ResumeInput {
+        let identity = InputIdentity {
+            xxh3_128: crate::ocean::Xxh128::default(),
+            bytes: 0,
+        };
+        let pbf = checkpoint::PbfCheckpoint::new(
+            &MercBbox {
+                min_x: 0.5,
+                min_y: 0.5,
+                max_x: 0.5,
+                max_y: 0.5,
+            },
+            0,
+            identity.xxh3_128,
+            serde_json::Value::Null,
+            sort::ChunkCompression::None,
+            Effective {
+                coordinate_source: CoordinateSource::NodeStore,
+                way_members: MembershipSource::RelationScan,
+                shared_node_pins: PinScope::BlockLocal,
+            },
+        );
+        ResumeInput {
+            checkpoint: checkpoint::Resume { pbf, completion },
+            identity,
+        }
+    }
+
+    fn capture(run: impl FnOnce(&dyn Fn(PhaseMarker))) -> Vec<String> {
+        let markers = RefCell::new(Vec::new());
+        run(&|marker| {
+            let (phase, suffix) = match marker {
+                PhaseMarker::Start(phase) => (phase, "START"),
+                PhaseMarker::End(phase) => (phase, "END"),
+            };
+            let name = match phase {
+                Phase::Phase12 => "PHASE12",
+                Phase::Ocean => "OCEAN",
+                Phase::Sort => "SORT",
+                Phase::Assemble => "ASSEMBLE",
+            };
+            markers.borrow_mut().push(format!("{name}_{suffix}"));
+        });
+        markers.into_inner()
+    }
+
+    fn sequence(start: &Start) -> Vec<String> {
+        capture(|emit| {
+            for phase in [Phase::Phase12, Phase::Ocean, Phase::Sort, Phase::Assemble] {
+                drop(start.phase_span(phase, emit));
+            }
+        })
+    }
+
+    #[test]
+    fn full_marks_all_phases() {
+        assert_eq!(
+            sequence(&Start::Full),
+            [
+                "PHASE12_START",
+                "PHASE12_END",
+                "OCEAN_START",
+                "OCEAN_END",
+                "SORT_START",
+                "SORT_END",
+                "ASSEMBLE_START",
+                "ASSEMBLE_END",
+            ],
+        );
+    }
+
+    #[test]
+    fn ocean_resume_marks_ocean_sort_and_assemble() {
+        assert_eq!(
+            sequence(&Start::ResumeOcean(resume_input(None))),
+            [
+                "OCEAN_START",
+                "OCEAN_END",
+                "SORT_START",
+                "SORT_END",
+                "ASSEMBLE_START",
+                "ASSEMBLE_END",
+            ],
+        );
+    }
+
+    #[test]
+    fn sort_resume_marks_sort_and_assemble() {
+        let completion = checkpoint::ChunkCompletion::new(0, checkpoint::OceanChunks::None);
+        assert_eq!(
+            sequence(&Start::ResumeSort(resume_input(Some(completion)))),
+            ["SORT_START", "SORT_END", "ASSEMBLE_START", "ASSEMBLE_END"],
+        );
+    }
+
+    #[test]
+    fn assemble_resume_marks_assemble() {
+        let completion = checkpoint::ChunkCompletion::new(0, checkpoint::OceanChunks::None);
+        assert_eq!(
+            sequence(&Start::ResumeAssemble(resume_input(Some(completion)))),
+            ["ASSEMBLE_START", "ASSEMBLE_END"],
+        );
+    }
+
+    #[test]
+    fn phase_is_paired_on_error() {
+        let markers = capture(|emit| {
+            let fail = || {
+                let _span = Start::Full.phase_span(Phase::Ocean, emit);
+                Err::<(), _>("ocean failed")
+            };
+            assert_eq!(fail(), Err("ocean failed"));
+        });
+        assert_eq!(markers, ["OCEAN_START", "OCEAN_END"]);
+    }
 }
 
 // ---------------------------------------------------------------------------

@@ -15,10 +15,11 @@ use super::plan::OceanPass;
 use super::plan::PassWindow;
 use super::policy::{FULL_FILL_FEATURE_ID, ocean_params};
 use super::shapefile::Shapefile;
+use crate::debug::RING_CAP;
 use crate::geometry::poly::boolean::{intersect_rect_into, normalize_into};
 use crate::geometry::poly::pyramid::{
-    PyramidEmitKind, PyramidParams, PyramidScratch, PyramidZooms, RingCapError, emit_shape_pyramid,
-    emit_shape_pyramid_cell, split_for_parallel,
+    PyramidEmitKind, PyramidParams, PyramidScratch, PyramidStats, PyramidZooms, RingCapError,
+    emit_shape_pyramid, emit_shape_pyramid_cell, split_for_parallel,
 };
 use crate::geometry::poly::space::{IntRect, PyramidCell, quantize_polygon, shape_bbox};
 use crate::geometry::poly::{IntEmitScratch, Shape, Shapes};
@@ -538,13 +539,15 @@ fn process_ocean_shapefile_inner(
                     &mut acc,
                     flush_if_full,
                 );
-                split_for_parallel(
+                let emission = split_for_parallel(
                     piece,
                     &params,
                     SPLIT_ITEMS_PER_PIECE,
                     &mut scratch,
                     &mut sink,
-                )?
+                );
+                record_ring_cap_stats(emission.stats);
+                emission.result?
             };
             acc.flush(&spill);
             let items = cells
@@ -709,7 +712,7 @@ fn emit_ocean_piece(
             acc,
             after_record,
         );
-        let result = match item.kind {
+        let emission = match item.kind {
             OceanWorkKind::Whole(piece_idx) => {
                 emit_shape_pyramid(&pieces[piece_idx], params, &mut scratch, &mut sink)
             }
@@ -718,9 +721,22 @@ fn emit_ocean_piece(
             }
         };
         std::mem::swap(&mut scratch.int, &mut *int_scratch);
-        result
+        record_ring_cap_stats(emission.stats);
+        emission.result
     })
 }
+
+fn record_ring_cap_stats(stats: PyramidStats) {
+    if stats != PyramidStats::default() {
+        RING_CAP
+            .partitions
+            .fetch_add(stats.ring_cap_partitions, Ordering::Relaxed);
+        RING_CAP
+            .pieces
+            .fetch_add(stats.ring_cap_pieces, Ordering::Relaxed);
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -815,7 +831,8 @@ mod tests {
                 fragment_sink(at, geom, kind);
             },
         )
-        .unwrap();
+        .result
+        .expect("ocean fragment emits");
         drop(fragment_sink);
 
         let mut fill_acc = OceanAcc::new();
@@ -833,7 +850,8 @@ mod tests {
                 fill_sink(at, geom, kind);
             },
         )
-        .unwrap();
+        .result
+        .expect("ocean fill emits");
         drop(fill_sink);
 
         assert!(fragment_kinds.contains(&PyramidEmitKind::Fragment));
@@ -980,7 +998,9 @@ mod tests {
             };
             let mut scratch = PyramidScratch::new();
             for shape in shapes {
-                emit_shape_pyramid(shape, &params, &mut scratch, &mut sink).unwrap();
+                emit_shape_pyramid(shape, &params, &mut scratch, &mut sink)
+                    .result
+                    .expect("ocean shape emits");
             }
             out
         };

@@ -31,12 +31,10 @@ use super::space::{
     shapes_bbox, split_rect, tile_cover,
 };
 use super::{IntEmitScratch, IntPoint, Shape, Shapes};
-use crate::debug::RING_CAP;
 use crate::geometry::polygon::{Area, ExtentUnits, WINDOW_DP_TOL};
 use crate::tile_model::consumer_limits::MAX_FEATURE_RINGS;
 use crate::tiling::MAX_ZOOM;
 use rustc_hash::FxHashSet;
-use std::sync::atomic::Ordering;
 
 // The ocean producer's output from this engine is cached world-wide in the
 // durable ocean artifact (`ocean-build`, keyed by OCEAN_POLICY_VERSION in
@@ -116,6 +114,21 @@ pub(crate) enum PyramidEmitKind {
 /// cannot be swapped at a sink; no wider `TileCoord` type exists because
 /// everything past the sink addresses tiles by `TileId`.
 pub(crate) type PyramidSink<'a> = &'a mut dyn FnMut(PyramidCell, &[u32], PyramidEmitKind);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PyramidStats {
+    /// Normalized shapes successfully partitioned at the ring cap.
+    pub ring_cap_partitions: u64,
+    /// Pieces produced by those partitions.
+    pub ring_cap_pieces: u64,
+}
+
+#[must_use]
+pub(crate) struct PyramidEmission<T> {
+    pub result: Result<T, RingCapError>,
+    /// Includes completed partitions even if a later partition failed.
+    pub stats: PyramidStats,
+}
 
 /// A shape over [`MAX_FEATURE_RINGS`] reached a clip rect too small to split.
 ///
@@ -251,27 +264,37 @@ pub(crate) fn emit_shape_pyramid(
     params: &PyramidParams<'_>,
     scratch: &mut PyramidScratch,
     sink: PyramidSink<'_>,
-) -> Result<(), RingCapError> {
+) -> PyramidEmission<()> {
+    let mut stats = PyramidStats::default();
     if shape_base.is_empty() {
         #[cfg(debug_assertions)]
         scratch.finish_fragments(0);
-        return Ok(());
+        return PyramidEmission {
+            result: Ok(()),
+            stats,
+        };
     }
 
     let mut roots = root_fragments(shape_base, params, scratch).into_iter();
     while let Some((cell, frag)) = roots.next() {
-        if let Err(err) = descend(cell, frag, params, scratch, sink) {
+        if let Err(err) = descend(cell, frag, params, scratch, sink, &mut stats) {
             for (_, frag) in roots {
                 scratch.return_shapes(frag);
             }
             #[cfg(debug_assertions)]
             scratch.finish_fragments(0);
-            return Err(err);
+            return PyramidEmission {
+                result: Err(err),
+                stats,
+            };
         }
     }
     #[cfg(debug_assertions)]
     scratch.finish_fragments(0);
-    Ok(())
+    PyramidEmission {
+        result: Ok(()),
+        stats,
+    }
 }
 
 pub(crate) fn emit_shape_pyramid_cell(
@@ -280,7 +303,8 @@ pub(crate) fn emit_shape_pyramid_cell(
     params: &PyramidParams<'_>,
     scratch: &mut PyramidScratch,
     sink: PyramidSink<'_>,
-) -> Result<(), RingCapError> {
+) -> PyramidEmission<()> {
+    let mut stats = PyramidStats::default();
     // This fragment enters from the parallel frontier and is now ours to recycle.
     #[cfg(debug_assertions)]
     scratch.track_fragment();
@@ -288,11 +312,11 @@ pub(crate) fn emit_shape_pyramid_cell(
         scratch.return_shapes(frag);
         Ok(())
     } else {
-        descend(cell, frag, params, scratch, sink)
+        descend(cell, frag, params, scratch, sink, &mut stats)
     };
     #[cfg(debug_assertions)]
     scratch.finish_fragments(0);
-    result
+    PyramidEmission { result, stats }
 }
 
 pub(crate) fn split_for_parallel(
@@ -301,11 +325,15 @@ pub(crate) fn split_for_parallel(
     target_items: usize,
     scratch: &mut PyramidScratch,
     sink: PyramidSink<'_>,
-) -> Result<Vec<(PyramidCell, Shapes)>, RingCapError> {
+) -> PyramidEmission<Vec<(PyramidCell, Shapes)>> {
+    let mut stats = PyramidStats::default();
     if shape_base.is_empty() {
         #[cfg(debug_assertions)]
         scratch.finish_fragments(0);
-        return Ok(Vec::new());
+        return PyramidEmission {
+            result: Ok(Vec::new()),
+            stats,
+        };
     }
 
     let target = target_items.max(1);
@@ -342,14 +370,17 @@ pub(crate) fn split_for_parallel(
             scratch.return_shapes(frag);
             continue;
         }
-        if let Err(err) = emit_cell(cell, &frag, params, scratch, sink) {
+        if let Err(err) = emit_cell(cell, &frag, params, scratch, sink, &mut stats) {
             scratch.return_shapes(frag);
             for (_, frag) in items {
                 scratch.return_shapes(frag);
             }
             #[cfg(debug_assertions)]
             scratch.finish_fragments(0);
-            return Err(err);
+            return PyramidEmission {
+                result: Err(err),
+                stats,
+            };
         }
         for child in children(cell) {
             let mut child_frag = scratch.take_shapes();
@@ -369,7 +400,10 @@ pub(crate) fn split_for_parallel(
     }
     #[cfg(debug_assertions)]
     scratch.finish_fragments(items.len());
-    Ok(items)
+    PyramidEmission {
+        result: Ok(items),
+        stats,
+    }
 }
 
 fn root_fragments(
@@ -487,6 +521,7 @@ fn descend(
     params: &PyramidParams<'_>,
     scratch: &mut PyramidScratch,
     sink: PyramidSink<'_>,
+    stats: &mut PyramidStats,
 ) -> Result<(), RingCapError> {
     if frag.is_empty() {
         scratch.return_shapes(frag);
@@ -504,7 +539,7 @@ fn descend(
         return Ok(());
     }
 
-    let mut result = emit_cell(cell, &frag, params, scratch, sink);
+    let mut result = emit_cell(cell, &frag, params, scratch, sink, stats);
     if result.is_ok() && cell.z < params.zooms.bottom() {
         for child in children(cell) {
             let mut child_frag = scratch.take_shapes();
@@ -514,7 +549,7 @@ fn descend(
                 buffered_cell_rect_base(params.zooms.grid(), child),
                 &mut child_frag,
             );
-            result = descend(child, child_frag, params, scratch, sink);
+            result = descend(child, child_frag, params, scratch, sink, stats);
             if result.is_err() {
                 break;
             }
@@ -530,6 +565,7 @@ fn emit_cell(
     params: &PyramidParams<'_>,
     scratch: &mut PyramidScratch,
     sink: PyramidSink<'_>,
+    stats: &mut PyramidStats,
 ) -> Result<(), RingCapError> {
     let shift = grid_shift(params.zooms.grid(), cell.z);
     let dp_tol = (params.dp_tol)(cell.z);
@@ -614,7 +650,7 @@ fn emit_cell(
 
         let mut normalized = scratch.take_shapes();
         normalize_into(&mut scratch.int, shape_z, min_area, &mut normalized);
-        let result = emit_normalized(cell, &mut normalized, scratch, sink);
+        let result = emit_normalized(cell, &mut normalized, scratch, sink, stats);
         scratch.return_shapes(normalized);
         result?;
     }
@@ -632,6 +668,7 @@ fn emit_normalized(
     normalized: &mut Shapes,
     scratch: &mut PyramidScratch,
     sink: PyramidSink<'_>,
+    stats: &mut PyramidStats,
 ) -> Result<(), RingCapError> {
     let encode = |scratch: &mut PyramidScratch, shapes: &Shapes, sink: PyramidSink<'_>| {
         for tile_shape in shapes {
@@ -656,6 +693,7 @@ fn emit_normalized(
         normalized,
         buffered_tile_rect(cell.tx, cell.ty),
         &mut capped,
+        stats,
     );
     // Nothing of a failing cell is emitted: the run is about to fail.
     if result.is_ok() {
@@ -674,24 +712,22 @@ fn emit_fragment(sink: PyramidSink<'_>, z: u8, tx: u32, ty: u32, geom: &[u32]) {
 /// Move every shape of `normalized` into `out`, partitioning the ones over
 /// [`MAX_FEATURE_RINGS`] so no emitted shape exceeds the cap. `rect` is the
 /// shapes' clip rect in the same global zoom-z coordinates they are held in.
-/// Partitioning is reported through the `RING_CAP` counters; the result
-/// carries only the impossible indivisible-rect failure.
+/// Count each partition and its pieces once the partition succeeds.
 fn enforce_ring_cap(
     scratch: &mut PyramidScratch,
     normalized: &mut Shapes,
     rect: IntRect,
     out: &mut Shapes,
+    stats: &mut PyramidStats,
 ) -> Result<(), RingCapError> {
     let mut pending = normalized.drain(..);
     let result = pending.try_for_each(|shape| {
         if shape.len() > MAX_FEATURE_RINGS {
             let before = out.len();
             partition_shape_to_ring_cap(scratch, shape, rect, out)?;
-            RING_CAP.partitions.fetch_add(1, Ordering::Relaxed);
-            RING_CAP.pieces.fetch_add(
-                u64::try_from(out.len() - before).unwrap_or(u64::MAX),
-                Ordering::Relaxed,
-            );
+            stats.ring_cap_partitions = stats.ring_cap_partitions.wrapping_add(1);
+            let pieces = u64::try_from(out.len() - before).unwrap_or(u64::MAX);
+            stats.ring_cap_pieces = stats.ring_cap_pieces.wrapping_add(pieces);
         } else {
             out.push(shape);
         }
@@ -1041,6 +1077,7 @@ mod tests {
             emit_shape_pyramid(&shape_base, &params, &mut scratch, &mut |cell, geom, _| {
                 emitted.push((cell, geom.to_vec()));
             })
+            .result
             .expect("emission succeeds");
             for z in 0..=PROPERTY_GRID {
                 assert!(
@@ -1148,6 +1185,7 @@ mod tests {
                     .extend_from_slice(geom);
             },
         )
+        .result
         .expect("emission succeeds");
         out
     }
@@ -1399,6 +1437,7 @@ mod tests {
                 left.insert((z, tx, ty), geom.to_vec());
             },
         )
+        .result
         .expect("emission succeeds");
         emit_shape_pyramid_cell(
             PyramidCell { z: 1, tx: 1, ty: 0 },
@@ -1409,6 +1448,7 @@ mod tests {
                 right.insert((z, tx, ty), geom.to_vec());
             },
         )
+        .result
         .expect("emission succeeds");
 
         let window = IntRect {
@@ -1475,6 +1515,7 @@ mod tests {
                 left.insert((z, tx, ty), geom.to_vec());
             },
         )
+        .result
         .expect("emission succeeds");
         emit_shape_pyramid_cell(
             PyramidCell { z: 1, tx: 1, ty: 0 },
@@ -1485,6 +1526,7 @@ mod tests {
                 right.insert((z, tx, ty), geom.to_vec());
             },
         )
+        .result
         .expect("emission succeeds");
 
         let window = IntRect {
@@ -1536,8 +1578,14 @@ mod tests {
         let mut scratch = PyramidScratch::new();
         let mut normalized: Shapes = vec![input];
         let mut out = Vec::new();
-        enforce_ring_cap(&mut scratch, &mut normalized, rect, &mut out)
-            .expect("a tile rect always splits");
+        enforce_ring_cap(
+            &mut scratch,
+            &mut normalized,
+            rect,
+            &mut out,
+            &mut PyramidStats::default(),
+        )
+        .expect("a tile rect always splits");
         let partitioned = out.len() > 1;
         (out, partitioned)
     }
@@ -1582,10 +1630,12 @@ mod tests {
             max_y: 10,
         };
         let mut out = Vec::new();
+        let mut stats = PyramidStats::default();
 
-        enforce_ring_cap(&mut scratch, &mut normalized, rect, &mut out)
+        enforce_ring_cap(&mut scratch, &mut normalized, rect, &mut out, &mut stats)
             .expect_err("an indivisible rect must refuse");
 
+        assert_eq!(stats, PyramidStats::default());
         assert!(normalized.is_empty());
         assert!(out.is_empty());
         let recycled = scratch.int.take_shape(1);
@@ -1643,6 +1693,34 @@ mod tests {
     }
 
     #[test]
+    fn ring_cap_stats_match_whole_and_split_traversals() {
+        let source = holed_tile_shape(600);
+        let params = params::<0>(1, 0, 1);
+        let mut scratch = PyramidScratch::new();
+        let mut sink = |_, _: &[u32], _| {};
+        let whole = emit_shape_pyramid(&source, &params, &mut scratch, &mut sink);
+        whole.result.expect("whole pyramid emission succeeds");
+        assert_eq!(
+            whole.stats,
+            PyramidStats {
+                ring_cap_partitions: 2,
+                ring_cap_pieces: 4,
+            }
+        );
+
+        let frontier = split_for_parallel(&source, &params, 2, &mut scratch, &mut sink);
+        let mut combined = frontier.stats;
+        assert_eq!(combined.ring_cap_partitions, 1, "the root partitions");
+        for (cell, frag) in frontier.result.expect("frontier preparation succeeds") {
+            let worker = emit_shape_pyramid_cell(cell, frag, &params, &mut scratch, &mut sink);
+            worker.result.expect("frontier emission succeeds");
+            combined.ring_cap_partitions += worker.stats.ring_cap_partitions;
+            combined.ring_cap_pieces += worker.stats.ring_cap_pieces;
+        }
+        assert_eq!(combined, whole.stats);
+    }
+
+    #[test]
     fn empty_pruning_emits_nothing() {
         let params = params::<0>(2, 0, 2);
         let got = collect_pyramid(&Vec::new(), &params);
@@ -1659,12 +1737,14 @@ mod tests {
         };
         let mut prep_scratch = PyramidScratch::new();
         let frontier = split_for_parallel(&source, &params, 2, &mut prep_scratch, &mut sink)
+            .result
             .expect("frontier preparation succeeds");
         assert_eq!(frontier.len(), 1);
 
         let mut worker_scratch = PyramidScratch::new();
         for (cell, frag) in frontier {
             emit_shape_pyramid_cell(cell, frag, &params, &mut worker_scratch, &mut sink)
+                .result
                 .expect("frontier emission succeeds");
         }
         assert!(!worker_scratch.frag_pool.is_empty());

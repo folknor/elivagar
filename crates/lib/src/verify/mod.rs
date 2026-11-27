@@ -14,7 +14,7 @@
 //! an interface.
 
 mod finding;
-pub use finding::{Finding, PaintOrderError, TileFinding};
+pub use finding::{Finding, GeometryLimitError, PaintOrderError, TileFinding};
 use std::sync::Arc;
 mod geometry;
 mod ocean;
@@ -653,35 +653,46 @@ mod tests {
     use super::geometry::MVT_DELTA_LIMIT_SEAM;
     use super::*;
     use crate::archive::{LonLatBbox, MapCenter, PmtilesConfig, PmtilesWriter};
-    use crate::mvt::decode::{self, Words};
+    use crate::mvt::decode::{self, GeometryError, Words};
     use crate::mvt::{Feature, GeomType, LayerBuilder, Value, encode_tile};
     use flate2::Compression;
+    use std::error::Error as _;
 
     fn validate_geometry_commands(
         commands: &[u32],
         geom_type: u8,
         class: ValidationClass,
         raw_byte_len: usize,
-    ) -> Result<(), String> {
+    ) -> Result<(), crate::DecodeError> {
         geometry::validate_geometry(Words::slice(commands), geom_type, class, raw_byte_len)
-            .map_err(|e| e.to_string())
     }
 
-    fn validate_mvt_geometry(data: &[u8], class: ValidationClass) -> Result<(), String> {
-        validate_tile_layers(&parse_checked_tile(data).map_err(|e| e.to_string())?, class)
-            .map_err(|e| e.to_string())
+    fn validate_mvt_geometry(data: &[u8], class: ValidationClass) -> Result<(), Finding> {
+        validate_tile_layers(&parse_checked_tile(data).map_err(Finding::Mvt)?, class)
+    }
+
+    fn geometry_limit(error: &crate::DecodeError) -> Option<&GeometryLimitError> {
+        error.source()?.downcast_ref()
+    }
+
+    // The shared decoder exposes grammar violations as one variant with a
+    // diagnostic string. Check that payload to distinguish the grammar rules.
+    fn assert_grammar_error(error: &crate::DecodeError, reason: &str) {
+        assert!(
+            matches!(
+                error.source().and_then(|cause| cause.downcast_ref::<GeometryError>()),
+                Some(GeometryError::Grammar(message)) if message.contains(reason)
+            ),
+            "{error:?}"
+        );
     }
 
     fn is_full_tile_rect(ring: &[(i32, i32)]) -> bool {
         ocean::is_full_tile_rect_with_extent(ring, MVT_EXTENT)
     }
 
-    fn structure_findings(data: &[u8], class: ValidationClass) -> Vec<String> {
-        build_tile_outcome(data, class, false)
-            .findings
-            .iter()
-            .map(ToString::to_string)
-            .collect()
+    fn structure_findings(data: &[u8], class: ValidationClass) -> Vec<Arc<Finding>> {
+        build_tile_outcome(data, class, false).findings
     }
 
     fn xy_to_tile_id(z: u8, x: u32, y: u32) -> u64 {
@@ -948,7 +959,11 @@ mod tests {
         let err =
             validate_geometry_commands(&[cmd(4, 1)], 2, ValidationClass::for_tile(10, 1), 1000)
                 .expect_err("unknown command id should fail");
-        assert!(err.contains("unknown geometry command id 4"));
+        assert!(matches!(
+            err.source()
+                .and_then(|cause| cause.downcast_ref::<GeometryError>()),
+            Some(GeometryError::UnknownCommand(4))
+        ));
     }
 
     #[test]
@@ -956,7 +971,7 @@ mod tests {
         let err =
             validate_geometry_commands(&[cmd(1, 0)], 2, ValidationClass::for_tile(10, 1), 1000)
                 .expect_err("zero repeat count should fail");
-        assert!(err.contains("zero repeat count"));
+        assert_grammar_error(&err, "zero repeat count");
     }
 
     #[test]
@@ -964,7 +979,7 @@ mod tests {
         let commands = vec![cmd(2, 1), zz(1), zz(0)];
         let err = validate_geometry_commands(&commands, 2, ValidationClass::for_tile(10, 1), 1000)
             .expect_err("LineTo without MoveTo should fail");
-        assert!(err.contains("LineTo must follow MoveTo"));
+        assert_grammar_error(&err, "LineTo must follow MoveTo");
     }
 
     #[test]
@@ -972,7 +987,7 @@ mod tests {
         let commands = vec![cmd(1, 2), zz(0), zz(0), zz(1), zz(1)];
         let err = validate_geometry_commands(&commands, 2, ValidationClass::for_tile(10, 1), 1000)
             .expect_err("linestring MoveTo count other than one should fail");
-        assert!(err.contains("MoveTo count must be 1"));
+        assert_grammar_error(&err, "MoveTo count must be 1");
     }
 
     #[test]
@@ -1009,7 +1024,7 @@ mod tests {
         ];
         let err = decode::decode_polygon_rings(Words::slice(&commands))
             .expect_err("coordinate addition overflow should fail");
-        assert!(err.to_string().contains("coordinate overflows i32"));
+        assert_eq!(err, GeometryError::CoordinateOverflow("x"));
     }
 
     #[test]
@@ -1017,7 +1032,7 @@ mod tests {
         let commands = vec![cmd(1, 2), zz(0), zz(0), zz(1), zz(1)];
         let err = validate_geometry_commands(&commands, 3, ValidationClass::for_tile(10, 1), 1000)
             .expect_err("polygon MoveTo count != 1 should fail");
-        assert!(err.contains("MoveTo count must be 1"));
+        assert_grammar_error(&err, "MoveTo count must be 1");
     }
 
     #[test]
@@ -1025,7 +1040,7 @@ mod tests {
         let commands = vec![cmd(1, 1), zz(0), zz(0), cmd(7, 1)];
         let err = validate_geometry_commands(&commands, 2, ValidationClass::for_tile(10, 1), 1000)
             .expect_err("ClosePath in non-polygon should fail");
-        assert!(err.contains("ClosePath in non-polygon"));
+        assert_grammar_error(&err, "ClosePath in non-polygon");
     }
 
     #[test]
@@ -1033,7 +1048,7 @@ mod tests {
         let commands = vec![cmd(1, 1), zz(0), zz(0), cmd(7, 1)];
         let err = validate_geometry_commands(&commands, 3, ValidationClass::for_tile(10, 1), 1000)
             .expect_err("polygon ClosePath without enough points should fail");
-        assert!(err.contains("too few points"));
+        assert_grammar_error(&err, "too few points");
     }
 
     #[test]
@@ -1050,7 +1065,7 @@ mod tests {
         ];
         let err = validate_geometry_commands(&commands, 3, ValidationClass::for_tile(10, 1), 1000)
             .expect_err("polygon without ClosePath should fail");
-        assert!(err.contains("missing ClosePath"));
+        assert_grammar_error(&err, "missing ClosePath");
     }
 
     #[test]
@@ -1071,7 +1086,29 @@ mod tests {
         ];
         let err = validate_geometry_commands(&commands, 2, ValidationClass::for_tile(10, 1), 1000)
             .expect_err("absolute coordinate limit should fail");
-        assert!(err.contains("exceeds absolute limit"));
+        assert!(matches!(
+            geometry_limit(&err),
+            Some(GeometryLimitError::Coordinate {
+                x: 196_608,
+                y: 0,
+                limit: 131_072,
+            })
+        ));
+    }
+
+    #[test]
+    fn geometry_rejects_command_count_above_byte_budget() {
+        let commands = [cmd(1, 2), zz(0), zz(0), zz(1), zz(1)];
+        let err = validate_geometry_commands(&commands, 1, ValidationClass::for_tile(10, 1), 2)
+            .expect_err("point count above the byte budget should fail");
+        assert!(matches!(
+            geometry_limit(&err),
+            Some(GeometryLimitError::CommandCount {
+                command: "MoveTo",
+                count: 2,
+                limit: 1,
+            })
+        ));
     }
 
     #[test]
@@ -1086,8 +1123,14 @@ mod tests {
         // Seam tile fails.
         let err = validate_geometry_commands(&commands, 2, ValidationClass::for_tile(4, 0), 1000)
             .expect_err("seam tile should reject 20k delta");
-        assert!(err.contains("suspicious geometry delta"));
-        assert!(err.contains(&MVT_DELTA_LIMIT_SEAM.to_string()));
+        assert!(matches!(
+            geometry_limit(&err),
+            Some(GeometryLimitError::Delta {
+                dx: 20_000,
+                dy: 0,
+                limit: MVT_DELTA_LIMIT_SEAM,
+            })
+        ));
     }
 
     #[test]
@@ -1150,9 +1193,12 @@ mod tests {
             .expect("pair includes a seam tile");
         let error = &report.tile_errors[0];
         assert_eq!((error.z, error.x, error.y), (2, seam_tile.0, seam_tile.1));
-        assert!(
-            matches!(&*error.finding, Finding::Geometry { layer, feature: 0, .. } if layer == "water_lines")
-        );
+        assert!(matches!(
+            error.finding.as_ref(),
+            Finding::Geometry { layer, feature: 0, cause }
+                if layer == "water_lines"
+                    && matches!(geometry_limit(cause), Some(GeometryLimitError::Delta { .. }))
+        ));
     }
 
     #[test]
@@ -1213,9 +1259,12 @@ mod tests {
         assert_eq!(report.tile_errors.len(), 2);
         for (error, &(x, y)) in report.tile_errors.iter().zip(pair) {
             assert_eq!((error.z, error.x, error.y), (2, x, y));
-            assert!(
-                matches!(&*error.finding, Finding::Geometry { layer, feature: 0, .. } if layer == "water_lines")
-            );
+            assert!(matches!(
+                error.finding.as_ref(),
+                Finding::Geometry { layer, feature: 0, cause }
+                    if layer == "water_lines"
+                        && matches!(geometry_limit(cause), Some(GeometryLimitError::Delta { .. }))
+            ));
         }
     }
 
@@ -1224,7 +1273,14 @@ mod tests {
         let tile = land_tile(&["forest", "residential"]);
         let err = validate_mvt_geometry(&tile, ValidationClass::for_tile(11, 1))
             .expect_err("forest before residential must fail paint order validation");
-        assert!(err.contains("paint rank 0 follows 5"));
+        assert!(matches!(
+            err,
+            Finding::PaintOrder {
+                layer,
+                feature: 1,
+                cause: PaintOrderError::DecreasingRank { rank: 0, previous: 5 },
+            } if layer == "land"
+        ));
     }
 
     #[test]
@@ -1255,7 +1311,14 @@ mod tests {
         );
         assert_eq!(findings.len(), 1, "{findings:?}");
         assert!(
-            findings[0].starts_with("[land] feat 1: paint rank"),
+            matches!(
+                findings[0].as_ref(),
+                Finding::PaintOrder {
+                    layer,
+                    feature: 1,
+                    cause: PaintOrderError::DecreasingRank { .. },
+                } if layer == "land"
+            ),
             "{findings:?}"
         );
     }
@@ -1283,7 +1346,18 @@ mod tests {
                 }
                 let tile = encode_tile(&[&layer]);
                 let result = validate_mvt_geometry(&tile, ValidationClass::for_tile(14, 1));
-                assert_eq!(result.is_err(), bridge_first, "{name}: {result:?}");
+                assert!(
+                    match &result {
+                        Err(Finding::PaintOrder {
+                            layer,
+                            feature: 1,
+                            cause: PaintOrderError::DecreasingRank { .. },
+                        }) => bridge_first && layer == name,
+                        Ok(()) => !bridge_first,
+                        _ => false,
+                    },
+                    "{name}: {result:?}"
+                );
             }
         }
     }
@@ -1298,10 +1372,14 @@ mod tests {
         foreign.extend_from_slice(&[8, 1]);
         let mut truncated = clean;
         truncated.push(0x80);
-        for tile in [foreign, truncated] {
+        for (tile, locus) in [(foreign, "MVT tile"), (truncated, "read tile tag")] {
             let findings = structure_findings(&tile, class);
             assert_eq!(findings.len(), 1, "{tile:?}");
-            assert!(findings[0].starts_with("MVT decode failed"));
+            assert!(matches!(
+                findings[0].as_ref(),
+                Finding::Mvt(cause)
+                    if cause.kind() == crate::DecodeErrorKind::Malformed && cause.locus() == locus
+            ));
         }
     }
 
@@ -1319,6 +1397,13 @@ mod tests {
         let tile = encode_tile(&[&layer]);
         let err = validate_mvt_geometry(&tile, ValidationClass::for_tile(11, 1))
             .expect_err("mistyped kind must fail closed");
-        assert!(err.contains("kind attribute is not a string"));
+        assert!(matches!(
+            err,
+            Finding::PaintOrder {
+                layer,
+                feature: 0,
+                cause: PaintOrderError::WrongAttributeType { attribute, expected: "string" },
+            } if layer == "land" && attribute == "kind"
+        ));
     }
 }
