@@ -3,10 +3,10 @@
 //! containing outer. Ambiguous cuts fall back to the general overlay.
 
 use super::boolean::intersect_rect_into;
-use super::ring::{contour_area_is_below, point_in_contour, signed_area_2x};
+use super::ring::{point_in_contour, signed_area_2x};
 use super::space::{Axis, IntRect, copy_shape_into, shape_bbox};
 use super::{Contour, IntEmitScratch, IntPoint, Shape, Shapes};
-use crate::geometry::polygon::{self, Area, RingOrientation};
+use crate::geometry::polygon::{self, Area, Area2x, RingOrientation};
 
 /// Cut a fragment set against an axis-aligned rect (Spec 4 Landing 3,
 /// pulled forward after profiling showed the general boolean dominating the
@@ -90,7 +90,10 @@ fn clip_shape_rect_fast(shape: &Shape, rect: IntRect, out: &mut Shapes) -> bool 
             return true;
         }
     }
-    outers.retain(|r| r.len() >= 3 && !contour_area_is_below(r, Area::ONE));
+    // Match the exact clip's zero area floor while still rejecting degenerate
+    // rings. Use doubled area so half-unit contours reach the zoom's filter.
+    let has_area = |ring: &Contour| signed_area_2x(ring) != Area2x::ZERO;
+    outers.retain(has_area);
     if outers.is_empty() {
         return true;
     }
@@ -111,11 +114,7 @@ fn clip_shape_rect_fast(shape: &Shape, rect: IntRect, out: &mut Shapes) -> bool 
                 break;
             }
         }
-        holes.extend(
-            parts
-                .into_iter()
-                .filter(|r| r.len() >= 3 && !contour_area_is_below(r, Area::ONE)),
-        );
+        holes.extend(parts.into_iter().filter(has_area));
     }
 
     // Enforce role winding (reconnection preserves geometry, not
@@ -530,6 +529,30 @@ mod tests {
     }
 
     #[test]
+    fn fast_rect_clip_keeps_half_unit_outer() {
+        assert_fast_clip_triangle(1);
+    }
+
+    #[test]
+    fn fast_rect_clip_keeps_unit_area_outer() {
+        assert_fast_clip_triangle(2);
+    }
+
+    fn assert_fast_clip_triangle(height: i32) {
+        let rect = IntRect {
+            min_x: 0,
+            min_y: -1,
+            max_x: 8,
+            max_y: 8,
+        };
+        let subject = shape(&[(-1, 0), (1, 0), (-1, 2 * height)], &[]);
+        let expected = shape(&[(0, 0), (1, 0), (0, height)], &[]);
+        let mut fast = Vec::new();
+        assert!(clip_shape_rect_fast(&subject, rect, &mut fast));
+        assert_eq!(fast, vec![expected]);
+    }
+
+    #[test]
     fn seeded_rectilinear_clips_match_boolean_exactly() {
         let mut state = 0x68ba_ce9d_4071_b735;
         let mut scratch = IntEmitScratch::new();
@@ -542,6 +565,8 @@ mod tests {
             let arm = 16 + offset();
             let width = stem + 16 + offset();
             let height = arm + 16 + offset();
+            // The half-unit hole sits strictly inside every generated rect.
+            let tiny_hole = [(x + 13, y + 13), (x + 13, y + 14), (x + 14, y + 13)];
             let subject = shape(
                 &[
                     (x, y),
@@ -551,7 +576,7 @@ mod tests {
                     (x + stem, y + height),
                     (x, y + height),
                 ],
-                &[],
+                &[&tiny_hole],
             );
             let rect = IntRect {
                 min_x: x + 1 + offset(),
@@ -559,10 +584,16 @@ mod tests {
                 max_x: x + stem + 1 + offset(),
                 max_y: y + arm + 1 + offset(),
             };
-            // Axis-aligned edges give integral crossings, so there is no rounding allowance.
+            // The cut edges are axis-aligned, so crossings are integral.
             let mut fast = Vec::new();
             assert!(clip_shape_rect_fast(&subject, rect, &mut fast));
             intersect_rect_into(&mut scratch, &subject, rect, Area::ZERO, &mut exact);
+            // XOR true area floors a half-unit difference to zero.
+            for clipped in [&exact, &fast] {
+                assert_eq!(clipped.len(), 1, "rect {rect:?}");
+                assert_eq!(clipped[0].len(), 2, "rect {rect:?}");
+                assert_eq!(signed_area_2x(&clipped[0][1]).get(), -1, "rect {rect:?}");
+            }
             assert_eq!(xor_shapes_area(&fast, &exact), 0, "rect {rect:?}");
         }
     }

@@ -43,7 +43,6 @@ pub(crate) struct Area(u128);
 
 impl Area {
     pub(crate) const ZERO: Self = Self(0);
-    pub(crate) const ONE: Self = Self(1);
 
     pub(crate) const fn from_u64(value: u64) -> Self {
         Self(value as u128)

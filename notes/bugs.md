@@ -55,15 +55,6 @@ ticket's credit until the memory it admitted is actually released.
 
 # Polygon engine
 
-## BUG-014 - The fast rectangle clipper drops tiny contours the exact path keeps
-
-Reported by the pyramid hunter. `clip_shape_rect_fast` drops outer and hole
-contours below `Area::ONE` while the exact fallback clips with `Area::ZERO`
-(`pyramid.rs`). Integer true area floors doubled area over two
-(`geometry/polygon.rs`), so a nondegenerate triangle with doubled area 1 is
-discarded on the fast path, and a tiny hole can vanish from base-grid
-descendant geometry before the requested zoom's area policy runs.
-
 ## BUG-015 - Window thinning drops source-junction pins
 
 Reported by the pyramid hunter. The first simplification pass pins
