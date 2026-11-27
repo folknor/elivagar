@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The ocean artifact policy version is now 9. Rebuild any world ocean
+  artifact with `elivagar ocean-build`: v8 artifacts are refused. The
+  polygon snapping change below altered ocean tiles without a version
+  bump, so v8 artifacts built before and after it could not be told
+  apart.
+
 - `--compression-level` above 9 with gzip is now a configuration error
   instead of a panic, and brotli encoder failures are reported instead
   of dropped. A PBF that repeats a way id is rejected with the id named,

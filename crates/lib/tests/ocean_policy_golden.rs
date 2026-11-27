@@ -15,9 +15,11 @@ struct OceanGolden {
 // version so a reviewed ocean output change updates the pair in one place.
 // The 50 m fixture is smaller than a buffered tile at every built zoom (0-14),
 // so it never emits a full fill. Changing the reserved full-fill ID therefore
-// leaves this digest unchanged.
+// leaves this digest unchanged. The fixture is also too simple to exercise
+// overlay snapping, so the v9 snapping port left the digest unchanged too:
+// a passing digest does not prove a polygon-engine change is ocean-neutral.
 const OCEAN_GOLDEN: OceanGolden = OceanGolden {
-    policy_version: 8,
+    policy_version: 9,
     archive_xxh3_128: "8170f01181cbd2b70241c8a7cb41cb90",
 };
 

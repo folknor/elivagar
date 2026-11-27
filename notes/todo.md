@@ -32,16 +32,6 @@ assemble and close" section of reference/performance.md).
   count or capacity can be capped without giving back the fault savings;
   persistent workers may make the buffers per-worker for free.
 
-## Rebuild the world ocean artifact after the i_overlay 9.2.0 snapping port
-
-The overlay engine's snapping now follows i_overlay 9.2.0, but
-`data/ocean-tiles.pmtiles` was built by the old engine. Extract-computed
-boundary-band ocean uses the new snapping while artifact-served interior
-tiles do not. Both are valid output; the mismatch only matters for
-consistency at the band edge. A rebuild forces a corpus rotation with
-`--rotate`, so fold it into the next shapefile release unless the band
-edge shows a visible seam.
-
 # Leftovers from moving the elivagar tooling out of brokkr
 
 Small items left after the in-tree crates took over from brokkr's elivagar

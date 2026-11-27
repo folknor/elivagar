@@ -57,7 +57,15 @@ use crate::geometry::polygon::{Area, Area2x, ExtentUnits, MIN_POLY_AREA_AREA, RE
 /// IDs. Canonical zero IDs could alias piece 0 fragments when slightly
 /// overlapping source cells contribute to the same tile. Existing artifacts
 /// must be rebuilt before use.
-pub const OCEAN_POLICY_VERSION: u32 = 8;
+///
+/// v9: the overlay engine's snapping follows i_overlay 9.2.0 (a rounded
+/// crossing near its exact position stays pure instead of snapping to a
+/// segment end; axis-aligned crossings round instead of truncating). That
+/// port changed ocean tile bytes but shipped without a bump, so v8
+/// artifacts built before and after it shared one key with different
+/// content - found when a rebuilt v8 artifact disagreed with the
+/// artifact-active corpus baseline it key-matched. Rebuild, then rotate.
+pub const OCEAN_POLICY_VERSION: u32 = 9;
 
 pub(crate) const OCEAN_DP_TOL_PX: i64 = RENDER_PX.get();
 // This remains 256 in doubled-area units, which is true Area(128). The
