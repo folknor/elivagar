@@ -109,4 +109,25 @@ repair, and the boolean dominated descent before the fast path), and a
 corner-mismatch counter as a gate on the fix (misses suppressed crossings,
 ties and incidence changes).
 
+## Three ocean-changing rect-clip landings have had no visual check
+
+The human visual check is one of the two standing ocean gates (AGENTS.md
+"Oracle discipline"), and none of the three rect-clip landings that bumped
+OCEAN_POLICY_VERSION has had it: 868d534 (v12, hole ownership deferred to
+the boolean), 4f4a038 (v13, per-pass snap certificate) and 7514b47 (v14,
+one-sided sweep base). Each rebuilt the world artifact and rotated the
+denmark corpus on earcut, ring-cap and regress evidence alone; the regress
+reads were 373 tiles for v12, and 15,878 and 15,511 tiles with about
+18,000 structural moves each for v13 and v14, mostly ocean, with ocean displacements up to
+about 4300 units at z12 to z14 and tens of ocean features unmatched. The
+debt was recorded only in the untracked spar session ledger, so nothing in
+the repository or bz carried it. elivagar#6 is the open visual check of the
+wave 7 band change, a different change, and does not mention these.
+
+To check: render the most-moved ocean tiles of the current denmark build
+against a surviving archive from before each change (the v13 world
+artifact is retained beside the current one; older ones are not) with `brokkr run elivagar -- svg`, ocean layer, and look for seam
+wedges, holes poking out of shells, lost or doubled fill at cut lines.
+`regress --overlay` with `overlay-rank.mjs` ranks the pairs.
+
 ---
