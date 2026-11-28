@@ -242,9 +242,7 @@ mod tests {
         let records = [encode_feature(7, geometry.view(), &[0])];
         let model = compile_fixture(&records);
         let bytes = super::encode_tile(&[&model]).expect("encode typed multipolygon");
-        let parsed = parse_decoded_layers(&bytes).expect("decode MLT");
-        let decoded =
-            mlt_core::geojson::FeatureCollection::from_layers(parsed).expect("to features");
+        let decoded = to_features(&bytes).expect("to features");
         let Geometry::MultiPolygon(polygons) = &decoded.features[0].geometry else {
             panic!("expected multipolygon");
         };
@@ -259,10 +257,25 @@ mod tests {
     fn parse_decoded_layers<'a>(
         encoded: &'a [u8],
     ) -> mlt_core::MltResult<Vec<mlt_core::ParsedLayer<'a>>> {
+        Ok(decode_layers(encoded)?.0)
+    }
+
+    /// Decoded layers plus the decoder that decoded them. Since mlt-core 0.24
+    /// `FeatureCollection::from_layers` takes that decoder, so the string copies
+    /// it makes count against the same memory budget as the decode.
+    fn decode_layers(
+        encoded: &[u8],
+    ) -> mlt_core::MltResult<(Vec<mlt_core::ParsedLayer<'_>>, mlt_core::Decoder)> {
         let mut parser = mlt_core::Parser::default();
         let layers = parser.parse_layers(encoded)?;
         let mut decoder = mlt_core::Decoder::default();
-        decoder.decode_all(layers)
+        let decoded = decoder.decode_all(layers)?;
+        Ok((decoded, decoder))
+    }
+
+    fn to_features(encoded: &[u8]) -> mlt_core::MltResult<mlt_core::geojson::FeatureCollection> {
+        let (layers, mut decoder) = decode_layers(encoded)?;
+        mlt_core::geojson::FeatureCollection::from_layers(layers, &mut decoder)
     }
 
     fn point_geom() -> Vec<u32> {
@@ -541,10 +554,13 @@ mod tests {
             .collect();
 
         let encoded = encode_fixture(&layer).expect("mlt encode should succeed");
-        let parsed = parse_decoded_layers(&encoded).expect("mlt parse should succeed");
-        assert_eq!(parsed.len(), 1);
-        let fc = mlt_core::geojson::FeatureCollection::from_layers(parsed)
-            .expect("feature collection conversion");
+        assert_eq!(
+            parse_decoded_layers(&encoded)
+                .expect("mlt parse should succeed")
+                .len(),
+            1
+        );
+        let fc = to_features(&encoded).expect("feature collection conversion");
         assert_eq!(fc.features.len(), expected_by_id.len());
 
         for got in &fc.features {
@@ -583,8 +599,7 @@ mod tests {
             let encoded = encode_fixture(&layer).expect("valid fixture");
             let parsed = parse_decoded_layers(&encoded).expect("valid fixture");
             assert_eq!(parsed.len(), 1, "fixture {}", fixture.id);
-            let fc =
-                mlt_core::geojson::FeatureCollection::from_layers(parsed).expect("valid fixture");
+            let fc = to_features(&encoded).expect("valid fixture");
             assert_eq!(fc.features.len(), 1, "fixture {}", fixture.id);
             let got = geometry_name(&fc.features[0].geometry);
             let view = crate::test_support::typed_geometry(

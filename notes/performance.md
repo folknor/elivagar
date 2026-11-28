@@ -634,9 +634,11 @@ encode-write hunter.
 tile model, builds nested owned `geo_types` from typed geometry, builds an owned
 `TileLayer`, and for every feature loops over every column scanning the
 feature's tags for that column's value; mlt-core then stages it back into
-columns. mlt-core 0.22's `LayerWriter` already takes borrowed strings, typed
-property columns, flat coordinate and part storage, feature ids, ring writers
-and buffer reset. Map schema key ids to property handles once, write each
+columns. mlt-core's `LayerWriter` (checked at 0.24) already takes borrowed
+strings, typed property columns, flat coordinate and part storage, feature ids,
+exterior-ring and hole writers and buffer reset, and is documented and tested
+to encode exactly as the same features in a `TileLayer` would, so the switch
+should be byte-neutral under the same `EncoderConfig`. Map schema key ids to property handles once, write each
 feature's properties once, decode geometry straight to the flat form. Keep
 column order, feature order, id handling, polygon grouping and encoder profile.
 Polygon structure now arrives from typed geometry, so no winding
