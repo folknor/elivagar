@@ -94,10 +94,13 @@ impl LandKind {
             | PlantNursery
             | GreenhouseHorticulture
             | RecreationGround
-            | VillageGreen => 10,
+            | VillageGreen
+            | Sand
+            | Beach => 10,
             Park | GolfCourse | Garden | Playground | MiniatureGolf | Grass | BareRock | Scree
-            | Shingle | Sand | Beach | Grassland | Heath | Scrub | Bog | Marsh | StringBog
-            | Swamp | WetMeadow => 11,
+            | Shingle | Grassland | Heath | Scrub | Bog | Marsh | StringBog | Swamp | WetMeadow => {
+                11
+            }
             Cliff => 12,
             Cemetery | GraveYard => 13,
         }
@@ -397,8 +400,8 @@ mod land_kind_tests {
             ("bare_rock", 3, 11),
             ("scree", 3, 11),
             ("shingle", 3, 11),
-            ("sand", 3, 11),
-            ("beach", 3, 11),
+            ("sand", 3, 10),
+            ("beach", 3, 10),
             ("grassland", 3, 11),
             ("heath", 3, 11),
             ("scrub", 3, 11),

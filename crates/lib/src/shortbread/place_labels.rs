@@ -7,9 +7,8 @@ use super::{has_name, parse_i64};
 use smallvec::smallvec;
 
 wire_kinds! {
-    /// `kind` of place_labels. `capital` and `state_capital` are reachable
-    /// only from `place=city`; a capital town, village or hamlet keeps its
-    /// place kind and takes only the capital zoom.
+    /// `kind` of place_labels. `capital` and `state_capital` replace the
+    /// place kind of a capital city, town, village or hamlet.
     pub(super) enum PlaceKind {
         Capital = "capital",
         StateCapital = "state_capital",
@@ -64,28 +63,58 @@ fn place_label_info(tags: &Tags<'_>, place: &str) -> Option<(PlaceKind, u8, i64)
     let is_capital = tags.has_value("capital", "yes");
     let is_state_capital = tags.has_value("capital", "4");
 
-    match place {
-        "city" => {
-            let kind = if is_capital {
-                K::Capital
-            } else if is_state_capital {
-                K::StateCapital
-            } else {
-                K::City
-            };
-            let zoom = if is_capital || is_state_capital { 4 } else { 6 };
-            Some((kind, zoom, 100_000))
+    // Shortbread 1.0 gives city, town, village and hamlet alike kind
+    // `capital` with capital=yes and `state_capital` with capital=4, both
+    // from z4; the place keeps only its population default. `yes` wins
+    // when a malformed input carries both values.
+    let (kind, zoom, population) = match place {
+        "city" => (K::City, 6, 100_000),
+        "town" => (K::Town, 7, 5_000),
+        "village" => (K::Village, 10, 100),
+        "hamlet" => (K::Hamlet, 10, 50),
+        "suburb" => return Some((K::Suburb, 10, 1_000)),
+        "quarter" => return Some((K::Quarter, 10, 500)),
+        "neighbourhood" => return Some((K::Neighbourhood, 10, 100)),
+        "isolated_dwelling" => return Some((K::IsolatedDwelling, 10, 5)),
+        "farm" => return Some((K::Farm, 10, 5)),
+        "island" => return Some((K::Island, 10, 0)),
+        "locality" => return Some((K::Locality, 10, 0)),
+        _ => return None,
+    };
+    if is_capital {
+        Some((K::Capital, 4, population))
+    } else if is_state_capital {
+        Some((K::StateCapital, 4, population))
+    } else {
+        Some((kind, zoom, population))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capitals_of_every_settlement_place_take_the_capital_kind_and_z4() {
+        for (place, population) in [
+            ("city", 100_000),
+            ("town", 5_000),
+            ("village", 100),
+            ("hamlet", 50),
+        ] {
+            for (value, kind) in [("yes", PlaceKind::Capital), ("4", PlaceKind::StateCapital)] {
+                let tags = Tags(&[("place", place), ("capital", value)]);
+                assert_eq!(
+                    place_label_info(&tags, place),
+                    Some((kind, 4, population)),
+                    "{place} capital={value}"
+                );
+            }
         }
-        "town" => Some((K::Town, if is_capital { 4 } else { 7 }, 5_000)),
-        "village" => Some((K::Village, if is_capital { 4 } else { 10 }, 100)),
-        "hamlet" => Some((K::Hamlet, if is_capital { 4 } else { 10 }, 50)),
-        "suburb" => Some((K::Suburb, 10, 1_000)),
-        "quarter" => Some((K::Quarter, 10, 500)),
-        "neighbourhood" => Some((K::Neighbourhood, 10, 100)),
-        "isolated_dwelling" => Some((K::IsolatedDwelling, 10, 5)),
-        "farm" => Some((K::Farm, 10, 5)),
-        "island" => Some((K::Island, 10, 0)),
-        "locality" => Some((K::Locality, 10, 0)),
-        _ => None,
+        let suburb = Tags(&[("place", "suburb"), ("capital", "4")]);
+        assert_eq!(
+            place_label_info(&suburb, "suburb"),
+            Some((PlaceKind::Suburb, 10, 1_000))
+        );
     }
 }

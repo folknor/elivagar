@@ -156,8 +156,12 @@ fn street_match(tags: &Tags<'_>) -> Option<(StreetKind, u8)> {
         &[
             ("highway", "motorway", (Road(C::Motorway), 5)),
             ("highway", "trunk", (Road(C::Trunk), 6)),
-            ("highway", "motorway_link", (Link(LinkClass::Motorway), 9)),
-            ("highway", "trunk_link", (Link(LinkClass::Trunk), 9)),
+            // Shortbread 1.0 lists "Motorways and their links" at 5+ and
+            // "Trunk roads and their links" at 6+: every link class shares
+            // its parent's zoom. The `link` attribute itself only appears
+            // from z11, so below that a ramp reads as its parent road.
+            ("highway", "motorway_link", (Link(LinkClass::Motorway), 5)),
+            ("highway", "trunk_link", (Link(LinkClass::Trunk), 6)),
             ("highway", "primary", (Road(C::Primary), 8)),
             ("highway", "primary_link", (Link(LinkClass::Primary), 8)),
             ("highway", "secondary", (Road(C::Secondary), 9)),

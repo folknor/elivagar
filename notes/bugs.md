@@ -59,17 +59,6 @@ needs a source-closure input beside `OsmGeomType`, threaded to both the
 area-tag rule in `match_element` and the boundaries matcher's `own_line`
 check (which must keep a boundary relation's line on such a member).
 
-## BUG-073 - Four sample-schema zoom overrides are pinned as divergences with no recorded decision
-
-`shortbread/fixture_tests.rs` `expected_zoom` replaces the sample schema's
-override zoom with the profile's for `water_polygons_labels` (always 14),
-`streets` `motorway_link` and `trunk_link` (9), `land` natural `beach` and
-`sand` (11), and `place_labels` with `capital=4` (town 7, city the fixture
-zoom, otherwise 10). The strict-harness settlement adjudicated the
-divergences the spec examples exposed against the Shortbread 1.0 text,
-but not these: each needs the same check (text wins over the sample),
-then either a profile fix or a comment at the pin saying why it stays.
-
 ## BUG-074 - The railway table in the spec-divergence note misstates narrow_gauge with service
 
 `notes/website-spec-divergences.md` gives elivagar z10 for `narrow_gauge`
@@ -89,6 +78,15 @@ and the line merger can join lines from different strata into one feature
 before any sort sees them. The order has to reach the sort key or the
 merge grouping, for example as a paint rank derived from the clamped
 `layer` value.
+
+## BUG-077 - water_polygons_labels advertises z4 in metadata but emits from z14
+
+`shortbread/mod.rs` declares `WaterPolygonsLabels` with `min_zoom = 4`,
+while its matcher floors every label at z14 with `zoom_floor(14)`. The
+archive metadata's vector_layers entry therefore claims z4-z14 for a layer
+that never has a feature below z14. Either the descriptor should say 14 or
+the descriptor's min_zoom should be derived from what its matcher can
+produce; changing it alters archive metadata and so the corpus contract.
 ---
 
 # Emission and lines

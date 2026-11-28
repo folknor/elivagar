@@ -167,25 +167,18 @@ fn has_tag(case: &[Tag<'_>], key: &str, value: &str) -> bool {
     case.iter().any(|(k, v)| *k == key && v.as_ref() == value)
 }
 
-fn expected_zoom(layer: Layer, case: &[Tag<'_>], zoom: u8) -> u8 {
+/// The one sample-schema zoom override the profile deliberately does not
+/// follow. The sample gives water_polygons_labels the `water_zoom_overrides`
+/// anchor it shares with water_polygons, where it raises dock and canal from
+/// the z4 default to z10; on the label layer, default z14, the same anchor
+/// lowers them to z10 instead. Shortbread 1.0 states no zoom for this layer
+/// and Tilemaker's Shortbread config labels all water polygons from z14, so
+/// the profile floors every water polygon label at z14. Every other override
+/// is followed as written, Shortbread 1.0 agreeing with the sample on link
+/// roads, sand and beach, and capitals of every settlement place.
+fn expected_zoom(layer: Layer, zoom: u8) -> u8 {
     match layer {
         Layer::WaterPolygonsLabels => 14,
-        Layer::Streets
-            if has_tag(case, "highway", "motorway_link")
-                || has_tag(case, "highway", "trunk_link") =>
-        {
-            9
-        }
-        Layer::Land if has_tag(case, "natural", "beach") || has_tag(case, "natural", "sand") => 11,
-        Layer::PlaceLabels if has_tag(case, "capital", "4") => {
-            if has_tag(case, "place", "town") {
-                7
-            } else if has_tag(case, "place", "city") {
-                zoom
-            } else {
-                10
-            }
-        }
         _ => zoom,
     }
 }
@@ -215,7 +208,7 @@ fn check_zoom_overrides(layer: Layer, geom: OsmGeomType, min_zoom: &Value, inclu
             let hit = require_layer_match(layer, geom, &case, area);
             assert_eq!(
                 hit.min_zoom,
-                expected_zoom(layer, &case, zoom),
+                expected_zoom(layer, zoom),
                 "{layer:?} {geom:?}: {case:?}",
             );
         }

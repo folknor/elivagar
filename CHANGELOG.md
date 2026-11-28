@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Three zooms now follow Shortbread 1.0. `motorway_link` and
+  `trunk_link` appear in `streets` with their parent road, from z5 and z6
+  rather than z9. `natural=sand` and `natural=beach` appear in `land` from
+  z10 rather than z11. A town, village or hamlet tagged `capital=yes` or
+  `capital=4` takes kind `capital` or `state_capital` and appears from
+  z4, as a city already did; `capital=4` previously left it at its place
+  zoom and kind. Water polygon labels stay at z14 throughout: the
+  Shortbread text gives that layer no zoom.
+
 - A way is closed when its first and last node are the same node, as in
   Planetiler's OSM reader, rather than when its endpoint coordinates
   coincide. A way whose two distinct end nodes share a location is now an
