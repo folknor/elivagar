@@ -13,47 +13,29 @@ fn zxy(tile_id: TileId) -> (u8, u32, u32) {
 fn antimeridian_wrapped_line_emits_both_seam_tiles_without_duplicates() {
     let m = test_layer_match(Layer::Streets, GeomExpect::Line);
     let coords = vec![Point { x: 0.995, y: 0.25 }, Point { x: 1.005, y: 0.25 }];
-    let bbox = merc_bbox(&coords);
+    let ctx = EmitCtx {
+        window: ZoomRange::new(1, 1).expect("z1 window"),
+        fanout_caps: &[None; Layer::count()],
+        polygon_simplify_factor: 1.0,
+    };
     let mut records = Vec::new();
-    let mut scratch = LineEmitScratch::new();
-    for shift in way_world_shifts(&bbox, CopyReach::line(1)) {
-        if shift == 0.0 {
-            let _ = emit_line_feature(
-                7001,
-                &coords,
-                &[],
-                false,
-                line_is_closed(&coords),
-                false,
-                &m,
-                1,
-                1,
-                &mut records,
-                &mut scratch,
-            );
-        } else {
-            let shifted: Vec<Point> = coords
-                .iter()
-                .map(|p| Point {
-                    x: p.x + shift,
-                    y: p.y,
-                })
-                .collect();
-            let _ = emit_line_feature(
-                7001,
-                &shifted,
-                &[],
-                false,
-                line_is_closed(&shifted),
-                false,
-                &m,
-                1,
-                1,
-                &mut records,
-                &mut scratch,
-            );
-        }
-    }
+    emit_match(
+        7001,
+        FeatureGeometry::Way {
+            coords: &coords,
+            pins: &[],
+            line_start_required: false,
+            crosses_seam: true,
+            line: &mut LineEmitScratch::new(),
+            polygon: &mut PolygonEmitScratch::new(),
+            fanout: &mut FanoutStats::new(),
+        },
+        &m,
+        &ctx,
+        &mut records,
+        &mut PointEmitScratch::new(),
+    )
+    .expect("emit seam-crossing line");
 
     let mut counts = std::collections::BTreeMap::new();
     for rec in &records {
@@ -82,47 +64,29 @@ fn antimeridian_wrapped_polygon_emits_both_seam_tiles_without_duplicates() {
         Point { x: 0.995, y: 0.26 },
         Point { x: 0.995, y: 0.24 },
     ];
-    let bbox = merc_bbox(&coords);
+    let ctx = EmitCtx {
+        window: ZoomRange::new(1, 1).expect("z1 window"),
+        fanout_caps: &[None; Layer::count()],
+        polygon_simplify_factor: 1.0,
+    };
     let mut records = Vec::new();
-    let mut scratch = PolygonEmitScratch::new();
-    for shift in way_world_shifts(&bbox, CopyReach::Interior) {
-        if shift == 0.0 {
-            let _ = emit_polygon_feature(
-                7002,
-                &coords,
-                &[],
-                &m,
-                1,
-                1,
-                &mut records,
-                &mut scratch,
-                None,
-                1.0,
-            )
-            .expect("emit geometry");
-        } else {
-            let shifted: Vec<Point> = coords
-                .iter()
-                .map(|p| Point {
-                    x: p.x + shift,
-                    y: p.y,
-                })
-                .collect();
-            let _ = emit_polygon_feature(
-                7002,
-                &shifted,
-                &[],
-                &m,
-                1,
-                1,
-                &mut records,
-                &mut scratch,
-                None,
-                1.0,
-            )
-            .expect("emit geometry");
-        }
-    }
+    emit_match(
+        7002,
+        FeatureGeometry::Way {
+            coords: &coords,
+            pins: &[],
+            line_start_required: false,
+            crosses_seam: true,
+            line: &mut LineEmitScratch::new(),
+            polygon: &mut PolygonEmitScratch::new(),
+            fanout: &mut FanoutStats::new(),
+        },
+        &m,
+        &ctx,
+        &mut records,
+        &mut PointEmitScratch::new(),
+    )
+    .expect("emit seam-crossing polygon");
 
     let mut counts = std::collections::BTreeMap::new();
     for rec in &records {
@@ -151,48 +115,29 @@ fn antimeridian_wrapped_multipolygon_emits_both_seam_tiles_without_duplicates() 
         Point { x: 0.995, y: 0.26 },
         Point { x: 0.995, y: 0.24 },
     ];
-    let inners: Vec<Vec<Point>> = Vec::new();
-    let bbox = merc_bbox(&outer);
+    let components = [Component {
+        polygon: normalized_fixture(&outer),
+        pins: BasePins::default(),
+    }];
+    let ctx = EmitCtx {
+        window: ZoomRange::new(1, 1).expect("z1 window"),
+        fanout_caps: &[None; Layer::count()],
+        polygon_simplify_factor: 1.0,
+    };
     let mut records = Vec::new();
-    let mut emit_scratch = MultipolygonEmitScratch::new();
-    for shift in way_world_shifts(&bbox, CopyReach::Interior) {
-        if shift == 0.0 {
-            let _ = emit_mercator_fixture(
-                7003,
-                &outer,
-                &inners,
-                &m,
-                1,
-                1,
-                &mut records,
-                &mut emit_scratch,
-                None,
-                1.0,
-            )
-            .expect("emit geometry");
-        } else {
-            let outer_shifted: Vec<Point> = outer
-                .iter()
-                .map(|p| Point {
-                    x: p.x + shift,
-                    y: p.y,
-                })
-                .collect();
-            let _ = emit_mercator_fixture(
-                7003,
-                &outer_shifted,
-                &inners,
-                &m,
-                1,
-                1,
-                &mut records,
-                &mut emit_scratch,
-                None,
-                1.0,
-            )
-            .expect("emit geometry");
-        }
-    }
+    emit_match(
+        7003,
+        FeatureGeometry::Area {
+            components: &components,
+            polygon: &mut MultipolygonEmitScratch::new(),
+            fanout: &mut FanoutStats::new(),
+        },
+        &m,
+        &ctx,
+        &mut records,
+        &mut PointEmitScratch::new(),
+    )
+    .expect("emit seam-crossing multipolygon");
 
     let mut counts = std::collections::BTreeMap::new();
     for rec in &records {
