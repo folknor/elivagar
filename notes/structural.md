@@ -34,15 +34,6 @@ with that decision in the consolidations file, now drained and deleted.
 
 Reported by every hunt.
 
-## reference/performance.md cites a validator that is not in the repository
-
-The ring-cap partition close ("The cut line is not a seam") rests its
-adjudication on `scripts/validate/cut-seam-probe.mjs`, which sweeps the cut
-line for path coverage. The file is not in `scripts/validate/` and has no
-history in any branch, so the instrument behind that reading cannot be
-rerun. Either recover and commit it or reword the paragraph to say the
-probe was a throwaway.
-
 ---
 
 # Follow-ups from relation assembly

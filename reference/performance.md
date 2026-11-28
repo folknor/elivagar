@@ -877,24 +877,19 @@ Readings at the landing (`b6b6844`), all on plantasjen:
   SVGs, and the post archive confirmed clean in MapLibre itself. This is the
   reading no aggregate measure supplies - and MapLibre is the consumer whose
   semantics define the defect, so it is the one that closes it.
-- **The cut line is not a seam, adjudicated on the same renders.** The
-  partition's cut shows in every post render as a faint vertical hairline at
-  local x = 2048 (a square buffered tile rect ties on the longer axis, so
-  the first cut is vertical through the middle). It is a rasterization
-  artifact, not a gap: `scripts/validate/cut-seam-probe.mjs` sweeps the cut
-  line and finds it covered by exactly TWO paths along its whole
-  partition-produced extent - 3894 units at z9/285/148, 2387 at z9/286/147,
-  4268 at z10/546/260 - meaning both pieces put their boundary on the same
-  integer coordinate and meet edge-to-edge. The only singly-covered residue
-  (5 and 35 units) is coastline that lies on the midline in the PRE renders
-  too. The hairline is the SVG renderer antialiasing two abutting fills
-  independently, and is SVG-only: MapLibre shows no seam at either z9 tile
-  (human inspection of `denmark-locations-8a3b86c.pmtiles`, 2026-07-24),
-  which is what its fill bucket predicts - it triangulates and draws
-  interior edges without per-polygon AA. Live
-  consequence to remember: the cut is a genuine polygon boundary, so any
-  style stroking the ocean layer (`fill-outline-color`, or a line layer over
-  it) would draw it. Shortbread's ocean is a plain fill.
+- **The partition cut in SVG and MapLibre.** The post-landing canonical
+  SVGs show a faint vertical hairline at local x = 2048, where the two
+  closed clipping rectangles share their first cut. On 2026-07-24,
+  human inspection of `denmark-locations-8a3b86c.pmtiles` in MapLibre
+  found no visible seam at z9/285/148 or z9/286/147. That renderer
+  comparison is consistent with SVG antialiasing the abutting fills
+  independently. A throwaway path sweep informed the original reading.
+  The repeatable geometry check is
+  `ring_cap_partition_preserves_coverage` (run by `brokkr check`), which
+  uses an independent XOR to check for area lost or gained on a
+  many-holed fixture. The cut remains a polygon boundary, so a style
+  using `fill-outline-color` or drawing a line layer over the ocean
+  would show it. Shortbread's ocean is a plain fill.
 - **`elivagar verify`**: PASS on both the archive (1,296,998 tiles, 26
   layers) and the artifact (9,177,102 tiles, `--unique-payloads`).
 - **Counters**: `ring_cap_partitions` / `ring_cap_pieces` were absent from
