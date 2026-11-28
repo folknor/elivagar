@@ -53,6 +53,15 @@ Reported by every hunt.
   on the node path would panic rather than emit uncapped. Give every
   context a full cap slot table, or make the node context unable to reach
   the polygon arm.
+- The three `antimeridian_wrapped_*_emits_both_seam_tiles_without_duplicates`
+  tests (emit/tests.rs) hand-write the world-copy loop around
+  `way_world_shifts` instead of driving `emit_match`, so they do not run
+  the production loop, its cap planning or its unrepresentable-copy
+  counting. The multipolygon one applies the way selector to a
+  multipolygon fixture, a path production no longer has: relation
+  components go through `relation_world_shifts` in the `emit_match` Area
+  arm. Drive all three through `emit_match` with the matching
+  `FeatureGeometry`.
 - Record the refused-world-winding relation census on a planet build
   using `multipolygon_winding_relations`.
 - Closed-line simplification still chooses its Mercator start with

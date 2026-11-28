@@ -977,6 +977,22 @@ contour pool instead of two linear scans in `take_vec_with_capacity`; stop
 `fragment_split` allocating `FragmentBuffer::empty()` each pass. Workspace
 reservation defects are in the bug document.
 
+## PERF-039 - The rect-clip fallback rate and the snap certificate are unmeasured
+
+Measurement gap, found by the scout of the rect-clip snap landing.
+`intersect_shapes_with_rect` (poly/clip_rect.rs) chooses per shape between
+`clip_shape_rect_fast` and the exact `intersect_rect_into`, and the per-pass
+snap certificate (`snap_is_certified`) now sends more shapes to the boolean
+than before, on top of the multi-outer plus surviving hole deferral. Neither
+`clip_shape_rect_fast` nor `clip_ring_half_plane_multi` carries
+`hotpath::measure`, and no sidecar counter records fast versus fallback
+calls, so the only frequency evidence is a July 2026 denmark hotpath row
+(6,550 `intersect_rect_into` calls from all callers, before either change).
+The landing recorded only plain wall times (world ocean-build and denmark
+plain tilegen), not a bench. Add a fast/fallback counter pair, then price
+the certificate and the extra fallbacks with a denmark and a world-ocean
+bench against the commit before the certificate.
+
 ---
 
 # Ocean
