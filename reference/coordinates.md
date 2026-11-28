@@ -44,6 +44,19 @@ Longitude lifting uses integer E7 deltas. An edge wraps by one world when
 its absolute delta exceeds 1,800,000,000 E7 units. An exact half-world edge
 keeps its signed delta. One world is 3,600,000,000 E7 units. The projection
 uses the wrapped coordinate, then adds the integer world offset to x.
+The data carries nothing else to choose between the two arcs of a
+half-world edge, so the spelling of a seam vertex decides it: a closed
+way through longitude 0, +180 and -90 winds one world, while the same
+ring written with -180 closes with zero net and keeps its interior.
+A closed way with zero net winding fills and measures as its lifted ring
+however many worlds that ring spans; ways get no span-based refusal. When
+the source ring is simple on the longitude-periodic cylinder, its lift
+and every whole-world translate are disjoint curves of equal area, so the
+copies' interiors are disjoint and together are exactly the cylinder
+region. Copies overlap only when the source ring is not simple there,
+which is invalid input left unchecked like a planar self-intersection.
+The whole-copy coordinate-interval refusal under "Tile coordinates" still
+applies.
 For a derived point, `x.rem_euclid(1)` returns x to one world copy. OSM
 nodes retain their projected x.
 

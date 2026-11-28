@@ -44,6 +44,14 @@ pub(crate) struct Winding {
 /// set to the lifted first point. A winding ring has no planar interior and
 /// that closing edge is not one it travels: the caller reads `winding` and
 /// draws it as the open line [`unroll_winding`] builds.
+///
+/// A zero-net ring is filled however many worlds its lift spans, with no
+/// span refusal as relations have: a ring simple on the longitude cylinder
+/// lifts to a curve disjoint from its whole-world translates, and equal
+/// areas rule out nesting, so the emitted copies' interiors never overlap.
+/// An exact half-world edge keeps its signed delta, so respelling a seam
+/// vertex between +180 and -180 can decide whether a ring winds; the data
+/// holds nothing better to choose the arc by.
 pub(crate) fn lift_way(coords: &[LatLonE7], points: &mut [Point], closed: bool) -> WayLift {
     debug_assert_eq!(coords.len(), points.len());
     let mut result = WayLift::default();

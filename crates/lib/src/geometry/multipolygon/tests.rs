@@ -694,6 +694,82 @@ fn way_lift_tie_does_not_wrap() {
     );
 }
 
+fn closed_way_winding(lons: &[i32]) -> i64 {
+    let mut coords: Vec<_> = lons.iter().map(|&lon| LatLonE7::new(0, lon)).collect();
+    coords.push(coords[0]);
+    let mut points: Vec<_> = coords.iter().map(|p| project_e7(p.lat, p.lon)).collect();
+    lift_way(&coords, &mut points, true)
+        .winding
+        .map_or(0, |winding| winding.worlds)
+}
+
+// An exact half-world edge keeps its signed delta, so the spelling of a seam
+// vertex picks which half-world arc the edge takes, and with it whether the
+// ring winds. Reversal negates the winding; the -180 spelling closes.
+#[test]
+fn closed_way_tie_winding_follows_the_seam_spelling() {
+    let east = [0, 1_800_000_000, -900_000_000];
+    let west = [0, -1_800_000_000, -900_000_000];
+    let reversed = |lons: [i32; 3]| [lons[0], lons[2], lons[1]];
+    assert_eq!(closed_way_winding(&east), 1);
+    assert_eq!(closed_way_winding(&reversed(east)), -1);
+    assert_eq!(closed_way_winding(&west), 0);
+    assert_eq!(closed_way_winding(&reversed(west)), 0);
+}
+
+// A sloping strip that runs a world and a half east and back is simple on the
+// longitude cylinder: each world it climbs further than it is thick. Its lift
+// has zero net winding and spans more than a world, and it is the unwrapped
+// ring itself, from every source start.
+#[test]
+fn zero_net_closed_way_lift_spans_more_than_a_world() {
+    const DEG: i64 = 10_000_000;
+    let unwrapped: Vec<(i64, i64)> = (0..=18)
+        .map(|i| (-170 * DEG + i * 30 * DEG, i * 30 * DEG * 5 / 360))
+        .chain(
+            (0..=18)
+                .rev()
+                .map(|i| (-170 * DEG + i * 30 * DEG, i * 30 * DEG * 5 / 360 + DEG)),
+        )
+        .collect();
+    #[allow(clippy::cast_possible_truncation)]
+    let wrap = |lon: i64| ((lon + 180 * DEG).rem_euclid(360 * DEG) - 180 * DEG) as i32;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+    let expected_x = |lon: i64, lat: i64| {
+        let base = project_e7(lat as i32, wrap(lon));
+        base.x + ((lon - i64::from(wrap(lon))) / (360 * DEG)) as f64
+    };
+    let n = unwrapped.len();
+    for rotation in 0..n {
+        #[allow(clippy::cast_possible_truncation)]
+        let mut coords: Vec<_> = (0..n)
+            .map(|i| {
+                let (lon, lat) = unwrapped[(i + rotation) % n];
+                LatLonE7::new(lat as i32, wrap(lon))
+            })
+            .collect();
+        coords.push(coords[0]);
+        let mut points: Vec<_> = coords.iter().map(|p| project_e7(p.lat, p.lon)).collect();
+        let lift = lift_way(&coords, &mut points, true);
+        assert!(lift.crosses);
+        assert_eq!(lift.winding, None);
+        // The lift anchors on the least (lon, lat) vertex, so it may place
+        // the whole ring some whole worlds off the unwrapped construction.
+        let (lon0, lat0) = unwrapped[rotation];
+        let offset = (points[0].x - expected_x(lon0, lat0)).round();
+        for (i, point) in points[..n].iter().enumerate() {
+            let (lon, lat) = unwrapped[(i + rotation) % n];
+            assert!((point.x - offset - expected_x(lon, lat)).abs() < 1e-12);
+        }
+        assert_eq!(points[n].x.to_bits(), points[0].x.to_bits());
+        assert_eq!(points[n].y.to_bits(), points[0].y.to_bits());
+        let (min, max) = points.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| {
+            (lo.min(p.x), hi.max(p.x))
+        });
+        assert!(max - min > 1.0);
+    }
+}
+
 #[test]
 fn indexed_host_containment_agrees_with_difference() {
     let mut shell: Vec<_> = (0..145)

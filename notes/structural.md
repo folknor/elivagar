@@ -54,12 +54,6 @@ Reported by every hunt.
   can count `capped_features` more than once per feature and zoom. Either
   evaluate the union of the copies' covers once per zoom, or document the
   unit as the copy.
-- A zero-net closed way lift spanning a world or more (out one world and
-  back) is not winding, so it still fills and measures as a planar ring
-  that can overlap its own world copies. Relations refuse that span; ways
-  do not. The exact half-world tie keeps its signed delta, so whether a
-  ring through the antimeridian winds can depend on whether a vertex is
-  written as +180 or -180.
 - Record the refused-world-winding relation census on a planet build
   using `multipolygon_winding_relations`.
 - Closed-line simplification still chooses its Mercator start with
