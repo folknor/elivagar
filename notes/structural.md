@@ -34,16 +34,6 @@ with that decision in the consolidations file, now drained and deleted.
 
 Reported by every hunt.
 
-## Blank-role depth lost its member-order and nesting breadth test
-
-Before the integer relation assembly landing, a test permuted member order
-and role masks over four nested rings with missing roles (16 masks), pinning
-that containment depth assigns alternating roles independent of order. The
-multipolygon tests at HEAD exercise Blank depth only through single-hole or
-two-level fixtures (touching hole, all-vertices-on-shell, seam hole,
-conflicting duplicate members). Restore a nested-depth fixture with Blank
-roles over several nesting levels and member orders.
-
 ---
 
 # Follow-ups from relation assembly

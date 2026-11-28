@@ -193,6 +193,42 @@ fn explicit_outer_with_blank_closing_member_survives() {
 }
 
 #[test]
+fn blank_roles_alternate_by_depth_independent_of_member_order() {
+    // Strictly nested rectangles keep every cycle disjoint from the others.
+    let probes = [
+        ((1500, 5000), true),
+        ((2500, 5000), false),
+        ((3500, 5000), true),
+        ((5000, 5000), false),
+    ];
+    for blank_mask in 0..(1 << probes.len()) {
+        let mut ways = [1000, 2000, 3000, 4000].map(|inset| {
+            let depth = inset / 1000 - 1;
+            let role = if blank_mask & (1 << depth) != 0 {
+                Blank
+            } else if depth % 2 == 0 {
+                Outer
+            } else {
+                Inner
+            };
+            let far = 10_000 - inset;
+            rect(role, i64::from(depth + 1), inset, inset, far, far)
+        });
+        permutations(&mut ways, 0, &mut |ordered| {
+            let (components, _) = assembled(ordered);
+            for (depth, &(probe, expected)) in probes.iter().enumerate() {
+                assert_eq!(
+                    fill(&components, probe),
+                    expected,
+                    "depth {depth}, blank mask {blank_mask:04b}, member order {:?}",
+                    ordered.iter().map(|way| way.first_ref).collect::<Vec<_>>()
+                );
+            }
+        });
+    }
+}
+
+#[test]
 fn touching_hole_survives_ring_rotation_and_reversal() {
     let mut inner = [(1000, 3000), (2600, 2100), (3300, 3000), (2600, 3900)];
     for _ in 0..2 {
