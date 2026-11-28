@@ -331,17 +331,20 @@ define_layers! {
         keep_subpixel_lines = false,
         polygon_min_area = Standard,
         accepts = [ClosedWay, MultiPolygon], polygon_point = None,
-        fields = [Kind],
-        matcher = Matcher::Rows(TagMatcher::new(water::WATER_POLYGONS, Shape::Polygon)),
+        fields = [Kind, WayArea],
+        matcher = Matcher::Rows(
+            TagMatcher::new(water::WATER_POLYGONS, Shape::Polygon).way_area(),
+        ),
         paint_rank = None;
     WaterPolygonsLabels, "water_polygons_labels",
         tile_order = 1, min_zoom = 4, fanout_cap = false,
         keep_subpixel_lines = false,
         polygon_min_area = Standard,
         accepts = [ClosedWay, MultiPolygon], polygon_point = Some(PolygonPointStrategy::Centroid),
-        fields = [Kind, Name, NameEn, NameDe],
+        fields = [Kind, Name, NameEn, NameDe, WayArea],
         matcher = Matcher::Rows(
-            TagMatcher::new(water::WATER_POLYGONS, Shape::Point).named().zoom_floor(14),
+            TagMatcher::new(water::WATER_POLYGONS, Shape::Point)
+                .named().zoom_floor(14).way_area(),
         ),
         paint_rank = None;
     WaterLines, "water_lines",
@@ -403,8 +406,10 @@ define_layers! {
         polygon_min_area = Standard,
         accepts = [OpenWay, ClosedWay], polygon_point = None,
         fields = [AdminLevel, Maritime, Disputed],
-        matcher = Matcher::Element(|tags, _, boundary, out| {
-            boundaries::match_boundaries_line(tags, boundary, out);
+        matcher = Matcher::Element(|tags, geom, boundary, out| {
+            // The same first-occurrence lookup `match_element` applies.
+            let own_line = !(geom == OsmGeomType::ClosedWay && tags.get("area") == Some("yes"));
+            boundaries::match_boundaries_line(tags, boundary, own_line, out);
         }),
         paint_rank = None;
     BoundaryLabels, "boundary_labels",
@@ -619,6 +624,11 @@ pub(crate) fn match_element(
         let spec = layer.spec();
         spec.matcher
             .emit(layer, tags, geom_type, boundary, &mut out);
+    }
+    // Relations take their area reading from their type; only a way's own
+    // `area` tag picks between its line and area readings.
+    if geom_type == OsmGeomType::ClosedWay {
+        out.apply_closed_way_area_tag(tags.get("area"));
     }
     #[cfg(test)]
     out.check_matches(geom_type);

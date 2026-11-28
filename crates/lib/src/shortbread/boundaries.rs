@@ -67,6 +67,10 @@ pub(crate) fn boundary_line(tags: &Tags<'_>, relation: Option<BoundaryMeta>) -> 
         min_admin_level: boundary_level(tags),
         disputed: tags.has_value("disputed", "yes"),
     });
+    line_for(tags, meta)
+}
+
+fn line_for(tags: &Tags<'_>, meta: BoundaryMeta) -> Option<LayerMatch> {
     let level = meta.min_admin_level?;
     Some(LayerMatch {
         layer: Layer::Boundaries,
@@ -87,12 +91,23 @@ pub(crate) fn boundary_line(tags: &Tags<'_>, relation: Option<BoundaryMeta>) -> 
 /// The boundaries layer for a way. `relation` is what the way's parent
 /// boundary relations folded onto it, resolved together with its own tags,
 /// so a member way with no admin tags of its own still matches.
+///
+/// `own_line` is false for a closed way tagged `area=yes`, which may not be
+/// read as a line on its own account: only its parent relations' levels and
+/// dispute flag draw it, while edge properties such as `maritime` still come
+/// from the way.
 pub(super) fn match_boundaries_line(
     tags: &Tags<'_>,
     relation: Option<BoundaryMeta>,
+    own_line: bool,
     out: &mut Hits,
 ) {
-    if let Some(matched) = boundary_line(tags, relation) {
+    let matched = if own_line {
+        boundary_line(tags, relation)
+    } else {
+        relation.and_then(|meta| line_for(tags, meta))
+    };
+    if let Some(matched) = matched {
         out.push(matched);
     }
 }

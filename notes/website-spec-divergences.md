@@ -27,3 +27,20 @@ the service-tagged ones are included" (the reading both implementations used).
 between tile producers. Being the only implementation that differs at these zooms
 would be a compatibility regression, not a fix. If the spec is updated to clarify,
 elivagar will follow the clarification.
+
+## way_area measure
+
+The spec calls water and boundary `way_area` "square meters (Mercator
+Projection)". elivagar emits the true (spherical) area for both, the kind of
+measure Planetiler's sample schema computes with `feature.area('m2')`.
+Boundary labels give it in hectares, as the sample schema does.
+
+## Where the vendored sample schema differs from the spec, the spec wins
+
+- `addresses` and `pois` `housenumber` is a string; the sample spec's
+  integer `123` is an unquoted YAML scalar.
+- `water_lines` and `water_lines_labels` `tunnel`/`bridge` are ungated; the
+  sample schema's z11 comes from an attribute anchor shared with `streets`.
+- The sample examples list no line outputs for closed ways because
+  Planetiler's validator feeds them as polygons; on OSM data a closed way
+  without `area=yes` is a line too, in Planetiler and in elivagar.

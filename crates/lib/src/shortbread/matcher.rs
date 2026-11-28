@@ -2,7 +2,7 @@ use super::attrs::{Attr, attr_kind_id, name_attrs};
 use super::boundaries;
 use super::has_name;
 use super::tags::Tags;
-use super::types::{GeomExpect, Hits, Layer, LayerMatch, OsmGeomType};
+use super::types::{AreaRule, GeomExpect, Hits, Layer, LayerMatch, OsmGeomType};
 use crate::wire_format::KindId;
 use smallvec::{SmallVec, smallvec};
 
@@ -58,6 +58,7 @@ pub(super) struct TagMatcher {
     any_value: bool,
     require_name: bool,
     min_zoom: u8,
+    way_area: bool,
     attrs: Option<fn(&Tags<'_>, &mut MatchAttrs)>,
 }
 
@@ -69,6 +70,7 @@ impl TagMatcher {
             any_value: false,
             require_name: false,
             min_zoom: 0,
+            way_area: false,
             attrs: None,
         }
     }
@@ -88,6 +90,12 @@ impl TagMatcher {
     /// Raise the zoom floor when reusing another layer's classification.
     pub(super) const fn zoom_floor(mut self, zoom: u8) -> Self {
         self.min_zoom = zoom;
+        self
+    }
+
+    /// Add the measured area as `way_area` once `Hits::finish` has it.
+    pub(super) const fn way_area(mut self) -> Self {
+        self.way_area = true;
         self
     }
 
@@ -118,13 +126,18 @@ impl TagMatcher {
                 Shape::Line => GeomExpect::Line,
                 Shape::Polygon => GeomExpect::Polygon,
             };
-            out.push(LayerMatch {
+            let matched = LayerMatch {
                 layer,
                 min_zoom: zoom.unwrap_or(layer.min_zoom()).max(self.min_zoom),
                 geom_expect,
                 paint_rank: 0,
                 attrs,
-            });
+            };
+            if self.way_area {
+                out.push_pending(matched, AreaRule::WayArea);
+            } else {
+                out.push(matched);
+            }
         }
     }
 }

@@ -3,11 +3,11 @@
     "cargo_features": [
       "default"
     ],
-    "cargo_lock_xxh3_128": "2890822c73d1baf38a2f71fbc5b6ca9f",
+    "cargo_lock_xxh3_128": "4781c43b4553e8e4ad1c2c1ba0cb3219",
     "elivagar": {
-      "commit": "59bac99c47522d12e41e72d9f73b53b655e3a123",
+      "commit": "cd62a84fab50db168d7ddd2dfde6aebf5288f095",
       "dirty": false,
-      "source_xxh3_128": "b34ffe84c0b0aa834cb53d319753fccd"
+      "source_xxh3_128": "eb7cc74005b13c9ce18a1b1d9fc7e8b2"
     },
     "pbfhogg_reader": {
       "version": "0.6.0"

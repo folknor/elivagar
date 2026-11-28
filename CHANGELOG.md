@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- `water_polygons` and `water_polygons_labels` now carry `way_area`, as
+  Shortbread 1.0 lists, in square metres. It is the true area of the
+  source polygon, the measure `boundary_labels` already uses, rather than
+  the projected area the schema text names. Water polygons with different
+  areas no longer merge into one tile feature, which grows a denmark
+  archive by about 1.7%. Archive metadata declares the new field, so
+  `verify` rejects archives built before this change.
+
+- A closed way's own `area` tag now picks its reading, as Planetiler's
+  OSM reader does: `area=yes` keeps only the area layers (no street,
+  pier, dam or other line for a pedestrian plaza or a pier outline) and
+  `area=no` keeps only the lines. A closed way without the tag is still
+  both. A boundary relation member tagged `area=yes` keeps the
+  relation's line but draws none from its own admin tags. Relations are
+  unaffected. Resume checkpoints move to v17.
+
 - The rect-clip snap certificate no longer refuses a hole cut by the same
   line as its outer, which sent most such cuts to the exact boolean: a
   computed-ocean denmark run drops from 20.3 s to 15.7 s and the

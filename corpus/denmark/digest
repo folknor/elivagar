@@ -1,19 +1,19 @@
 elivagar-corpus-digest v1
 mode leaves
-root 09429e31e372e321187512b8f2e5d236
-tiles 1326396 entries 230495 unique 169802
+root 3bf340c5c7d47cd8c5bc6160949b5307
+tiles 1326396 entries 230494 unique 169801
 zoom 0 tiles 1 hash 00ffdecc6fd0ed4ff13197742c6f637d
 zoom 1 tiles 2 hash be51de770d7d8d4c013e9a07b0f0421d
 zoom 2 tiles 2 hash 391612f8ded0585d3a23c8dc61e9f841
 zoom 3 tiles 2 hash b98051153f04b10bd96951d531b6e848
-zoom 4 tiles 5 hash 434726328376ee25db3c56185bb003b5
-zoom 5 tiles 11 hash 477b21162e3cf5692e19301330fcabb6
-zoom 6 tiles 30 hash 687223307efc9aff48668bbb69e05376
-zoom 7 tiles 101 hash 72e151133fea3915597b0ea84a0d455d
-zoom 8 tiles 367 hash bde7663059822aec4dbe86e12115b23d
-zoom 9 tiles 1238 hash 9519a92a591f1c4959a385bcb6d94a50
-zoom 10 tiles 4475 hash ba393785c90cad61c53c79b8017523f9
-zoom 11 tiles 16922 hash 5b80edfa50f2c943701b4b9205176486
-zoom 12 tiles 64725 hash fe8c88be8ca742be097d83b6cf001750
-zoom 13 tiles 251750 hash 509ac935cd5c71b6b17f7c2625fac18e
-zoom 14 tiles 986765 hash a6ccbb5b8a7dc9d3766d672529f25ee5
+zoom 4 tiles 5 hash e75e80899a46f587a431a1d7102d4df4
+zoom 5 tiles 11 hash 00f1fb1bd32191622d0d527ff2c41306
+zoom 6 tiles 30 hash 8dc24dd255d6ab2345ecb101a4b13180
+zoom 7 tiles 101 hash d0cf38de0ce47cd6af1d850a33bf25e8
+zoom 8 tiles 367 hash 06183205938790a53be78b77ccb2c7c1
+zoom 9 tiles 1238 hash 5248ae501872208d90e21d1ba52e761a
+zoom 10 tiles 4475 hash 1b11e4367351a67df57137372ac5b2c4
+zoom 11 tiles 16922 hash e4d6d2c6bd6466bb022e972d090997b6
+zoom 12 tiles 64725 hash ea6866eced655fadb1f47f81d0aa7896
+zoom 13 tiles 251750 hash 2b830464286b831bec7ae146bb385248
+zoom 14 tiles 986765 hash 3de71c43d27286f2d4a15fe714f4b6c0

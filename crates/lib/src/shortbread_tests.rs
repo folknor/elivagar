@@ -1150,38 +1150,49 @@ fn yaml_to_attr_value(value: &serde_yaml::Value) -> AttrValue {
 }
 
 fn spec_area_m2(outputs: &[serde_yaml::Value]) -> f64 {
-    // The examples give the measured boundary area in hectares. Supply it
-    // to Hits::finish in square metres to exercise the matcher's area rule.
+    // The examples give the measured area: boundary labels in hectares,
+    // water polygons and their labels in square metres. Supply it to
+    // Hits::finish in square metres to exercise the matcher's area rules;
+    // the measurement itself is area_sq_meters, tested with the geometry.
     outputs
         .iter()
-        .find(|output| output["layer"].as_str() == Some("boundary_labels"))
-        .map_or(0.0, |output| {
-            output["tags"]["way_area"]
-                .as_f64()
-                .expect("boundary area in hectares")
-                * 10_000.0
+        .find_map(|output| {
+            let area = output["tags"]["way_area"].as_f64()?;
+            match output["layer"].as_str() {
+                Some("boundary_labels") => Some(area * 10_000.0),
+                Some("water_polygons" | "water_polygons_labels") => Some(area),
+                _ => None,
+            }
         })
+        .unwrap_or(0.0)
 }
 
+/// Matches the profile makes that the upstream examples do not list.
+///
+/// Planetiler's validator feeds a `geometry: polygon` example as a polygon,
+/// which can never be a line, so its examples list no line outputs. On real
+/// OSM data its reader (and this profile) reads a closed way as both a line
+/// and an area unless `area=yes` or `area=no` picks one, so a closed way
+/// without an `area` tag also matches every line layer its tags select.
+/// The examples tagged `area=yes` therefore have no line extras.
 fn known_extra_spec_hits(name: &str, geom: OsmGeomType) -> &'static [(Layer, GeomExpect, u8)] {
     use GeomExpect::{Line, PolygonPointOnSurface};
     match (name, geom) {
-        // Closed dams and piers also match the corresponding line layer.
+        // Closed dams and piers without an area tag are also lines.
         ("waterway=dam polygon", OsmGeomType::ClosedWay) => &[(Layer::DamLines, Line, 12)],
         ("man_made=pier polygon", OsmGeomType::ClosedWay) => &[(Layer::PierLines, Line, 12)],
-        // Parking matches both the site polygon and POI rules.
+        // Parking is one of the profile's POI values beyond Shortbread 1.0
+        // (see pois.rs), so it matches both the site polygon and the POI.
         ("amenity=parking", OsmGeomType::ClosedWay | OsmGeomType::MultiPolygon) => {
             &[(Layer::Pois, PolygonPointOnSurface, 14)]
         }
-        // Closed pedestrian ways also match the street and named street line rules.
+        // A closed pedestrian way without area=yes is also a street line.
         (
-            "pedestrian polygon"
-            | "pedestrian polygon without area=yes gets also interpreted as an polygon",
+            "pedestrian polygon without area=yes gets also interpreted as an polygon",
             OsmGeomType::ClosedWay,
         ) => &[(Layer::Streets, Line, 13), (Layer::StreetLabels, Line, 14)],
-        // The closed highway=service bridge also matches the street line rule.
-        ("pedestrian polygon bridge", OsmGeomType::ClosedWay) => &[(Layer::Streets, Line, 13)],
-        // Closed boundary ways carry their own admin tags and also match boundary lines.
+        // Closed boundary ways without an area tag carry their own admin
+        // tags and are also boundary lines.
         (
             "boundary_labels"
             | "boundary_labels admin_level=2 z4"
@@ -1212,11 +1223,9 @@ fn check_spec_attrs(name: &str, context: &str, output: &serde_yaml::Value, match
             let actual = attrs.remove(key);
             let expected = yaml_to_attr_value(value);
             match (name, matched.layer, key, expected) {
-                // Water polygon hits currently have no way_area attribute.
-                ("waterway=dock", Layer::WaterPolygons, "way_area", AttrValue::Float(_)) => {
-                    assert_eq!(actual, None, "{context}: water area discrepancy changed");
-                }
-                // House numbers preserve the original OSM text, including nonnumeric values.
+                // Shortbread 1.0 types housenumber as a string, and OSM tag
+                // values are text ("12B", "0012"). The example's expected
+                // value is an unquoted YAML scalar, so it parses as an integer.
                 (
                     "address polygon with house number",
                     Layer::Addresses,
@@ -1968,6 +1977,104 @@ fn test_unlisted_values_do_not_create_layer_matches() {
             assert!(
                 matches.iter().all(|m| m.layer != layer),
                 "{geom:?}: {layer:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn closed_way_area_tag_picks_the_line_or_area_reading() {
+    let layers = |extra: &[(&'static str, &'static str)]| {
+        let mut pairs = vec![("highway", "pedestrian"), ("name", "Plaza")];
+        pairs.extend_from_slice(extra);
+        let mut layers: Vec<_> = match_element(&Tags(&pairs), OsmGeomType::ClosedWay)
+            .iter()
+            .map(|m| m.layer)
+            .collect();
+        layers.sort_by_key(|layer| *layer as u8);
+        layers
+    };
+    assert_eq!(
+        layers(&[]),
+        [
+            Layer::Streets,
+            Layer::StreetPolygons,
+            Layer::StreetLabels,
+            Layer::StreetsPolygonsLabels,
+        ]
+    );
+    assert_eq!(
+        layers(&[("area", "yes")]),
+        [Layer::StreetPolygons, Layer::StreetsPolygonsLabels]
+    );
+    assert_eq!(
+        layers(&[("area", "no")]),
+        [Layer::Streets, Layer::StreetLabels]
+    );
+    // Open ways and relations ignore the tag.
+    let open = Tags(&[("highway", "pedestrian"), ("area", "yes")]);
+    assert!(
+        match_element(&open, OsmGeomType::OpenWay)
+            .iter()
+            .any(|m| m.layer == Layer::Streets)
+    );
+    let relation = Tags(&[("building", "yes"), ("area", "no")]);
+    assert!(
+        match_element(&relation, OsmGeomType::MultiPolygon)
+            .iter()
+            .any(|m| m.layer == Layer::Buildings)
+    );
+}
+
+#[test]
+fn an_area_yes_boundary_member_keeps_only_its_relation_line() {
+    use super::boundaries::{AdminLevel, BoundaryMeta};
+    let own = Tags(&[
+        ("boundary", "administrative"),
+        ("admin_level", "2"),
+        ("area", "yes"),
+        ("maritime", "yes"),
+    ]);
+    let lines = |meta| {
+        super::match_element(&own, OsmGeomType::ClosedWay, meta)
+            .into_provisional()
+            .into_iter()
+            .filter(|m| m.layer == Layer::Boundaries)
+            .collect::<Vec<_>>()
+    };
+    assert!(lines(None).is_empty(), "area=yes forbids its own line");
+    let state = BoundaryMeta {
+        min_admin_level: Some(AdminLevel::State),
+        disputed: false,
+    };
+    let found = lines(Some(state));
+    assert_eq!(found.len(), 1, "one relation line");
+    let line = &found[0];
+    assert_eq!(line.min_zoom, 7, "the relation level, not the way's own");
+    assert!(
+        line.attrs
+            .iter()
+            .any(|a| a.key() == AttrKey::AdminLevel && a.value() == &AttrValue::Int(4))
+    );
+    assert!(
+        line.attrs
+            .iter()
+            .any(|a| a.key() == AttrKey::Maritime && a.value() == &AttrValue::Bool(true))
+    );
+}
+
+#[test]
+fn water_polygons_and_labels_carry_the_measured_way_area() {
+    let tags = Tags(&[("natural", "water"), ("name", "Lake")]);
+    for geom in [OsmGeomType::ClosedWay, OsmGeomType::MultiPolygon] {
+        let hits = super::match_element(&tags, geom, None).finish(|| 1234.5);
+        for layer in [Layer::WaterPolygons, Layer::WaterPolygonsLabels] {
+            let hit = hits.iter().find(|m| m.layer == layer).expect("water match");
+            assert!(
+                hit.attrs
+                    .iter()
+                    .any(|a| a.key() == AttrKey::WayArea && a.value() == &AttrValue::Float(1234.5)),
+                "{layer:?} {geom:?}"
             );
         }
     }

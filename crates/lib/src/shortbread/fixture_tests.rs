@@ -133,8 +133,8 @@ fn require_layer_match(
     hit
 }
 
-// These fixture values already differ from the compiled profile. Assert
-// their current behavior explicitly so this migration cannot change output.
+// Shortbread 1.0 POI values the compiled profile does not match. Their
+// current behavior is asserted so a change to the POI lists is deliberate.
 fn missing_poi(key: &str, value: &str) -> bool {
     matches!(
         (key, value),
@@ -224,7 +224,11 @@ fn check_zoom_overrides(layer: Layer, geom: OsmGeomType, min_zoom: &Value, inclu
 
 fn expected_attribute_zoom(layer: Layer, key: &str, fixture_zoom: u8) -> u8 {
     match (layer, key, fixture_zoom) {
-        // Water flags are visible as soon as the line is visible, including at z9.
+        // Water flags are visible as soon as the line is visible, including
+        // at z9 and z10. Shortbread 1.0 gives water_lines tunnel and bridge
+        // no zoom; the sample schema's z11 comes from an attribute anchor it
+        // shares with streets, whose comment calls the gate "not relevant
+        // for water". Only streets gates them at z11, as the schema says.
         (Layer::WaterLines, "tunnel" | "bridge", 11) => 0,
         // Water labels already start at z12 or later.
         (Layer::WaterLinesLabels, "tunnel" | "bridge", 11) => 0,

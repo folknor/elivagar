@@ -29,29 +29,40 @@ Reported by the shortbread-matching hunter; in pbfhogg, not elivagar.
 first id per literal and matching compares ids, so a later dictionary entry
 with identical text is missed.
 
-## BUG-026 - The profile disagrees with the Shortbread spec fixtures in several places
+## BUG-070 - The POI value lists are neither Shortbread 1.0's nor recorded as a chosen extension
 
-Found when the spec harness was made strict (the discrepancies are pinned as
-named exceptions in `shortbread_tests.rs` and `shortbread/fixture_tests.rs`, so
-the harness passes; each needs a decision: fix the profile, or keep and
-document the divergence):
+`shortbread/pois.rs` matches values Shortbread 1.0 does not list (amenity
+parking, bicycle_parking, bus_station, charging_station, fuel, ice_cream,
+kindergarten, swimming_pool, taxi; leisure dog_park, playground,
+miniature_golf; man_made mast, water_tower; shop car_parts, car_repair,
+confectionery, pet; tourism attraction, gallery, museum; four extra
+emergency values; natural peak, volcano and mountain passes) and misses 23
+it does (`fixture_tests.rs` `missing_poi`; amenity dog_park and playground
+are spec values under `amenity`, which the profile reads under `leisure`).
+Only charging_station is on record as a deliberate extension (eab1cb4).
+Because `would_match_poi` also excludes an element from `addresses`, each
+extension moves addresses into `pois` too. Needs an owner decision: a
+spec-exact baseline with named opt-in extensions, or the current list
+declared as the profile. The spec harness pins parking as the one example
+that exercises it.
 
-- The address polygon fixture expects integer `123`; the profile keeps the
-  house number as text `"123"`.
-- The dock fixture expects `way_area`; the profile omits it on water polygon
-  matches.
-- Closed dam and pier ways also match `dam_lines` and `pier_lines`.
-- Parking polygons also match `pois`, for both input geometries.
-- Named pedestrian polygons also match `streets` and `street_labels` as closed
-  ways; the pedestrian bridge case (`highway=service`) also matches `streets`.
-- All five boundary label examples also match `boundaries` as closed ways.
-- The fixture gates `tunnel` and `bridge` at z11 on water lines, water line
-  labels and street polygons; the profile leaves them ungated, which changes
-  visibility below z11 on water lines. `streets.rail` is also ungated (the
-  layer starts at z5).
+## BUG-071 - Water labels are not ordered by descending way_area
 
-Several of these (the extra line and street matches) may be deliberate
-profile choices; nothing records which.
+Shortbread 1.0 says `water_polygons_labels` features are sorted by
+`way_area`, largest first. The layer now carries `way_area` but has no paint
+order (`paint_rank = None` in `shortbread/mod.rs`), and the 8-bit paint rank
+cannot express an area order, so this needs a sort-key change.
+
+## BUG-072 - The area tag rule reads closure from coordinates, not node ids
+
+A closed way's `area=yes` / `area=no` now picks its line or area reading
+(`Hits::apply_closed_way_area_tag`), but `pipeline/phase12/ways.rs` calls a
+way closed when its resolved endpoint coordinates coincide, with at least
+four resolved points. Planetiler decides by endpoint node id. An open way
+whose distinct endpoint nodes share a location, or whose missing refs leave
+coinciding endpoints, is read as closed: it already got fills, and with
+`area=yes` it now also loses its line. Fix by deciding the tag policy on
+source node ids and keeping resolved closure for lifting and pins.
 ---
 
 # Emission and lines

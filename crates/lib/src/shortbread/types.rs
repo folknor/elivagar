@@ -115,6 +115,13 @@ pub(crate) enum AdminLevel {
 pub(super) enum AreaRule {
     /// Boundary labels add `way_area` and lower their zoom by area.
     BoundaryLabel(AdminLevel),
+    /// Water polygons and their labels carry the element's `way_area` in
+    /// square metres. Shortbread 1.0's text says "Mercator Projection"; the
+    /// value is instead the true (spherical) area the boundary labels use,
+    /// the kind of measure Planetiler's `feature.area('m2')` in the vendored
+    /// sample schema computes, so one element carries one area whichever
+    /// layer reads it.
+    WayArea,
 }
 
 struct Hit {
@@ -171,8 +178,29 @@ impl Hits {
         bytes
     }
 
-    /// Finish every match. `area_m2` is the element's area in square metres
-    /// (projected), called at most once and only when a match needs it.
+    /// Apply a closed way's own `area` tag, the rule Planetiler's OSM reader
+    /// applies: a closed way is both a line and an area unless `area=yes`
+    /// forbids the line reading or `area=no` forbids the area reading
+    /// (fills and every point placed from the area). The boundaries layer is
+    /// left alone here because its matcher applies the rule itself: a
+    /// member of a boundary relation keeps the relation's line even when
+    /// the way's own tags may not draw one.
+    pub(super) fn apply_closed_way_area_tag(&mut self, area: Option<&str>) {
+        match area {
+            Some("yes") => self.0.retain(|hit| {
+                hit.matched.layer == Layer::Boundaries
+                    || hit.matched.geom_expect != GeomExpect::Line
+            }),
+            Some("no") => self
+                .0
+                .retain(|hit| hit.matched.geom_expect == GeomExpect::Line),
+            _ => {}
+        }
+    }
+
+    /// Finish every match. `area_m2` is the element's true area in square
+    /// metres (`geometry::polygon::area_sq_meters` over the source rings),
+    /// called at most once and only when a match needs it.
     pub(crate) fn finish(self, area_m2: impl FnOnce() -> f64) -> SmallVec<[LayerMatch; 4]> {
         let mut area_m2 = Some(area_m2);
         let mut area = None;
@@ -187,6 +215,9 @@ impl Hits {
                     match rule {
                         AreaRule::BoundaryLabel(level) => {
                             finish_boundary_label(&mut matched, level, area);
+                        }
+                        AreaRule::WayArea => {
+                            matched.attrs.push(attr_float(FloatKey::WayArea, area));
                         }
                     }
                 }

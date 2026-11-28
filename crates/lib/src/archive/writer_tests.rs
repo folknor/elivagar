@@ -216,7 +216,10 @@ fn test_metadata_json() {
     assert_eq!(layers[15]["id"], "streets");
     assert_eq!(layers[25]["id"], "ocean");
     assert_eq!(layers[25]["fields"], serde_json::json!({}));
-    assert_eq!(layers[0]["fields"], serde_json::json!({"kind": "String"}));
+    assert_eq!(
+        layers[0]["fields"],
+        serde_json::json!({"kind": "String", "way_area": "Number"})
+    );
     assert_eq!(layers[9]["fields"]["admin_level"], "Number");
     assert_eq!(layers[9]["fields"]["way_area"], "Number");
     assert_eq!(layers[8]["fields"]["maritime"], "Boolean");
@@ -357,7 +360,7 @@ fn metadata_serialization_keeps_the_existing_field_order() {
     let json = std::str::from_utf8(&json).unwrap();
 
     assert!(json.starts_with(
-        r#"{"name":"Shortbread","format":"pbf","tile_payload_format":"mvt","tile_compression":"gzip","type":"baselayer","minzoom":0,"maxzoom":14,"vector_layers":[{"id":"water_polygons","fields":{"kind":"String"},"minzoom":4,"maxzoom":14}"#
+        r#"{"name":"Shortbread","format":"pbf","tile_payload_format":"mvt","tile_compression":"gzip","type":"baselayer","minzoom":0,"maxzoom":14,"vector_layers":[{"id":"water_polygons","fields":{"kind":"String","way_area":"Number"},"minzoom":4,"maxzoom":14}"#
     ));
     let source_position = json
         .find(r#","source_pbf":"denmark-latest.osm.pbf""#)

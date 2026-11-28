@@ -4,6 +4,14 @@
 //! after the element's relevant tag key is found. Profiling found tag matching
 //! was a small part of the run. The lists fit in L1 cache, and hits are rare
 //! enough that binary search or a perfect hash would save little.
+//!
+//! The lists are not Shortbread 1.0's. They hold values the schema lacks
+//! (`amenity=parking`, `charging_station`, `fuel` and others; charging
+//! stations were added on purpose as an extension) and lack some it lists
+//! (`fixture_tests.rs` `missing_poi` names them). Because
+//! [`would_match_poi`] also removes an element from `addresses`, every
+//! value here decides where an address lands as well as whether a POI is
+//! drawn.
 
 use super::attrs::{
     Attr, BoolKey, IntKey, StrKey, attr_bool, attr_dyn, attr_int, attr_str, name_attrs,
