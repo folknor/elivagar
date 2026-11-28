@@ -88,9 +88,9 @@ allocating per call:
 - **Polygon clipping** -- `clip_polygon_into()` takes reusable
   double-buffers, avoiding per-call `Vec` allocation across 8.9M clipping
   operations.
-- **Douglas-Peucker simplification** -- `simplify_into()` reuses keep-array
-  and result buffers, hoisted outside the zoom loop with `swap` instead of
-  re-allocating per level.
+- **Douglas-Peucker simplification** -- the integer line simplifier reuses
+  keep-array and result buffers (`LineScratch`), hoisted outside the zoom
+  loop instead of re-allocating per level.
 - **Feature assembly** -- per-rayon-worker `Vec` pools for geometry commands
   and tag lists, reclaimed after MVT encoding.
 - **Geometry merging** -- `MergeScratch` hoists `HashMap` and geometry
@@ -126,7 +126,7 @@ z14. This reduced per-way processing time by 14% on average and 55% at P99.
 ### Subpixel early exit
 
 Before running Douglas-Peucker simplification at each zoom level, a
-bounding-box check (`merc_bbox_is_subpixel`) tests whether the entire
+bounding-box check (`subpixel_at`, on the quantized base bbox) tests whether the entire
 geometry fits within a single pixel. When it does, the zoom loop breaks
 early. This reduced simplification CPU time by 35% and eliminated 630K
 feature-zoom combinations (3.7% of total).

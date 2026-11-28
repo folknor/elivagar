@@ -4,7 +4,7 @@ use rustc_hash::FxHashMap;
 use std::collections::{VecDeque, hash_map::Entry};
 
 use crate::geometry::projection::{Point, project_e7};
-use crate::geometry::simplify::least_rotation_by;
+use crate::geometry::rotation::least_rotation_by;
 use crate::node_index::LatLonE7;
 
 use super::graph::Cycle;

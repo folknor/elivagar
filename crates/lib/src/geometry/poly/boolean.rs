@@ -286,7 +286,7 @@ pub(crate) fn difference_disjoint_holes<Sp: SpaceTag>(
         scratch.overlay.contour_pool().recycle(shell);
         hole.reverse();
         let start =
-            crate::geometry::simplify::least_rotation_by(hole.len(), |i, j| hole[i].cmp(&hole[j]));
+            crate::geometry::rotation::least_rotation_by(hole.len(), |i, j| hole[i].cmp(&hole[j]));
         hole.rotate_left(start);
         rings.push(hole);
     }
@@ -324,7 +324,7 @@ fn same_contours<Sp: SpaceTag>(
 ) -> bool {
     fn key(ring: &[IntPoint]) -> Vec<IntPoint> {
         let start =
-            crate::geometry::simplify::least_rotation_by(ring.len(), |i, j| ring[i].cmp(&ring[j]));
+            crate::geometry::rotation::least_rotation_by(ring.len(), |i, j| ring[i].cmp(&ring[j]));
         ring[start..]
             .iter()
             .chain(&ring[..start])

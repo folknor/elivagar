@@ -6,7 +6,7 @@ use super::overlay::IntPoint;
 /// split at shared vertices so all edges survive.
 pub(crate) const MAX_LINE_VERTICES: usize = 6000;
 
-// Use the same integer boundary that defines the float line clip buffer.
+// Use the same integer boundary that defines the line clip buffer.
 const CLIP_BOUNDARY_LO: i32 = -crate::geometry::tiles::grid::BUFFER_UNITS;
 const CLIP_BOUNDARY_HI: i32 =
     crate::geometry::tiles::grid::EXTENT + crate::geometry::tiles::grid::BUFFER_UNITS;

@@ -1,8 +1,6 @@
 use std::f64::consts::PI;
 use std::sync::OnceLock;
 
-use super::tiles::EXTENT;
-
 /// Earth's equatorial circumference in meters.
 pub(super) const EARTH_CIRCUMFERENCE: f64 = 40_075_016.686;
 
@@ -45,22 +43,12 @@ impl MercBbox {
             max_y,
         }
     }
-
-    /// Create a clip rect for a tile with optional buffer (in fraction of tile size).
-    pub fn buffered_tile(tile_x: u32, tile_y: u32, zoom: u8, buffer_fraction: f64) -> Self {
-        let z_scale = f64::from(1u32 << zoom);
-        let inv_z = 1.0 / z_scale;
-        let x0 = f64::from(tile_x) * inv_z;
-        let y0 = f64::from(tile_y) * inv_z;
-        let buf = buffer_fraction * inv_z;
-        Self::new(x0 - buf, y0 - buf, x0 + inv_z + buf, y0 + inv_z + buf)
-    }
 }
 
 /// How far outside the unit world a bbox may lie and still be enumerated.
 /// The projection clamps latitude to the Web Mercator limit, whose projected
-/// y overshoots `[0, 1]` by about `7.1e-9`; a polar node or line sits in that
-/// sliver and must still land on the edge tile. At z14 the slack is under
+/// y overshoots `[0, 1]` by about `7.1e-9`; a polar node in that sliver
+/// still lands on the edge tile. At z14 the slack is under
 /// one MVT extent unit.
 pub(crate) const WORLD_EDGE_SLACK: f64 = 1e-8;
 
@@ -143,17 +131,6 @@ pub fn from_epsg3857(x: f64, y: f64) -> Point {
 pub fn merc_y_to_lat(y: f64) -> f64 {
     let lat_rad = (PI * (1.0 - 2.0 * y)).sinh().atan();
     lat_rad * 180.0 / PI
-}
-
-/// Convert a Mercator [0,1] point to tile-local pixel coordinates.
-///
-/// Returns `(px_x, px_y)` as i32 suitable for MVT command encoding.
-#[allow(clippy::cast_possible_truncation)]
-pub fn merc_to_tile_px(p: &Point, tile_x: u32, tile_y: u32, zoom: u8) -> (i32, i32) {
-    let z_scale = f64::from(1u32 << zoom);
-    let px_x = (p.x * z_scale - f64::from(tile_x)) * EXTENT;
-    let px_y = (p.y * z_scale - f64::from(tile_y)) * EXTENT;
-    (px_x.round() as i32, px_y.round() as i32)
 }
 
 /// Project a WGS84 bbox to Mercator and return the `MercBbox`.

@@ -1,4 +1,4 @@
-//! Integer rectangle helpers and rounding shared by polygon stages.
+//! Integer rectangle helpers and rounding shared by integer geometry.
 
 use super::IntPoint;
 use super::frame::{Space, SpaceTag};
@@ -7,19 +7,19 @@ pub(crate) use crate::geometry::tiles::grid::{
     BUFFER_UNITS as TILE_BUFFER_I32, EXTENT as TILE_EXTENT_I32,
 };
 
-pub(super) fn shift_round(v: i32, s: u8) -> i32 {
+pub(in crate::geometry) fn shift_round(v: i32, s: u8) -> i32 {
     debug_assert!(s > 0);
     let half = 1_i64 << (u32::from(s) - 1);
     let v = i64::from(v);
     #[allow(clippy::cast_possible_truncation)]
     if v >= 0 {
-        i32::try_from((v + half) >> s).expect("rescaled ocean coordinate fits i32")
+        i32::try_from((v + half) >> s).expect("rescaled coordinate fits i32")
     } else {
-        -i32::try_from((-v + half) >> s).expect("rescaled ocean coordinate fits i32")
+        -i32::try_from((-v + half) >> s).expect("rescaled coordinate fits i32")
     }
 }
 
-pub(super) fn point_bbox<'a, Sp: SpaceTag>(
+pub(in crate::geometry) fn point_bbox<'a, Sp: SpaceTag>(
     space: Space<Sp>,
     mut points: impl Iterator<Item = &'a IntPoint>,
 ) -> Option<Rect<Sp>> {
@@ -57,7 +57,7 @@ pub(super) fn split_rect<Sp: SpaceTag>(rect: Rect<Sp>) -> Option<(Rect<Sp>, Rect
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum Axis {
+pub(in crate::geometry) enum Axis {
     X,
     Y,
 }
@@ -91,4 +91,45 @@ pub(super) fn rescale_shape(
         }
     }
     (!result.is_empty()).then_some(result)
+}
+
+/// Exact rational crossing, rounding the displacement from the endpoint
+/// with the smaller clipped-axis coordinate to nearest, ties away from zero.
+/// Canonical endpoint order makes shared edges bit-identical even when two
+/// rings traverse them oppositely. It is independent of the kept half-plane,
+/// so both halves of a partition also retain the same cut coordinate.
+pub(in crate::geometry) fn crossing_point(
+    a: IntPoint,
+    b: IntPoint,
+    axis: Axis,
+    bound: i32,
+) -> IntPoint {
+    let forward = match axis {
+        Axis::X => a.x < b.x,
+        Axis::Y => a.y < b.y,
+    };
+    let (a, b) = if forward { (a, b) } else { (b, a) };
+    match axis {
+        Axis::X => {
+            let num = (i128::from(b.y) - i128::from(a.y)) * (i128::from(bound) - i128::from(a.x));
+            let den = i128::from(b.x) - i128::from(a.x);
+            let y = i128::from(a.y) + round_div(num, den);
+            IntPoint::new(bound, i32::try_from(y).expect("clip crossing fits i32"))
+        }
+        Axis::Y => {
+            let num = (i128::from(b.x) - i128::from(a.x)) * (i128::from(bound) - i128::from(a.y));
+            let den = i128::from(b.y) - i128::from(a.y);
+            let x = i128::from(a.x) + round_div(num, den);
+            IntPoint::new(i32::try_from(x).expect("clip crossing fits i32"), bound)
+        }
+    }
+}
+
+fn round_div(num: i128, den: i128) -> i128 {
+    let (n, d) = if den < 0 { (-num, -den) } else { (num, den) };
+    if n >= 0 {
+        (n + d / 2) / d
+    } else {
+        -((-n + d / 2) / d)
+    }
 }

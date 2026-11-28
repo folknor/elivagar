@@ -840,8 +840,24 @@ fn merge_checked(input: &[Vec<(i32, i32)>]) -> Vec<Vec<(i32, i32)>> {
 
 #[test]
 fn clip_boundary_matches_the_line_clip_contract() {
-    // 4096 extent, 8/256 buffer: the clipper leaves the tile at -128 / 4224.
-    assert_eq!(line_merge::TEST_CLIP_BOUNDARY, (-128, 4224));
+    use crate::geometry::OSM_GRID;
+    use crate::geometry::line::{clip::for_each_piece, tile::localize_piece};
+    use crate::geometry::poly::IntPoint;
+
+    let mut piece = Vec::new();
+    let mut tile = Vec::new();
+    for z in 0..=crate::tiling::MAX_ZOOM {
+        let cell = OSM_GRID.cell(z, 0, 0).expect("first tile");
+        let rect = OSM_GRID.buffered_rect(cell);
+        let edge = [
+            IntPoint::new(rect.min_x() - 1, 0),
+            IntPoint::new(rect.max_x() + 1, 1),
+        ];
+        for_each_piece(&edge, rect, &mut piece, |run| {
+            localize_piece(run, cell, &mut tile);
+        });
+        assert_eq!((tile[0].0, tile[1].0), line_merge::TEST_CLIP_BOUNDARY);
+    }
 }
 
 /// Norway z13/4319/2421, boundaries: two distinct admin-4 ways, decoded from

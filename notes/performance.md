@@ -750,7 +750,7 @@ Rewrite. Reported by the emission and line-kernels hunters.
 
 `emit_line_feature` (`emit.rs`) simplifies per zoom, enumerates every tile in
 the line's axis-aligned bbox and clips the whole line per tile; `clip.rs`
-rejects some tiles by outcode but walks all segments otherwise. Roughly N x B
+(`geometry/line/clip.rs`) walks all segments for every tile. Roughly N x B
 for N vertices and B bbox tiles; a diagonal through an n x n range meets
 order n tiles but scans order n^2. Long boundaries, ferries and winding rivers
 are the bad cases; threads do not remove it.
@@ -760,13 +760,12 @@ and append ordered segment references per touched tile; clip only those runs,
 with a segment-bounds hierarchy to accept or reject contiguous runs; interior
 runs stay borrowed spans. Work scales with segments, actual incidences and
 output vertices. Operate on each zoom's selected geometry with the original
-segment endpoints and today's intersection arithmetic; clipping first and
-simplifying pieces, or reclipping parent pieces, changes output. Keep the
-single-tile fast path. Preserve reentry boundaries, source order, `points_near`
+segment endpoints and today's integer intersection arithmetic; clipping
+first and simplifying pieces, or reclipping parent pieces, changes output.
+Keep the buffered-rect bypass. Preserve reentry boundaries, source order, `points_near`
 behaviour and per-piece subpixel filtering; buffer edges, corners and world
-edges need care. Today's candidate set is the unbuffered bbox (see the bug
-document); a router that finds every buffered overlap would change output, so
-either preserve the restriction or fix it as a declared behaviour change.
+edges need care. Today's candidate set is the inclusive buffered cover of the simplified
+base bbox (`line_cover`), so a router must reproduce exactly that set.
 
 ## PERF-023 - Douglas-Peucker reruns from source at every zoom and for every match
 
@@ -774,7 +773,7 @@ Kernel rewrite. Reported by the emission and line-kernels hunters.
 
 Every zoom below z14 reruns DP on the original source (keep flags reset,
 splits rediscovered, output compacted); closed lines repeat canonical
-rotation, two farthest-point sweeps and allocations (`simplify_closed`).
+rotation, two farthest-point sweeps and allocations (`geometry/line/simplify.rs`).
 `ways.rs` dispatches matches separately, so a road and its label, or a
 waterway and its label, repeat the work at overlapping zooms. Source,
 required vertices and closed-line anchors do not depend on tolerance, so these
@@ -784,7 +783,7 @@ zooms keep each vertex; a vertex is visible only if every ancestor split
 passed (traverse with active zooms, or use minimum deviation along the
 ancestor path). Required vertices partition into independent intervals. Keep
 the strict `>` comparison, farthest-point ties, source order and the current
-distance arithmetic (reassociation changes borderline decisions). The same
+exact integer distance comparison (reassociation changes borderline decisions). The same
 traversal yields per-zoom bboxes. Limits: many roads start at z13 and streams
 at z14, so the saving is concentrated on major roads, rail, rivers and
 boundaries. Antimeridian copies, closed-line start rules, coincident

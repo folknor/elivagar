@@ -68,7 +68,7 @@ const COMPLETION_FILE: &str = "chunks_complete.json";
 ///
 /// The version moves whenever chunks built under unchanged recorded identity
 /// would differ. It is shared by both records.
-pub(super) const CHECKPOINT_VERSION: u32 = 12;
+pub(super) const CHECKPOINT_VERSION: u32 = 14;
 
 /// What produced the PBF chunks, and what phase12 derived from the input.
 ///

@@ -10,7 +10,7 @@ use smallvec::{SmallVec, smallvec};
 use crate::geometry::poly::frame::{Base, grid::Unrepresentable};
 use crate::geometry::poly::polygon::Rect;
 use crate::geometry::poly::{IntEmitScratch, IntPoint, boolean};
-use crate::geometry::simplify::least_rotation_by;
+use crate::geometry::rotation::least_rotation_by;
 use crate::geometry::{self, projection::Point};
 use crate::tiling::MAX_ZOOM;
 

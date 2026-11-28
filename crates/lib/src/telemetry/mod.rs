@@ -31,7 +31,7 @@ mod fifo;
 
 pub(crate) use allocator::emit_alloc_boundary;
 pub(crate) use counters::{
-    BUSY, BusyCounter, MULTIPOLYGON, OSM_POLYGON, RING_CAP, WAIT, emit_run_counters,
+    BUSY, BusyCounter, MULTIPOLYGON, OSM_LINE, OSM_POLYGON, RING_CAP, WAIT, emit_run_counters,
     layer_stats_enabled, reset_run_counters, wait_span,
 };
 pub(crate) use fifo::{Phase, emit_counter, emit_counter_u64, emit_counter_usize};

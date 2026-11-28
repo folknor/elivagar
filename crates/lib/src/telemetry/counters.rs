@@ -128,6 +128,11 @@ counter_group!(OsmPolygonCounters, "osm_polygon_" {
     copy_unrepresentable,
 });
 
+// One refusal per attempted OSM line world copy per layer match.
+counter_group!(OsmLineCounters, "osm_line_" {
+    copy_unrepresentable,
+});
+
 // Phase12 work spans cover node-block processing, per-way plan building,
 // drain-thread result handling, and relation processing. The way and relation
 // totals sum work across Rayon threads. Read these alongside the wait counters
@@ -159,6 +164,9 @@ pub(crate) static MULTIPOLYGON: MultipolygonCounters = MultipolygonCounters::new
 /// Process-global OSM polygon refusal tallies; drained with [`WAIT`].
 pub(crate) static OSM_POLYGON: OsmPolygonCounters = OsmPolygonCounters::new();
 
+/// Process-global OSM line refusal tallies; drained with [`WAIT`].
+pub(crate) static OSM_LINE: OsmLineCounters = OsmLineCounters::new();
+
 /// Discard totals left by a previous failed run before starting the next one.
 /// Pipeline runs must be sequential because these accumulators are shared.
 pub(crate) fn reset_run_counters() {
@@ -167,9 +175,10 @@ pub(crate) fn reset_run_counters() {
     RING_CAP.reset();
     MULTIPOLYGON.reset();
     OSM_POLYGON.reset();
+    OSM_LINE.reset();
 }
 
-/// Drain accumulated stall, busy, ring-cap, multipolygon and OSM polygon
+/// Drain accumulated stall, busy, ring-cap, multipolygon and OSM copy refusal
 /// totals to the sidecar. Call once at end of run; a no-op per counter when
 /// nothing accumulated.
 pub(crate) fn emit_run_counters() {
@@ -178,6 +187,7 @@ pub(crate) fn emit_run_counters() {
     RING_CAP.drain(emit_counter_u64);
     MULTIPOLYGON.drain(emit_counter_u64);
     OSM_POLYGON.drain(emit_counter_u64);
+    OSM_LINE.drain(emit_counter_u64);
 }
 
 /// RAII guard timing one interval. On drop it adds elapsed nanoseconds to the

@@ -337,6 +337,16 @@ pub(crate) struct CellRange<const G: u8> {
 }
 
 impl<const G: u8> CellRange<G> {
+    pub(in crate::geometry) fn inclusive(z: u8, x: (u32, u32), y: (u32, u32)) -> Self {
+        Self {
+            z,
+            tx0: x.0,
+            tx1: x.1,
+            ty0: y.0,
+            ty1: y.1,
+        }
+    }
+
     pub(crate) fn count(self) -> u64 {
         u64::from(self.tx1.saturating_add(1).saturating_sub(self.tx0))
             * u64::from(self.ty1.saturating_add(1).saturating_sub(self.ty0))

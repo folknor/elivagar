@@ -12,9 +12,9 @@ pixel is 16 extent units.
 | Geographic e7 | Signed integer latitude and longitude, degrees multiplied by 10,000,000 | The fixed-point coordinates read from OSM data. |
 | Geographic degrees | Floating-point latitude and longitude | The input to the exact projection helper and the degree values represented by e7 coordinates. |
 | EPSG:3857 | Floating-point metres | Web Mercator metres, centered on the world origin. |
-| Normalized Mercator, wrapped | `Point { x, y }` floats | Normalized Mercator runs west to east in x and north to south in y. Point emission reduces x modulo 1. The projected latitude clamp permits y within 1e-8 of the world boundary. |
+| Normalized Mercator, wrapped | `Point { x, y }` floats | Normalized Mercator runs west to east in x and north to south in y. Derived point emission reduces x modulo 1. The projected latitude clamp permits y within 1e-8 of the world boundary. |
 | Normalized Mercator, unwrapped | `Point { x, y }` floats | The same projected coordinates with x allowed outside [0, 1] for antimeridian paths and their shifted copies. Ocean shapefile points can lie in [-1, 2]. |
-| Base pixel grid, or base integer grid | Signed integer x and y | Normalized Mercator quantized at the grid's maximum zoom, in MVT extent units at that zoom: the profile's top zoom for OSM polygons, the pass maximum for ocean. These units are not 256-pixel rendered pixels. |
+| Base pixel grid, or base integer grid | Signed integer x and y | Normalized Mercator quantized at the grid's maximum zoom, in MVT extent units at that zoom: the profile's top zoom for OSM geometry, the pass maximum for ocean. These units are not 256-pixel rendered pixels. |
 | Zoom pixel grid, or zoom integer grid | Signed integer x and y | Base integer coordinates rescaled to zoom z. A tile spans 4096 units on each axis. |
 | Tile-local MVT coordinates | Signed integer x and y | Zoom-grid coordinates minus the selected tile origin. Buffered geometry may lie outside the usual 0 to 4096 tile square. |
 | Tile address | `(z, x, y)` | A zoom and a coordinate in that zoom's `2^z` by `2^z` tile matrix. |
@@ -44,7 +44,8 @@ Longitude lifting uses integer E7 deltas. An edge wraps by one world when
 its absolute delta exceeds 1,800,000,000 E7 units. An exact half-world edge
 keeps its signed delta. One world is 3,600,000,000 E7 units. The projection
 uses the wrapped coordinate, then adds the integer world offset to x.
-For point emission, `x.rem_euclid(1)` returns x to one world copy.
+For a derived point, `x.rem_euclid(1)` returns x to one world copy. OSM
+nodes retain their projected x.
 
 Relation assembly first joins explicit-role members on node id and exact E7
 position, then tries exact E7 within the same role, then exact E7 across all
@@ -89,72 +90,56 @@ assigned inner regions goes directly into the polygon pyramid. Relation
 world copies translate each normalized component and its pins together by
 whole base-grid worlds.
 
-## Tile coordinates and integer polygons
+## Tile coordinates
 
-For a normalized Mercator point and tile address `(z, tx, ty)`, the floating
-point path converts to tile-local MVT extent units as follows:
+OSM lines, points and polygons quantize each normalized Mercator coordinate
+`v` to the z14 base grid as `round(v * 2^26)`. For an ocean grid whose
+maximum zoom is M, the scale is `2^(M + 12)`. Rounding is to nearest, with
+exact halves away from zero. Every coordinate must be finite and round into
+the overlay interval `[-2^30, 2^30 - 1]`. OSM line and polygon emitters
+count and refuse a world copy whose vertices exceed that interval. Way copies
+quantize after their Mercator shift. The ocean shapefile reader requires
+normalized coordinates in `[-1, 2]`.
 
-```text
-local_x = round((point.x * 2^z - tx) * 4096)
-local_y = round((point.y * 2^z - ty) * 4096)
-```
+One tile at zoom z spans `4096 * 2^(M - z)` base units. The zoom grid uses
+`shift_round` by `M - z` bits, with exact halves again rounded away from
+zero. At M the base coordinate carries through directly. Subtract
+`(tx * 4096, ty * 4096)` from the zoom-grid coordinate to get its tile-local
+MVT position.
 
-Tile enumeration floors the scaled Mercator coordinate to get tile indices,
-then clamps those indices to the world edge. Bounding-box covers are
-inclusive, so a box on a tile boundary can include both sides. A box that
-misses the world `[-1e-8, 1 + 1e-8]` on either axis covers no tile rather
-than clamping onto the edge tile; the slack admits the projected latitude
-clamp, which overshoots `[0, 1]` in y by about `7.1e-9`. Lines and points
-emit only their unshifted copy and the copies shifted one world width either
-way, so an unwrapped way winding further than that loses the content beyond
-them. Every emitted line or point coordinate therefore lies near its tile:
-inside it on the single-tile path, inside the buffered rectangle on the
-clipped path, and within one extent unit of the tile for points.
-
-The integer polygon path quantizes a normalized coordinate `v` to the base
-grid with `round(v * 2^(M + 12))`, where `M` is the maximum zoom used to build
-that grid. This quantization does not clamp coordinates to the world, so an
-unwrapped x coordinate remains unwrapped. Because it does not clamp, every
-rounded base coordinate is checked against the overlay engine's integer
-interval `[-2^30, 2^30 - 1]`, and a polygon with any vertex outside it (or
-non-finite) is refused whole rather than quantized: OSM polygons skip that
-world copy and count it, while ocean never reaches the check because the
-shapefile reader refuses points outside normalized `[-1, 2]`. `M` is at most
-z14, which bounds tile sizes and buffers but not input coordinates; a
-way lift follows each previous vertex and has no fixed span. Relation
-lift groups must span less than one world.
-Since `4096 = 2^12`, one tile at
-zoom `z` spans `4096 * 2^(M - z)` base units. Rescaling to zoom z rounds the
-signed base coordinate to the nearest integer, with exact half values rounded
-away from zero. The tile origin is `(tx * 4096, ty * 4096)` in zoom-grid
-units; subtract it to get tile-local MVT coordinates. This rescaling rule
-does not describe every clip intersection: the pyramid's axis crossings
-order the segment endpoints by the clipped axis, then round the displacement
-from the endpoint with the smaller coordinate to nearest, ties away from zero.
-Subtractions and rational products use i128 arithmetic before converting the
-crossing back to i32, so the calculation also covers the full i32 input range.
-The endpoint order is independent of traversal direction and the kept
-half-plane, so opposite traversals of a shared edge produce the same integer
-crossing. The topology engine has its own snap arithmetic, including
-truncation for axis-aligned segments.
-
-Floating-point projection-to-tile conversion and initial polygon quantization
-also round to nearest, with exact half values rounded away from zero.
+A point belongs to the tile selected by flooring each projected coordinate
+times `2^z` and clamping to the finite world. Admission on each axis allows
+`[-1e-8, 1 + 1e-8]` to accommodate the projected polar edge. Points have
+no clipping buffer. A point in the west tile can round to its east edge
+and encode as 4096.
 
 The buffer is 8 rendered pixels, or 128 MVT extent units, on each tile edge.
-The point path selects tiles from the point's bounding box and encodes the
-point without a clipping buffer. The line path selects candidate tiles from
-the simplified line bounding box grown by the buffer, so a line inside one
-tile but within 128 units of its edge also lands in the neighbour's buffer.
-When the buffered box spans multiple tiles, the line is clipped to each
-selected tile's buffered rectangle; a buffered box whose unclamped tile
-indices name one in-world tile uses a fast path without clipping. The polygon
-pyramid selects its root cells from the unbuffered shape bounds. As it
-descends, it intersects parent fragments with every child's buffered
-rectangle. A descendant can therefore contain geometry in its buffer even
-when that geometry does not enter the descendant tile's proper area. Lines
-and polygons can both emit buffer-only tiles; points are never clipped and
-never buffered, one tile per zoom.
+Lines select cells from the simplified base bounding box. For each axis,
+let `ts = 4096 << (14 - z)` and `b = 128 << (14 - z)`. The inclusive
+indices are `(min - b - 1).div_euclid(ts)` through
+`(max + b).div_euclid(ts)`, intersected with the world's tile indices.
+An empty intersection on either axis covers no tiles. Ways emit only their
+unshifted copy and the copies shifted one world width either way, so an
+unwrapped way winding further than that loses the content beyond them.
+
+Lines clip in base space against each selected cell's closed buffered
+rectangle. A bounding box wholly inside the rectangle takes the direct path.
+A segment along a bound can emit on that bound, while a touch at a single
+vertex contributes no edge. Quantization can move a near-boundary segment
+onto the bound or change where it enters. Cut endpoints on the bounds
+rescale to -128 or 4224 along the clipped axis.
+
+The line clipper and polygon rectangle clipper compute axis crossings from
+the original segment endpoints. They order the endpoints by the clipped
+axis, then round the displacement from the endpoint with smaller clipped
+coordinate to nearest, with ties away from zero. Subtractions and rational
+products use i128. Opposite traversals of the same edge give the same
+crossing. The topology engine uses its own snap arithmetic, including
+truncation for axis-aligned segments.
+
+The polygon pyramid selects root cells from the unbuffered shape bounds.
+As it descends, it intersects parent fragments with each child's buffered
+rectangle. Lines and polygons can therefore emit buffer-only tiles.
 
 ## Archive and sort ordering
 
@@ -196,30 +181,33 @@ assembly grouping; use the tile address or Hilbert id when identifying a tile.
 
 ## Tolerance, area, and vertex identity
 
-Floating-point simplification tolerance is measured in normalized Mercator
-units. One rendered pixel at zoom z is `1 / (256 * 2^z)` in that space.
-Lines simplify their source independently at each zoom below z14, with any
-pinned vertices required, and are never simplified from another zoom's
-result, so each zoom's line deviates from the source by at most that zoom's
-tolerance before clipping and quantization. A closed line that collapses
-within tolerance onto its farthest-pair chord is kept as the closed
-out-and-back along that chord, never dropped, whichever vertex its source
-starts at; simplification removes a closed line only when all its points
-coincide. Rounding to tile coordinates can produce the same out-and-back
-from a thin loop, and it is kept the same way.
+Each zoom below z14 simplifies the same quantized source line, keeping
+pinned vertices. The exact segment-distance tolerance is
+`16 << (14 - z)` base units. Every source vertex lies within that
+tolerance of the simplified line before clipping and rescaling. At z14
+the base line goes straight to clipping. A nonconstant closed line that
+simplifies to its two-sweep chord keeps the out-and-back stroke. A clipped
+piece emits only if it retains a nonzero edge after rescaling, so a chord
+whose endpoints round together emits nothing at that zoom.
 
-A closed line's simplified vertex set depends on its vertex cycle and its
-required vertices, not on which vertex the source starts at: the anchor
-search and DP run from a canonical rotation of the cycle. The source start is
-therefore not kept for its own sake. With injected shared-node pins it needs
-no special case, because a start shared with another way is pinned like any
-junction. Block-local pins (raw input) cannot see junctions with ways in
-other blocks, so on that path a closed line also requires its source start,
+For a fixed annotated base cycle, the choice of retained vertices is
+independent of where the source starts. The anchor search and
+Douglas-Peucker simplification use a canonical rotation ordered by
+`(y, x, required)`. With injected shared-node pins, a start shared with
+another way is pinned like any junction. Block-local pins (raw input)
+cannot see junctions with ways in other blocks, so on that path a closed
+line also requires its source start,
 which makes raw-input output start-dependent by construction. A closed way
 crossing the antimeridian lifts from the least rotation of its E7 cycle,
 ordered by (longitude, latitude). A winding closed way puts its unavoidable
 discontinuity on the edge entering that canonical start and keeps its
 closing vertex equal to its first.
+
+The same surviving source position in the same world copy and tile encodes
+to the same integer pair across layers and geometry kinds. Pins,
+simplification, clipping and tile admission decide which source vertices
+survive. Computed centroids have their own positions, and low-zoom ocean
+uses a separate z7 grid.
 
 Integer polygon simplification works after rescaling to a zoom grid. Its
 tolerance is measured in zoom-grid MVT extent units; 16 units equal one
@@ -241,7 +229,8 @@ distinct. After quantization, both use integer base-grid coordinate pairs.
 A component vertex in the same base cell as a pin inherits the pin.
 
 The implementation for these conversions lives in `geometry/projection.rs`,
-`geometry/tiles.rs`, `geometry/poly/frame/` (`grid.rs` and `cell.rs`),
+`geometry/tiles.rs`, `geometry/line/`,
+`geometry/poly/frame/` (`grid.rs` and `cell.rs`),
 `geometry/multipolygon/` (`lift.rs` for the shared longitude lift),
 `emit.rs`, `tiling.rs` (zoom domains, tile ids and the Hilbert
 curve), and `sort/key.rs`.

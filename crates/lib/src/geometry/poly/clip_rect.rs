@@ -7,7 +7,7 @@ use super::frame::SpaceTag;
 use super::polygon::Rect;
 use super::polygon::{Fragment, Polygon, RingRole, into_fragments};
 use super::ring::{orient_ring, point_in_contour, signed_area_2x};
-use super::space::Axis;
+use super::space::{Axis, crossing_point};
 use super::{Contour, IntEmitScratch, IntPoint};
 use crate::geometry::polygon::{Area, Area2x};
 
@@ -315,42 +315,6 @@ fn clip_ring_half_plane_multi(
         }
     }
     Some(rings_out)
-}
-
-/// Exact rational crossing, rounding the displacement from the endpoint
-/// with the smaller clipped-axis coordinate to nearest, ties away from zero.
-/// Canonical endpoint order makes shared edges bit-identical even when two
-/// rings traverse them oppositely. It is independent of the kept half-plane,
-/// so both halves of a partition also retain the same cut coordinate.
-fn crossing_point(a: IntPoint, b: IntPoint, axis: Axis, bound: i32) -> IntPoint {
-    let forward = match axis {
-        Axis::X => a.x < b.x,
-        Axis::Y => a.y < b.y,
-    };
-    let (a, b) = if forward { (a, b) } else { (b, a) };
-    match axis {
-        Axis::X => {
-            let num = (i128::from(b.y) - i128::from(a.y)) * (i128::from(bound) - i128::from(a.x));
-            let den = i128::from(b.x) - i128::from(a.x);
-            let y = i128::from(a.y) + round_div(num, den);
-            IntPoint::new(bound, i32::try_from(y).expect("clip crossing fits i32"))
-        }
-        Axis::Y => {
-            let num = (i128::from(b.x) - i128::from(a.x)) * (i128::from(bound) - i128::from(a.y));
-            let den = i128::from(b.y) - i128::from(a.y);
-            let x = i128::from(a.x) + round_div(num, den);
-            IntPoint::new(i32::try_from(x).expect("clip crossing fits i32"), bound)
-        }
-    }
-}
-
-fn round_div(num: i128, den: i128) -> i128 {
-    let (n, d) = if den < 0 { (-num, -den) } else { (num, den) };
-    if n >= 0 {
-        (n + d / 2) / d
-    } else {
-        -((-n + d / 2) / d)
-    }
 }
 
 #[cfg(test)]

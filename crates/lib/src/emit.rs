@@ -5,8 +5,16 @@ use std::num::NonZeroU32;
 use std::sync::atomic::Ordering;
 
 use crate::debug::RING_CAP;
+use crate::geometry::line::{
+    LineScratch,
+    clip::for_each_piece,
+    cover::line_cover,
+    quantize::quantize_line,
+    simplify::simplify,
+    tile::{line_is_subpixel, localize_piece, localize_point},
+};
 use crate::geometry::multipolygon::{BasePins, BasePolygon, WORLD_BASE};
-use crate::geometry::poly::frame::{Base, cell::RingCapError, grid::Grid};
+use crate::geometry::poly::frame::{Base, cell::RingCapError};
 use crate::geometry::poly::polygon::PinnedRings;
 use crate::geometry::poly::polygon::{ContourPool, PinSet, Rect};
 use crate::geometry::poly::pyramid::{
@@ -16,10 +24,9 @@ use crate::geometry::poly::pyramid::{
 use crate::geometry::poly::space::TILE_BUFFER_I32;
 use crate::geometry::polygon::{Area, ExtentUnits, MIN_POLY_AREA_AREA, RENDER_PX};
 use crate::geometry::{
-    self, clip,
+    self, OSM_GRID,
     projection::{MercBbox, Point},
-    simplify::least_rotation,
-    tiles::{BUFFER_FRACTION, merc_bbox},
+    tiles::merc_bbox,
 };
 use crate::mvt::{self, GeomType};
 use crate::pipeline::stats::{CapEvent, FanoutStats};
@@ -52,31 +59,14 @@ fn antimeridian_shifts_for_bbox(bbox: &MercBbox) -> SmallVec<[f64; 3]> {
     shifts
 }
 
-fn canonical_seam_line(points: &[Point], pins: &[bool]) -> Option<(Vec<Point>, Vec<bool>)> {
-    let (last, cycle) = points.split_last()?;
-    let first = cycle.first()?;
-    if cycle.len() < 3
-        || first.x.to_bits() != last.x.to_bits()
-        || first.y.to_bits() != last.y.to_bits()
-    {
-        return None;
-    }
-    // Clipping a loop from its source start can split a visible segment
-    // there. Canonicalize the sequence and move the pins with it.
-    let mut rotated_pins: Vec<bool> = (0..cycle.len())
-        .map(|i| pins.get(i).copied().unwrap_or(false))
-        .collect();
-    rotated_pins[0] |= pins.get(cycle.len()).copied().unwrap_or(false);
-    let start = least_rotation(cycle, &rotated_pins);
-    let rotated = cycle[start..]
-        .iter()
-        .chain(&cycle[..start])
-        .copied()
-        .chain(std::iter::once(cycle[start]))
-        .collect();
-    rotated_pins.rotate_left(start);
-    rotated_pins.push(rotated_pins[0]);
-    Some((rotated, rotated_pins))
+fn line_is_closed(points: &[Point]) -> bool {
+    points.len() > 1
+        && points
+            .first()
+            .zip(points.last())
+            .is_some_and(|(first, last)| {
+                first.x.to_bits() == last.x.to_bits() && first.y.to_bits() == last.y.to_bits()
+            })
 }
 
 // ---------------------------------------------------------------------------
@@ -100,10 +90,7 @@ impl PointEmitScratch {
 pub(crate) struct LineEmitScratch {
     geom_buf: Vec<u32>,
     attrs_buf: Vec<u8>,
-    tc_buf: Vec<(i32, i32)>,
-    simplify_keep: Vec<bool>,
-    simplify_buf: Vec<Point>,
-    pinned_idxs: Vec<usize>,
+    geometry: LineScratch,
 }
 
 impl LineEmitScratch {
@@ -111,10 +98,7 @@ impl LineEmitScratch {
         Self {
             geom_buf: Vec::new(),
             attrs_buf: Vec::new(),
-            tc_buf: Vec::new(),
-            simplify_keep: Vec::new(),
-            simplify_buf: Vec::new(),
-            pinned_idxs: Vec::new(),
+            geometry: LineScratch::default(),
         }
     }
 }
@@ -334,10 +318,6 @@ fn push_sort_record<T: FeatureRecordSink + ?Sized>(
     records.push_feature(key, osm_id, geom_type, geom_buf, attrs_buf);
 }
 
-/// OSM polygons quantize on the profile's top-zoom grid whatever the run's
-/// zoom window, so a narrowed archive's polygons match a full build's.
-const OSM_GRID: Grid<MAX_ZOOM> = Grid::new();
-
 fn polygon_min_area(z: u8, layer: Layer) -> Area {
     if z >= MAX_ZOOM || layer == Layer::StreetPolygons || layer == Layer::Bridges {
         Area::ZERO
@@ -358,18 +338,15 @@ fn polygon_dp_tol(z: u8, tol_scale: f64) -> ExtentUnits {
     }
 }
 
-fn polygon_z_start(merc: &[Point], z_lo: u8, z_hi: u8) -> Option<u8> {
-    (z_lo..=z_hi).find(|&z| z == MAX_ZOOM || !geometry::simplify::merc_bbox_is_subpixel(merc, z))
+fn subpixel_at(bbox: Rect<Base<MAX_ZOOM>>, z: u8) -> bool {
+    let dx = i128::from(bbox.max_x()) - i128::from(bbox.min_x());
+    let dy = i128::from(bbox.max_y()) - i128::from(bbox.min_y());
+    let pixel = i128::from(RENDER_PX.get()) << OSM_GRID.shift(z);
+    z < MAX_ZOOM && dx * dx + dy * dy < pixel * pixel
 }
 
 fn polygon_z_start_base(bbox: Rect<Base<MAX_ZOOM>>, z_lo: u8, z_hi: u8) -> Option<u8> {
-    let dx = i64::from(bbox.max_x()) - i64::from(bbox.min_x());
-    let dy = i64::from(bbox.max_y()) - i64::from(bbox.min_y());
-    let diagonal_sq = i128::from(dx).pow(2) + i128::from(dy).pow(2);
-    (z_lo..=z_hi).find(|&z| {
-        let pixel = i128::from(RENDER_PX.get()) << OSM_GRID.shift(z);
-        z == MAX_ZOOM || diagonal_sq >= pixel * pixel
-    })
+    (z_lo..=z_hi).find(|&z| !subpixel_at(bbox, z))
 }
 
 fn tile_count_for_base_rect(rect: Rect<Base<MAX_ZOOM>>, z: u8) -> u64 {
@@ -531,30 +508,9 @@ pub(crate) fn emit_match(
         // containing tile.
         GeomExpect::Point | GeomExpect::PolygonCentroid | GeomExpect::PolygonPointOnSurface => {
             Ok(match geometry {
+                // Preserve the projected OSM node's world copy.
                 FeatureGeometry::Node(p) => {
-                    // Preserve the node's projected world-edge coordinate;
-                    // centroid wrapping applies only to way/area geometry.
-                    let bbox = merc_bbox(std::slice::from_ref(p));
-                    let mut count = 0;
-                    for z in z_lo..=z_hi {
-                        encode_attrs_bytes(&mut point.attrs_buf, &m.attrs, z);
-                        geometry::tiles::for_each_tile_in_bbox(&bbox, z, |tx, ty| {
-                            let (px, py) = geometry::projection::merc_to_tile_px(p, tx, ty, z);
-                            mvt::encode_point(&mut point.geom_buf, px, py);
-                            push_sort_record(
-                                TileId::at(z, tx, ty),
-                                osm_id,
-                                m.layer,
-                                m.paint_rank,
-                                GeomType::Point,
-                                &point.geom_buf,
-                                &point.attrs_buf,
-                                &mut records,
-                            );
-                            count += 1;
-                        });
-                    }
-                    count
+                    emit_point_in_world_copy(osm_id, *p, m, z_lo, z_hi, &mut records, point)
                 }
                 FeatureGeometry::Way { coords, .. } => {
                     emit_point_or_centroid(osm_id, coords, None, m, z_lo, z_hi, &mut records, point)
@@ -630,14 +586,9 @@ pub(crate) fn emit_match(
                     fanout,
                 } => {
                     let bbox = merc_bbox(coords);
-                    let seam_line =
-                        (crosses_seam && !line_start_required && m.geom_expect == GeomExpect::Line)
-                            .then(|| canonical_seam_line(coords, pins))
-                            .flatten();
-                    let (coords, pins) =
-                        seam_line.as_ref().map_or((coords, pins), |(points, pins)| {
-                            (points.as_slice(), pins.as_slice())
-                        });
+                    // Closure comes from the bit-identical source endpoints,
+                    // never from the quantized ones.
+                    let closed = line_is_closed(coords);
                     let mut count = 0;
                     for shift in antimeridian_shifts_for_bbox(&bbox) {
                         let shifted;
@@ -656,6 +607,8 @@ pub(crate) fn emit_match(
                                 coords,
                                 pins,
                                 line_start_required,
+                                closed,
+                                crosses_seam,
                                 m,
                                 z_lo,
                                 z_hi,
@@ -758,19 +711,34 @@ fn emit_projected_point(
     scratch: &mut PointEmitScratch,
 ) -> u64 {
     p.x = wrap_unit_x(p.x);
+    emit_point_in_world_copy(osm_id, p, m, z_lo, z_hi, records, scratch)
+}
 
-    let cbbox = MercBbox {
-        min_x: p.x,
-        min_y: p.y,
-        max_x: p.x,
-        max_y: p.y,
+/// Encode one point at every zoom of the window. Ownership is the float
+/// floor with world slack; the encoding is the shared base quantization,
+/// rescaled and localized like every other OSM vertex.
+fn emit_point_in_world_copy(
+    osm_id: u64,
+    p: Point,
+    m: &LayerMatch,
+    z_lo: u8,
+    z_hi: u8,
+    records: &mut impl FeatureRecordSink,
+    scratch: &mut PointEmitScratch,
+) -> u64 {
+    let bbox = MercBbox::new(p.x, p.y, p.x, p.y);
+    let Ok(base) = OSM_GRID.quantize_point(p) else {
+        // The overlay interval spans 16 worlds each way, so an admitted point
+        // is always representable.
+        debug_assert!(geometry::tiles::tile_range(&bbox, 0).is_none());
+        return 0;
     };
     let mut count: u64 = 0;
     for z in z_lo..=z_hi {
         encode_attrs_bytes(&mut scratch.attrs_buf, &m.attrs, z);
-        geometry::tiles::for_each_tile_in_bbox(&cbbox, z, |tx, ty| {
+        geometry::tiles::for_each_tile_in_bbox(&bbox, z, |tx, ty| {
             let tile_id = TileId::at(z, tx, ty);
-            let (px, py) = geometry::projection::merc_to_tile_px(&p, tx, ty, z);
+            let (px, py) = localize_point(base, z, tx, ty);
             mvt::encode_point(&mut scratch.geom_buf, px, py);
             push_sort_record(
                 tile_id,
@@ -790,60 +758,85 @@ fn emit_projected_point(
 
 #[hotpath::measure]
 #[allow(clippy::too_many_arguments)]
-// Visible only without the hotpath feature (the measure macro's wrapping
-// masks it under --all-features).
-#[allow(clippy::too_many_lines)]
 fn emit_line_feature(
     osm_id: u64,
     merc: &[Point],
     preserve_vertex_mask: &[bool],
     start_required: bool,
+    closed: bool,
+    crosses_seam: bool,
     m: &LayerMatch,
     z_lo: u8,
     z_hi: u8,
     records: &mut impl FeatureRecordSink,
     scratch: &mut LineEmitScratch,
 ) -> u64 {
-    let mut count: u64 = 0;
-    scratch.pinned_idxs.clear();
-    if start_required && !preserve_vertex_mask.first().copied().unwrap_or(false) {
-        scratch.pinned_idxs.push(0);
+    let LineScratch {
+        base,
+        simplified,
+        dp,
+        piece,
+        tile,
+    } = &mut scratch.geometry;
+    if quantize_line(merc, preserve_vertex_mask, closed, start_required, base).is_err() {
+        crate::telemetry::OSM_LINE
+            .copy_unrepresentable
+            .fetch_add(1, Ordering::Relaxed);
+        return 0;
     }
-    scratch.pinned_idxs.extend(
-        preserve_vertex_mask
-            .iter()
-            .enumerate()
-            .filter_map(|(i, &keep)| keep.then_some(i)),
-    );
-    let mut run_for_zoom = |z: u8, simplified: &[Point]| {
+    // A copy that collapses onto one base point has nothing to draw. The
+    // subpixel break below cannot see that for Boundaries and Streets.
+    if base.points.len() < 2 {
+        return 0;
+    }
+    // Clipping a loop from its source start can split a visible piece there.
+    // Canonicalize the base cycle and move the pins with it.
+    if crosses_seam && !start_required {
+        base.canonicalize_cycle();
+    }
+    let source_bbox = base.bbox();
+    // Short connecting ways (e.g. motorway junction links) are physically
+    // subpixel at low zoom but must survive to keep the network connected.
+    let skip_size_filter = matches!(m.layer, Layer::Boundaries | Layer::Streets);
+    let mut count = 0;
+
+    // Every zoom below z14 simplifies the quantized SOURCE at that zoom's
+    // tolerance, with the pins (possibly none) required; z14 emits the
+    // source verbatim. Each zoom is therefore a function of the source and
+    // the zoom alone, so the window decides only which zooms run, and the
+    // deviation from the source is bounded by that zoom's tolerance rather
+    // than accumulating down a chain. With fixed source, anchors and pins, a
+    // coarser tolerance only prunes the DP subdivision further, so a
+    // subpixel source or a simplified line under two points stays so at
+    // every coarser zoom and both breaks are safe. The cover is taken from
+    // the simplified bbox, which DP can shrink well below the source's.
+    for z in (z_lo..=z_hi).rev() {
+        let (line, bbox) = if z == MAX_ZOOM {
+            (&*base, source_bbox)
+        } else {
+            if !skip_size_filter && subpixel_at(source_bbox, z) {
+                break;
+            }
+            simplify(base, RENDER_PX.get() << OSM_GRID.shift(z), simplified, dp);
+            if simplified.points.len() < 2 {
+                break;
+            }
+            (&*simplified, simplified.bbox())
+        };
+        let Some(cover) = line_cover(bbox, z) else {
+            continue;
+        };
         encode_attrs_bytes(&mut scratch.attrs_buf, &m.attrs, z);
-
-        // Recompute bbox from simplified coords - at low zooms DP may reduce the
-        // geometry to far fewer tiles than the original bbox suggests.
-        let simp_bbox = merc_bbox(simplified);
-        let buffered_bbox = geometry::tiles::buffered_line_bbox(&simp_bbox, z);
-        let single_tile = geometry::tiles::is_single_tile(&buffered_bbox, z);
-
-        // Skip min-size filtering at max zoom and for boundaries/streets
-        let skip_size_filter =
-            z >= MAX_ZOOM || m.layer == Layer::Boundaries || m.layer == Layer::Streets;
-        geometry::tiles::for_each_tile_in_bbox(&buffered_bbox, z, |tx, ty| {
-            if single_tile {
-                // Fast path: bbox fits in one tile - clipping is a no-op.
-                if simplified.len() < 2 {
+        for cell in cover.cells() {
+            let rect = OSM_GRID.buffered_rect(cell);
+            let mut emit_piece = |piece: &[_]| {
+                localize_piece(piece, cell, tile);
+                if tile.len() < 2 || (!skip_size_filter && z < MAX_ZOOM && line_is_subpixel(tile)) {
                     return;
                 }
-                geometry::tiles::to_tile_coords_into(&mut scratch.tc_buf, simplified, tx, ty, z);
-                if !skip_size_filter && geometry::simplify::line_is_subpixel(&scratch.tc_buf) {
-                    return;
-                }
-                mvt::encode_linestring(&mut scratch.geom_buf, &scratch.tc_buf);
-                if scratch.geom_buf.is_empty() {
-                    return;
-                }
-                let tile_id = TileId::at(z, tx, ty);
+                mvt::encode_linestring(&mut scratch.geom_buf, tile);
                 push_sort_record(
-                    tile_id,
+                    TileId::at(z, cell.tx(), cell.ty()),
                     osm_id,
                     m.layer,
                     m.paint_rank,
@@ -853,70 +846,14 @@ fn emit_line_feature(
                     records,
                 );
                 count += 1;
+            };
+            // Clipping is the identity on a line inside the buffered rect.
+            if bbox.intersection(rect) == bbox {
+                emit_piece(&line.points);
             } else {
-                let clip = MercBbox::buffered_tile(tx, ty, z, BUFFER_FRACTION);
-                clip::for_each_clipped_segment(simplified, &clip, |segment| {
-                    if segment.len() < 2 {
-                        return;
-                    }
-                    geometry::tiles::to_tile_coords_into(&mut scratch.tc_buf, segment, tx, ty, z);
-                    if !skip_size_filter && geometry::simplify::line_is_subpixel(&scratch.tc_buf) {
-                        return;
-                    }
-                    mvt::encode_linestring(&mut scratch.geom_buf, &scratch.tc_buf);
-                    if scratch.geom_buf.is_empty() {
-                        return;
-                    }
-                    let tile_id = TileId::at(z, tx, ty);
-                    push_sort_record(
-                        tile_id,
-                        osm_id,
-                        m.layer,
-                        m.paint_rank,
-                        GeomType::LineString,
-                        &scratch.geom_buf,
-                        &scratch.attrs_buf,
-                        records,
-                    );
-                    count += 1;
-                });
+                for_each_piece(&line.points, rect, piece, emit_piece);
             }
-        });
-    };
-
-    // Short connecting ways (e.g. motorway junction links) are physically subpixel
-    // at low zoom but must survive to maintain road network connectivity.
-    let skip_bbox_check = m.layer == Layer::Boundaries || m.layer == Layer::Streets;
-    // Every zoom below z14 simplifies the SOURCE at that zoom's tolerance, with
-    // the pins (possibly none) required; z14 emits the source verbatim. Each
-    // zoom is therefore a function of the source and the zoom alone, so the
-    // window decides only which zooms run, and the deviation from the source
-    // is bounded by that zoom's tolerance rather than accumulating down a
-    // chain. This replaced a zoom-to-zoom cascade whose convergence skip read
-    // the largest deviation among REMOVED points (at most the tolerance just
-    // used, so below every coarser tolerance) as proof nothing more could go,
-    // which skipped DP at every zoom after z13. With fixed source, anchors and
-    // pins, a coarser tolerance only prunes the DP subdivision further, so an
-    // empty result or a subpixel source stays so below and the breaks are safe.
-    for z in (z_lo..=z_hi).rev() {
-        if z >= MAX_ZOOM {
-            run_for_zoom(z, merc);
-            continue;
         }
-        if !skip_bbox_check && geometry::simplify::merc_bbox_is_subpixel(merc, z) {
-            break;
-        }
-        geometry::simplify::simplify_into_with_required(
-            merc,
-            geometry::simplify::simplify_tolerance(z),
-            &scratch.pinned_idxs,
-            &mut scratch.simplify_keep,
-            &mut scratch.simplify_buf,
-        );
-        if scratch.simplify_buf.len() < 2 {
-            break;
-        }
-        run_for_zoom(z, &scratch.simplify_buf);
     }
     count
 }
@@ -989,7 +926,7 @@ fn emit_polygon_feature(
 
     let Some((z_start, z_bottom)) = polygon_zoom_plan(
         shape_base.bbox(),
-        polygon_z_start(merc, m.min_zoom, MAX_ZOOM),
+        polygon_z_start_base(shape_base.bbox(), m.min_zoom, MAX_ZOOM),
         m,
         z_lo,
         z_hi,
@@ -1242,7 +1179,11 @@ mod antimeridian_tests {
             let predecessor = (anchor + original.len() - 1) % original.len();
             assert!((ring[anchor].x - ring[predecessor].x).abs() > 0.5);
             assert!(ring.iter().all(|p| (0.0..=1.0).contains(&p.x)));
-            assert!(canonical_seam_line(&ring, &[]).is_some());
+            assert!(line_is_closed(&ring));
+            let mut line = crate::geometry::line::BaseLine::default();
+            quantize_line(&ring, &[], true, false, &mut line).expect("representable way");
+            line.canonicalize_cycle();
+            assert_eq!(line.points.first(), line.points.last());
         }
     }
 }

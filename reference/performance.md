@@ -1349,3 +1349,28 @@ The final Denmark archive preserved the indexed candidate's tile bytes.
 In Norway, the isolated-hole shortcut changed one forest ring's starting
 vertex at z14/8608/4632. Every contour in the tile retained its vertex
 cycle, winding, and attributes.
+
+## Integer line pipeline (plantasjen, locations)
+
+Denmark locations, default artifact-active tilegen block, measured child
+wall time from the best of three iterations. The candidate runs used a
+writable scratch directory on the same NVMe device as the baseline. Brokkr
+records both candidates as dirty worktrees based on `ff069027`; the run IDs
+and executable hashes identify the exact measurements.
+
+| Source | Run | Executable hash | Best wall ms |
+|---|---|---|---:|
+| `782d47c` baseline | `9390983a` | `0b5babf0061f5ed03d194906610163d6` | 11131.936 |
+| Integer points and way polygon zoom starts | `56590aec` | `a7a107aca4c67dad05d104c538c1c994` | 11263.531 |
+| Integer lines | `3f868f6b` | `95fb3b1fb3ddb83d164d380625facf20` | 11472.261 |
+
+The first point-stage run (`b14a562d`) took 11839.664 ms. Its
+post-assembly interval was 590 ms longer than the baseline's. The repeat
+used the same executable. Its best time was 1.18% above the baseline, and
+the full integer line pipeline was 3.06% above it. Both are within the 5%
+limit.
+
+The profiled run `e598d84a` used executable
+`78e9c4542b2ec0d292b10b1b3a3cf39e` and took 12405.983 ms. Its profile
+recorded 2,033,002 calls to `emit_line_feature` at 1.78 microseconds per
+call, totaling 3.61 s across workers.

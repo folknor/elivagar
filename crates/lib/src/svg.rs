@@ -13,7 +13,9 @@ use crate::mvt::decode::{self, Command, CommandKind, CommandSink, GeometryError,
 use crate::shortbread::Layer;
 use crate::tiling::{ARCHIVE_MAX_ZOOM, TileId};
 
-use crate::geometry::tiles::EXTENT;
+use crate::geometry::tiles::grid;
+
+const EXTENT: f64 = grid::EXTENT as f64;
 
 const LAYER_COLORS: [&str; Layer::count()] = [
     "#4e79a7", "#f28e2b", "#e15759", "#76b7b2", "#59a14f", "#edc948", "#b07aa1", "#ff9da7",

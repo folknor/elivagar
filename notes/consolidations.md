@@ -29,26 +29,6 @@ to the one entry, with where its single owner should live.
 
 # Geometry and coordinates
 
-## CON-012 - Where does a Mercator coordinate land in tile pixels?
-
-- Polygons: `int_ocean::quantize_coord` `round(v * 2^(z+12))` at `maxz = 14`,
-  then `shift_round` by `14 - z`, minus `tile_origin`.
-- Points: `projection::merc_to_tile_px`; lines: `tiles::to_tile_coords_into`;
-  both `round((v * 2^z - tx) * 4096)` - the same function twice.
-
-Algebraically equal, evaluated differently: a shared OSM node can land one
-unit apart in a polygon and in a line or point at z < 14 (the unit test
-`rescale_shape_s_gt_zero_within_one_of_direct_quantization` asserts exactly
-this +-1). Examples: landuse edge against a street, boundary line against a
-boundary polygon, POI centroid against its building. Benign at 1/16 px, but it
-is why "lines and polygons share vertices" cannot be stated as an invariant.
-
-Owner proposed: one quantizer into base space and the same `shift_round` for
-every geometry kind - i.e. lines and points onto the integer pipeline (see
-`notes/structural.md`).
-
-Reported by the polygon-engine and coordinate-spaces hunts.
-
 ---
 
 # Emission dispatch and per-layer policy
@@ -60,7 +40,7 @@ Reported by the polygon-engine and coordinate-spaces hunts.
   || layer == Streets`; `skip_bbox_check = layer == Boundaries ||
   layer == Streets`).
 - Polygons: `polygon_min_area` exempts `StreetPolygons | Bridges`, but
-  `polygon_z_start` (drop until the bbox stops being subpixel) does not, so a
+  `polygon_z_start_base` (drop until the bbox stops being subpixel) does not, so a
   tiny bridge polygon is kept by min-area but can have its first zoom delayed.
   Whether intended is not recorded.
 - OSM vs ocean polygon policy is one question ("what is layer L's

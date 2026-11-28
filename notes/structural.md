@@ -114,19 +114,6 @@ feature ids by their little-endian bytes, not numerically, and attributes are
 interned in encounter order, so order changes reach attribute tables and
 merge destinations, not only compressed bytes.
 
-## STR-014 - Move lines and points onto the integer pipeline
-
-The coordinate-spaces hunt's "bolder version": quantize-early integer
-geometry for every kind, so there is exactly one Merc-to-integer conversion,
-one per-zoom shift-round and one tile-local conversion. The float Cohen-Sutherland line
-clipper, float `to_tile_coords_into`, float DP with Merc tolerances and
-`merc_to_tile_px` go away, along with the +-1 shared-vertex disagreement and
-the two spellings of "one pixel". A large rewrite of `emit_line_feature` and
-the line merger's assumptions, and the only way to make "a shared node lands
-on the same tile-local coordinate in every layer" true.
-
-Reported by the coordinate-spaces hunt.
-
 ---
 
 # Tests and documentation

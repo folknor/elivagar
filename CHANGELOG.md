@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- OSM lines and points now share the polygon base grid. Lines simplify and
+  clip in integer coordinates, and way polygons use the base grid for their
+  first visible zoom.
+
 - Multipolygon relations assemble by endpoint node identity with exact E7
   salvage, and fill connected same-role networks by integer parity.
   World-winding relations and lift groups spanning a world are refused.

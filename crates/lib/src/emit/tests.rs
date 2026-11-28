@@ -1,4 +1,5 @@
 use super::*;
+use crate::geometry::poly::frame::grid::Grid;
 use crate::shortbread::{Attr, AttrValue};
 use crate::test_support::decode_to_layer;
 use smallvec::smallvec;
@@ -36,6 +37,8 @@ fn antimeridian_wrapped_line_emits_both_seam_tiles_without_duplicates() {
                 &coords,
                 &[],
                 false,
+                line_is_closed(&coords),
+                false,
                 &m,
                 1,
                 1,
@@ -54,6 +57,8 @@ fn antimeridian_wrapped_line_emits_both_seam_tiles_without_duplicates() {
                 7001,
                 &shifted,
                 &[],
+                false,
+                line_is_closed(&shifted),
                 false,
                 &m,
                 1,
@@ -402,7 +407,12 @@ fn addresses_use_centroid_only_for_convex_polygons_without_holes() {
         };
         assert_eq!(
             points,
-            vec![geometry::projection::merc_to_tile_px(&expected, 0, 0, 0)]
+            vec![localize_point(
+                OSM_GRID.quantize_point(expected).expect("point in world"),
+                0,
+                0,
+                0
+            )]
         );
         let point = Point::new(
             f64::from(points[0].0) / 4096.0,
@@ -570,6 +580,8 @@ fn line_emits_nothing_for_one_point() {
         &coords,
         &[],
         false,
+        line_is_closed(&coords),
+        false,
         &m,
         0,
         0,
@@ -590,6 +602,8 @@ fn line_record_preserves_vertices_and_identity() {
         100,
         &coords,
         &[],
+        false,
+        line_is_closed(&coords),
         false,
         &m,
         0,
@@ -621,9 +635,7 @@ fn line_record_preserves_vertices_and_identity() {
 }
 
 #[test]
-fn emit_line_cascading_simplification() {
-    // A line that should survive at z=14 but may get simplified away at low zoom.
-    // At z=0, simplification tolerance is very large, so a short line may vanish.
+fn short_streets_line_survives_at_z14() {
     let m = test_layer_match(Layer::Streets, GeomExpect::Line);
     let coords = [
         Point {
@@ -642,6 +654,8 @@ fn emit_line_cascading_simplification() {
         &coords,
         &[],
         false,
+        line_is_closed(&coords),
+        false,
         &m,
         0,
         14,
@@ -649,9 +663,7 @@ fn emit_line_cascading_simplification() {
         &mut scratch,
     );
 
-    // At z=14 this line is ~0.4 pixel which is sub-pixel, but Streets skips
-    // the size filter, so it should still produce a record at z=14.
-    // At lower zooms, simplification may collapse it.
+    // The top zoom emits the quantized source.
     let z14_records: Vec<_> = records
         .iter()
         .filter(|r| {
@@ -671,19 +683,12 @@ fn emit_line_simplifies_every_zoom_from_the_source() {
     // The middle vertex deviates 1.5 z13 tolerances: z13 keeps it, z12
     // (tolerance doubled) must drop it. A zoom-to-zoom cascade whose skip read
     // the z13 removed-point deviation (zero here) as convergence kept it.
-    let t = geometry::simplify::simplify_tolerance(13);
-    let (ox, oy) = (0.5 + 1e-5, 0.5 + 1e-5);
-    let coords = [
-        Point { x: ox, y: oy },
-        Point {
-            x: ox + 10.0 * t,
-            y: oy + 1.5 * t,
-        },
-        Point {
-            x: ox + 20.0 * t,
-            y: oy,
-        },
-    ];
+    let origin = (1 << 25) + 672;
+    let from_base = |x, y| {
+        let scale = f64::from(1 << 26);
+        Point::new(f64::from(origin + x) / scale, f64::from(origin + y) / scale)
+    };
+    let coords = [from_base(0, 0), from_base(320, 48), from_base(640, 0)];
     let m = test_layer_match(Layer::Streets, GeomExpect::Line);
     let vertices_at = |z: u8| {
         let mut records = Vec::new();
@@ -692,6 +697,8 @@ fn emit_line_simplifies_every_zoom_from_the_source() {
             1,
             &coords,
             &[false; 3],
+            false,
+            line_is_closed(&coords),
             false,
             &m,
             z,
@@ -711,6 +718,8 @@ fn emit_line_simplifies_every_zoom_from_the_source() {
         1,
         &coords,
         &[false; 3],
+        false,
+        line_is_closed(&coords),
         false,
         &m,
         12,
@@ -751,6 +760,8 @@ fn emit_line_preserve_mask_keeps_required_vertices() {
         &coords,
         &[false, false, true, false, false],
         false,
+        false,
+        false,
         &m,
         0,
         0,
@@ -766,6 +777,8 @@ fn emit_line_preserve_mask_keeps_required_vertices() {
         &coords,
         &[false; 5],
         false,
+        line_is_closed(&coords),
+        false,
         &m,
         0,
         0,
@@ -774,9 +787,14 @@ fn emit_line_preserve_mask_keeps_required_vertices() {
     );
     assert_eq!(records_plain.len(), 1);
 
-    let mut target_tc = Vec::new();
-    geometry::tiles::to_tile_coords_into(&mut target_tc, &[Point { x: 0.5, y: 0.10002 }], 0, 0, 0);
-    let expected = target_tc[0];
+    let expected = localize_point(
+        OSM_GRID
+            .quantize_point(Point { x: 0.5, y: 0.10002 })
+            .expect("in world"),
+        0,
+        0,
+        0,
+    );
 
     let plain_lb = decode_to_layer(&records_plain[0].data);
     let plain_pts = decode_commands_to_abs_coords(&plain_lb.features()[0].geometry);
@@ -808,9 +826,7 @@ fn emit_closed_line_keeps_its_start_only_when_required() {
         Point { x: 0.1, y: 0.1 },
         start,
     ];
-    let mut target_tc = Vec::new();
-    geometry::tiles::to_tile_coords_into(&mut target_tc, &[start], 0, 0, 0);
-    let expected = target_tc[0];
+    let expected = localize_point(OSM_GRID.quantize_point(start).expect("in world"), 0, 0, 0);
     for required in [false, true] {
         let mut records = Vec::new();
         let mut scratch = LineEmitScratch::new();
@@ -819,6 +835,8 @@ fn emit_closed_line_keeps_its_start_only_when_required() {
             &coords,
             &[false; 6],
             required,
+            line_is_closed(&coords),
+            false,
             &m,
             0,
             0,
@@ -1153,9 +1171,12 @@ fn emit_polygon_preserve_mask_keeps_required_vertices() {
     assert_eq!(records_pinned.len(), 1);
     let (tile_id, _) = decode_key(&records_pinned[0]);
     let (z, tx, ty) = zxy(tile_id);
-    let mut target_tc = Vec::new();
-    geometry::tiles::to_tile_coords_into(&mut target_tc, &[target], tx, ty, z);
-    let expected = target_tc[0];
+    let expected = localize_point(
+        OSM_GRID.quantize_point(target).expect("in world"),
+        z,
+        tx,
+        ty,
+    );
     let plain_lb = decode_to_layer(&records_plain[0].data);
     let pinned_lb = decode_to_layer(&records_pinned[0].data);
     let plain_pts = decode_commands_to_abs_coords(&plain_lb.features()[0].geometry);
@@ -1244,9 +1265,12 @@ fn emit_multipolygon_base_pins_keep_required_vertices() {
     assert_eq!(records_pinned.len(), 1);
     let (tile_id, _) = decode_key(&records_pinned[0]);
     let (z, tx, ty) = zxy(tile_id);
-    let mut target_tc = Vec::new();
-    geometry::tiles::to_tile_coords_into(&mut target_tc, &[target], tx, ty, z);
-    let expected = target_tc[0];
+    let expected = localize_point(
+        OSM_GRID.quantize_point(target).expect("in world"),
+        z,
+        tx,
+        ty,
+    );
     let plain_lb = decode_to_layer(&records_plain[0].data);
     let pinned_lb = decode_to_layer(&records_pinned[0].data);
     let plain_pts = decode_commands_to_abs_coords(&plain_lb.features()[0].geometry);
@@ -1968,6 +1992,8 @@ fn zoom_window_emission_equals_full_emission_restricted() {
             &line,
             &[],
             false,
+            line_is_closed(&line),
+            false,
             &line_match,
             lo,
             hi,
@@ -2124,7 +2150,19 @@ fn assert_z1_street_line(coords: &[Point], expected: &[(u32, [(i32, i32); 2])]) 
     };
     let mut records = Vec::new();
     let mut scratch = LineEmitScratch::new();
-    let count = emit_line_feature(7, coords, &[], false, &m, 1, 1, &mut records, &mut scratch);
+    let count = emit_line_feature(
+        7,
+        coords,
+        &[],
+        false,
+        line_is_closed(coords),
+        false,
+        &m,
+        1,
+        1,
+        &mut records,
+        &mut scratch,
+    );
     assert_eq!(
         usize::try_from(count).expect("record count fits usize"),
         records.len()
@@ -2382,18 +2420,13 @@ fn relation_world_copy_simplifier_sees_translated_pins() {
             .collect();
         assert_eq!(wrapped.len(), 1, "one wrapped record in column 0");
         let (z, tx, ty) = zxy(decode_key(wrapped[0]).0);
-        let mut target_tc = Vec::new();
-        geometry::tiles::to_tile_coords_into(
-            &mut target_tc,
-            &[pt(target.x - 1.0, target.y)],
-            tx,
-            ty,
-            z,
-        );
+        let shifted = OSM_GRID
+            .quantize_point(pt(target.x - 1.0, target.y))
+            .expect("shifted point in world");
         let layer = decode_to_layer(&wrapped[0].data);
         (
             decode_commands_to_abs_coords(&layer.features()[0].geometry),
-            target_tc[0],
+            localize_point(shifted, z, tx, ty),
         )
     };
     let (pinned_pts, expected) = wrapped_points(&target_pins);
@@ -2438,10 +2471,10 @@ fn square(min: f64, max: f64) -> Vec<Point> {
     ]
 }
 
-fn brute_force_zoom_set(merc: &[Point], z_lo: u8, z_hi: u8) -> Vec<u8> {
+fn brute_force_zoom_set(bbox: Rect<Base<MAX_ZOOM>>, z_lo: u8, z_hi: u8) -> Vec<u8> {
     let mut out = Vec::new();
     for z in (z_lo..=z_hi).rev() {
-        if z < MAX_ZOOM && geometry::simplify::merc_bbox_is_subpixel(merc, z) {
+        if subpixel_at(bbox, z) {
             break;
         }
         out.push(z);
@@ -2450,31 +2483,27 @@ fn brute_force_zoom_set(merc: &[Point], z_lo: u8, z_hi: u8) -> Vec<u8> {
     out
 }
 
-fn planned_zoom_set(merc: &[Point], z_lo: u8, z_hi: u8) -> Vec<u8> {
-    polygon_z_start(merc, z_lo, z_hi).map_or_else(Vec::new, |start| (start..=z_hi).collect())
+fn planned_zoom_set(bbox: Rect<Base<MAX_ZOOM>>, z_lo: u8, z_hi: u8) -> Vec<u8> {
+    polygon_z_start_base(bbox, z_lo, z_hi).map_or_else(Vec::new, |start| (start..=z_hi).collect())
 }
 
 #[test]
 fn zoom_set_parity_bruteforce() {
-    let wide = square(0.25, 0.75);
-    assert_eq!(
-        planned_zoom_set(&wide, 0, 14),
-        brute_force_zoom_set(&wide, 0, 14)
-    );
-
-    let tiny_z14_only = square(0.5, 0.500_000_001);
-    assert_eq!(
-        planned_zoom_set(&tiny_z14_only, 0, 14),
-        brute_force_zoom_set(&tiny_z14_only, 0, 14)
-    );
-    assert_eq!(planned_zoom_set(&tiny_z14_only, 0, 14), vec![14]);
-
-    let tiny_empty = square(0.5, 0.500_000_001);
-    assert_eq!(
-        planned_zoom_set(&tiny_empty, 0, 13),
-        brute_force_zoom_set(&tiny_empty, 0, 13)
-    );
-    assert!(planned_zoom_set(&tiny_empty, 0, 13).is_empty());
+    let bbox = |lo, hi| {
+        let a = OSM_GRID.quantize_point(pt(lo, lo)).expect("in world");
+        let b = OSM_GRID.quantize_point(pt(hi, hi)).expect("in world");
+        Rect::new(OSM_GRID.space(), a.x, a.y, b.x, b.y)
+    };
+    let wide = bbox(0.25, 0.75);
+    let tiny = bbox(0.5, 0.500_000_001);
+    for (bounds, top) in [(wide, 14), (tiny, 14), (tiny, 13)] {
+        assert_eq!(
+            planned_zoom_set(bounds, 0, top),
+            brute_force_zoom_set(bounds, 0, top)
+        );
+    }
+    assert_eq!(planned_zoom_set(tiny, 0, 14), vec![14]);
+    assert!(planned_zoom_set(tiny, 0, 13).is_empty());
 }
 
 #[test]
@@ -2560,5 +2589,91 @@ fn zoom_gated_attr_parity() {
         } else {
             assert!(!keys.contains(&"height"));
         }
+    }
+}
+
+#[test]
+fn quantize_collapse_to_one_point_emits_nothing() {
+    let m = test_layer_match(Layer::Streets, GeomExpect::Line);
+    let offset = 1.0 / f64::from(1 << 29);
+    let make_point = |step| Point::new(0.5 + step * offset, 0.5);
+    for coords in [
+        [
+            make_point(0.0),
+            make_point(1.0),
+            make_point(2.0),
+            make_point(3.0),
+        ],
+        [
+            make_point(0.0),
+            make_point(1.0),
+            make_point(2.0),
+            make_point(0.0),
+        ],
+    ] {
+        let mut records = Vec::new();
+        assert_eq!(
+            emit_line_feature(
+                1,
+                &coords,
+                &[],
+                false,
+                line_is_closed(&coords),
+                false,
+                &m,
+                0,
+                MAX_ZOOM,
+                &mut records,
+                &mut LineEmitScratch::new(),
+            ),
+            0
+        );
+        assert!(records.is_empty());
+    }
+}
+
+#[test]
+fn closed_streets_loop_deduping_to_two_points_is_an_out_and_back() {
+    let m = test_layer_match(Layer::Streets, GeomExpect::Line);
+    let unit = 1.0 / f64::from(1 << 26);
+    let a = Point::new(0.25 + 8160.0 * unit, 0.25 + 1024.0 * unit);
+    let b = Point::new(0.25 + 8224.0 * unit, a.y);
+    let near_b = Point::new(b.x, b.y + 1.0 / f64::from(1 << 29));
+    let coords = [a, b, near_b, a];
+    for z in [0, 13, MAX_ZOOM] {
+        let mut records = Vec::new();
+        assert!(
+            emit_line_feature(
+                1,
+                &coords,
+                &[],
+                false,
+                line_is_closed(&coords),
+                false,
+                &m,
+                z,
+                z,
+                &mut records,
+                &mut LineEmitScratch::new(),
+            ) > 0
+        );
+        let mut complete = 0;
+        for record in records {
+            let (_, tx, ty) = zxy(record.key.tile());
+            // Only inspect tiles containing both authored chord endpoints.
+            let localize =
+                |p| localize_point(OSM_GRID.quantize_point(p).expect("in world"), z, tx, ty);
+            let (a, b) = (localize(a), localize(b));
+            let layer = decode_to_layer(&record.data);
+            let vertices = decode_commands_to_abs_coords(&layer.features()[0].geometry);
+            if [a, b]
+                .iter()
+                .all(|&(x, y)| (-128..=4224).contains(&x) && (-128..=4224).contains(&y))
+            {
+                assert_eq!(vertices, [a, b, a]);
+                complete += 1;
+            }
+        }
+        assert!(complete > 0);
     }
 }
