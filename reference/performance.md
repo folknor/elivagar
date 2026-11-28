@@ -226,9 +226,10 @@ external merge-sort instead of an in-memory `seen` set. Germany bench-3
 25 percent, output regress-identical (denmark tol 0, germany counts
 bit-identical).
 
-The i_overlay extraction took the polygon boolean engine in-tree at
-`src/geometry/overlay/` in two landings, both denmark-regress bit-identical at
-tol 0. Landing 1 (verbatim i32-monomorphized port, `659a187`) is dependency
+The i_overlay extraction brought the polygon boolean engine in-tree in two
+landings, both denmark-regress bit-identical at tol 0. The engine now lives at
+`crates/lib/src/geometry/overlay/`. Landing 1 (verbatim i32-monomorphized port,
+`659a187`) is dependency
 removal at neutral wall; i_overlay stays only as the dev-dependency differential
 oracle. Landing 2 (`e2284ec`, the de-churn: engine-owned scratch, CSR nodes,
 two-level ring/shell pooling) cut the two hot boolean frames normalize_into +
@@ -544,9 +545,10 @@ Verdict: the strict-convex screen is mispriced - it proves the wrong predicate
 cheap slice while the real cost sits in the rejected large rings. The 0.974
 ceiling is a genuine opportunity, deferred to E1b (an exact perfect-CCW
 classifier priced by avoided solver cost - see
-`notes/planet-30gb-roadmap.md`). The per-call instrument
-(`ScreenCounters`/`SCREEN` in `src/debug.rs`, the screen invocation in
-`src/geometry/overlay/port/simplify.rs`) is removed; `is_perfect_ccw_convex`,
+`notes/planet-30gb-roadmap.md`). The per-call instrument is removed. Before
+the workspace split, it consisted of `ScreenCounters`/`SCREEN` in
+`src/debug.rs` and the screen invocation in
+`src/geometry/overlay/port/simplify.rs`. The `is_perfect_ccw_convex` function,
 its slow-body reference helper, and the soundness tests are retained under
 `cfg(test)` as the predicate and gate for E1b.
 

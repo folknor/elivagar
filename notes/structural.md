@@ -34,14 +34,6 @@ with that decision in the consolidations file, now drained and deleted.
 
 Reported by every hunt.
 
-## reference/performance.md names the overlay engine at its pre-workspace path
-
-The i_overlay extraction paragraph and the simplify removal paragraph cite
-`src/geometry/overlay/` and `src/geometry/overlay/port/simplify.rs`; the
-engine has lived under `crates/lib/src/geometry/overlay/` since the
-workspace split. Reword so the path reads as the location at the time, or
-point at the current one.
-
 ---
 
 # Follow-ups from relation assembly
