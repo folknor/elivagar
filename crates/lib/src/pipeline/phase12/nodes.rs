@@ -13,7 +13,7 @@ use crate::geometry;
 use crate::node_index::{LatLonE7, NodeId, NodeStore};
 use crate::pipeline::PipelineError;
 use crate::shortbread::{self, OsmGeomType, Tags};
-use crate::sort::{RecordTally, SortRecord, SpillCoalescer};
+use crate::sort::{FeatureOrder, RecordTally, SortRecord, SpillCoalescer};
 use crate::telemetry::{BUSY, WAIT, wait_span};
 use crate::tiling::ZoomRange;
 use pbfhogg::{Element, PrimitiveBlock};
@@ -65,7 +65,7 @@ impl NodeWorkers {
     /// The raw path: one worker, owning the node store.
     pub(super) fn stored(
         store: NodeStore,
-        spill: &std::sync::Arc<SpillCoalescer>,
+        spill: &std::sync::Arc<SpillCoalescer<FeatureOrder>>,
         window: ZoomRange,
     ) -> Self {
         Self::spawn(vec![Some(store)], spill, window)
@@ -74,7 +74,7 @@ impl NodeWorkers {
     /// Locations mode: a pool of `count` storeless workers.
     pub(super) fn inline(
         count: usize,
-        spill: &std::sync::Arc<SpillCoalescer>,
+        spill: &std::sync::Arc<SpillCoalescer<FeatureOrder>>,
         window: ZoomRange,
     ) -> Self {
         Self::spawn(
@@ -86,7 +86,7 @@ impl NodeWorkers {
 
     fn spawn(
         stores: Vec<Option<NodeStore>>,
-        spill: &std::sync::Arc<SpillCoalescer>,
+        spill: &std::sync::Arc<SpillCoalescer<FeatureOrder>>,
         window: ZoomRange,
     ) -> Self {
         let (tx, rx) = std::sync::mpsc::sync_channel::<PrimitiveBlock>(NODE_BLOCK_CHANNEL_CAP);
@@ -191,7 +191,7 @@ impl NodeWorker {
     fn run(
         &mut self,
         rx: &std::sync::Mutex<std::sync::mpsc::Receiver<PrimitiveBlock>>,
-        spill: &SpillCoalescer,
+        spill: &SpillCoalescer<FeatureOrder>,
     ) {
         loop {
             // Take the lock only to receive; blocks are processed lock-free so

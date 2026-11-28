@@ -531,6 +531,37 @@ mod tests {
     }
 
     #[test]
+    fn polygon_grouping_uses_first_nonzero_winding() {
+        let zero = [(0, 0), (10, 0), (20, 0)];
+        let outer_a = [(0, 0), (0, 10), (10, 10), (10, 0)];
+        let outer_b = [(20, 0), (20, 10), (30, 10), (30, 0)];
+        let hole = [(22, 2), (28, 2), (28, 8), (22, 8)];
+        let words = polygon_commands(&[&zero, &outer_a, &outer_b, &hole]);
+        let message = feature_message(Some(3), Some(&words));
+        let tile = tile_message(&message, "kind", &[10, 4, b'l', b'a', b'n', b'd']);
+        let decoded = decode_detail_tile(&tile, Strictness::Strict).unwrap();
+        let components = &decoded.layers[0].features[0].components;
+        assert_eq!(
+            components
+                .iter()
+                .map(|component| component.rings.len())
+                .collect::<Vec<_>>(),
+            [1, 2]
+        );
+    }
+
+    #[test]
+    fn lone_zero_area_ring_decodes_as_a_degenerate_polygon() {
+        let words = [9, 0, 0, 18, 20, 0, 20, 0, 15];
+        let message = feature_message(Some(3), Some(&words));
+        let tile = tile_message(&message, "kind", &[10, 4, b'l', b'a', b'n', b'd']);
+        let decoded = decode_detail_tile(&tile, Strictness::Strict).unwrap();
+        let components = &decoded.layers[0].features[0].components;
+        assert_eq!(components.len(), 1);
+        assert_eq!(components[0].rings.len(), 1);
+    }
+
+    #[test]
     fn strict_decodes_valid_tile_and_rejects_unknown_fields_that_tolerant_skips() {
         let mut feature = feature_message(Some(1), Some(&[9, 14, 4]));
         push_bytes_field(&mut feature, 2, &[0, 0]);

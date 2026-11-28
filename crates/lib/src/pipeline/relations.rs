@@ -6,13 +6,13 @@ use crate::emit::{
     RecordSink, emit_match,
 };
 use crate::geometry::poly::frame::cell::RingCapError;
+use crate::geometry::tile_geom::GeomView;
 use crate::geometry::{
     self,
     multipolygon::{self, MemberRole, MemberWay, RelationPolygon},
 };
-use crate::mvt::GeomType;
 use crate::shortbread::{self, Hits, Tags};
-use crate::sort::{self, SortWriter};
+use crate::sort::{self, FeatureOrder, SortWriter};
 use crate::tiling::ZoomRange;
 use crate::way_index::{WayId, WayIndexReader};
 use pbfhogg::MemberId;
@@ -152,12 +152,12 @@ pub(super) fn prepare_relation(
 /// one record. The coalescer handles chunk sizing.
 pub(super) struct SpillRecordSink<'a> {
     sink: RecordSink,
-    spill: &'a sort::SpillCoalescer,
+    spill: &'a sort::SpillCoalescer<FeatureOrder>,
     threshold: usize,
 }
 
 impl<'a> SpillRecordSink<'a> {
-    pub(super) fn new(spill: &'a sort::SpillCoalescer, threshold: usize) -> Self {
+    pub(super) fn new(spill: &'a sort::SpillCoalescer<FeatureOrder>, threshold: usize) -> Self {
         Self {
             sink: RecordSink::new(),
             spill,
@@ -230,13 +230,10 @@ impl FeatureRecordSink for FeatureSpillSink<'_, '_> {
         &mut self,
         key: sort::SortKey,
         osm_id: u64,
-        geom_type: GeomType,
-        geom_buf: &[u32],
+        geom: GeomView<'_>,
         attrs_buf: &[u8],
     ) {
-        self.acc
-            .sink
-            .push_feature(key, osm_id, geom_type, geom_buf, attrs_buf);
+        self.acc.sink.push_feature(key, osm_id, geom, attrs_buf);
         if self.acc.sink.bytes() >= self.acc.threshold {
             self.spilled_keys
                 .get_or_insert_default()
@@ -256,7 +253,7 @@ struct RelAcc<'a> {
 }
 
 impl<'a> RelAcc<'a> {
-    fn new(spill: &'a sort::SpillCoalescer, threshold: usize) -> Self {
+    fn new(spill: &'a sort::SpillCoalescer<FeatureOrder>, threshold: usize) -> Self {
         Self {
             sink: SpillRecordSink::new(spill, threshold),
             point_emit: PointEmitScratch::new(),
@@ -315,8 +312,8 @@ pub(super) fn process_relation_blocks(
     way_index: &WayIndexReader,
     missing_ref_stats: &MissingRefStatsAtomic,
     window: ZoomRange,
-    sort_writer: &mut SortWriter,
-    spill: &sort::SpillCoalescer,
+    sort_writer: &mut SortWriter<FeatureOrder>,
+    spill: &sort::SpillCoalescer<FeatureOrder>,
     fanout_stats: &mut FanoutStats,
     fanout_caps: &[Option<std::num::NonZeroU32>],
     polygon_simplify_factor: f64,
@@ -591,10 +588,13 @@ mod source_error_tests {
             .expect("way writer")
             .finish_writing()
             .expect("empty way reader");
-        let mut writer =
-            SortWriter::new(&dir.path().join("sort"), 1024, sort::ChunkCompression::None)
-                .expect("sort writer");
-        let spill = sort::SpillCoalescer::new(writer.chunk_sink(), 1024);
+        let mut writer = SortWriter::<FeatureOrder>::new(
+            &dir.path().join("sort"),
+            1024,
+            sort::ChunkCompression::None,
+        )
+        .expect("sort writer");
+        let spill = sort::SpillCoalescer::<FeatureOrder>::new(writer.chunk_sink(), 1024);
         let source_error = PipelineError::failed("relation re-read: PBF read failed")
             .with_cause(std::io::Error::from_raw_os_error(5));
         let result = process_relation_blocks(
@@ -634,32 +634,33 @@ mod spill_tests {
     #[test]
     fn a_feature_can_flush_midway_without_splitting_its_fanout() {
         let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("test directory");
-        let writer =
-            SortWriter::new(dir.path(), 1, sort::ChunkCompression::None).expect("sort writer");
-        let spill = sort::SpillCoalescer::new(writer.chunk_sink(), 1);
+        let writer = SortWriter::<FeatureOrder>::new(dir.path(), 1, sort::ChunkCompression::None)
+            .expect("sort writer");
+        let spill = sort::SpillCoalescer::<FeatureOrder>::new(writer.chunk_sink(), 1);
         let prior_key = sort::SortKey::new(TileId::at(1, 0, 0), Layer::Streets, 0);
         let tile = TileId::at(1, 1, 0);
         let key = sort::SortKey::new(tile, Layer::Streets, 0);
         let ranked_key = sort::SortKey::new(tile, Layer::Streets, 1);
-        let geom = [9, 0, 0];
+        let mut geom = crate::geometry::tile_geom::TileGeomBuf::default();
+        geom.point((0, 0));
         let mut sample = RecordSink::new();
-        sample.push_feature(prior_key, 7, GeomType::Point, &geom, &[]);
+        sample.push_feature(prior_key, 7, geom.view(), &[0]);
         let mut acc = SpillRecordSink::new(&spill, 2 * sample.bytes());
         let mut fanout = FanoutStats::new();
 
         let mut prior = acc.feature();
-        prior.push_feature(prior_key, 7, GeomType::Point, &geom, &[]);
+        prior.push_feature(prior_key, 7, geom.view(), &[0]);
         prior.record_fanout(&mut fanout);
         assert_eq!(writer.chunk_count(), 0);
 
         let mut records = acc.feature();
-        records.push_feature(key, 8, GeomType::Point, &geom, &[]);
+        records.push_feature(key, 8, geom.view(), &[0]);
         assert_eq!(
             writer.chunk_count(),
             1,
             "flush must occur before the feature ends"
         );
-        records.push_feature(ranked_key, 8, GeomType::Point, &geom, &[]);
+        records.push_feature(ranked_key, 8, geom.view(), &[0]);
         records.record_fanout(&mut fanout);
         let at = sort::LayerZoom::new(Layer::Streets, 1).expect("streets zoom");
         assert_eq!(fanout.feature_count[at], 2);

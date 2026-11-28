@@ -1,455 +1,225 @@
-use crate::geometry;
+//! MapLibre Tile encoding from the shared borrowed tile model.
+
+use crate::geometry::tile_geom::{GeomKind, GeomView, PointsView};
 use crate::shortbread::{AttrKey, ValueType};
-use crate::tile_model::commands::{
-    self as decode, Command, CommandKind, CommandSink, GeometryError, Grammar,
-    Point as CommandPoint, Words,
-};
-use crate::tile_model::{Feature, GeomType, LayerBuilder, Value};
-
-use geo_types::{
-    Coord, Geometry, LineString, MultiLineString, MultiPoint, MultiPolygon, Point, Polygon,
-};
+use crate::tile_model::{LayerModel, ModelValue};
+use geo_types::{Coord, Geometry, LineString, MultiLineString, MultiPolygon, Point, Polygon};
 use mlt_core::encoder::{EncoderConfig, Profile};
-use mlt_core::{PropKind, PropValue as MltPropValue, TileLayer};
+use mlt_core::{PropKind, PropValue as MltPropValue};
 
-/// One property column: a profile key and the type the key schema declares
-/// for it. The type is static, so a key has the same column type in every
-/// tile; a value of another type is an encode error, never a widened column.
-#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) fn encode_tile(layers: &[&LayerModel<'_>]) -> Result<Vec<u8>, mlt_core::MltError> {
+    let mut out = Vec::new();
+    for layer in layers {
+        let mut builder = mlt_core::TileLayer::builder(
+            layer.name(),
+            crate::geometry::tiles::grid::EXTENT.unsigned_abs(),
+        )?;
+        let mut keys = [None; AttrKey::ALL.len()];
+        for key in AttrKey::ALPHABETICAL
+            .into_iter()
+            .filter(|&key| layer.has_key(key))
+        {
+            let kind = match key.value_type() {
+                ValueType::Str => PropKind::Str,
+                ValueType::Float => PropKind::F64,
+                ValueType::Int => PropKind::I64,
+                ValueType::Bool => PropKind::Bool,
+            };
+            keys[key as usize] = Some(builder.add_property(key.name(), kind)?);
+        }
+
+        for feature in layer.features() {
+            let geometry = feature_geometry(feature.kind, layer.geometry(feature));
+            let mut feature_builder = builder.feature(geometry);
+            feature_builder.id(feature.id);
+            // The first value wins when a record repeats a key.
+            let mut seen = [false; AttrKey::ALL.len()];
+            for &(key, index) in layer.tags(feature) {
+                let key = key as usize;
+                if std::mem::replace(&mut seen[key], true) {
+                    continue;
+                }
+                let value = match layer.values()[index as usize] {
+                    ModelValue::Str(value) => MltPropValue::Str(Some(value.into())),
+                    ModelValue::FloatBits(bits) => MltPropValue::F64(Some(f64::from_bits(bits))),
+                    ModelValue::Int(value) => MltPropValue::I64(Some(value)),
+                    ModelValue::Bool(value) => MltPropValue::Bool(Some(value)),
+                };
+                feature_builder.property(keys[key].expect("present key has a column"), value)?;
+            }
+            feature_builder.finish()?;
+        }
+        out.extend_from_slice(
+            &builder
+                .finish()
+                .encode(EncoderConfig::from_profile(Profile::default()))?,
+        );
+    }
+    Ok(out)
+}
+
+fn line_string(points: PointsView<'_>) -> LineString<i32> {
+    LineString(points.iter().map(|(x, y)| Coord { x, y }).collect())
+}
+
+fn feature_geometry<'r>(
+    kind: GeomKind,
+    mut views: impl Iterator<Item = GeomView<'r>>,
+) -> Geometry<i32> {
+    match kind {
+        GeomKind::Point => {
+            let (x, y) = views
+                .next()
+                .expect("point feature has geometry")
+                .first_point();
+            Geometry::Point(Point::new(x, y))
+        }
+        GeomKind::Line => {
+            let mut lines = views
+                .flat_map(GeomView::parts)
+                .map(|(_, points)| line_string(points));
+            let first = lines.next().expect("line feature has geometry");
+            match lines.next() {
+                None => Geometry::LineString(first),
+                Some(second) => Geometry::MultiLineString(MultiLineString(
+                    [first, second].into_iter().chain(lines).collect(),
+                )),
+            }
+        }
+        GeomKind::Polygon => {
+            let mut polygons = views.flat_map(GeomView::components).map(|component| {
+                Polygon::new(
+                    line_string(component.outer),
+                    component.holes().map(line_string).collect(),
+                )
+            });
+            let first = polygons.next().expect("polygon feature has geometry");
+            match polygons.next() {
+                None => Geometry::Polygon(first),
+                Some(second) => Geometry::MultiPolygon(MultiPolygon(
+                    [first, second].into_iter().chain(polygons).collect(),
+                )),
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) struct MltColumnModel {
-    pub key: String,
+    pub key: &'static str,
     pub column_type: ValueType,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg(test)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct MltGeometryMix {
     pub points: usize,
     pub lines: usize,
     pub polygons: usize,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub(crate) struct MltLayerModel {
-    pub name: String,
+    pub name: &'static str,
     pub feature_count: usize,
     pub geometry_mix: MltGeometryMix,
     pub columns: Vec<MltColumnModel>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(test)]
 pub(crate) struct MltTileModel {
-    pub layer_count: usize,
-    pub feature_count: usize,
     pub layers: Vec<MltLayerModel>,
 }
 
-#[derive(Debug)]
-pub(crate) enum MltEncodeError {
-    GeometryDecode {
-        layer: String,
-        feature_index: usize,
-        source: MltGeometryError,
-    },
-    Encode(mlt_core::MltError),
-    /// A feature property the key schema does not admit: an unknown key, a
-    /// value of a type other than the key's, or a tag index that resolves
-    /// to nothing. Records reach the tile model through the sort-record
-    /// decoder, which already refuses the first two.
-    Property {
-        layer: String,
-        feature_index: usize,
-        problem: PropertyProblem,
-    },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum PropertyProblem {
-    UnknownKey(String),
-    WrongType { key: String, declared: ValueType },
-    DanglingTag,
-}
-
-impl std::fmt::Display for MltEncodeError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Property {
-                layer,
-                feature_index,
-                problem,
-            } => {
-                write!(f, "layer '{layer}' feature#{feature_index}: ")?;
-                match problem {
-                    PropertyProblem::UnknownKey(key) => {
-                        write!(f, "property '{key}' is not a profile key")
-                    }
-                    PropertyProblem::WrongType { key, declared } => {
-                        write!(
-                            f,
-                            "property '{key}' is not of its declared type {declared:?}"
-                        )
-                    }
-                    PropertyProblem::DanglingTag => f.write_str("tag index resolves to nothing"),
+#[cfg(test)]
+pub(crate) fn build_tile_model(layers: &[&LayerModel<'_>]) -> MltTileModel {
+    let layers = layers
+        .iter()
+        .map(|layer| {
+            let mut geometry_mix = MltGeometryMix::default();
+            for feature in layer.features() {
+                match feature.kind {
+                    GeomKind::Point => geometry_mix.points += 1,
+                    GeomKind::Line => geometry_mix.lines += 1,
+                    GeomKind::Polygon => geometry_mix.polygons += 1,
                 }
             }
-            Self::GeometryDecode {
-                layer,
-                feature_index,
-                source,
-            } => write!(
-                f,
-                "geometry decode failed for layer '{layer}' feature#{feature_index}: {source}"
-            ),
-            Self::Encode(error) => error.fmt(f),
-        }
-    }
-}
-
-impl std::error::Error for MltEncodeError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::GeometryDecode { source, .. } => Some(source),
-            Self::Encode(source) => Some(source),
-            Self::Property { .. } => None,
-        }
-    }
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub(crate) enum MltGeometryError {
-    Command(GeometryError),
-    EmptyPoint,
-    NoValidPaths,
-    NoRings,
-    NoNonzeroRings,
-    ShortRing,
-}
-
-impl From<GeometryError> for MltGeometryError {
-    fn from(error: GeometryError) -> Self {
-        Self::Command(error)
-    }
-}
-
-impl std::fmt::Display for MltGeometryError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let message = match self {
-            Self::Command(error) => return error.fmt(f),
-            Self::EmptyPoint => "point geometry is empty",
-            Self::NoValidPaths => "linestring geometry has no valid paths",
-            Self::NoRings => "polygon geometry has no rings",
-            Self::NoNonzeroRings => "polygon geometry has no nonzero-area rings",
-            Self::ShortRing => "polygon ring has fewer than 3 vertices",
-        };
-        f.write_str(message)
-    }
-}
-
-impl std::error::Error for MltGeometryError {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        match self {
-            Self::Command(error) => Some(error),
-            _ => None,
-        }
-    }
-}
-
-pub(crate) fn encode_tile(layers: &[&LayerBuilder]) -> Result<Vec<u8>, MltEncodeError> {
-    let mut out = Vec::new();
-    for layer in layers {
-        if layer.is_empty() {
-            continue;
-        }
-        let encoded = encode_layer(layer)?;
-        out.extend_from_slice(&encoded);
-    }
-    Ok(out)
-}
-
-fn encode_layer(layer: &LayerBuilder) -> Result<Vec<u8>, MltEncodeError> {
-    build_mlt_tile_layer(layer)?
-        .encode(EncoderConfig::from_profile(Profile::default()))
-        .map_err(MltEncodeError::Encode)
-}
-
-fn build_mlt_tile_layer(layer: &LayerBuilder) -> Result<TileLayer, MltEncodeError> {
-    let features = layer.features();
-    let tile_model = build_tile_model(&[layer])?;
-    let columns = tile_model
-        .layers
-        .first()
-        .map(|lm| lm.columns.as_slice())
-        .unwrap_or(&[]);
-    let mut builder = mlt_core::TileLayer::builder(
-        layer.name(),
-        crate::geometry::tiles::grid::EXTENT.unsigned_abs(),
-    )
-    .map_err(MltEncodeError::Encode)?;
-    let mut property_keys = Vec::with_capacity(columns.len());
-
-    for col in columns {
-        let key = builder
-            .add_property(col.key.clone(), mlt_prop_kind(col.column_type))
-            .map_err(MltEncodeError::Encode)?;
-        property_keys.push(key);
-    }
-
-    for (idx, feature) in features.iter().enumerate() {
-        let geom =
-            decode_feature_geometry(feature).map_err(|source| MltEncodeError::GeometryDecode {
-                layer: layer.name().to_string(),
-                feature_index: idx,
-                source,
-            })?;
-        let mut feature_builder = builder.feature(geom);
-        feature_builder.id(feature.id);
-        for (col, key) in columns.iter().zip(&property_keys) {
-            // build_tile_model checked every value against its column type.
-            if let Some(value) = feature_value_for_key(layer, feature, &col.key) {
-                feature_builder
-                    .property(*key, value_to_mlt_prop(value))
-                    .map_err(MltEncodeError::Encode)?;
+            MltLayerModel {
+                name: layer.name(),
+                feature_count: layer.features().len(),
+                geometry_mix,
+                columns: AttrKey::ALPHABETICAL
+                    .into_iter()
+                    .filter(|&key| layer.has_key(key))
+                    .map(|key| MltColumnModel {
+                        key: key.name(),
+                        column_type: key.value_type(),
+                    })
+                    .collect(),
             }
-        }
-        feature_builder.finish().map_err(MltEncodeError::Encode)?;
-    }
-
-    Ok(builder.finish())
-}
-
-fn mlt_prop_kind(column_type: ValueType) -> PropKind {
-    match column_type {
-        ValueType::Str => PropKind::Str,
-        ValueType::Float => PropKind::F64,
-        ValueType::Int => PropKind::I64,
-        ValueType::Bool => PropKind::Bool,
-    }
-}
-
-fn value_to_mlt_prop(value: &Value) -> MltPropValue {
-    match value {
-        Value::String(x) => MltPropValue::Str(Some(x.as_str().into())),
-        Value::Double(x) => MltPropValue::F64(Some(*x)),
-        Value::Int(x) => MltPropValue::I64(Some(*x)),
-        Value::Bool(x) => MltPropValue::Bool(Some(*x)),
-    }
-}
-
-fn feature_value_for_key<'a>(
-    layer: &'a LayerBuilder,
-    feature: &Feature,
-    key: &str,
-) -> Option<&'a Value> {
-    for &(k_idx, v_idx) in &feature.tags {
-        if layer.keys().get(k_idx as usize).map(String::as_str) == Some(key) {
-            return layer.values().get(v_idx as usize);
-        }
-    }
-    None
-}
-
-fn decode_feature_geometry(feature: &Feature) -> Result<Geometry<i32>, MltGeometryError> {
-    match feature.geom_type {
-        GeomType::Point => decode_point_geometry(&feature.geometry),
-        GeomType::LineString => decode_line_geometry(&feature.geometry),
-        GeomType::Polygon => decode_polygon_geometry(&feature.geometry),
-    }
-}
-
-fn decode_point_geometry(commands: &[u32]) -> Result<Geometry<i32>, MltGeometryError> {
-    let points = parse_points(commands)?;
-    if points.is_empty() {
-        return Err(MltGeometryError::EmptyPoint);
-    }
-    if points.len() == 1 {
-        return Ok(Geometry::Point(Point(points[0])));
-    }
-    let multi = MultiPoint(points.into_iter().map(Point).collect());
-    Ok(Geometry::MultiPoint(multi))
-}
-
-fn decode_line_geometry(commands: &[u32]) -> Result<Geometry<i32>, MltGeometryError> {
-    let paths = parse_paths(commands, Grammar::LineString)?;
-    let mut lines = Vec::new();
-    for path in paths {
-        if path.len() < 2 {
-            continue;
-        }
-        lines.push(LineString(path));
-    }
-
-    if lines.is_empty() {
-        return Err(MltGeometryError::NoValidPaths);
-    }
-    if lines.len() == 1 {
-        return Ok(Geometry::LineString(lines.remove(0)));
-    }
-    Ok(Geometry::MultiLineString(MultiLineString(lines)))
-}
-
-fn decode_polygon_geometry(commands: &[u32]) -> Result<Geometry<i32>, MltGeometryError> {
-    let ring_points = parse_paths(commands, Grammar::Polygon)?;
-    let mut rings = Vec::new();
-    for points in ring_points {
-        rings.push(close_ring(points)?);
-    }
-    if rings.is_empty() {
-        return Err(MltGeometryError::NoRings);
-    }
-
-    let mut polygons = group_rings_to_polygons(rings);
-    if polygons.is_empty() {
-        return Err(MltGeometryError::NoNonzeroRings);
-    }
-    if polygons.len() == 1
-        && let Some(poly) = polygons.pop()
-    {
-        return Ok(Geometry::Polygon(poly));
-    }
-    Ok(Geometry::MultiPolygon(MultiPolygon(polygons)))
-}
-
-fn close_ring(mut points: Vec<Coord<i32>>) -> Result<LineString<i32>, MltGeometryError> {
-    if points.len() < 3 {
-        return Err(MltGeometryError::ShortRing);
-    }
-    if let (Some(first), Some(last)) = (points.first().copied(), points.last().copied())
-        && first != last
-    {
-        points.push(first);
-    }
-    Ok(LineString(points))
-}
-
-fn group_rings_to_polygons(rings: Vec<LineString<i32>>) -> Vec<Polygon<i32>> {
-    geometry::polygon::group_rings(rings, |ring| {
-        geometry::polygon::signed_area_2x(ring.0.iter().map(|c| (c.x, c.y)))
-    })
-    .into_iter()
-    .map(|group| Polygon::new(group.outer, group.holes))
-    .collect()
-}
-
-/// Our encoder's point stream, under the strict point grammar.
-fn parse_points(commands: &[u32]) -> Result<Vec<Coord<i32>>, MltGeometryError> {
-    let mut paths = parse_paths(commands, Grammar::Point)?;
-    Ok(paths.drain(..).flatten().collect())
-}
-
-/// Our encoder's line or polygon stream as paths, one per MoveTo point,
-/// under the strict grammar for its type. ClosePath adds no vertex: polygon
-/// conversion closes a ring only when it is open.
-fn parse_paths(
-    commands: &[u32],
-    grammar: Grammar,
-) -> Result<Vec<Vec<Coord<i32>>>, MltGeometryError> {
-    struct Paths {
-        paths: Vec<Vec<Coord<i32>>>,
-        in_move: bool,
-    }
-    impl CommandSink for Paths {
-        fn command(&mut self, command: Command) -> Result<(), GeometryError> {
-            match command.kind {
-                CommandKind::MoveTo => self.in_move = true,
-                CommandKind::LineTo => self.in_move = false,
-                CommandKind::ClosePath => {}
-            }
-            Ok(())
-        }
-        fn point(&mut self, point: CommandPoint) -> Result<(), GeometryError> {
-            let (x, y) = point.xy_i32()?;
-            if self.in_move || self.paths.is_empty() {
-                self.paths.push(Vec::new());
-            }
-            if let Some(path) = self.paths.last_mut() {
-                path.push(Coord { x, y });
-            }
-            Ok(())
-        }
-    }
-    let mut paths = Paths {
-        paths: Vec::new(),
-        in_move: false,
-    };
-    decode::decode(Words::slice(commands), Some(grammar), &mut paths)?;
-    Ok(paths.paths)
-}
-
-/// The tile's layers and property columns, each column typed by the key
-/// schema. Every feature property is checked against it here.
-pub(crate) fn build_tile_model(layers: &[&LayerBuilder]) -> Result<MltTileModel, MltEncodeError> {
-    let mut out_layers = Vec::with_capacity(layers.len());
-    let mut total_features = 0usize;
-
-    for layer in layers {
-        let feature_count = layer.features().len();
-        total_features += feature_count;
-
-        let mut columns: Vec<MltColumnModel> = Vec::new();
-        let mut geometry_mix = MltGeometryMix::default();
-        for (feature_index, feature) in layer.features().iter().enumerate() {
-            match feature.geom_type {
-                GeomType::Point => geometry_mix.points += 1,
-                GeomType::LineString => geometry_mix.lines += 1,
-                GeomType::Polygon => geometry_mix.polygons += 1,
-            }
-            let refuse = |problem| MltEncodeError::Property {
-                layer: layer.name().to_string(),
-                feature_index,
-                problem,
-            };
-            for &(k_idx, v_idx) in &feature.tags {
-                let (Some(key), Some(value)) = (
-                    layer.keys().get(k_idx as usize).map(String::as_str),
-                    layer.values().get(v_idx as usize),
-                ) else {
-                    return Err(refuse(PropertyProblem::DanglingTag));
-                };
-                let declared = AttrKey::from_name(key)
-                    .ok_or_else(|| refuse(PropertyProblem::UnknownKey(key.to_string())))?
-                    .value_type();
-                if value_type(value) != declared {
-                    return Err(refuse(PropertyProblem::WrongType {
-                        key: key.to_string(),
-                        declared,
-                    }));
-                }
-                if !columns.iter().any(|c| c.key == key) {
-                    columns.push(MltColumnModel {
-                        key: key.to_string(),
-                        column_type: declared,
-                    });
-                }
-            }
-        }
-
-        columns.sort_by(|a, b| a.key.cmp(&b.key));
-        out_layers.push(MltLayerModel {
-            name: layer.name().to_string(),
-            feature_count,
-            geometry_mix,
-            columns,
-        });
-    }
-
-    Ok(MltTileModel {
-        layer_count: out_layers.len(),
-        feature_count: total_features,
-        layers: out_layers,
-    })
-}
-
-fn value_type(value: &Value) -> ValueType {
-    match value {
-        Value::String(_) => ValueType::Str,
-        Value::Double(_) => ValueType::Float,
-        Value::Int(_) => ValueType::Int,
-        Value::Bool(_) => ValueType::Bool,
-    }
+        })
+        .collect();
+    MltTileModel { layers }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geometry::line_merge::LineMergeBuffers;
+    use crate::shortbread::{AttrValue, Layer};
+    use crate::tile_model::{FixtureFeature, FixtureLayer, GeomType, Value};
+    use crate::wire_format::{FeatureRecord, encode_feature_data};
+
+    fn fixture_records(layer: &FixtureLayer) -> Vec<Box<[u8]>> {
+        layer
+            .features()
+            .iter()
+            .map(|feature| {
+                let attrs: Vec<_> = feature
+                    .tags
+                    .iter()
+                    .map(|&(k, v)| {
+                        let value = match layer.test_value(v) {
+                            Value::String(value) => AttrValue::Str(value.clone().into()),
+                            Value::Int(value) => AttrValue::Int(*value),
+                            Value::Bool(value) => AttrValue::Bool(*value),
+                            Value::Double(value) => AttrValue::Float(*value),
+                        };
+                        (layer.test_key(k), value, 0)
+                    })
+                    .collect();
+                encode_feature_data(
+                    feature.id.unwrap_or_default(),
+                    feature.geom_type,
+                    &feature.geometry,
+                    &attrs,
+                    14,
+                )
+            })
+            .collect()
+    }
+
+    fn compile_fixture(records: &[Box<[u8]>]) -> LayerModel<'_> {
+        crate::tile_model::compile_layer(
+            Layer::Ocean,
+            records.iter().map(|data| FeatureRecord::read(data)),
+            14,
+            &mut LineMergeBuffers::default(),
+        )
+        .expect("fixture compiles")
+    }
+
+    fn fixture_model(layer: &FixtureLayer) -> MltTileModel {
+        let records = fixture_records(layer);
+        super::build_tile_model(&[&compile_fixture(&records)])
+    }
+
+    fn encode_fixture(layer: &FixtureLayer) -> Result<Vec<u8>, mlt_core::MltError> {
+        let records = fixture_records(layer);
+        super::encode_tile(&[&compile_fixture(&records)])
+    }
+
     use geo_types::Geometry;
     use mlt_core::LendingIterator as _;
     use serde::Deserialize;
@@ -457,94 +227,33 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
-    fn encode_errors_retain_typed_causes() {
-        use std::error::Error;
-        let mut layer = LayerBuilder::new("broken");
-        layer.add_feature(Feature {
-            id: None,
-            geom_type: GeomType::Point,
-            geometry: vec![9],
-            tags: Vec::new(),
-        });
-        let error = encode_tile(&[&layer]).expect_err("truncated geometry");
-        assert!(matches!(&error, MltEncodeError::GeometryDecode {
-            layer, feature_index: 0,
-            source: MltGeometryError::Command(GeometryError::Truncated),
-        } if layer == "broken"));
-        assert!(
-            error
-                .source()
-                .expect("geometry cause")
-                .source()
-                .expect("command cause")
-                .is::<GeometryError>()
-        );
-        let error = MltEncodeError::Encode(mlt_core::MltError::InvalidExtent(0));
-        assert!(matches!(
-            &error,
-            MltEncodeError::Encode(mlt_core::MltError::InvalidExtent(0))
-        ));
-        assert!(
-            error
-                .source()
-                .expect("encoder cause")
-                .is::<mlt_core::MltError>()
-        );
-        for result in [
-            decode_point_geometry(&[]),
-            decode_line_geometry(&[]),
-            decode_polygon_geometry(&[]),
-        ] {
-            assert!(matches!(
-                result,
-                Err(MltGeometryError::Command(GeometryError::EmptyGeometry))
-            ));
+    fn producer_multipolygon_round_trip_keeps_roles_with_each_outer() {
+        use crate::geometry::poly::polygon::RingRole;
+        use crate::geometry::tile_geom::TileGeomBuf;
+        use crate::wire_format::encode_feature;
+
+        let square =
+            |x: i32, y: i32, d: i32| [(x, y), (x + d, y), (x + d, y + d), (x, y + d), (x, y)];
+        let mut geometry = TileGeomBuf::default();
+        for x in [10, 50] {
+            assert!(geometry.push_ring(RingRole::Outer, &square(x, 10, 20)));
+            assert!(geometry.push_ring(RingRole::Hole, &square(x + 4, 14, 5)));
         }
-        assert_eq!(close_ring(Vec::new()), Err(MltGeometryError::ShortRing));
-    }
-
-    fn polygon_ring(points: &[(i32, i32)]) -> LineString<i32> {
-        LineString(points.iter().map(|&(x, y)| Coord { x, y }).collect())
-    }
-
-    #[test]
-    fn polygon_grouping_uses_first_nonzero_winding() {
-        let zero_area = polygon_ring(&[(0, 0), (10, 0), (20, 0), (0, 0)]);
-        let negative_first = polygon_ring(&[(0, 0), (0, 10), (10, 10), (10, 0), (0, 0)]);
-        let same_winding_outer = polygon_ring(&[(20, 0), (20, 10), (30, 10), (30, 0), (20, 0)]);
-        let opposite_winding_hole = polygon_ring(&[(2, 2), (8, 2), (8, 8), (2, 8), (2, 2)]);
-
-        let polygons = group_rings_to_polygons(vec![
-            zero_area,
-            negative_first,
-            same_winding_outer,
-            opposite_winding_hole,
-        ]);
-
-        assert_eq!(polygons.len(), 2);
-        assert!(polygons[0].interiors().is_empty());
-        assert_eq!(polygons[1].interiors().len(), 1);
-    }
-
-    #[test]
-    fn lone_zero_area_ring_encodes_as_a_degenerate_polygon() {
-        // MoveTo (0,0), LineTo (10,0) (20,0), ClosePath: one collinear ring.
-        let mut layer = LayerBuilder::new("degenerate");
-        layer.add_feature(Feature {
-            id: None,
-            geom_type: GeomType::Polygon,
-            geometry: vec![9, 0, 0, 18, 20, 0, 20, 0, 15],
-            tags: Vec::new(),
-        });
-        let Geometry::Polygon(polygon) =
-            decode_feature_geometry(&layer.features()[0]).expect("lone ring is kept")
-        else {
-            panic!("expected one polygon");
+        let records = [encode_feature(7, geometry.view(), &[0])];
+        let model = compile_fixture(&records);
+        let bytes = super::encode_tile(&[&model]).expect("encode typed multipolygon");
+        let parsed = parse_decoded_layers(&bytes).expect("decode MLT");
+        let decoded =
+            mlt_core::geojson::FeatureCollection::from_layers(parsed).expect("to features");
+        let Geometry::MultiPolygon(polygons) = &decoded.features[0].geometry else {
+            panic!("expected multipolygon");
         };
-        assert!(polygon.interiors().is_empty());
-        let encoded = encode_tile(&[&layer]).expect("mlt encode should succeed");
-        let parsed = parse_decoded_layers(&encoded).expect("encoded mlt should parse");
-        assert_eq!(parsed.len(), 1);
+        assert_eq!(polygons.0.len(), 2);
+        for (polygon, x) in polygons.0.iter().zip([10, 50]) {
+            assert_eq!(polygon.exterior().0[0], Coord { x, y: 10 });
+            assert_eq!(polygon.interiors().len(), 1);
+            assert_eq!(polygon.interiors()[0].0[0], Coord { x: x + 4, y: 14 });
+        }
     }
 
     fn parse_decoded_layers<'a>(
@@ -562,7 +271,7 @@ mod tests {
 
     #[test]
     fn property_lookup_preserves_indices_above_u16() {
-        let mut layer = LayerBuilder::new("wide");
+        let mut layer = FixtureLayer::new("wide");
         // Filler keys no feature carries, so the profile key lands at 65536.
         for i in 0..65_536_u32 {
             layer.intern_key(&format!("key_{i}"));
@@ -571,35 +280,31 @@ mod tests {
         let key = layer.intern_key("population");
         let value = layer.intern_value(Value::Int(65_536));
         assert_eq!((key, value), (65_536, 65_536));
-        let feature = Feature {
+        let feature = FixtureFeature {
             id: None,
             geom_type: GeomType::Point,
             geometry: point_geom(),
             tags: vec![(key, value)],
         };
-        assert_eq!(
-            feature_value_for_key(&layer, &feature, "population"),
-            Some(&Value::Int(65_536)),
-        );
         layer.add_feature(feature);
-        let model = build_tile_model(&[&layer]).expect("schema properties");
+        let model = fixture_model(&layer);
         assert_eq!(model.layers[0].columns.len(), 1);
         assert_eq!(model.layers[0].columns[0].key, "population");
     }
 
     #[test]
     fn encode_tile_uses_upstream_mlt_core() {
-        let mut layer = LayerBuilder::new("test");
+        let mut layer = FixtureLayer::new("test");
         let key = layer.intern_key("kind");
-        let val = layer.intern_value(Value::String("poi".to_string()));
-        layer.add_feature(Feature {
+        let val = layer.intern_value(Value::String("town".to_string()));
+        layer.add_feature(FixtureFeature {
             id: Some(7),
             geom_type: GeomType::Point,
             geometry: point_geom(),
             tags: vec![(key, val)],
         });
 
-        let encoded = encode_tile(&[&layer]).expect("mlt encode should succeed");
+        let encoded = encode_fixture(&layer).expect("mlt encode should succeed");
         assert!(!encoded.is_empty());
 
         let parsed = parse_decoded_layers(&encoded).expect("encoded mlt should parse");
@@ -607,38 +312,38 @@ mod tests {
         let mlt_core::Layer::Tag01(l01) = &parsed[0] else {
             panic!("expected tag01 layer");
         };
-        assert_eq!(l01.name(), "test");
+        assert_eq!(l01.name(), Layer::Ocean.name());
         assert_eq!(l01.extent().get(), 4096);
     }
 
     #[test]
     fn build_tile_model_tracks_geometry_mix_and_sparse_columns() {
-        let mut layer = LayerBuilder::new("mixed");
+        let mut layer = FixtureLayer::new("mixed");
         let key_name = layer.intern_key("name");
         let key_level = layer.intern_key("population");
         let v_name = layer.intern_value(Value::String("main".to_string()));
         let v_level = layer.intern_value(Value::Int(5));
 
-        layer.add_feature(Feature {
+        layer.add_feature(FixtureFeature {
             id: Some(1),
             geom_type: GeomType::Point,
             geometry: point_geom(),
             tags: vec![(key_name, v_name)],
         });
-        layer.add_feature(Feature {
+        layer.add_feature(FixtureFeature {
             id: Some(2),
             geom_type: GeomType::LineString,
             geometry: vec![9, 0, 0, 10, 2, 0],
             tags: vec![(key_level, v_level)],
         });
-        layer.add_feature(Feature {
+        layer.add_feature(FixtureFeature {
             id: Some(3),
             geom_type: GeomType::Polygon,
             geometry: vec![9, 0, 0, 26, 20, 0, 0, 20, 19, 0, 15],
             tags: vec![],
         });
 
-        let model = build_tile_model(&[&layer]).expect("schema properties");
+        let model = fixture_model(&layer);
         let lm = &model.layers[0];
         assert_eq!(lm.geometry_mix.points, 1);
         assert_eq!(lm.geometry_mix.lines, 1);
@@ -648,37 +353,8 @@ mod tests {
     }
 
     #[test]
-    fn build_tile_model_refuses_properties_outside_the_schema() {
-        // Calibrated both ways: the schema-typed tile above models cleanly;
-        // an unknown key and a wrong-typed value are refused, not widened.
-        for (key, value, unknown) in [
-            ("level", Value::Int(5), true),
-            ("population", Value::String("5".to_string()), false),
-        ] {
-            let mut layer = LayerBuilder::new("bad");
-            let k = layer.intern_key(key);
-            let v = layer.intern_value(value);
-            layer.add_feature(Feature {
-                id: Some(1),
-                geom_type: GeomType::Point,
-                geometry: point_geom(),
-                tags: vec![(k, v)],
-            });
-            let error = build_tile_model(&[&layer]).expect_err("outside the schema");
-            let MltEncodeError::Property { problem, .. } = error else {
-                panic!("expected a property refusal, got {error}");
-            };
-            assert_eq!(
-                matches!(problem, PropertyProblem::UnknownKey(_)),
-                unknown,
-                "{key}: {problem:?}"
-            );
-        }
-    }
-
-    #[test]
     fn build_tile_model_maps_pipeline_value_types() {
-        let mut layer = LayerBuilder::new("types");
+        let mut layer = FixtureLayer::new("types");
         let ks = layer.intern_key("name");
         let kd = layer.intern_key("way_area");
         let ki = layer.intern_key("population");
@@ -689,14 +365,14 @@ mod tests {
         let vi = layer.intern_value(Value::Int(-3));
         let vb = layer.intern_value(Value::Bool(true));
 
-        layer.add_feature(Feature {
+        layer.add_feature(FixtureFeature {
             id: Some(1),
             geom_type: GeomType::Point,
             geometry: point_geom(),
             tags: vec![(ks, vs), (kd, vd), (ki, vi), (kb, vb)],
         });
 
-        let model = build_tile_model(&[&layer]).expect("schema properties");
+        let model = fixture_model(&layer);
         let cols = &model.layers[0].columns;
         assert_eq!(
             cols.iter().find(|c| c.key == "name").map(|c| c.column_type),
@@ -795,8 +471,8 @@ mod tests {
     }
 
     fn expected_feature_properties(
-        layer: &LayerBuilder,
-        feature: &Feature,
+        layer: &FixtureLayer,
+        feature: &FixtureFeature,
     ) -> BTreeMap<String, JsonValue> {
         let mut props = BTreeMap::new();
         for &(k_idx, v_idx) in &feature.tags {
@@ -806,7 +482,7 @@ mod tests {
         }
         props.insert(
             "_layer".to_string(),
-            JsonValue::String(layer.name().to_string()),
+            JsonValue::String(Layer::Ocean.name().to_string()),
         );
         props.insert("_extent".to_string(), JsonValue::Number(4096.into()));
         props
@@ -814,7 +490,7 @@ mod tests {
 
     #[test]
     fn mlt_semantic_roundtrip_preserves_geometry_and_properties() {
-        let mut layer = LayerBuilder::new("semantic");
+        let mut layer = FixtureLayer::new("semantic");
         let k_kind = layer.intern_key("kind");
         let k_name = layer.intern_key("name");
         let k_pop = layer.intern_key("population");
@@ -823,27 +499,27 @@ mod tests {
         let k_visible = layer.intern_key("bridge");
 
         let v_kind_city = layer.intern_value(Value::String("city".to_string()));
-        let v_kind_road = layer.intern_value(Value::String("road".to_string()));
-        let v_kind_land = layer.intern_value(Value::String("landuse".to_string()));
+        let v_kind_road = layer.intern_value(Value::String("residential".to_string()));
+        let v_kind_land = layer.intern_value(Value::String("forest".to_string()));
         let v_name_oslo = layer.intern_value(Value::String("Oslo".to_string()));
         let v_pop = layer.intern_value(Value::Int(700_000));
         let v_ratio = layer.intern_value(Value::Double(1.25));
         let v_rank = layer.intern_value(Value::Int(-2));
         let v_visible = layer.intern_value(Value::Bool(true));
 
-        layer.add_feature(Feature {
+        layer.add_feature(FixtureFeature {
             id: Some(101),
             geom_type: GeomType::Point,
             geometry: vec![9, 50, 34],
             tags: vec![(k_kind, v_kind_city), (k_name, v_name_oslo), (k_pop, v_pop)],
         });
-        layer.add_feature(Feature {
+        layer.add_feature(FixtureFeature {
             id: Some(102),
             geom_type: GeomType::LineString,
             geometry: vec![9, 4, 4, 18, 0, 16, 16, 0],
             tags: vec![(k_kind, v_kind_road), (k_ratio, v_ratio), (k_rank, v_rank)],
         });
-        layer.add_feature(Feature {
+        layer.add_feature(FixtureFeature {
             id: Some(103),
             geom_type: GeomType::Polygon,
             geometry: vec![9, 0, 0, 26, 20, 0, 0, 20, 19, 0, 15],
@@ -855,13 +531,16 @@ mod tests {
             .iter()
             .map(|feature| {
                 let id = feature.id.expect("semantic fixture features must have ids");
-                let geom = decode_feature_geometry(feature).expect("source geometry should decode");
+                let view =
+                    crate::test_support::typed_geometry(feature.geom_type, &feature.geometry);
+                let kind = view.view().kind();
+                let geom = feature_geometry(kind, std::iter::once(view.view()));
                 let props = expected_feature_properties(&layer, feature);
                 (id, (geom, props))
             })
             .collect();
 
-        let encoded = encode_tile(&[&layer]).expect("mlt encode should succeed");
+        let encoded = encode_fixture(&layer).expect("mlt encode should succeed");
         let parsed = parse_decoded_layers(&encoded).expect("mlt parse should succeed");
         assert_eq!(parsed.len(), 1);
         let fc = mlt_core::geojson::FeatureCollection::from_layers(parsed)
@@ -888,30 +567,31 @@ mod tests {
             serde_json::from_str(fixtures_json).expect("valid fixture");
 
         for fixture in fixtures {
-            let mut layer = LayerBuilder::new("fixture");
+            if fixture.expected_geojson_type == "MultiPoint" {
+                continue; // Multipoints are archive-reader input only.
+            }
+            let mut layer = FixtureLayer::new("fixture");
             let key = layer.intern_key("kind");
-            let val = layer.intern_value(Value::String("fixture".to_string()));
-            layer.add_feature(Feature {
+            let val = layer.intern_value(Value::String("town".to_string()));
+            layer.add_feature(FixtureFeature {
                 id: Some(1),
                 geom_type: fixture_geom_type(&fixture.geom_type),
                 geometry: fixture.geometry.clone(),
                 tags: vec![(key, val)],
             });
 
-            let encoded = encode_tile(&[&layer]).expect("valid fixture");
+            let encoded = encode_fixture(&layer).expect("valid fixture");
             let parsed = parse_decoded_layers(&encoded).expect("valid fixture");
             assert_eq!(parsed.len(), 1, "fixture {}", fixture.id);
             let fc =
                 mlt_core::geojson::FeatureCollection::from_layers(parsed).expect("valid fixture");
             assert_eq!(fc.features.len(), 1, "fixture {}", fixture.id);
             let got = geometry_name(&fc.features[0].geometry);
-            let source_geom = decode_feature_geometry(&Feature {
-                id: Some(1),
-                geom_type: fixture_geom_type(&fixture.geom_type),
-                geometry: fixture.geometry.clone(),
-                tags: Vec::new(),
-            })
-            .expect("fixture source geometry should decode");
+            let view = crate::test_support::typed_geometry(
+                fixture_geom_type(&fixture.geom_type),
+                &fixture.geometry,
+            );
+            let source_geom = feature_geometry(view.view().kind(), std::iter::once(view.view()));
             assert_eq!(
                 got, fixture.expected_geojson_type,
                 "fixture {} ({})",
@@ -969,7 +649,7 @@ mod tests {
             serde_json::from_str(fixtures_json).expect("valid fixture");
 
         for case in cases {
-            let mut layer = LayerBuilder::new("props_fixture");
+            let mut layer = FixtureLayer::new("props_fixture");
 
             for f in &case.features {
                 let mut tags = Vec::new();
@@ -978,7 +658,7 @@ mod tests {
                     let v = layer.intern_value(decode_fixture_value(tag));
                     tags.push((k, v));
                 }
-                layer.add_feature(Feature {
+                layer.add_feature(FixtureFeature {
                     id: Some(f.id),
                     geom_type: fixture_geom_type(&f.geom_type),
                     geometry: f.geometry.clone(),
@@ -986,7 +666,7 @@ mod tests {
                 });
             }
 
-            let encoded = encode_tile(&[&layer]).expect("mlt encode should succeed");
+            let encoded = encode_fixture(&layer).expect("mlt encode should succeed");
             let parsed = parse_decoded_layers(&encoded).expect("mlt parse should succeed");
             assert_eq!(parsed.len(), 1, "case {}", case.id);
             let mlt_core::Layer::Tag01(l01) = &parsed[0] else {
@@ -1045,16 +725,16 @@ mod tests {
 
     #[test]
     fn mlt_no_compression_size_guard_vs_mvt() {
-        let mut layer = LayerBuilder::new("size_guard");
+        let mut layer = FixtureLayer::new("size_guard");
         let k_kind = layer.intern_key("kind");
         let k_name = layer.intern_key("name");
         let k_rank = layer.intern_key("population");
 
         for i in 0..64u32 {
-            let v_kind = layer.intern_value(Value::String("poi".to_string()));
+            let v_kind = layer.intern_value(Value::String("town".to_string()));
             let v_name = layer.intern_value(Value::String(format!("name_{i}")));
             let v_rank = layer.intern_value(Value::Int(i64::from(i % 10)));
-            layer.add_feature(Feature {
+            layer.add_feature(FixtureFeature {
                 id: Some(u64::from(i) + 1),
                 geom_type: GeomType::Point,
                 geometry: vec![9, (i + 1) * 2, (i + 1) * 2],
@@ -1062,7 +742,7 @@ mod tests {
             });
         }
 
-        let mlt_bytes = encode_tile(&[&layer]).expect("mlt encode should succeed");
+        let mlt_bytes = encode_fixture(&layer).expect("mlt encode should succeed");
         let mvt_bytes = crate::mvt::encode_tile(&[&layer]);
 
         assert!(!mlt_bytes.is_empty());

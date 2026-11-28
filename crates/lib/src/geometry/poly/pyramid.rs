@@ -10,7 +10,7 @@
 //! and its descendants when the buffered cell is fully covered.
 //!
 //! MapLibre's `classifyRings` clamps each classified polygon at
-//! [`MAX_FEATURE_RINGS`](crate::tile_model::consumer_limits::MAX_FEATURE_RINGS)
+//! [`MAX_FEATURE_RINGS`](crate::geometry::tile_geom::MAX_FEATURE_RINGS)
 //! (500) and silently drops excess rings. Before encoding, a normalized
 //! shape over the cap is partitioned by bisecting its buffered tile
 //! rectangle. The halves share the integer cut coordinate so
@@ -22,15 +22,17 @@
 
 use super::boolean::normalize_into;
 use super::clip_rect::intersect_shapes_with_rect;
-use super::encode::emit_full_tile;
 use super::frame::Base;
 use super::frame::cell::{CellScratch, RingCapError, emit_cell};
+use super::frame::full::emit_full_tile;
 use super::frame::grid::{Cell, CellRange, Grid};
+use super::policy::PolygonPolicy;
 use super::polygon::{
-    Fragment, Normalized, PinSet, Polygon, PolygonView, Rect, into_fragments, retag_empty,
+    Fragment, Normalized, PinSet, Polygon, Rect, SourcePolygonView, into_fragments, retag_empty,
 };
 use super::{IntEmitScratch, IntPoint};
-use crate::geometry::polygon::{Area, ExtentUnits};
+use crate::geometry::polygon::Area;
+use crate::geometry::tile_geom::GeomView;
 
 // The ocean producer's output from this engine is cached world-wide in the
 // durable ocean artifact (`ocean-build`, keyed by OCEAN_POLICY_VERSION in
@@ -41,13 +43,11 @@ use crate::geometry::polygon::{Area, ExtentUnits};
 pub(crate) struct PyramidParams<'a, const G: u8> {
     pub grid: Grid<G>,
     pub zooms: PyramidZooms<G>,
-    pub dp_tol: &'a (dyn Fn(u8) -> ExtentUnits + Sync),
-    pub min_area: &'a (dyn Fn(u8) -> Area + Sync),
+    pub policy: &'a dyn PolygonPolicy,
     pub pins: Option<&'a PinSet<Base<G>>>,
     /// Ocean supplies this ownership predicate so artifact-interior cells are
     /// pruned before geometry work. OSM leaves it unset.
     pub tile_filter: Option<&'a (dyn Fn(Cell<G>) -> bool + Sync)>,
-    pub simplifier: Simplifier,
 }
 
 /// The zooms one pyramid run works over on the `Grid<G>` base grid: roots
@@ -89,12 +89,6 @@ impl<const G: u8> PyramidZooms<G> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Simplifier {
-    DouglasPeucker,
-    Visvalingam,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum PyramidEmitKind {
     Fragment,
     FullFill,
@@ -111,7 +105,7 @@ pub(crate) struct TileAddr {
     pub ty: u32,
 }
 
-pub(crate) type PyramidSink<'a> = &'a mut dyn FnMut(TileAddr, &[u32], PyramidEmitKind);
+pub(crate) type PyramidSink<'a> = &'a mut dyn FnMut(TileAddr, GeomView<'_>, PyramidEmitKind);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct PyramidStats {
@@ -204,12 +198,12 @@ impl<const G: u8> PyramidScratch<G> {
 }
 
 pub(crate) fn emit_shape_pyramid<const G: u8>(
-    shape_base: &impl PolygonView<Base<G>>,
+    shape_base: &SourcePolygonView<'_, Base<G>>,
     params: &PyramidParams<'_, G>,
     scratch: &mut PyramidScratch<G>,
     sink: PyramidSink<'_>,
 ) -> PyramidEmission<()> {
-    if shape_base.ring_count() == 0 {
+    if shape_base.outer.is_empty() {
         #[cfg(debug_assertions)]
         scratch.finish_fragments(0);
         return PyramidEmission {
@@ -299,14 +293,14 @@ pub(crate) fn emit_shape_pyramid_cell<const G: u8>(
 }
 
 pub(crate) fn split_for_parallel<const G: u8>(
-    shape_base: &impl PolygonView<Base<G>>,
+    shape_base: &SourcePolygonView<'_, Base<G>>,
     params: &PyramidParams<'_, G>,
     target_items: usize,
     scratch: &mut PyramidScratch<G>,
     sink: PyramidSink<'_>,
 ) -> PyramidEmission<Vec<FrontierItem<G>>> {
     let mut stats = PyramidStats::default();
-    if shape_base.ring_count() == 0 {
+    if shape_base.outer.is_empty() {
         #[cfg(debug_assertions)]
         scratch.finish_fragments(0);
         return PyramidEmission {
@@ -389,7 +383,7 @@ pub(crate) fn split_for_parallel<const G: u8>(
 }
 
 fn root_fragments<const G: u8>(
-    shape_base: &impl PolygonView<Base<G>>,
+    shape_base: &SourcePolygonView<'_, Base<G>>,
     params: &PyramidParams<'_, G>,
     scratch: &mut PyramidScratch<G>,
 ) -> Vec<(Cell<G>, Vec<Polygon<Base<G>, Fragment>>)> {
@@ -603,7 +597,7 @@ mod tests {
     use super::super::frame::cell::encode_fixture;
     use super::super::space::{TILE_BUFFER_I32, TILE_EXTENT_I32, point_bbox};
     use super::super::{RawPolygonFixture as Shape, RawPolygonFixtures as Shapes};
-    use crate::tile_model::consumer_limits::MAX_FEATURE_RINGS;
+    use crate::geometry::tile_geom::MAX_FEATURE_RINGS;
 
     fn tile_origin(index: u32) -> i32 {
         i32::try_from(index).expect("fixture index fits") * TILE_EXTENT_I32
@@ -644,20 +638,36 @@ mod tests {
     use super::*;
     use crate::geometry::polygon::{self, RingOrientation};
     use crate::geometry::projection::Point;
-    use crate::mvt::decode::polygon_rings;
     use crate::test_support::next_random;
+    use crate::test_support::polygon_rings;
     use std::collections::BTreeMap;
+
+    use crate::geometry::poly::policy::{Simplify, ZoomPolicy};
+    use crate::geometry::polygon::ExtentUnits;
+
+    const fn dp_policy(tol: i64, min_area: Area) -> ZoomPolicy {
+        ZoomPolicy {
+            simplify: if tol == 0 {
+                Simplify::None
+            } else {
+                Simplify::Dp {
+                    tol: ExtentUnits::new(tol),
+                }
+            },
+            min_area,
+            thin_window: tol > 2,
+            convex_fast_path: tol > 0,
+        }
+    }
 
     fn params<const TOL: i64, const G: u8>(z_top: u8, z_bottom: u8) -> PyramidParams<'static, G> {
         let grid = Grid::new();
         PyramidParams {
             grid,
             zooms: PyramidZooms::new(grid, z_top, z_bottom).expect("test pyramid zooms"),
-            dp_tol: &|_| ExtentUnits::new(TOL),
-            min_area: &|_| Area::ZERO,
+            policy: &const { dp_policy(TOL, Area::ZERO) },
             pins: None,
             tile_filter: None,
-            simplifier: Simplifier::DouglasPeucker,
         }
     }
 
@@ -754,6 +764,20 @@ mod tests {
         ring.iter().map(|&(x, y)| p(x, y)).collect()
     }
 
+    fn collect_emissions<const G: u8>(
+        shape: &SourcePolygonView<'_, Base<G>>,
+        params: &PyramidParams<'_, G>,
+    ) -> Vec<(TileAddr, Vec<u32>)> {
+        let mut scratch = PyramidScratch::new();
+        let mut emitted = Vec::new();
+        emit_shape_pyramid(shape, params, &mut scratch, &mut |cell, geom, _| {
+            emitted.push((cell, crate::test_support::view_words(geom)));
+        })
+        .result
+        .expect("emission succeeds");
+        emitted
+    }
+
     #[test]
     fn seeded_quantized_pyramids_decode_with_polygon_ring_invariants() {
         // Every tolerance below, at, and above WINDOW_DP_TOL, crossed with
@@ -779,17 +803,14 @@ mod tests {
                     MIN_AREAS[(case / TOLERANCES.len()) % MIN_AREAS.len()],
                 )
             };
-            let dp_tol = move |_: u8| ExtentUnits::new(tol);
-            let min_area = move |_: u8| Area::from_u64(area);
+            let policy = dp_policy(tol, Area::from_u64(area));
             let params = PyramidParams {
                 grid: Grid::<PROPERTY_GRID>::new(),
                 zooms: PyramidZooms::new(Grid::new(), 0, PROPERTY_GRID)
                     .expect("test pyramid zooms"),
-                dp_tol: &dp_tol,
-                min_area: &min_area,
+                policy: &policy,
                 pins: None,
                 tile_filter: None,
-                simplifier: Simplifier::DouglasPeucker,
             };
             let hole_count = if case == OVER_CAP_CASE {
                 501
@@ -816,14 +837,8 @@ mod tests {
                 );
             }
 
-            let mut scratch = PyramidScratch::new();
-            let mut emitted = Vec::new();
             let shape_base = fixture(params.grid.space(), shape_base).expect("generated outer");
-            emit_shape_pyramid(&shape_base, &params, &mut scratch, &mut |cell, geom, _| {
-                emitted.push((cell, geom.to_vec()));
-            })
-            .result
-            .expect("emission succeeds");
+            let emitted = collect_emissions(&shape_base.source_view(), &params);
             for z in 0..=PROPERTY_GRID {
                 assert!(
                     emitted.iter().any(|(cell, _)| cell.z == z),
@@ -925,13 +940,13 @@ mod tests {
         let mut scratch = PyramidScratch::new();
         let mut out = BTreeMap::new();
         emit_shape_pyramid(
-            &shape,
+            &shape.source_view(),
             params,
             &mut scratch,
             &mut |TileAddr { z, tx, ty }, geom, _kind| {
                 out.entry((z, tx, ty))
                     .or_insert_with(Vec::new)
-                    .extend_from_slice(geom);
+                    .extend_from_slice(&crate::test_support::view_words(geom));
             },
         )
         .result
@@ -980,7 +995,7 @@ mod tests {
             let Some(shape_z) = rescale_shape(shape_base, shift) else {
                 continue;
             };
-            let normalized = normalize(shape_z, (params.min_area)(z));
+            let normalized = normalize(shape_z, params.policy.at(z).min_area);
             for shape in &normalized {
                 let Some(bb) = shape_bbox(shape) else {
                     continue;
@@ -1008,7 +1023,9 @@ mod tests {
                                     &mut |out_tx, out_ty, geom| {
                                         out.entry((z, out_tx, out_ty))
                                             .or_insert_with(Vec::new)
-                                            .extend_from_slice(geom);
+                                            .extend_from_slice(&crate::test_support::view_words(
+                                                geom,
+                                            ));
                                     },
                                 );
                             } else {
@@ -1020,7 +1037,9 @@ mod tests {
                                     &mut |out_tx, out_ty, geom| {
                                         out.entry((z, out_tx, out_ty))
                                             .or_insert_with(Vec::new)
-                                            .extend_from_slice(geom);
+                                            .extend_from_slice(&crate::test_support::view_words(
+                                                geom,
+                                            ));
                                     },
                                 );
                             }
@@ -1106,7 +1125,7 @@ mod tests {
             for ty in 0..scale {
                 for tx in 0..scale {
                     emit_full_tile(tx, ty, &mut scratch, &mut |out_tx, out_ty, geom| {
-                        expected.insert((z, out_tx, out_ty), geom.to_vec());
+                        expected.insert((z, out_tx, out_ty), crate::test_support::view_words(geom));
                     });
                 }
             }
@@ -1152,7 +1171,7 @@ mod tests {
             &params,
             &mut ps,
             &mut |TileAddr { z, tx, ty }, geom, _kind| {
-                left.insert((z, tx, ty), geom.to_vec());
+                left.insert((z, tx, ty), crate::test_support::view_words(geom));
             },
         )
         .result
@@ -1165,7 +1184,7 @@ mod tests {
             &params,
             &mut ps,
             &mut |TileAddr { z, tx, ty }, geom, _kind| {
-                right.insert((z, tx, ty), geom.to_vec());
+                right.insert((z, tx, ty), crate::test_support::view_words(geom));
             },
         )
         .result
@@ -1200,7 +1219,14 @@ mod tests {
         // window thinning applies equally. Cross-side drift stays inside the
         // same 2-unit-per-side budget.
         let mut params = params::<16, 1>(1, 1);
-        params.simplifier = Simplifier::Visvalingam;
+        params.policy = &const {
+            ZoomPolicy {
+                simplify: Simplify::Vw {
+                    area_2x: ExtentUnits::new(16).squared_area_2x(),
+                },
+                ..dp_policy(16, Area::ZERO)
+            }
+        };
         let source = shape(
             &[
                 (3300, 600),
@@ -1236,7 +1262,7 @@ mod tests {
             &params,
             &mut ps,
             &mut |TileAddr { z, tx, ty }, geom, _kind| {
-                left.insert((z, tx, ty), geom.to_vec());
+                left.insert((z, tx, ty), crate::test_support::view_words(geom));
             },
         )
         .result
@@ -1249,7 +1275,7 @@ mod tests {
             &params,
             &mut ps,
             &mut |TileAddr { z, tx, ty }, geom, _kind| {
-                right.insert((z, tx, ty), geom.to_vec());
+                right.insert((z, tx, ty), crate::test_support::view_words(geom));
             },
         )
         .result
@@ -1281,8 +1307,8 @@ mod tests {
         );
         let params = params::<0, 1>(0, 1);
         let mut scratch = PyramidScratch::new();
-        let mut sink = |_, _: &[u32], _| {};
-        let whole = emit_shape_pyramid(&source, &params, &mut scratch, &mut sink);
+        let mut sink = |_, _: GeomView<'_>, _| {};
+        let whole = emit_shape_pyramid(&source.source_view(), &params, &mut scratch, &mut sink);
         whole.result.expect("whole pyramid emission succeeds");
         assert_eq!(
             whole.stats,
@@ -1292,7 +1318,8 @@ mod tests {
             }
         );
 
-        let frontier = split_for_parallel(&source, &params, 2, &mut scratch, &mut sink);
+        let frontier =
+            split_for_parallel(&source.source_view(), &params, 2, &mut scratch, &mut sink);
         let mut combined = frontier.stats;
         assert_eq!(combined.ring_cap_partitions, 1, "the root partitions");
         for item in frontier.result.expect("frontier preparation succeeds") {
@@ -1316,14 +1343,23 @@ mod tests {
         let source = shape(&[(600, 600), (1200, 600), (1200, 1200), (600, 1200)], &[]);
         let params = params::<0, 1>(0, 1);
         let mut emitted = BTreeMap::new();
-        let mut sink = |cell: TileAddr, geom: &[u32], _| {
-            emitted.insert((cell.z, cell.tx, cell.ty), geom.to_vec());
+        let mut sink = |cell: TileAddr, geom: GeomView<'_>, _| {
+            emitted.insert(
+                (cell.z, cell.tx, cell.ty),
+                crate::test_support::view_words(geom),
+            );
         };
         let mut prep_scratch = PyramidScratch::new();
         let typed = fixture(params.grid.space(), source.clone()).expect("outer");
-        let frontier = split_for_parallel(&typed, &params, 2, &mut prep_scratch, &mut sink)
-            .result
-            .expect("frontier preparation succeeds");
+        let frontier = split_for_parallel(
+            &typed.source_view(),
+            &params,
+            2,
+            &mut prep_scratch,
+            &mut sink,
+        )
+        .result
+        .expect("frontier preparation succeeds");
         assert_eq!(frontier.len(), 1);
 
         let mut worker_scratch = PyramidScratch::new();
@@ -1355,7 +1391,7 @@ mod tests {
         let source = shape(&[(7800, 500), (8100, 500), (8100, 1400), (7800, 1400)], &[]);
         let mut scratch = PyramidScratch::new();
         let typed = fixture(Grid::<2>::new().space(), source.clone()).expect("outer");
-        let roots = root_fragments(&typed, &params::<0, 2>(1, 1), &mut scratch);
+        let roots = root_fragments(&typed.source_view(), &params::<0, 2>(1, 1), &mut scratch);
         assert_eq!(
             roots,
             vec![(

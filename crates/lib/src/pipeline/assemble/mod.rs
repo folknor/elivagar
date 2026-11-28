@@ -22,7 +22,7 @@ mod schedule;
 
 use crate::archive::{BlobRef, DedupStats, LonLatBbox, MapCenter, PmtilesConfig, PmtilesWriter};
 use crate::shortbread::Layer;
-use crate::sort;
+use crate::sort::{self, FeatureOrder};
 use crate::telemetry::{BusyCounter, WAIT, emit_counter_u64, emit_counter_usize, wait_span};
 use crate::tiling::TileId;
 
@@ -230,7 +230,7 @@ impl AssembleReport {
 #[cfg(test)]
 #[hotpath::measure]
 pub(super) fn phase_assemble(
-    sort_reader: &mut sort::SortReader,
+    sort_reader: &mut sort::SortReader<FeatureOrder>,
     config: &TilegenConfig,
 ) -> Result<AssembleReport, PipelineError> {
     let plan = super::RunPlan::resolve(config)?;
@@ -462,7 +462,7 @@ fn archive_config(spec: &AssembleSpec<'_>) -> std::io::Result<PmtilesConfig> {
 #[allow(clippy::needless_pass_by_value)]
 #[hotpath::measure]
 pub(in crate::pipeline) fn phase_assemble_with_ocean(
-    sort_reader: &mut sort::SortReader,
+    sort_reader: &mut sort::SortReader<FeatureOrder>,
     spec: AssembleSpec<'_>,
     resources: &crate::resources::Resources,
 ) -> Result<AssembleReport, PipelineError> {
@@ -491,6 +491,7 @@ pub(in crate::pipeline) fn phase_assemble_with_ocean(
         }
     };
 
+    encode::EQUAL_ID_CROSS_GROUP_TIES.store(0, std::sync::atomic::Ordering::Relaxed);
     let partitions = sort_reader.take_partitions();
     let schedule::AssembleCore {
         features_read,
@@ -519,6 +520,10 @@ pub(in crate::pipeline) fn phase_assemble_with_ocean(
     BusyCounter::ASSEMBLE_READER_TOTAL.emit(reader_total_ns);
     emit_counter_usize("assemble_partition_workers", partition_workers);
     emit_counter_usize("assemble_partitions", partition_count);
+    emit_counter_u64(
+        "assemble_equal_id_cross_group_ties",
+        encode::EQUAL_ID_CROSS_GROUP_TIES.load(std::sync::atomic::Ordering::Relaxed),
+    );
     BusyCounter::ASSEMBLE_READER.emit(reader_ns);
     match &spec.role {
         ArchiveRole::Tileset {

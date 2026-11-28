@@ -1,18 +1,54 @@
 use super::*;
 
-pub(super) const MULTI_CHUNK_MAGIC: &[u8; 8] = b"ELVGSRT1";
-pub(super) const MULTI_CHUNK_MAGIC_LZ4: &[u8; 8] = b"ELVGSRL1";
-pub(super) const MULTI_CHUNK_MAGIC_SNAPPY: &[u8; 8] = b"ELVGSRS1";
+/// Whole plain chunks have an eight-byte magic followed by a record count.
+/// Compressed chunks put the record count inside the frame.
+pub(super) const WHOLE_CHUNK_HEADER_LEN: u64 = 12;
+pub(super) const MAGIC_LEN: u64 = 8;
 
-/// Multi-partition chunk files carry a per-compression magic so a
-/// `--skip-to` resume with a different `--compress-sort-chunks` setting
-/// fails loudly at open instead of feeding the merge garbage.
-pub(super) fn multi_chunk_magic(compression: ChunkCompression) -> &'static [u8; 8] {
-    match compression {
-        ChunkCompression::None => MULTI_CHUNK_MAGIC,
-        ChunkCompression::Lz4 => MULTI_CHUNK_MAGIC_LZ4,
-        ChunkCompression::Snappy => MULTI_CHUNK_MAGIC_SNAPPY,
+fn chunk_magic(compression: ChunkCompression, whole: bool, order: u8) -> [u8; 8] {
+    let mut magic = *b"ELVGSRT1";
+    if whole {
+        magic[5] = b'W';
     }
+    magic[6] = match compression {
+        ChunkCompression::None => b'T',
+        ChunkCompression::Lz4 => b'L',
+        ChunkCompression::Snappy => b'S',
+    };
+    magic[7] = b'1'.checked_add(order).expect("sort order tag fits magic");
+    magic
+}
+
+fn check_magic(
+    file: &mut File,
+    path: &Path,
+    compression: ChunkCompression,
+    whole: bool,
+    order: u8,
+) -> Result<(), ChunkStoreError> {
+    let mut actual = [0; 8];
+    file.read_exact(&mut actual)
+        .map_err(ChunkStoreError::read)?;
+    let expected = chunk_magic(compression, whole, order);
+    if actual == expected {
+        return Ok(());
+    }
+    let kind = if actual[..6] != expected[..6] {
+        ChunkStoreErrorKind::Corrupt
+    } else if actual[6] != expected[6] {
+        ChunkStoreErrorKind::CompressionMismatch
+    } else {
+        ChunkStoreErrorKind::OrderMismatch
+    };
+    Err(ChunkStoreError::new(
+        kind,
+        format!(
+            "sort chunk {} has header {:?}; expected {:?} for {compression:?} compression (--compress-sort-chunks) and order tag {order}",
+            path.display(),
+            String::from_utf8_lossy(&actual),
+            String::from_utf8_lossy(&expected),
+        ),
+    ))
 }
 
 // ---------------------------------------------------------------------------
@@ -232,8 +268,9 @@ pub(super) fn write_chunk_records_presorted(
     records: &[SortRecord],
     path: &Path,
     compression: ChunkCompression,
+    order: u8,
 ) -> io::Result<()> {
-    write_records(records, None, path, compression)
+    write_records(records, None, path, compression, order)
 }
 
 #[derive(Clone, Copy)]
@@ -307,6 +344,7 @@ pub(super) fn write_records<S: RecordSource + ?Sized>(
     ranges: Option<&[PartitionRange]>,
     path: &Path,
     compression: ChunkCompression,
+    order: u8,
 ) -> io::Result<()> {
     let _wait = wait_span(&WAIT.sort_chunk_write);
     let serialize = |out: &mut dyn Write, start: usize, end: usize| -> io::Result<()> {
@@ -330,8 +368,8 @@ pub(super) fn write_records<S: RecordSource + ?Sized>(
     } else {
         COMPRESSED_CHUNK_BUFFER_SIZE
     });
+    writer.write_all(&chunk_magic(compression, ranges.is_none(), order))?;
     if let Some(ranges) = ranges {
-        writer.write_all(multi_chunk_magic(compression))?;
         writer.write_all(&header_count.to_le_bytes())?;
         let mut sections = Vec::with_capacity(ranges.len());
         if compression == ChunkCompression::None {
@@ -388,6 +426,7 @@ pub(super) fn write_partitioned_records<S: RecordSource + ?Sized>(
     tmp_dir: &Path,
     chunk_no: usize,
     compression: ChunkCompression,
+    order: u8,
 ) -> io::Result<PathBuf> {
     let ranges = partition_ranges_by_key(source.len(), |index| source.record(index).0);
     let path = if ranges.len() == 1 {
@@ -404,6 +443,7 @@ pub(super) fn write_partitioned_records<S: RecordSource + ?Sized>(
         },
         &path,
         compression,
+        order,
     )?;
     Ok(path)
 }
@@ -413,8 +453,9 @@ pub(super) fn write_partitioned_sort_chunk(
     tmp_dir: &Path,
     chunk_no: usize,
     compression: ChunkCompression,
+    order: u8,
 ) -> io::Result<PathBuf> {
-    write_partitioned_records(records, tmp_dir, chunk_no, compression)
+    write_partitioned_records(records, tmp_dir, chunk_no, compression, order)
 }
 
 pub(super) fn write_partitioned_payload_chunk(
@@ -423,12 +464,14 @@ pub(super) fn write_partitioned_payload_chunk(
     tmp_dir: &Path,
     chunk_no: usize,
     compression: ChunkCompression,
+    order: u8,
 ) -> io::Result<PathBuf> {
     write_partitioned_records(
         &PayloadSource(records, payload),
         tmp_dir,
         chunk_no,
         compression,
+        order,
     )
 }
 
@@ -437,8 +480,15 @@ pub(super) fn write_payload_chunk_records_presorted(
     payload: &[u8],
     path: &Path,
     compression: ChunkCompression,
+    order: u8,
 ) -> io::Result<()> {
-    write_records(&PayloadSource(records, payload), None, path, compression)
+    write_records(
+        &PayloadSource(records, payload),
+        None,
+        path,
+        compression,
+        order,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -461,6 +511,7 @@ pub(super) struct MultiChunkSection {
 pub(super) struct SortPartitionSource {
     pub(super) path: PathBuf,
     pub(super) section: Option<MultiChunkSection>,
+    whole: bool,
     /// Size signal mirroring `MultiChunkSection::byte_extent`; for whole-file
     /// sources the file's record bytes (uncompressed) or compressed bytes.
     pub(super) byte_extent: u64,
@@ -471,6 +522,7 @@ impl SortPartitionSource {
         Self {
             path,
             section: None,
+            whole: true,
             byte_extent,
         }
     }
@@ -480,6 +532,7 @@ impl SortPartitionSource {
             path,
             byte_extent: section.byte_extent,
             section: Some(section),
+            whole: false,
         }
     }
 }
@@ -496,6 +549,7 @@ pub(crate) struct SourceSeek {
     source: SortPartitionSource,
     compression: ChunkCompression,
     partition_index: usize,
+    order: u8,
 }
 
 impl SourceSeek {
@@ -503,11 +557,13 @@ impl SourceSeek {
         source: SortPartitionSource,
         compression: ChunkCompression,
         partition_index: usize,
+        order: u8,
     ) -> Self {
         Self {
             source,
             compression,
             partition_index,
+            order,
         }
     }
 
@@ -517,6 +573,7 @@ impl SourceSeek {
                 &self.source,
                 self.compression,
                 partition_tile_range(self.partition_index),
+                self.order,
             )?,
             position: SourcePosition::default(),
         })
@@ -545,7 +602,7 @@ impl SourceSeek {
                 .source
                 .section
                 .as_ref()
-                .map_or(4, |section| section.offset);
+                .map_or(WHOLE_CHUNK_HEADER_LEN, |section| section.offset);
             let offset = data_base
                 .checked_add(start.bytes)
                 .ok_or_else(|| io::Error::other("piece source byte offset overflows u64"))?;
@@ -555,6 +612,7 @@ impl SourceSeek {
                 .ok_or_else(|| io::Error::other("piece source byte range is reversed"))?;
             SortPartitionSource {
                 path: self.source.path.clone(),
+                whole: self.source.whole,
                 byte_extent,
                 section: Some(MultiChunkSection {
                     partition: self.partition_index,
@@ -651,35 +709,10 @@ fn check_section_entry(
 pub(super) fn read_multi_chunk_sections(
     path: &Path,
     compression: ChunkCompression,
+    order: u8,
 ) -> Result<Vec<MultiChunkSection>, ChunkStoreError> {
     let mut file = File::open(path).map_err(ChunkStoreError::open)?;
-    let mut magic = [0u8; 8];
-    file.read_exact(&mut magic).map_err(ChunkStoreError::read)?;
-    if &magic != multi_chunk_magic(compression) {
-        let written_with = [
-            ChunkCompression::None,
-            ChunkCompression::Lz4,
-            ChunkCompression::Snappy,
-        ]
-        .into_iter()
-        .find(|&c| &magic == multi_chunk_magic(c));
-        return Err(ChunkStoreError::new(
-            if written_with.is_some() {
-                ChunkStoreErrorKind::CompressionMismatch
-            } else {
-                ChunkStoreErrorKind::Corrupt
-            },
-            match written_with {
-                Some(actual) => format!(
-                    "multi-partition chunk {} was written with {actual:?} compression \
-                     but this run expects {compression:?} - the --compress-sort-chunks \
-                     setting must match the run that wrote the chunks",
-                    path.display()
-                ),
-                None => format!("invalid multi-partition chunk magic in {}", path.display()),
-            },
-        ));
-    }
+    check_magic(&mut file, path, compression, false, order)?;
 
     // This in-file table is the only section index. There is deliberately no
     // persisted chunk-store manifest duplicating it: reopening every chunk
@@ -796,8 +829,10 @@ impl ChunkReader {
     pub(super) fn open(
         path: &Path,
         compression: ChunkCompression,
+        order: u8,
     ) -> Result<Self, ChunkStoreError> {
-        let file = File::open(path).map_err(ChunkStoreError::open)?;
+        let mut file = File::open(path).map_err(ChunkStoreError::open)?;
+        check_magic(&mut file, path, compression, true, order)?;
         let buf = BufReader::with_capacity(256 * 1024, file);
         let mut reader = match compression {
             ChunkCompression::None => ChunkRead::Plain(buf),
@@ -826,11 +861,13 @@ impl ChunkReader {
         source: &SortPartitionSource,
         compression: ChunkCompression,
         tile_range: (u64, u64),
+        order: u8,
     ) -> Result<Self, ChunkStoreError> {
         let mut reader = match &source.section {
-            None => Self::open(&source.path, compression),
+            None => Self::open(&source.path, compression, order),
             Some(section) => {
                 let mut file = File::open(&source.path).map_err(ChunkStoreError::open)?;
+                check_magic(&mut file, &source.path, compression, source.whole, order)?;
                 file.seek(SeekFrom::Start(section.offset))?;
                 let buf = BufReader::with_capacity(256 * 1024, file);
                 // Compressed sections are independent frames starting at the
@@ -894,7 +931,7 @@ impl ChunkReader {
     /// This is the merge's hot path: the per-record allocation it replaced
     /// was about 2.5 billion boxes at planet, each allocated on a reader
     /// thread and freed on another once its batch was encoded.
-    pub(super) fn read_record_into(
+    pub(super) fn read_record_into<O: RecordOrder>(
         &mut self,
         buf: &mut Vec<u8>,
     ) -> Result<Option<(SortKey, usize)>, ChunkStoreError> {
@@ -926,8 +963,10 @@ impl ChunkReader {
             .read_exact(&mut target[..len])
             .map_err(ChunkStoreError::read)?;
 
+        O::validate(&target[..len])
+            .map_err(|err| ChunkStoreError::new(ChunkStoreErrorKind::Corrupt, err.0))?;
         if let Some(previous_len) = previous_len {
-            if record_cmp(
+            if record_cmp::<O>(
                 key,
                 &self.tie_buffer[..len],
                 self.previous_key,
@@ -1034,20 +1073,26 @@ mod tests {
                             multi.then_some(ranges.as_slice()),
                             &path,
                             compression,
+                            ByteOrder::TAG,
                         )
                         .expect("write test chunk");
                         let source = if multi {
-                            let sections = read_multi_chunk_sections(&path, compression)
-                                .expect("read section table");
+                            let sections =
+                                read_multi_chunk_sections(&path, compression, ByteOrder::TAG)
+                                    .expect("read section table");
                             SortPartitionSource::section(path, sections[0])
                         } else {
-                            SortPartitionSource::whole(path, 13)
+                            SortPartitionSource::whole(path, WHOLE_CHUNK_HEADER_LEN + 13)
                         };
                         let valid = tile >= start && tile < end;
-                        let mut reader =
-                            ChunkReader::open_source(&source, compression, (start, end))
-                                .expect("open record reader");
-                        let result = reader.read_record_into(&mut Vec::new());
+                        let mut reader = ChunkReader::open_source(
+                            &source,
+                            compression,
+                            (start, end),
+                            ByteOrder::TAG,
+                        )
+                        .expect("open record reader");
+                        let result = reader.read_record_into::<ByteOrder>(&mut Vec::new());
                         if valid {
                             assert_eq!(
                                 result.expect("valid record").expect("one record").0,
@@ -1059,7 +1104,7 @@ mod tests {
                                 ChunkStoreErrorKind::Corrupt
                             );
                         }
-                        let seek = SourceSeek::new(source, compression, partition);
+                        let seek = SourceSeek::new(source, compression, partition, ByteOrder::TAG);
                         let result = seek
                             .cursor()
                             .expect("open scan")
@@ -1082,7 +1127,7 @@ mod tests {
     }
 
     #[test]
-    fn piece_reads_check_narrowed_range_after_compressed_skip() {
+    fn sliced_reads_honour_header_len() {
         let dir = tempfile::Builder::new()
             .prefix("piece-bounds")
             .tempdir_in(".")
@@ -1102,9 +1147,14 @@ mod tests {
                 })
                 .collect();
             let path = dir.path().join("piece.bin");
-            write_records(records.as_slice(), None, &path, compression).expect("write chunk");
-            let seek =
-                SourceSeek::new(SortPartitionSource::whole(path, 39), compression, partition);
+            write_records(records.as_slice(), None, &path, compression, ByteOrder::TAG)
+                .expect("write chunk");
+            let seek = SourceSeek::new(
+                SortPartitionSource::whole(path, WHOLE_CHUNK_HEADER_LEN + 39),
+                compression,
+                partition,
+                ByteOrder::TAG,
+            );
             let mut cursor = seek.cursor().expect("open cursor");
             cursor.next_header_discard_payload().expect("skip first");
             let first = cursor.position();
@@ -1114,9 +1164,12 @@ mod tests {
                 .slice(first, last)
                 .expect("slice source")
                 .expect("nonempty");
-            let mut reader =
-                SortPartitionReader::open_slices(&[slice], compression, (start + 1, end - 1))
-                    .expect("open valid piece");
+            let mut reader = SortPartitionReader::<ByteOrder>::open_slices(
+                &[slice],
+                compression,
+                (start + 1, end - 1),
+            )
+            .expect("open valid piece");
             assert_eq!(
                 reader.next().expect("read piece").expect("one record").key,
                 records[1].key
@@ -1126,9 +1179,13 @@ mod tests {
                 .slice(first, last)
                 .expect("slice source")
                 .expect("nonempty");
-            let err = SortPartitionReader::open_slices(&[slice], compression, (start + 2, end))
-                .err()
-                .expect("reject out of piece");
+            let err = SortPartitionReader::<ByteOrder>::open_slices(
+                &[slice],
+                compression,
+                (start + 2, end),
+            )
+            .err()
+            .expect("reject out of piece");
             assert_eq!(err.kind(), ChunkStoreErrorKind::Corrupt);
         }
     }
@@ -1164,8 +1221,9 @@ mod tests {
             ChunkCompression::Snappy,
         ] {
             for range in [None, Some(ranges.as_slice())] {
-                let err = write_records(&OversizedSource, range, &path, compression)
-                    .expect_err("record count exceeds the wire limit");
+                let err =
+                    write_records(&OversizedSource, range, &path, compression, ByteOrder::TAG)
+                        .expect_err("record count exceeds the wire limit");
                 assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
             }
         }
@@ -1205,29 +1263,31 @@ mod tests {
                         data: Box::from(last_payload),
                     },
                 ];
-                write_records(records.as_slice(), None, &path, compression)
+                write_records(records.as_slice(), None, &path, compression, ByteOrder::TAG)
                     .expect("write out-of-order fixture");
 
-                let mut reader = ChunkReader::open(&path, compression).expect("open chunk");
+                let mut reader =
+                    ChunkReader::open(&path, compression, ByteOrder::TAG).expect("open chunk");
                 let mut buf = Vec::new();
                 for _ in 0..2 {
                     assert_eq!(
                         reader
-                            .read_record_into(&mut buf)
+                            .read_record_into::<ByteOrder>(&mut buf)
                             .expect("read equal records"),
                         Some((first_key, 1))
                     );
                 }
                 assert_eq!(
                     reader
-                        .read_record_into(&mut buf)
+                        .read_record_into::<ByteOrder>(&mut buf)
                         .expect_err("reject order regression")
                         .kind(),
                     ChunkStoreErrorKind::Corrupt
                 );
 
                 if last_key == 0 {
-                    let mut reader = ChunkReader::open(&path, compression).expect("open scan");
+                    let mut reader =
+                        ChunkReader::open(&path, compression, ByteOrder::TAG).expect("open scan");
                     reader.skip_records(2).expect("skip equal keys");
                     assert_eq!(
                         reader
@@ -1273,7 +1333,7 @@ mod tests {
             });
         }
         records[4].data = (0..=u8::MAX).collect::<Vec<_>>().into_boxed_slice();
-        sort_records_total(&mut records);
+        sort_records_total::<ByteOrder>(&mut records);
 
         let dir = tempfile::Builder::new()
             .prefix("chunk-layout")
@@ -1288,10 +1348,11 @@ mod tests {
         .enumerate()
         {
             let path = dir.path().join(format!("records-{case}.bin"));
-            write_records(records.as_slice(), None, &path, compression)
+            write_records(records.as_slice(), None, &path, compression, ByteOrder::TAG)
                 .expect("write sort chunk records");
 
-            let mut reader = ChunkReader::open(&path, compression).expect("open sort chunk");
+            let mut reader =
+                ChunkReader::open(&path, compression, ByteOrder::TAG).expect("open sort chunk");
             assert_eq!(
                 reader.remaining,
                 u32::try_from(records.len()).expect("test record count fits u32")
@@ -1301,7 +1362,7 @@ mod tests {
             let mut buf = Vec::new();
             for expected in &records {
                 let (key, len) = reader
-                    .read_record_into(&mut buf)
+                    .read_record_into::<ByteOrder>(&mut buf)
                     .expect("read sort chunk record")
                     .expect("record remains");
                 assert_eq!(key, expected.key);
@@ -1309,10 +1370,75 @@ mod tests {
             }
             assert!(
                 reader
-                    .read_record_into(&mut buf)
+                    .read_record_into::<ByteOrder>(&mut buf)
                     .expect("read past last sort chunk record")
                     .is_none()
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod order_format_tests {
+    use super::*;
+
+    #[test]
+    fn order_tag_refuses_foreign_store() {
+        let dir = tempfile::Builder::new()
+            .tempdir_in(".")
+            .expect("fixture directory");
+        let key = SortKey::from_raw(0);
+        let records = [SortRecord {
+            key,
+            data: Box::from([0]),
+        }];
+        let ranges = [PartitionRange {
+            partition: 0,
+            start: 0,
+            end: 1,
+        }];
+        for compression in [
+            ChunkCompression::None,
+            ChunkCompression::Lz4,
+            ChunkCompression::Snappy,
+        ] {
+            for (written, foreign) in [
+                (ByteOrder::TAG, FeatureOrder::TAG),
+                (FeatureOrder::TAG, ByteOrder::TAG),
+            ] {
+                for whole in [true, false] {
+                    let path = if whole {
+                        chunk_path(dir.path(), 0, 0)
+                    } else {
+                        multi_chunk_path(dir.path(), 0)
+                    };
+                    write_records(
+                        &records[..],
+                        (!whole).then_some(&ranges[..]),
+                        &path,
+                        compression,
+                        written,
+                    )
+                    .expect("write tagged chunk");
+                    let result = if foreign == ByteOrder::TAG {
+                        SortReader::<ByteOrder>::new(std::slice::from_ref(&path), compression).err()
+                    } else {
+                        SortReader::<FeatureOrder>::new(std::slice::from_ref(&path), compression)
+                            .err()
+                    };
+                    assert_eq!(
+                        result.expect("reject different order").kind(),
+                        ChunkStoreErrorKind::OrderMismatch
+                    );
+                    fs::remove_file(&path).expect("remove tested fixture");
+                }
+            }
+        }
+        let path = chunk_path(dir.path(), 0, 0);
+        fs::write(&path, [1, 0, 0, 0, 0, 0, 0, 0]).expect("write old count prefix");
+        let error = ChunkReader::open(&path, ChunkCompression::None, FeatureOrder::TAG)
+            .err()
+            .expect("reject untagged whole chunk");
+        assert_eq!(error.kind(), ChunkStoreErrorKind::Corrupt);
     }
 }

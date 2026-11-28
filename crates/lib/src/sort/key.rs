@@ -144,14 +144,19 @@ impl fmt::Display for SortKey {
     }
 }
 
-/// Total order on sort records. Payload bytes are a pure function of a
-/// feature, so this is independent of producer scheduling and chunk layout.
+/// Total order on records, independent of producer scheduling and chunk
+/// layout. Equal keys compare by the store's payload order.
 /// Used by the k-way merge heap, where every comparison already touches the
 /// record anyway. The chunk-write funnels must NOT use a fused comparator like
 /// this one: see `sort_records_total` / `sort_payload_records_total`.
 #[inline]
-pub(super) fn record_cmp(a_key: SortKey, a_data: &[u8], b_key: SortKey, b_data: &[u8]) -> Ordering {
-    a_key.cmp(&b_key).then_with(|| a_data.cmp(b_data))
+pub(super) fn record_cmp<O: RecordOrder>(
+    a_key: SortKey,
+    a_data: &[u8],
+    b_key: SortKey,
+    b_data: &[u8],
+) -> Ordering {
+    a_key.cmp(&b_key).then_with(|| O::cmp(a_data, b_data))
 }
 
 /// Walk runs of equal keys in a key-sorted slice, handing each multi-record
@@ -177,7 +182,7 @@ fn for_each_equal_key_run<T>(
     }
 }
 
-/// Sort records into the total record order (key, then payload bytes) in two
+/// Sort records into the total record order (key, then payload order) in two
 /// passes: a pure u64 key sort, then a payload-order pass over each equal-key
 /// run. The split keeps the dominant pass on the trivial integer comparator
 /// (the `sort_unstable_by_key` fast path); payload indirection is paid only
@@ -185,24 +190,13 @@ fn for_each_equal_key_run<T>(
 /// original single fused comparator regressed phase12 chunk sorting ~28% on
 /// the denmark bench because payload access costs applied to every comparison,
 /// ties or not.
-pub(super) fn sort_records_total(records: &mut [SortRecord]) {
+pub(super) fn sort_records_total<O: RecordOrder>(records: &mut [SortRecord]) {
     records.sort_unstable_by_key(|r| r.key.raw());
     for_each_equal_key_run(
         records,
         |r| r.key,
-        |run| run.sort_unstable_by(|a, b| a.data.cmp(&b.data)),
+        |run| run.sort_unstable_by(|a, b| O::cmp(&a.data, &b.data)),
     );
-}
-
-/// First 8 payload bytes as a big-endian, zero-padded u64. Lex-consistent
-/// with full payload comparison: it may collide to equal (resolved by the
-/// full compare) but can never invert an ordering, so (prefix, full-lex)
-/// equals full-lex.
-fn payload_prefix8(bytes: &[u8]) -> u64 {
-    let mut buf = [0u8; 8];
-    let n = bytes.len().min(8);
-    buf[..n].copy_from_slice(&bytes[..n]);
-    u64::from_be_bytes(buf)
 }
 
 /// `sort_records_total` for arena-backed `(key, offset, len)` records. The
@@ -213,7 +207,10 @@ fn payload_prefix8(bytes: &[u8]) -> u64 {
 /// the full slice compare runs only on true prefix collisions. Measured on
 /// the denmark locations bench: direct within-run slice comparison cost
 /// ~0.7s of wall; the by-key pass alone is baseline-neutral.
-pub(super) fn sort_payload_records_total(records: &mut [PayloadRef], payload: &[u8]) {
+pub(super) fn sort_payload_records_total<O: RecordOrder>(
+    records: &mut [PayloadRef],
+    payload: &[u8],
+) {
     records.sort_unstable_by_key(|r| r.key.raw());
     let mut scratch: Vec<(u64, PayloadRef)> = Vec::new();
     for_each_equal_key_run(
@@ -221,10 +218,10 @@ pub(super) fn sort_payload_records_total(records: &mut [PayloadRef], payload: &[
         |r| r.key,
         |run| {
             scratch.clear();
-            scratch.extend(run.iter().map(|&r| (payload_prefix8(r.bytes(payload)), r)));
+            scratch.extend(run.iter().map(|&r| (O::prefix(r.bytes(payload)), r)));
             scratch.sort_unstable_by(|a, b| {
                 a.0.cmp(&b.0)
-                    .then_with(|| a.1.bytes(payload).cmp(b.1.bytes(payload)))
+                    .then_with(|| O::cmp(a.1.bytes(payload), b.1.bytes(payload)))
             });
             for (dst, &(_, r)) in run.iter_mut().zip(scratch.iter()) {
                 *dst = r;

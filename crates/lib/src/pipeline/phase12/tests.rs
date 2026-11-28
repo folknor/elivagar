@@ -1,6 +1,6 @@
 use super::*;
 use crate::pipeline::{ErrorKind, TilegenConfig};
-use crate::sort;
+use crate::sort::{self, FeatureOrder};
 use crate::test_support::{
     WayBlockShape, way_members_payload, write_injected_members_pbf, write_injected_way_pins_pbf,
     write_reshaped_way_block_pbf, write_synthetic_pbf,
@@ -11,7 +11,7 @@ use pbfhogg::writer::Compression as PbfCompression;
 #[allow(clippy::unwrap_in_result)]
 fn process_fixture(
     config: &TilegenConfig,
-) -> Result<(sort::SortWriter, MercBbox, Phase12Stats), PipelineError> {
+) -> Result<(sort::SortWriter<FeatureOrder>, MercBbox, Phase12Stats), PipelineError> {
     let plan = RunPlan::resolve(config).expect("resolve fixture plan");
     let input = PbfInput::open(&plan.pbf_path)?;
     phase_read_and_process(&plan, &plan.resources, &input)
@@ -45,7 +45,14 @@ fn block_kind_fixture(shape: WayBlockShape) -> Result<Phase12Stats, PipelineErro
 #[allow(clippy::unwrap_in_result)]
 fn injected_pins_fixture(
     pin_bitmap: Option<&[u8]>,
-) -> Result<(tempfile::TempDir, sort::SortWriter, Phase12Stats), PipelineError> {
+) -> Result<
+    (
+        tempfile::TempDir,
+        sort::SortWriter<FeatureOrder>,
+        Phase12Stats,
+    ),
+    PipelineError,
+> {
     let dir = tempfile::tempdir().expect("create tempdir");
     let config = TilegenConfig {
         pbf_path: dir.path().join("injected-pins.osm.pbf"),
@@ -190,22 +197,20 @@ fn injected_members_count_mismatch_fails_run() {
     assert!(injected_members_fixture(Some(&way_members_payload(4, &[0x04]))).is_err());
 }
 
-/// Drain a sort reader, returning (record count, total geometry command words).
-/// The wire record layout is [8 osm_id][1 geom_type][4 cmd_count][cmd_count * 4
-/// geometry words][attrs]; a line that retains one more vertex carries two more
-/// command words, so the total is a monotone proxy for retained vertices.
-fn sum_geometry_cmd_words(mut reader: sort::SortReader) -> (u64, u64) {
+/// Drain a sort reader and count its records and retained vertices.
+fn sum_geometry_cmd_words(mut reader: sort::SortReader<FeatureOrder>) -> (u64, u64) {
     let mut records = 0u64;
     let mut words = 0u64;
     for partition in reader.take_partitions() {
-        let mut reader = sort::SortPartitionReader::open(&partition, sort::ChunkCompression::None)
-            .expect("open sort partition");
+        let mut reader = sort::SortPartitionReader::<FeatureOrder>::open(
+            &partition,
+            sort::ChunkCompression::None,
+        )
+        .expect("open sort partition");
         while let Some(rec) = reader.next().expect("read sort record") {
             records += 1;
-            if rec.data.len() >= 13 {
-                let cmd_count = u32::from_le_bytes(rec.data[9..13].try_into().expect("cmd_count"));
-                words += u64::from(cmd_count);
-            }
+            let record = crate::wire_format::FeatureRecord::read(&rec.data).expect("valid feature");
+            words += record.geom.raw_points().len() as u64;
         }
     }
     (records, words)

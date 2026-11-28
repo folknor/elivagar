@@ -328,7 +328,7 @@ relations hunter expects added relation parallelism to hit this next.
 Rewrite; the sort hunter's highest conviction. Related proposals from the
 emission and line-kernels hunters are PERF-011.
 
-Mechanism. Runs are ordered by packed key then payload bytes, written, and
+Mechanism. Runs are ordered by packed key then the logical record order, written, and
 reconstructed in assemble by a per-partition heap merge that picks a winner
 per record and copies its payload into `RawBatch` (`sort/key.rs`,
 `sort/merge.rs`). The integer key compare is cheap; the cost is ordering
@@ -358,7 +358,7 @@ Risks. Scatter cost and fragmented reads with poor page sizing; buckets
 outgrowing memory need recursive repartitioning and extra passes; a single
 enormous tile needs an explicit strategy; descriptors, payloads and encode
 scratch must share one budget. Tile bytes need not change if order inside
-each tile stays `(tile_id, layer, rank, legacy payload bytes)`. Tile
+each tile stays `(tile_id, layer, rank, logical record order)`. Tile
 completion needs evidence: PBF order is not tile order, relations and ocean
 arrive later, so encoding waits for all producers or an exact watermark. Resume
 semantics: consuming resident buckets while also persisting them removes
@@ -634,8 +634,8 @@ separately. Also: release builders and merge scratch before compression
 Focused backend replacement, high for MLT workloads. Reported by the
 encode-write hunter.
 
-`mlt.rs` starts from MVT `LayerBuilder`s, validates properties into another
-tile model, decodes commands into nested owned `geo_types`, builds an owned
+`mlt.rs` starts from the borrowed `LayerModel`, validates properties into another
+tile model, builds nested owned `geo_types` from typed geometry, builds an owned
 `TileLayer`, and for every feature loops over every column scanning the
 feature's tags for that column's value; mlt-core then stages it back into
 columns. mlt-core 0.22's `LayerWriter` already takes borrowed strings, typed
@@ -643,9 +643,8 @@ property columns, flat coordinate and part storage, feature ids, ring writers
 and buffer reset. Map schema key ids to property handles once, write each
 feature's properties once, decode geometry straight to the flat form. Keep
 column order, feature order, id handling, polygon grouping and encoder profile.
-The line-kernels hunter notes `group_rings` is used in generation only by this
-path; carrying polygon structure through assembly would avoid rediscovering
-it.
+Polygon structure now arrives from typed geometry, so no winding
+reclassification remains in generation.
 
 ## PERF-019 - Directory entries are spilled raw and replayed at close
 
@@ -1028,8 +1027,8 @@ pyramid yields full subtrees symbolically, takes owned normalized fragments,
 generates tasks lazily with ownership checks before clipping; assembly gets a
 partition-local ocean provider returning sparse layer data and runs.
 Correctness: gather all contributions per tile, keep separate ocean features
-(`LayerBuilder::add_feature` appends them) and full-fill multiplicity, follow
-the payload-byte order. When both grids use the same full shapefile, decode
+(assembly keeps ocean features as separate singletons) and full-fill
+multiplicity, follow the logical record order. When both grids use the same full shapefile, decode
 once and build both grids from original coordinates (deriving z7 from z14
 coordinates double-rounds).
 
@@ -1114,9 +1113,7 @@ depends on how much of the relation tail labels occupy.
 Local. Reported by the emission and sort hunters. Production node processing
 (`phase12/nodes.rs`) allocates a boxed `SortRecord` payload per record, drains
 the boxes into `RecordSink` and frees them, and builds point scratch per
-matched node; pass the arena sink directly and keep scratch in the worker. The
-emission hunter also notes the encoder appends command words one at a time
-while the decoder bulk-copies.
+matched node; pass the arena sink directly and keep scratch in the worker.
 
 ## PERF-036 - Node iteration decodes dense-node metadata nobody reads
 

@@ -243,7 +243,7 @@ history, known limitations.
 - `winding-probe.mjs <file.pmtiles> <z> <x> <y> [layer]` - ADVISORY. Per-ring winding in one tile.
 - `layer-census.mjs <file.pmtiles> <z> <x> <y> [layer]` - ADVISORY. Layers, geometry types and attribute values in one tile.
 - `zoom-overlay.mjs <file.pmtiles> <z> <x> <y> <detailZ> [layer] [-o out.svg]` - ADVISORY. Low-zoom fill against higher-zoom outline.
-- `ring-grouping-oracle.mjs <file.pmtiles> -o <out.txt>` - GATE for the corpus classifyRings port: its dump must byte-match `brokkr run elivagar-corpus -- rings <archive> -o <dump>` over a full denmark archive whenever ring-grouping code is touched (reference/corpus.md).
+- `ring-grouping-oracle.mjs <file.pmtiles> -o <out.txt>` - GATE for the corpus classifyRings port: its dump must byte-match `brokkr run elivagar-corpus -- rings --file <archive> -o <dump>` over a full denmark archive whenever ring-grouping code is touched (reference/corpus.md).
 - `validate.mjs` / `roundtrip.mjs` - ADVISORY. vtvalidate structure checks and decode/re-encode round-trip; `roundtrip.mjs` is currently broken against the pinned `pbf` package (see its header).
 - `line-probe.mjs <file.pmtiles> <z> <x> <y> <featIdx> <subIdx>` - ADVISORY. One boundary sub-line's vertices and spur apexes.
 - `seam-probe.mjs <file.pmtiles> <z> <x> <y> [layer|all] [tolPx]` - ADVISORY. Exact versus near-miss shared edges between rings.
@@ -300,7 +300,7 @@ Paths are relative to `crates/lib/src/`.
 - `decode_error.rs` - shared decode errors.
 - `diag.rs` - tile diagnostics.
 - `emit.rs` - feature-to-sort-record emission shared by the way and relation paths.
-- `geometry/` - projection, clipping, simplification and polygon emission.
+- `geometry/` - projection, clipping, simplification, polygon emission and typed tile-local geometry (`tile_geom.rs`).
 - `inspect.rs` - archive inspection.
 - `mlt.rs` - MapLibre Tile encoding.
 - `geometry/multipolygon/` - OSM relation graph assembly, longitude lifting, parity fill and labels.
@@ -315,7 +315,7 @@ Paths are relative to `crates/lib/src/`.
 - `svg.rs` - SVG tile previews.
 - `test_support.rs` - shared test helpers.
 - `tile_detail.rs` - structural MVT decoding.
-- `tile_model/` - shared tile representation and geometry command codec.
+- `tile_model/` - borrowed layer model for assembly and the shared MVT command decoder for archive readers.
 - `tiling.rs` - zoom ranges and Hilbert tile addressing.
 - `verify/` - archive and tile validation.
 - `way_index.rs` - way geometry lookup.
@@ -455,7 +455,7 @@ computes: a semantic diff of two PMTiles archives
 features sorted, merged-feature components sorted - erasing intra-layer
 feature order, the one dimension the pipeline deliberately leaves
 unconstrained across archives, and nothing else). Within-run record order is
-total (chunk-independent sort + paint-order key, `crates/lib/src/sort.rs` +
+total (chunk-independent sort and logical payload order in `crates/lib/src/sort/` +
 the `paint_rank` methods on the kind enums in `crates/lib/src/shortbread/land.rs` and
 `crates/lib/src/shortbread/streets.rs`), so two builds of the same commit are
 byte-identical and never need this canonicalization; two builds of

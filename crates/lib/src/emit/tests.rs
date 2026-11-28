@@ -248,17 +248,19 @@ fn decode_key(rec: &SortRecord) -> (TileId, Layer) {
 /// Decode the wire format header from a SortRecord's data payload.
 /// Returns (osm_id, geom_type_byte, geom_cmd_count).
 fn decode_data_header(data: &[u8]) -> (u64, u8, u32) {
-    let osm_id = u64::from_le_bytes(data[0..8].try_into().expect("feature ID bytes"));
-    let gt = data[8];
-    let cmd_count = u32::from_le_bytes(data[9..13].try_into().expect("command count bytes"));
-    (osm_id, gt, cmd_count)
+    let record = crate::wire_format::FeatureRecord::read(data).expect("valid feature");
+    let words = mvt::view_words(record.geom);
+    (
+        record.id,
+        record.geom.kind() as u8,
+        u32::try_from(words.len()).expect("fixture count"),
+    )
 }
 
 /// Decode the attribute count from a SortRecord's data payload.
 fn decode_attr_count(data: &[u8]) -> u8 {
-    let cmd_count = usize::try_from(decode_data_header(data).2).expect("command count fits usize");
-    let attr_start = 13 + cmd_count * 4;
-    data[attr_start]
+    let record = crate::wire_format::FeatureRecord::read(data).expect("valid feature");
+    record.attrs.bytes()[0]
 }
 
 fn decode_commands_to_abs_coords(cmds: &[u32]) -> Vec<(i32, i32)> {
@@ -2170,12 +2172,12 @@ fn assert_z1_street_line(coords: &[Point], expected: &[(u32, [(i32, i32); 2])]) 
     assert_eq!(records.len(), expected.len());
     for (record, &(x, tile_coords)) in records.iter().zip(expected) {
         assert_eq!(record.key.tile(), TileId::at(1, x, 0));
-        let mut layer = mvt::LayerBuilder::new("streets");
+        let mut layer = mvt::FixtureLayer::new("streets");
         crate::wire_format::add_feature_to_layer(&mut layer, &record.data)
             .expect("emitted record decodes");
         let feature = &layer.features()[0];
         assert_eq!(feature.id, Some(7));
-        assert_eq!(feature.geom_type, GeomType::LineString);
+        assert_eq!(feature.geom_type, mvt::GeomType::LineString);
         let mut commands = Vec::new();
         mvt::encode_linestring(&mut commands, &tile_coords);
         assert_eq!(feature.geometry, commands);
@@ -2573,7 +2575,7 @@ fn zoom_gated_attr_parity() {
         let want_count = if z >= 13 { 2 } else { 1 };
         assert_eq!(decode_attr_count(&rec.data), want_count, "z{z}");
 
-        let mut lb = mvt::LayerBuilder::new("test");
+        let mut lb = mvt::FixtureLayer::new("test");
         crate::wire_format::add_feature_to_layer(&mut lb, &rec.data)
             .expect("emitted record decodes");
         let feature = &lb.features()[0];
@@ -2675,5 +2677,55 @@ fn closed_streets_loop_deduping_to_two_points_is_an_out_and_back() {
             }
         }
         assert!(complete > 0);
+    }
+}
+
+use crate::geometry::polygon::{Area, MIN_POLY_AREA_AREA};
+
+fn polygon_min_area(z: u8, layer: Layer) -> Area {
+    if z >= MAX_ZOOM || layer == Layer::StreetPolygons || layer == Layer::Bridges {
+        Area::ZERO
+    } else {
+        MIN_POLY_AREA_AREA
+    }
+}
+
+const OSM_DP_TOL_PX: i64 = RENDER_PX.get();
+
+fn polygon_dp_tol(z: u8, tol_scale: f64) -> ExtentUnits {
+    if z >= MAX_ZOOM {
+        ExtentUnits::new(0)
+    } else {
+        #[allow(clippy::cast_possible_truncation)]
+        let tol = (OSM_DP_TOL_PX as f64 * tol_scale).round() as i64;
+        ExtentUnits::new(tol.max(0))
+    }
+}
+
+#[test]
+fn osm_policy_matches_legacy_closures() {
+    for z in 0..=MAX_ZOOM {
+        for layer in Layer::ALL {
+            for tol_scale in [0.1, 0.5, 1.0, 2.5, 10.0] {
+                let policy = OsmPolygonPolicy {
+                    min_area: layer.polygon_min_area(),
+                    tol_scale,
+                };
+                let tol = polygon_dp_tol(z, tol_scale);
+                assert_eq!(
+                    policy.at(z),
+                    ZoomPolicy {
+                        simplify: if tol.get() == 0 {
+                            Simplify::None
+                        } else {
+                            Simplify::Dp { tol }
+                        },
+                        min_area: polygon_min_area(z, layer),
+                        thin_window: tol > WINDOW_DP_TOL,
+                        convex_fast_path: tol.get() > 0,
+                    }
+                );
+            }
+        }
     }
 }

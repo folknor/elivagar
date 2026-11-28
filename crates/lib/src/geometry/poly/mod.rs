@@ -6,12 +6,12 @@
 //! and pin masks. [`simplify`] provides integer simplification and thinning.
 //! [`boolean`] wraps the in-tree [`super::overlay`] engine for Simplify and
 //! Intersect with NonZero fill. [`clip_rect`] supplies a rectangle fast path,
-//! and [`encode`] writes tile-local MVT polygon commands.
+//! and the frame localizes polygons to typed tile geometry.
 
 pub(crate) mod boolean;
 mod clip_rect;
-mod encode;
 pub(crate) mod frame;
+pub(crate) mod policy;
 pub(crate) mod polygon;
 pub(crate) mod pyramid;
 pub(crate) mod ring;
@@ -27,16 +27,15 @@ pub(crate) use super::overlay::IntPoint;
 pub(crate) type RawPolygonFixture = Vec<Contour>;
 #[cfg(test)]
 pub(crate) type RawPolygonFixtures = Vec<RawPolygonFixture>;
+use super::tile_geom::{TileGeomBuf, TilePoint};
 use simplify::{DpScratch, VwScratch};
-use std::ops::Range;
 
 #[cfg(test)]
 pub(crate) mod test_support;
 
 pub(crate) struct IntEmitScratch {
-    tile_points: Vec<(i32, i32)>,
-    tile_ranges: Vec<Range<usize>>,
-    geom_buf: Vec<u32>,
+    translated_ring: Vec<TilePoint>,
+    tile_geom: TileGeomBuf,
     dp: DpScratch,
     vw: VwScratch,
     overlay: BoolOverlay,
@@ -46,9 +45,8 @@ pub(crate) struct IntEmitScratch {
 impl IntEmitScratch {
     pub(crate) fn new() -> Self {
         Self {
-            tile_points: Vec::new(),
-            tile_ranges: Vec::new(),
-            geom_buf: Vec::new(),
+            translated_ring: Vec::new(),
+            tile_geom: TileGeomBuf::default(),
             dp: DpScratch::default(),
             vw: VwScratch::default(),
             overlay: BoolOverlay::new(),

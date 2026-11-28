@@ -1374,3 +1374,88 @@ The profiled run `e598d84a` used executable
 `78e9c4542b2ec0d292b10b1b3a3cf39e` and took 12405.983 ms. Its profile
 recorded 2,033,002 calls to `emit_line_feature` at 1.78 microseconds per
 call, totaling 3.61 s across workers.
+
+## Typed tile-local geometry baseline (2026-11-28, plantasjen)
+
+Denmark locations, three iterations per run. The timing run at
+`400adf350` (`cac9f163`) logged 11108.366 ms and a peak sampled
+RSS of 2130252 KiB. The allocation run at the same commit
+(`afbf1e2ea3d2443ea7e00b1f63663891`) took 12465.323 ms and
+logged 73.0 GB of process-wide allocation, with peak sampled RSS
+7517636 KiB and 1737 ms in assemble. The allocation run used writable
+workspace scratch because the usual data mount was read-only in the
+sandbox.
+
+The uncommitted polygon policy change took 10999.217 ms in timing run
+`0a917f3e5db54cc8a30cea0c7f5bff88`, with a 2085192 KiB high-water
+mark and 1669 ms in assemble. The baseline timing high-water mark was
+2179440 KiB. Allocation run `d1b705e1c2cc45499f3b67e904610231`
+logged 72.8 GB process-wide. Both runs used workspace scratch and are
+identified by Brokkr run ID because the implementation was left
+uncommitted.
+
+The typed handoff kept Denmark and world-ocean tile payloads byte-identical.
+The first timing run (`b3668300`) took 10927.487 ms with a 2266600 KiB
+peak, 8.7% above the first polygon-policy measurement. The timing
+repeat (`aeb16eae`) took 11046.961 ms with a 2234300 KiB peak and 1620 ms
+in assemble. A fresh policy-only control (`6a8124b2`) using the same
+rebuilt v10 ocean artifact and scratch configuration took 10974.169 ms
+with a 2214932 KiB peak. Against that control the handoff repeat was
+0.7% slower and 0.9% higher in peak RSS, and against `400adf350` it
+was 0.6% faster and 2.5% higher in peak RSS. Allocation run `13f6faa4`
+logged 72.9 GB process-wide. The world-ocean rebuild used the CLI's
+explicit scratch path and took 5m27s.
+
+Order-independent line merging took 11104.447 ms with a 2120740 KiB peak
+and 1642 ms in assemble (`c5fec40a`). Allocation run `4c8cd6cc`
+logged 73.0 GB process-wide. Denmark had 5812 raw payload differences
+and 1093 changed corpus leaf runs, all confined to lines below z14.
+The semantic regress report had zero moves and zero additions or
+removals. The edge oracle agreed across all 1326396 tiles, and the
+boundary oracle found no duplicate categories. The five tiles reviewed
+by changed feature count were 13/4380/2564, 13/4303/2561, 13/4311/2571,
+13/4382/2563 and 13/4328/2544.
+
+The typed sort payload took 11157.814 ms with a 2164344 KiB peak and
+1698 ms in assemble (`f2b7772d`). The sort marker covered 645 us,
+compared with 676 us for the line-merger run. The same run recorded
+1355774817 sort-record bytes and zero
+`assemble_equal_id_cross_group_ties`. Allocation run `a11f72e9`
+logged 74.3 GB process-wide, with a 7041652 KiB peak. These runs used
+the v11 ocean artifact in workspace scratch and are identified by
+Brokkr run ID because the implementation was left uncommitted.
+
+The v11 artifact changed the order of equal-ID features in 59242
+addressed world-ocean tiles. Semantic regression found zero geometry
+moves, structural changes or attribute changes across all 212393398
+tiles. Denmark locations had 13339 reordered tile payloads and zero
+semantic differences. The corpus check returned the v11 ocean-policy
+contract mismatch before hashing features.
+The MapLibre review rendered Theisvej and Stjerneparken, with identical
+Denmark land-fill screenshots at the two selected zooms. The three
+artifact-active Norway coast views showed no seams or wedges.
+
+Borrowed assembly took 10808.019 ms with a 2148440 KiB peak in timing
+run `155cf4e7`. Assemble took 1476 ms, down from 1642 ms with the
+order-independent line merger and 1698 ms with the typed payload and
+owned assembly. The two encoders now share borrowed source views and
+the MVT writer sizes messages before writing them into the tile buffer.
+Allocation run `a491a975` logged 69.4 GB process-wide, with a
+6948928 KiB peak and a total wall time of 11729.760 ms. The borrowed
+encoders' stored MVT payloads matched the typed-payload control exactly
+for Denmark and the world-ocean artifact.
+
+The archive gates were repeated on a clean build of the landing, the
+build recorded in `corpus/denmark/contract.json`. The rebuilt v11 world-ocean artifact
+matched the uncommitted v11 build byte for byte, and against the
+retained v10 artifact it repeated the reading above: 59242 reordered
+tiles, zero semantic differences across all 212393398 tiles. The Denmark
+locations build matched the final uncommitted build byte for byte. Against
+the parent build at `400adf350` semantic regression found zero
+differences in 1326396 tiles, with 16686 payload pairs equal only after
+canonical ordering and 1093 settled in the detail pass. The edge oracle
+found zero differing line edge groups, verify passed, and the earcut,
+ring-cap and boundary-line gates all counted zero. The corpus rotation
+changed 1093 leaf runs, all at z5 to z13, and left z0 to z4 and z14
+untouched. The ring-grouping oracle and the corpus `rings` dump, both in
+tile ID order, were byte-equal over 1767807 polygon feature records.

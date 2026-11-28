@@ -666,10 +666,9 @@ mod tests {
 
     /// A gzip MVT payload holding one ocean layer, as the artifact stores.
     fn ocean_payload() -> Vec<u8> {
-        let mut layer = crate::mvt::LayerBuilder::new(Layer::Ocean.name());
+        let mut layer = crate::mvt::FixtureLayer::new(Layer::Ocean.name());
         crate::wire_format::add_feature_to_layer(&mut layer, &polygon_record()).unwrap();
-        let mut raw = Vec::new();
-        crate::mvt::encode_tile_into(&mut raw, &[&layer], &mut crate::mvt::EncodeScratch::new());
+        let raw = crate::mvt::encode_tile(&[&layer]);
         let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(6));
         encoder.write_all(&raw).unwrap();
         encoder.finish().unwrap()

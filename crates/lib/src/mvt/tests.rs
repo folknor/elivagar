@@ -1,5 +1,11 @@
 use super::fixture::{parse_fixture_tile, parse_single_layer_single_feature};
 use super::*;
+use crate::geometry::line_merge::LineMergeBuffers;
+use crate::geometry::poly::polygon::RingRole;
+use crate::geometry::tile_geom::{LineEnds, TileGeomBuf};
+use crate::shortbread::Layer;
+use crate::tile_model::compile_layer;
+use crate::wire_format::{FeatureRecord, encode_feature};
 
 #[test]
 fn varints_use_base_128_continuation_bytes() {
@@ -28,8 +34,9 @@ fn varints_use_base_128_continuation_bytes() {
 
 #[test]
 fn point_encodes_as_one_move_to() {
-    let mut cmds = Vec::new();
-    encode_point(&mut cmds, 25, 17);
+    let mut geometry = TileGeomBuf::default();
+    geometry.point((25, 17));
+    let cmds = view_words(geometry.view());
     assert_eq!(
         cmds,
         vec![
@@ -43,8 +50,9 @@ fn point_encodes_as_one_move_to() {
 #[test]
 fn linestring_encodes_relative_vertex_deltas() {
     let coords = [(2, 1), (4, 3), (6, 5)];
-    let mut cmds = Vec::new();
-    encode_linestring(&mut cmds, &coords);
+    let mut geometry = TileGeomBuf::default();
+    assert!(geometry.push_line(coords, LineEnds::default()));
+    let cmds = view_words(geometry.view());
     assert_eq!(
         cmds,
         vec![
@@ -64,8 +72,9 @@ fn linestring_encodes_relative_vertex_deltas() {
 fn polygon_uses_close_path_for_the_repeated_vertex() {
     // Simple square: (0,0) -> (10,0) -> (10,10) -> (0,10) -> (0,0)
     let ring = [(0, 0), (10, 0), (10, 10), (0, 10), (0, 0)];
-    let mut cmds = Vec::new();
-    encode_polygon(&mut cmds, &[&ring]);
+    let mut geometry = TileGeomBuf::default();
+    assert!(geometry.push_ring(RingRole::Outer, &ring));
+    let cmds = view_words(geometry.view());
     // MoveTo(0,0): cmd=9, zigzag(0)=0, zigzag(0)=0
     // LineTo 3 points: cmd=26
     //   delta(10,0): 20, 0
@@ -77,12 +86,12 @@ fn polygon_uses_close_path_for_the_repeated_vertex() {
 
 #[test]
 fn nonempty_tile_starts_with_the_layer_field() {
-    let mut layer = LayerBuilder::new("streets");
+    let mut layer = FixtureLayer::new("streets");
     let ki = layer.intern_key("kind");
     let vi = layer.intern_value(Value::String("motorway".into()));
     let mut geom = Vec::new();
     encode_linestring(&mut geom, &[(100, 200), (300, 400)]);
-    layer.add_feature(Feature {
+    layer.add_feature(FixtureFeature {
         id: Some(42),
         geom_type: GeomType::LineString,
         geometry: geom,
@@ -97,28 +106,40 @@ fn nonempty_tile_starts_with_the_layer_field() {
 
 #[test]
 fn tile_with_only_empty_layers_encodes_to_empty_bytes() {
-    let layer = LayerBuilder::new("empty");
+    let layer = FixtureLayer::new("empty");
     let buf = encode_tile(&[&layer]);
     assert!(buf.is_empty());
 }
 
 fn assert_matches_mvt_fixture(fixture_id: &str, geom_type: GeomType, geometry: &[u32]) {
-    let mut layer = LayerBuilder::new("hello");
-    let key_idx = layer.intern_key("hello");
-    let val_idx = layer.intern_value(Value::String("world".to_string()));
-    layer.add_feature(Feature {
-        id: Some(1),
-        geom_type,
-        geometry: geometry.to_vec(),
-        tags: vec![(key_idx, val_idx)],
-    });
-    let encoded = encode_tile(&[&layer]);
+    let geom = crate::test_support::typed_geometry(geom_type, geometry);
+    let attrs = [
+        1,
+        crate::shortbread::AttrKey::Name as u8,
+        0,
+        5,
+        0,
+        b'w',
+        b'o',
+        b'r',
+        b'l',
+        b'd',
+    ];
+    let record = encode_feature(1, geom.view(), &attrs);
+    let layer = compile_layer(
+        Layer::Streets,
+        std::iter::once(FeatureRecord::read(&record)),
+        14,
+        &mut LineMergeBuffers::default(),
+    )
+    .expect("valid fixture");
+    let mut encoded = Vec::new();
+    encode_tile_into(&mut encoded, &[&layer], &mut EncodeScratch::default());
 
     let expected: &[u8] = match fixture_id {
         "017" => include_bytes!("../../tests/fixtures/mvt_fixtures/017/tile.mvt"),
         "018" => include_bytes!("../../tests/fixtures/mvt_fixtures/018/tile.mvt"),
         "019" => include_bytes!("../../tests/fixtures/mvt_fixtures/019/tile.mvt"),
-        "020" => include_bytes!("../../tests/fixtures/mvt_fixtures/020/tile.mvt"),
         "021" => include_bytes!("../../tests/fixtures/mvt_fixtures/021/tile.mvt"),
         "022" => include_bytes!("../../tests/fixtures/mvt_fixtures/022/tile.mvt"),
         _ => panic!("unknown fixture id: {fixture_id}"),
@@ -131,17 +152,15 @@ fn assert_matches_mvt_fixture(fixture_id: &str, geom_type: GeomType, geometry: &
 
     // Upstream fixtures sometimes omit default-encoded fields like extent.
     assert_eq!(
-        actual_parsed.layer_name, expected_parsed.layer_name,
+        actual_parsed.layer_name,
+        Layer::Streets.name(),
         "fixture {fixture_id} layer_name"
     );
     assert_eq!(
         actual_parsed.layer_version, expected_parsed.layer_version,
         "fixture {fixture_id} version"
     );
-    assert_eq!(
-        actual_parsed.key, expected_parsed.key,
-        "fixture {fixture_id} key"
-    );
+    assert_eq!(actual_parsed.key, "name", "fixture {fixture_id} key");
     assert_eq!(
         actual_parsed.string_value, expected_parsed.string_value,
         "fixture {fixture_id} value"
@@ -196,7 +215,16 @@ fn conformance_fixture_019_valid_polygon_geometry() {
 #[test]
 fn conformance_fixture_020_valid_multipoint_geometry() {
     // mapbox/mvt-fixtures#020
-    assert_matches_mvt_fixture("020", GeomType::Point, &[17, 10, 14, 3, 9]);
+    let bytes = include_bytes!("../../tests/fixtures/mvt_fixtures/020/tile.mvt");
+    let tile =
+        crate::tile_detail::decode_detail_tile(bytes, crate::tile_detail::Strictness::Strict)
+            .expect("read upstream multipoint tile");
+    assert_eq!(
+        tile.layers[0].features[0].components[0].rings[0]
+            .points
+            .len(),
+        2
+    );
 }
 
 #[test]
@@ -224,13 +252,13 @@ fn conformance_fixture_022_valid_multipolygon_geometry() {
 
 #[test]
 fn encode_sorts_keys_alphabetically() {
-    let mut layer = LayerBuilder::new("test");
+    let mut layer = FixtureLayer::new("test");
     // Insert keys in reverse alphabetical order.
     let k_z = layer.intern_key("zoo");
     let k_a = layer.intern_key("alpha");
     let k_m = layer.intern_key("mid");
     let v = layer.intern_value(Value::String("x".to_string()));
-    layer.add_feature(Feature {
+    layer.add_feature(FixtureFeature {
         id: None,
         geom_type: GeomType::Point,
         geometry: vec![command(1, 1), zigzag(10), zigzag(20)],
@@ -243,7 +271,7 @@ fn encode_sorts_keys_alphabetically() {
 
 #[test]
 fn encode_sorts_values_by_type_then_content() {
-    let mut layer = LayerBuilder::new("test");
+    let mut layer = FixtureLayer::new("test");
     let k = layer.intern_key("k");
     // Insert values in mixed order: int, string, string, int.
     let v_i42 = layer.intern_value(Value::Int(42));
@@ -252,7 +280,7 @@ fn encode_sorts_values_by_type_then_content() {
     let v_i1 = layer.intern_value(Value::Int(1));
 
     for v in [v_i42, v_sb, v_sa, v_i1] {
-        layer.add_feature(Feature {
+        layer.add_feature(FixtureFeature {
             id: None,
             geom_type: GeomType::Point,
             geometry: vec![command(1, 1), zigzag(10), zigzag(20)],
@@ -269,14 +297,14 @@ fn encode_sorts_values_by_type_then_content() {
 
 #[test]
 fn encode_remaps_tag_indices_after_sort() {
-    let mut layer = LayerBuilder::new("test");
+    let mut layer = FixtureLayer::new("test");
     // Keys inserted as "z", "a". After sort: "a"=0, "z"=1.
     let k_z = layer.intern_key("z");
     let k_a = layer.intern_key("a");
     let v_x = layer.intern_value(Value::String("x".to_string()));
     let v_y = layer.intern_value(Value::String("y".to_string()));
     // Feature tags: z=y, a=x (using original indices).
-    layer.add_feature(Feature {
+    layer.add_feature(FixtureFeature {
         id: None,
         geom_type: GeomType::Point,
         geometry: vec![command(1, 1), zigzag(10), zigzag(20)],
@@ -293,7 +321,7 @@ fn encode_remaps_tag_indices_after_sort() {
 #[test]
 fn encoded_key_and_value_remaps_cross_u16_boundary() {
     for count in [65_536_u32, 65_537] {
-        let mut layer = LayerBuilder::new("wide");
+        let mut layer = FixtureLayer::new("wide");
         // Reverse insertion makes canonical indices differ from intern indices.
         for i in (0..count).rev() {
             let text = format!("entry_{i:05}");
@@ -307,7 +335,7 @@ fn encoded_key_and_value_remaps_cross_u16_boundary() {
             let key = layer.intern_key(&text);
             // Exercise the owned string entry point against the borrowed map.
             let value = layer.intern_value(Value::String(text));
-            layer.add_feature(Feature {
+            layer.add_feature(FixtureFeature {
                 id: Some(u64::from(i)),
                 geom_type: GeomType::Point,
                 geometry: vec![command(1, 1), 0, 0],

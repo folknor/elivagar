@@ -6,10 +6,12 @@
 //! chunks, including chunks reused after checkpoint validation on resume.
 //!
 //! ```text
-//! u64   osm_id
-//! u8    geom_type (1=point, 2=line, 3=polygon)
-//! u32   geometry command count
-//! u32[] geometry commands
+//! u64   feature id
+//! u8    geometry kind (1=point, 2=line, 3=polygon)
+//! u32   part count
+//! u32   point count
+//! u32[] part descriptors (`Part::raw`)
+//! (i32, i32)[] absolute tile-local points, x then y
 //! u8    attribute count
 //! per attribute:
 //!   u8  key_id (shortbread::AttrKey discriminant)
@@ -17,7 +19,9 @@
 //!   value bytes
 //! ```
 
+use crate::geometry::tile_geom::{GeomError, GeomKind, GeomView};
 use crate::shortbread::{self, AttrKey, AttrValue, ValueType};
+#[cfg(test)]
 use crate::tile_model::GeomType;
 use std::mem::{size_of, size_of_val};
 
@@ -252,9 +256,9 @@ fn append_wire_string(buf: &mut Vec<u8>, s: &str) {
 }
 
 const GEOMETRY_TYPE_OFFSET: usize = size_of::<u64>();
-const COMMAND_COUNT_OFFSET: usize = GEOMETRY_TYPE_OFFSET + size_of::<u8>();
-const GEOMETRY_WORD_BYTES: usize = size_of::<u32>();
-const FEATURE_HEADER_BYTES: usize = COMMAND_COUNT_OFFSET + GEOMETRY_WORD_BYTES;
+const PART_COUNT_OFFSET: usize = 9;
+const POINT_COUNT_OFFSET: usize = 13;
+const FEATURE_HEADER_BYTES: usize = 17;
 
 #[derive(Clone, Copy)]
 #[repr(u8)]
@@ -291,8 +295,8 @@ impl ValueTag {
 }
 
 /// Pre-encode the attribute portion for a given zoom level into `buf`.
-/// The buffer is cleared and filled with bytes that can be appended to
-/// the geometry portion via `encode_feature_data_with_attrs`.
+/// The buffer is cleared and filled with bytes that `append_feature` and
+/// `encode_feature` append after the geometry.
 #[hotpath::measure]
 pub(crate) fn encode_attrs_bytes(buf: &mut Vec<u8>, attrs: &[shortbread::Attr], zoom: u8) {
     buf.clear();
@@ -333,44 +337,55 @@ pub(crate) fn encode_attrs_bytes(buf: &mut Vec<u8>, attrs: &[shortbread::Attr], 
     buf[0] = encoded_count;
 }
 
-/// Encode feature data with pre-encoded attribute bytes (P3 optimization).
-/// Returns an owned `Box<[u8]>` because the caller stores it as `SortRecord.data`
+/// Encode one feature record with pre-encoded attribute bytes. Returns an owned `Box<[u8]>` because the caller stores it as `SortRecord.data`
 /// which must own its bytes for the chunk file -> k-way merge pipeline.
-pub(crate) fn encode_feature_data_with_attrs(
-    osm_id: u64,
-    geom_type: GeomType,
-    geom_cmds: &[u32],
-    attrs_bytes: &[u8],
-) -> Box<[u8]> {
-    checked_geometry_command_count(geom_cmds.len());
-    let mut buf =
-        Vec::with_capacity(FEATURE_HEADER_BYTES + size_of_val(geom_cmds) + attrs_bytes.len());
-    append_feature_data_with_attrs(&mut buf, osm_id, geom_type, geom_cmds, attrs_bytes);
+pub(crate) fn encode_feature(id: u64, geom: GeomView<'_>, attrs: &[u8]) -> Box<[u8]> {
+    let mut buf = Vec::new();
+    append_feature(&mut buf, id, geom, attrs);
     buf.into_boxed_slice()
 }
 
-fn checked_geometry_command_count(len: usize) -> u32 {
-    u32::try_from(len).expect("geometry command count exceeds the u32 wire format limit")
-}
-
-pub(crate) fn append_feature_data_with_attrs(
+pub(crate) fn append_feature(
     buf: &mut Vec<u8>,
-    osm_id: u64,
-    geom_type: GeomType,
-    geom_cmds: &[u32],
-    attrs_bytes: &[u8],
+    id: u64,
+    geom: GeomView<'_>,
+    attrs: &[u8],
 ) -> std::ops::Range<usize> {
     let start = buf.len();
-    let cmd_count = checked_geometry_command_count(geom_cmds.len());
-    buf.reserve(FEATURE_HEADER_BYTES + size_of_val(geom_cmds) + attrs_bytes.len());
-    buf.extend_from_slice(&osm_id.to_le_bytes());
-    buf.push(geom_type as u8);
-    buf.extend_from_slice(&cmd_count.to_le_bytes());
-    for &cmd in geom_cmds {
-        buf.extend_from_slice(&cmd.to_le_bytes());
-    }
-    buf.extend_from_slice(attrs_bytes);
+    let parts = geom.raw_parts();
+    let points = geom.raw_points();
+    buf.reserve(FEATURE_HEADER_BYTES + size_of_val(parts) + size_of_val(points) + attrs.len());
+    buf.extend_from_slice(&id.to_le_bytes());
+    buf.push(geom.kind() as u8);
+    buf.extend_from_slice(
+        &u32::try_from(parts.len())
+            .expect("part count fits u32")
+            .to_le_bytes(),
+    );
+    buf.extend_from_slice(
+        &u32::try_from(points.len())
+            .expect("point count fits u32")
+            .to_le_bytes(),
+    );
+    buf.extend_from_slice(parts.as_flattened());
+    buf.extend_from_slice(points.as_flattened());
+    buf.extend_from_slice(attrs);
+    debug_assert!(FeatureRecord::read(&buf[start..]).is_ok());
     start..buf.len()
+}
+
+#[cfg(test)]
+pub(crate) fn encode_feature_data_with_attrs(
+    id: u64,
+    kind: GeomType,
+    words: &[u32],
+    attrs: &[u8],
+) -> Box<[u8]> {
+    encode_feature(
+        id,
+        crate::test_support::typed_geometry(kind, words).view(),
+        attrs,
+    )
 }
 
 /// Test spelling: attributes as `(key name, value, from_zoom)`, checked
@@ -389,7 +404,11 @@ pub(crate) fn encode_feature_data(
         .collect();
     let mut attrs_bytes = Vec::with_capacity(64);
     encode_attrs_bytes(&mut attrs_bytes, &attrs, zoom);
-    encode_feature_data_with_attrs(osm_id, geom_type, geom_cmds, &attrs_bytes)
+    encode_feature(
+        osm_id,
+        crate::test_support::typed_geometry(geom_type, geom_cmds).view(),
+        &attrs_bytes,
+    )
 }
 
 /// A sort record whose bytes do not match the layout above.
@@ -398,28 +417,38 @@ pub(crate) fn encode_feature_data(
 /// back from chunk files, so a malformed one is persisted state that differs
 /// from what was written - a code bug or a damaged chunk, which the bytes
 /// alone cannot tell apart. The run therefore fails unclassified. This
-/// validates the record envelope only; the geometry command stream is copied
-/// as written, and its grammar is the encoder's contract.
+/// validates the geometry structure and the attributes before sorting.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RecordDecodeError {
     /// The record ended before the field starting at `at` was complete.
-    Truncated { at: usize },
+    Truncated {
+        at: usize,
+    },
     /// A geometry type byte other than 1, 2 or 3.
     GeomType(u8),
+    Geometry(GeomError),
     /// An attribute key id past the key table.
     KeyId(u8),
     /// An attribute value type byte other than 0 to 4.
     ValueType(u8),
     /// A value type the key's declared type does not permit.
-    KeyValueType { key: AttrKey, value_type: u8 },
+    KeyValueType {
+        key: AttrKey,
+        value_type: u8,
+    },
     /// An interned kind value id past the kind table.
     KindValue(u8),
     /// A bool byte other than 0 or 1.
     Bool(u8),
     /// A string value that is not UTF-8.
-    Utf8 { at: usize },
+    Utf8 {
+        at: usize,
+    },
     /// Bytes left over after the declared attributes.
-    TrailingBytes { consumed: usize, len: usize },
+    TrailingBytes {
+        consumed: usize,
+        len: usize,
+    },
 }
 
 impl std::fmt::Display for RecordDecodeError {
@@ -427,6 +456,7 @@ impl std::fmt::Display for RecordDecodeError {
         match self {
             Self::Truncated { at } => write!(f, "sort record truncated at byte {at}"),
             Self::GeomType(b) => write!(f, "sort record geometry type {b} is not 1, 2 or 3"),
+            Self::Geometry(err) => write!(f, "invalid sort record geometry: {err:?}"),
             Self::KeyId(id) => write!(f, "sort record attribute key id {id} is unknown"),
             Self::ValueType(t) => write!(f, "sort record attribute value type {t} is unknown"),
             Self::KeyValueType { key, value_type } => write!(
@@ -449,67 +479,127 @@ impl std::fmt::Display for RecordDecodeError {
 
 impl std::error::Error for RecordDecodeError {}
 
-/// A sort record borrowing its geometry words and attribute bytes.
+/// A sort record borrowing its typed geometry and attributes.
+#[derive(Debug)]
 pub(crate) struct FeatureRecord<'a> {
     pub(crate) id: u64,
-    pub(crate) geom_type: GeomType,
-    pub(crate) geom: &'a [[u8; GEOMETRY_WORD_BYTES]],
+    pub(crate) geom: GeomView<'a>,
     pub(crate) attrs: RecordAttrs<'a>,
 }
 
+fn wire_count(data: &[u8], offset: usize) -> u32 {
+    u32::from_le_bytes(
+        data[offset..offset + 4]
+            .try_into()
+            .expect("four count bytes"),
+    )
+}
+
 impl<'a> FeatureRecord<'a> {
-    /// Read the header and geometry span. Attribute validation happens as
-    /// they are visited, so assembly can decode and intern in a single pass.
     pub(crate) fn read(data: &'a [u8]) -> Result<Self, RecordDecodeError> {
+        let record = Self::read_inner(data, false)?;
+        record.attrs.try_for_each(|_, _| {})?;
+        Ok(record)
+    }
+
+    pub(crate) fn read_admitted(data: &'a [u8]) -> Result<Self, RecordDecodeError> {
+        Self::read_inner(data, true)
+    }
+
+    fn read_inner(data: &'a [u8], admitted: bool) -> Result<Self, RecordDecodeError> {
         let (header, body) = data
-            .split_first_chunk::<FEATURE_HEADER_BYTES>()
+            .split_at_checked(FEATURE_HEADER_BYTES)
             .ok_or(RecordDecodeError::Truncated { at: 0 })?;
-        let (id, geom_type, cmd_count) = read_feature_header(header)?;
-        let cmd_bytes = (cmd_count as usize)
-            .checked_mul(GEOMETRY_WORD_BYTES)
-            .ok_or(RecordDecodeError::Truncated {
-                at: FEATURE_HEADER_BYTES,
-            })?;
-        let (geom, attrs) =
-            body.split_at_checked(cmd_bytes)
+        let id = u64::from_le_bytes(
+            *header
+                .first_chunk()
+                .ok_or(RecordDecodeError::Truncated { at: 0 })?,
+        );
+        let kind = match header[GEOMETRY_TYPE_OFFSET] {
+            1 => GeomKind::Point,
+            2 => GeomKind::Line,
+            3 => GeomKind::Polygon,
+            other => return Err(RecordDecodeError::GeomType(other)),
+        };
+        let split = |bytes: &'a [u8], count: u32, width: usize| {
+            (count as usize)
+                .checked_mul(width)
+                .and_then(|len| bytes.split_at_checked(len))
                 .ok_or(RecordDecodeError::Truncated {
-                    at: FEATURE_HEADER_BYTES,
-                })?;
-        let (&count, _) = attrs.split_first().ok_or(RecordDecodeError::Truncated {
-            at: FEATURE_HEADER_BYTES + cmd_bytes,
-        })?;
-        let (geom, _) = geom.as_chunks::<GEOMETRY_WORD_BYTES>();
+                    at: data.len() - bytes.len(),
+                })
+        };
+        let (parts, rest) = split(body, wire_count(header, PART_COUNT_OFFSET), 4)?;
+        let (points, attrs) = split(rest, wire_count(header, POINT_COUNT_OFFSET), 8)?;
+        let (parts, points) = (parts.as_chunks().0, points.as_chunks().0);
+        let geom = if admitted {
+            GeomView::parse_admitted(kind, parts, points)
+        } else {
+            GeomView::parse(kind, parts, points)
+        }
+        .map_err(RecordDecodeError::Geometry)?;
+        let (&count, _) = attrs
+            .split_first()
+            .ok_or(RecordDecodeError::Truncated { at: data.len() })?;
         Ok(Self {
             id,
-            geom_type,
             geom,
             attrs: RecordAttrs {
                 data,
-                pos: FEATURE_HEADER_BYTES + cmd_bytes + size_of::<u8>(),
+                pos: data.len() - attrs.len() + 1,
                 count: usize::from(count),
             },
         })
     }
 }
 
-// The offsets in the fixed-size header make the conversions infallible.
-#[allow(clippy::unwrap_in_result)]
-fn read_feature_header(
-    header: &[u8; FEATURE_HEADER_BYTES],
-) -> Result<(u64, GeomType, u32), RecordDecodeError> {
-    let id = u64::from_le_bytes(header[..GEOMETRY_TYPE_OFFSET].try_into().expect("osm_id"));
-    let geom_type = match header[GEOMETRY_TYPE_OFFSET] {
-        x if x == GeomType::Point as u8 => GeomType::Point,
-        x if x == GeomType::LineString as u8 => GeomType::LineString,
-        x if x == GeomType::Polygon as u8 => GeomType::Polygon,
-        other => return Err(RecordDecodeError::GeomType(other)),
+/// The logical tie order of two records with equal sort keys: id as its
+/// little-endian bytes (the preserved cross-feature paint order), kind,
+/// part count numerically, part words as `u32`, points as signed `(x, y)`,
+/// then attribute bytes. Both records must have passed `FeatureRecord::read`;
+/// offsets past the header are not rechecked. Equal implies byte-identical.
+pub(crate) fn compare_features<'a>(a: &'a [u8], b: &'a [u8]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let order = a[..=GEOMETRY_TYPE_OFFSET].cmp(&b[..=GEOMETRY_TYPE_OFFSET]);
+    if order != Ordering::Equal {
+        return order;
+    }
+    let a_count = wire_count(a, PART_COUNT_OFFSET);
+    let order = a_count.cmp(&wire_count(b, PART_COUNT_OFFSET));
+    if order != Ordering::Equal {
+        return order;
+    }
+    let part_end = FEATURE_HEADER_BYTES + a_count as usize * 4;
+    let order = a[FEATURE_HEADER_BYTES..part_end]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
+        .cmp(
+            b[FEATURE_HEADER_BYTES..part_end]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .copied()
+                .map(u32::from_le_bytes),
+        );
+    if order != Ordering::Equal {
+        return order;
+    }
+    // Equal descriptors consume equal point counts.
+    let point_end = part_end + wire_count(a, POINT_COUNT_OFFSET) as usize * 8;
+    let coords = |bytes: &'a [u8]| {
+        bytes[part_end..point_end]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(i32::from_le_bytes)
     };
-    let cmd_count = u32::from_le_bytes(
-        header[COMMAND_COUNT_OFFSET..]
-            .try_into()
-            .expect("cmd_count"),
-    );
-    Ok((id, geom_type, cmd_count))
+    coords(a)
+        .cmp(coords(b))
+        .then_with(|| a[point_end..].cmp(&b[point_end..]))
 }
 
 pub(crate) enum RecordValue<'a> {
@@ -520,6 +610,7 @@ pub(crate) enum RecordValue<'a> {
 }
 
 /// Attribute cursor with positions relative to the start of the record.
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct RecordAttrs<'a> {
     data: &'a [u8],
     pos: usize,
@@ -527,6 +618,10 @@ pub(crate) struct RecordAttrs<'a> {
 }
 
 impl<'a> RecordAttrs<'a> {
+    pub(crate) fn bytes(self) -> &'a [u8] {
+        &self.data[self.pos - 1..]
+    }
+
     pub(crate) fn count(&self) -> usize {
         self.count
     }
@@ -611,10 +706,32 @@ impl<'a> RecordAttrs<'a> {
 // Fixture builders in pipeline and ocean tests use the assembly path.
 #[cfg(test)]
 pub(crate) fn add_feature_to_layer(
-    layer: &mut crate::tile_model::LayerBuilder,
+    layer: &mut crate::tile_model::FixtureLayer,
     data: &[u8],
 ) -> Result<(), RecordDecodeError> {
-    layer.add_sort_record(data)
+    let record = FeatureRecord::read(data)?;
+    let mut tags = Vec::with_capacity(record.attrs.count());
+    record.attrs.try_for_each(|key, value| {
+        use crate::tile_model::Value;
+        let vi = match value {
+            RecordValue::String(s) => layer.intern_string_value(s),
+            RecordValue::Int(i) => layer.intern_value(Value::Int(i)),
+            RecordValue::Bool(b) => layer.intern_value(Value::Bool(b)),
+            RecordValue::Float(f) => layer.intern_value(Value::Double(f)),
+        };
+        tags.push((layer.intern_key(key.name()), vi));
+    })?;
+    layer.add_feature(crate::tile_model::FixtureFeature {
+        id: Some(record.id),
+        geom_type: match record.geom.kind() {
+            GeomKind::Point => GeomType::Point,
+            GeomKind::Line => GeomType::LineString,
+            GeomKind::Polygon => GeomType::Polygon,
+        },
+        geometry: crate::mvt::view_words(record.geom),
+        tags,
+    });
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -626,7 +743,7 @@ pub(crate) fn add_feature_to_layer(
 mod tests {
     use super::*;
     use crate::shortbread::AttrValue;
-    use crate::tile_model::{LayerBuilder, Value};
+    use crate::tile_model::{FixtureLayer, Value};
     use std::borrow::Cow;
     use std::collections::BTreeMap;
 
@@ -651,8 +768,11 @@ mod tests {
         for case in 0_u16..64 {
             let index = usize::from(case);
             let geom_type = types[index % types.len()];
-            let words = [0, u32::from(case), 0x8000_0000, u32::MAX];
-            let geom = &words[..index % (words.len() + 1)];
+            let geom: &[u32] = match geom_type {
+                GeomType::Point => &[9, 2, 4],
+                GeomType::LineString => &[9, 2, 2, 10, 2, 2],
+                GeomType::Polygon => &[9, 0, 0, 18, 8, 0, 7, 8, 15],
+            };
             let id = u64::MAX - u64::from(case);
             let name = format!("Rue de l'\u{e9}glise {case}");
             let level = i64::MIN + i64::from(case);
@@ -673,14 +793,8 @@ mod tests {
             );
             let record = FeatureRecord::read(&encoded).expect("read record header and geometry");
             assert_eq!(record.id, id);
-            assert_eq!(record.geom_type, geom_type);
-            let decoded_geom: Vec<_> = record
-                .geom
-                .iter()
-                .copied()
-                .map(u32::from_le_bytes)
-                .collect();
-            assert_eq!(decoded_geom.as_slice(), geom);
+            assert_eq!(record.geom.kind() as u8, geom_type as u8);
+            assert_eq!(crate::mvt::view_words(record.geom), geom);
 
             let mut attrs = Vec::new();
             record
@@ -715,14 +829,14 @@ mod tests {
             &[("admin_level", AttrValue::Int(2), 0)],
             14,
         );
-        add_feature_to_layer(&mut LayerBuilder::new("t"), &good).unwrap();
-        let attrs_at = FEATURE_HEADER_BYTES + 3 * GEOMETRY_WORD_BYTES + 1;
+        add_feature_to_layer(&mut FixtureLayer::new("t"), &good).unwrap();
+        let attrs_at = FEATURE_HEADER_BYTES + 12 + 1;
         assert_eq!(good[attrs_at], AttrKey::AdminLevel as u8);
 
         let mut raw_kind = good[..attrs_at].to_vec();
         raw_kind.extend_from_slice(&[AttrKey::Kind as u8, ValueTag::String as u8, 4, 0]);
         raw_kind.extend_from_slice(b"town");
-        let mut layer = LayerBuilder::new("t");
+        let mut layer = FixtureLayer::new("t");
         add_feature_to_layer(&mut layer, &raw_kind).unwrap();
         let (_, v) = layer.test_feature(0).tags[0];
         assert_eq!(*layer.test_value(v), Value::String("town".to_string()));
@@ -736,7 +850,7 @@ mod tests {
             b'2',
         ]);
         assert_eq!(
-            add_feature_to_layer(&mut LayerBuilder::new("t"), &string_level),
+            add_feature_to_layer(&mut FixtureLayer::new("t"), &string_level),
             Err(RecordDecodeError::KeyValueType {
                 key: AttrKey::AdminLevel,
                 value_type: ValueTag::String as u8,
@@ -745,13 +859,13 @@ mod tests {
         let mut interned_name = good[..attrs_at].to_vec();
         interned_name.extend_from_slice(&[AttrKey::Name as u8, ValueTag::InternedKind as u8, 0]);
         assert!(matches!(
-            add_feature_to_layer(&mut LayerBuilder::new("t"), &interned_name),
+            add_feature_to_layer(&mut FixtureLayer::new("t"), &interned_name),
             Err(RecordDecodeError::KeyValueType { .. })
         ));
         let mut unknown_type = good[..attrs_at].to_vec();
         unknown_type.extend_from_slice(&[AttrKey::Name as u8, 9]);
         assert_eq!(
-            add_feature_to_layer(&mut LayerBuilder::new("t"), &unknown_type),
+            add_feature_to_layer(&mut FixtureLayer::new("t"), &unknown_type),
             Err(RecordDecodeError::ValueType(9))
         );
     }
@@ -763,8 +877,8 @@ mod tests {
             ("bridge", AttrValue::Bool(true), 0),
         ];
         let good = encode_feature_data(9, GeomType::Point, &[9, 2, 4], &attrs, 14);
-        add_feature_to_layer(&mut LayerBuilder::new("t"), &good).unwrap();
-        let decode = |data: &[u8]| add_feature_to_layer(&mut LayerBuilder::new("t"), data);
+        add_feature_to_layer(&mut FixtureLayer::new("t"), &good).unwrap();
+        let decode = |data: &[u8]| add_feature_to_layer(&mut FixtureLayer::new("t"), data);
 
         // Calibrated both ways: the good record decodes above, and each
         // corruption below is one the old decoder accepted or dropped silently.
@@ -784,10 +898,10 @@ mod tests {
         let mut bad_geom = good.to_vec();
         bad_geom[GEOMETRY_TYPE_OFFSET] = 7;
         assert_eq!(decode(&bad_geom), Err(RecordDecodeError::GeomType(7)));
-        // String "x" sits after the 13-byte header, 12 command bytes, the
+        // String "x" sits after the 17-byte header, 12 geometry bytes, the
         // attr count, key id, value type and the u16 length.
         let mut bad_utf8 = good.to_vec();
-        let at = FEATURE_HEADER_BYTES + 3 * GEOMETRY_WORD_BYTES + 1 + 2 + size_of::<u16>();
+        let at = FEATURE_HEADER_BYTES + 12 + 1 + 2 + size_of::<u16>();
         assert_eq!(bad_utf8[at], b'x');
         bad_utf8[at] = 0xFF;
         assert_eq!(decode(&bad_utf8), Err(RecordDecodeError::Utf8 { at }));
@@ -803,7 +917,7 @@ mod tests {
         }
     }
 
-    fn feature_tag_map(layer: &LayerBuilder, feature_idx: usize) -> BTreeMap<String, Value> {
+    fn feature_tag_map(layer: &FixtureLayer, feature_idx: usize) -> BTreeMap<String, Value> {
         let mut out = BTreeMap::new();
         let f = layer.test_feature(feature_idx);
         for (k, v) in &f.tags {
@@ -818,8 +932,8 @@ mod tests {
     fn roundtrip_mixed_attribute_types() {
         let osm_id: u64 = 123_456_789;
         let geom_type = GeomType::LineString;
-        // MoveTo(1,1) + LineTo(2,2): command(1,1)=9, zigzag(1)=2, zigzag(1)=2, command(2,1)=18, zigzag(1)=2, zigzag(1)=2
-        let geom_cmds: Vec<u32> = vec![9, 2, 2, 18, 2, 2];
+        // MoveTo(1,1) + LineTo(2,2): command(1,1)=9, zigzag(1)=2, zigzag(1)=2, command(2,1)=10, zigzag(1)=2, zigzag(1)=2
+        let geom_cmds: Vec<u32> = vec![9, 2, 2, 10, 2, 2];
 
         let attrs: Vec<TestAttr> = vec![
             ("name", AttrValue::Str(Cow::Borrowed("Main Street")), 0),
@@ -830,7 +944,7 @@ mod tests {
 
         let encoded = encode_feature_data(osm_id, geom_type, &geom_cmds, &attrs, 14);
 
-        let mut layer = LayerBuilder::new("test");
+        let mut layer = FixtureLayer::new("test");
         add_feature_to_layer(&mut layer, &encoded).unwrap();
 
         // Exactly 1 feature
@@ -844,7 +958,7 @@ mod tests {
         // geom_type roundtrips
         assert_eq!(f.geom_type, geom_type);
 
-        // geometry commands roundtrip (validates the unsafe memcpy path)
+        // Re-encoding the borrowed typed geometry preserves its coordinates.
         assert_eq!(f.geometry, geom_cmds);
 
         // 4 attributes
@@ -893,7 +1007,7 @@ mod tests {
         // Encode at zoom=10: only attr_zoom <= 10 should survive
         let encoded = encode_feature_data(osm_id, geom_type, &geom_cmds, &attrs, 10);
 
-        let mut layer = LayerBuilder::new("test");
+        let mut layer = FixtureLayer::new("test");
         add_feature_to_layer(&mut layer, &encoded).unwrap();
 
         assert_eq!(layer.test_feature_count(), 1);
@@ -913,7 +1027,7 @@ mod tests {
         // Now encode at zoom=12: all 4 attrs should be present
         let encoded_z12 = encode_feature_data(osm_id, geom_type, &geom_cmds, &attrs, 12);
 
-        let mut layer2 = LayerBuilder::new("test2");
+        let mut layer2 = FixtureLayer::new("test2");
         add_feature_to_layer(&mut layer2, &encoded_z12).unwrap();
 
         let f2 = layer2.test_feature(0);
@@ -942,7 +1056,7 @@ mod tests {
 
         let encoded = encode_feature_data(osm_id, geom_type, &geom_cmds, &attrs, 14);
 
-        let mut layer = LayerBuilder::new("test");
+        let mut layer = FixtureLayer::new("test");
         add_feature_to_layer(&mut layer, &encoded).unwrap();
 
         assert_eq!(layer.test_feature_count(), 1);
@@ -970,7 +1084,7 @@ mod tests {
 
             let encoded = encode_feature_data(1, GeomType::Point, &geom_cmds, &attrs, 14);
 
-            let mut layer = LayerBuilder::new("test");
+            let mut layer = FixtureLayer::new("test");
             add_feature_to_layer(&mut layer, &encoded).unwrap();
 
             let f = layer.test_feature(0);
@@ -999,7 +1113,7 @@ mod tests {
 
         // Below boundary: only min_zoom <= 9 attrs survive.
         let encoded_z9 = encode_feature_data(osm_id, geom_type, &geom_cmds, &attrs, 9);
-        let mut layer_z9 = LayerBuilder::new("z9");
+        let mut layer_z9 = FixtureLayer::new("z9");
         add_feature_to_layer(&mut layer_z9, &encoded_z9).unwrap();
         let z9_tags = feature_tag_map(&layer_z9, 0);
         assert_eq!(z9_tags.len(), 2, "z9 must not include min_zoom=10 attrs");
@@ -1013,7 +1127,7 @@ mod tests {
 
         // At boundary: min_zoom=10 attrs appear.
         let encoded_z10 = encode_feature_data(osm_id, geom_type, &geom_cmds, &attrs, 10);
-        let mut layer_z10 = LayerBuilder::new("z10");
+        let mut layer_z10 = FixtureLayer::new("z10");
         add_feature_to_layer(&mut layer_z10, &encoded_z10).unwrap();
         let z10_tags = feature_tag_map(&layer_z10, 0);
         assert_eq!(z10_tags.len(), 4, "z10 should include all attrs");
@@ -1037,7 +1151,7 @@ mod tests {
         let geom_cmds: Vec<u32> = vec![9, 10, 20];
 
         let encoded = encode_feature_data(1, GeomType::Point, &geom_cmds, &attrs, 11);
-        let mut layer = LayerBuilder::new("test");
+        let mut layer = FixtureLayer::new("test");
         add_feature_to_layer(&mut layer, &encoded).unwrap();
 
         let tags = feature_tag_map(&layer, 0);
@@ -1060,7 +1174,7 @@ mod tests {
         encode_attrs_bytes(&mut attrs_bytes, &schema_attrs(&attrs), 11);
         let encoded = encode_feature_data_with_attrs(7, GeomType::Point, &geom_cmds, &attrs_bytes);
 
-        let mut layer = LayerBuilder::new("test");
+        let mut layer = FixtureLayer::new("test");
         add_feature_to_layer(&mut layer, &encoded).unwrap();
         let f = layer.test_feature(0);
         assert_eq!(f.tags.len(), 1);
@@ -1077,7 +1191,7 @@ mod tests {
         let geom_cmds: Vec<u32> = vec![9, 10, 20];
 
         let encoded = encode_feature_data(42, GeomType::Point, &geom_cmds, &attrs, 4);
-        let mut layer = LayerBuilder::new("test");
+        let mut layer = FixtureLayer::new("test");
         add_feature_to_layer(&mut layer, &encoded).unwrap();
 
         let f = layer.test_feature(0);
@@ -1097,7 +1211,7 @@ mod tests {
             .collect();
 
         let encoded = encode_feature_data(7, GeomType::Point, &geom_cmds, &attrs, 14);
-        let mut layer = LayerBuilder::new("test");
+        let mut layer = FixtureLayer::new("test");
         add_feature_to_layer(&mut layer, &encoded).unwrap();
 
         let f = layer.test_feature(0);
@@ -1123,7 +1237,7 @@ mod tests {
         assert_eq!(attrs_bytes.len(), 1 + usize::from(u8::MAX) * 3);
 
         let encoded = encode_feature_data(77, GeomType::Point, &geom_cmds, &attrs, 14);
-        let mut layer = LayerBuilder::new("test");
+        let mut layer = FixtureLayer::new("test");
         add_feature_to_layer(&mut layer, &encoded).unwrap();
 
         let f = layer.test_feature(0);
@@ -1149,7 +1263,7 @@ mod tests {
 
         // At z11, gated attrs are excluded and no cap is hit.
         let encoded_z11 = encode_feature_data(10, GeomType::Point, &geom_cmds, &attrs, 11);
-        let mut layer_z11 = LayerBuilder::new("z11");
+        let mut layer_z11 = FixtureLayer::new("z11");
         add_feature_to_layer(&mut layer_z11, &encoded_z11).unwrap();
         let f11 = layer_z11.test_feature(0);
         assert_eq!(f11.tags.len(), 220);
@@ -1159,7 +1273,7 @@ mod tests {
 
         // At z12, both groups are eligible but capped at 255 total entries.
         let encoded_z12 = encode_feature_data(11, GeomType::Point, &geom_cmds, &attrs, 12);
-        let mut layer_z12 = LayerBuilder::new("z12");
+        let mut layer_z12 = FixtureLayer::new("z12");
         add_feature_to_layer(&mut layer_z12, &encoded_z12).unwrap();
         let f12 = layer_z12.test_feature(0);
         assert_eq!(f12.tags.len(), 255);
@@ -1185,7 +1299,7 @@ mod tests {
         let geom_cmds: Vec<u32> = vec![9, 10, 20];
 
         let encoded = encode_feature_data(1, GeomType::Point, &geom_cmds, &attrs, 14);
-        let mut layer = LayerBuilder::new("test");
+        let mut layer = FixtureLayer::new("test");
         add_feature_to_layer(&mut layer, &encoded).unwrap();
 
         let (_, value_idx) = layer.test_feature(0).tags[0];

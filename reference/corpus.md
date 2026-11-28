@@ -250,11 +250,13 @@ is visible, never silent. Style edits are digest-neutral rotations:
 re-render via `corpus render-manifest`, commit.
 
 The classifyRings port is kept honest by a differential oracle:
-`brokkr run elivagar-corpus -- rings <archive> -o <dump>` must byte-match the output
-of `scripts/validate/ring-grouping-oracle.mjs`, an independent Node
-implementation over the pmtiles and vector-tile libraries. Run it over a
-full denmark archive whenever the ring-grouping code is touched; its
-2026-07-15 reading was byte-equal over all 1.3M tiles. The f64/i128
+`brokkr run elivagar-corpus -- rings --file <archive> -o <dump>` must
+byte-match the output of `scripts/validate/ring-grouping-oracle.mjs`, an
+independent Node implementation over the pmtiles and vector-tile
+libraries. Both dumps follow PMTiles tile ID order, then MVT layer and
+feature order. Run it over a full denmark archive whenever the
+ring-grouping code is touched; its 2026-07-15 and 2026-11-28 readings were
+byte-equal over every addressed tile. The f64/i128
 equivalence it rests on holds for in-extent tile coordinates (sums below
 2^53), which real archives satisfy.
 

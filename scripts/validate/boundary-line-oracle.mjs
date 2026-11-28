@@ -7,7 +7,7 @@
 // Intra-duplicate and cross-duplicate match whole sub-lines in either
 // direction within one feature or across features in the same tile. The
 // latter catches maritime=true/false double draws across attributes that
-// merge_same_attr_geometries does not merge.
+// assembly's same-attribute grouping does not merge.
 // The scan skips tiles that fail initial MVT parsing or lack boundaries.
 //
 // Reports all four counts per zoom with findings and names up to 15

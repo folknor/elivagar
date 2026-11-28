@@ -35,7 +35,7 @@ macro_rules! attr_keys {
         $($group:ident => $vt:ident { $($v:ident = $id:literal, $name:literal;)+ })+
     ) => {
         /// Every attribute key the profile emits.
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         #[repr(u8)]
         pub(crate) enum AttrKey {
             $kind = $kind_id,
@@ -69,6 +69,20 @@ macro_rules! attr_keys {
         impl AttrKey {
             pub(crate) const ALL: [Self; [$kind_name, $($($name,)+)+].len()] =
                 [Self::$kind, $($(Self::$v,)+)+];
+
+            pub(crate) const ALPHABETICAL: [Self; Self::ALL.len()] = {
+                let mut keys = Self::ALL;
+                let mut index = 1;
+                while index < keys.len() {
+                    let mut at = index;
+                    while at > 0 && name_before(keys[at].name(), keys[at - 1].name()) {
+                        keys.swap(at, at - 1);
+                        at -= 1;
+                    }
+                    index += 1;
+                }
+                keys
+            };
 
             pub(crate) const fn name(self) -> &'static str {
                 match self {
@@ -126,6 +140,18 @@ macro_rules! attr_keys {
             }
         };
     };
+}
+
+const fn name_before(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    let mut index = 0;
+    while index < a.len() && index < b.len() {
+        if a[index] != b[index] {
+            return a[index] < b[index];
+        }
+        index += 1;
+    }
+    a.len() < b.len()
 }
 
 attr_keys! {

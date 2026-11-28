@@ -15,27 +15,30 @@ use crate::geometry::line::{
 };
 use crate::geometry::multipolygon::{BasePins, BasePolygon, WORLD_BASE};
 use crate::geometry::poly::frame::{Base, cell::RingCapError};
+use crate::geometry::poly::policy::{PolygonPolicy, Simplify, ZoomPolicy};
 use crate::geometry::poly::polygon::PinnedRings;
 use crate::geometry::poly::polygon::{ContourPool, PinSet, Rect};
 use crate::geometry::poly::pyramid::{
-    PyramidParams, PyramidScratch, PyramidStats, PyramidZooms, Simplifier, TileAddr,
-    emit_normalized_pyramid, emit_shape_pyramid,
+    PyramidParams, PyramidScratch, PyramidStats, PyramidZooms, TileAddr, emit_normalized_pyramid,
+    emit_shape_pyramid,
 };
 use crate::geometry::poly::space::TILE_BUFFER_I32;
-use crate::geometry::polygon::{Area, ExtentUnits, MIN_POLY_AREA_AREA, RENDER_PX};
+use crate::geometry::polygon::{ExtentUnits, RENDER_PX, WINDOW_DP_TOL};
+use crate::geometry::tile_geom::{GeomView, TileGeomBuf};
 use crate::geometry::{
     self, OSM_GRID,
     projection::{MercBbox, Point},
     tiles::merc_bbox,
 };
-use crate::mvt::{self, GeomType};
+#[cfg(test)]
+use crate::mvt;
 use crate::pipeline::stats::{CapEvent, FanoutStats};
-use crate::shortbread::{GeomExpect, Layer, LayerMatch, OsmGeomType, PolygonPointStrategy};
+use crate::shortbread::{
+    GeomExpect, Layer, LayerMatch, MinAreaPolicy, OsmGeomType, PolygonPointStrategy,
+};
 use crate::sort::{self, LayerZoom, RecordTally, SortRecord};
 use crate::tiling::{MAX_ZOOM, TileId, ZOOM_COUNT, ZoomRange};
-use crate::wire_format::{
-    append_feature_data_with_attrs, encode_attrs_bytes, encode_feature_data_with_attrs,
-};
+use crate::wire_format::{append_feature, encode_attrs_bytes, encode_feature};
 
 // ---------------------------------------------------------------------------
 // Antimeridian helpers for Mercator ways and points (relations copy in
@@ -74,21 +77,21 @@ fn line_is_closed(points: &[Point]) -> bool {
 // ---------------------------------------------------------------------------
 
 pub(crate) struct PointEmitScratch {
-    geom_buf: Vec<u32>,
+    tile_geom: TileGeomBuf,
     attrs_buf: Vec<u8>,
 }
 
 impl PointEmitScratch {
     pub(crate) fn new() -> Self {
         Self {
-            geom_buf: Vec::new(),
+            tile_geom: TileGeomBuf::default(),
             attrs_buf: Vec::new(),
         }
     }
 }
 
 pub(crate) struct LineEmitScratch {
-    geom_buf: Vec<u32>,
+    tile_geom: TileGeomBuf,
     attrs_buf: Vec<u8>,
     geometry: LineScratch,
 }
@@ -96,7 +99,7 @@ pub(crate) struct LineEmitScratch {
 impl LineEmitScratch {
     pub(crate) fn new() -> Self {
         Self {
-            geom_buf: Vec::new(),
+            tile_geom: TileGeomBuf::default(),
             attrs_buf: Vec::new(),
             geometry: LineScratch::default(),
         }
@@ -185,8 +188,7 @@ pub(crate) trait FeatureRecordSink {
         &mut self,
         key: sort::SortKey,
         osm_id: u64,
-        geom_type: GeomType,
-        geom_buf: &[u32],
+        geom: GeomView<'_>,
         attrs_buf: &[u8],
     );
 }
@@ -251,12 +253,11 @@ impl<T: FeatureRecordSink> FeatureRecordSink for NamespacedFeatureSink<'_, T> {
         &mut self,
         key: sort::SortKey,
         _osm_id: u64,
-        geom_type: GeomType,
-        geom_buf: &[u32],
+        geom: GeomView<'_>,
         attrs_buf: &[u8],
     ) {
         self.inner
-            .push_feature(key, self.feature_id.0, geom_type, geom_buf, attrs_buf);
+            .push_feature(key, self.feature_id.0, geom, attrs_buf);
     }
 }
 
@@ -265,11 +266,10 @@ impl FeatureRecordSink for Vec<SortRecord> {
         &mut self,
         key: sort::SortKey,
         osm_id: u64,
-        geom_type: GeomType,
-        geom_buf: &[u32],
+        geom: GeomView<'_>,
         attrs_buf: &[u8],
     ) {
-        let data = encode_feature_data_with_attrs(osm_id, geom_type, geom_buf, attrs_buf);
+        let data = encode_feature(osm_id, geom, attrs_buf);
         self.push(SortRecord { key, data });
     }
 }
@@ -279,17 +279,10 @@ impl FeatureRecordSink for RecordSink {
         &mut self,
         key: sort::SortKey,
         osm_id: u64,
-        geom_type: GeomType,
-        geom_buf: &[u32],
+        geom: GeomView<'_>,
         attrs_buf: &[u8],
     ) {
-        let range = append_feature_data_with_attrs(
-            &mut self.payload,
-            osm_id,
-            geom_type,
-            geom_buf,
-            attrs_buf,
-        );
+        let range = append_feature(&mut self.payload, osm_id, geom, attrs_buf);
         let len = range.end - range.start;
         self.records.push(sort::PayloadRef {
             key,
@@ -309,32 +302,54 @@ fn push_sort_record<T: FeatureRecordSink + ?Sized>(
     osm_id: u64,
     layer: Layer,
     paint_rank: u8,
-    geom_type: GeomType,
-    geom_buf: &[u32],
+    geom: GeomView<'_>,
     attrs_buf: &[u8],
     records: &mut T,
 ) {
     let key = sort::SortKey::new(tile_id, layer, paint_rank);
-    records.push_feature(key, osm_id, geom_type, geom_buf, attrs_buf);
+    records.push_feature(key, osm_id, geom, attrs_buf);
 }
 
-fn polygon_min_area(z: u8, layer: Layer) -> Area {
-    if z >= MAX_ZOOM || layer == Layer::StreetPolygons || layer == Layer::Bridges {
-        Area::ZERO
-    } else {
-        MIN_POLY_AREA_AREA
+struct OsmPolygonPolicy {
+    min_area: MinAreaPolicy,
+    tol_scale: f64,
+}
+
+impl PolygonPolicy for OsmPolygonPolicy {
+    fn at(&self, z: u8) -> ZoomPolicy {
+        let tol = if z >= MAX_ZOOM {
+            ExtentUnits::new(0)
+        } else {
+            #[allow(clippy::cast_possible_truncation)]
+            let units = (RENDER_PX.get() as f64 * self.tol_scale).round() as i64;
+            ExtentUnits::new(units.max(0))
+        };
+        ZoomPolicy {
+            simplify: if tol.get() == 0 {
+                Simplify::None
+            } else {
+                Simplify::Dp { tol }
+            },
+            min_area: self.min_area.at(z),
+            thin_window: tol > WINDOW_DP_TOL,
+            convex_fast_path: tol.get() > 0,
+        }
     }
 }
 
-const OSM_DP_TOL_PX: i64 = RENDER_PX.get();
-
-fn polygon_dp_tol(z: u8, tol_scale: f64) -> ExtentUnits {
-    if z >= MAX_ZOOM {
-        ExtentUnits::new(0)
-    } else {
-        #[allow(clippy::cast_possible_truncation)]
-        let tol = (OSM_DP_TOL_PX as f64 * tol_scale).round() as i64;
-        ExtentUnits::new(tol.max(0))
+fn osm_pyramid_params<'a>(
+    z_start: u8,
+    z_bottom: u8,
+    pins: Option<&'a PinSet<Base<MAX_ZOOM>>>,
+    policy: &'a OsmPolygonPolicy,
+) -> PyramidParams<'a, MAX_ZOOM> {
+    PyramidParams {
+        grid: OSM_GRID,
+        zooms: PyramidZooms::new(OSM_GRID, z_start, z_bottom)
+            .expect("a polygon zoom plan lies inside the profile grid"),
+        policy,
+        pins,
+        tile_filter: None,
     }
 }
 
@@ -739,14 +754,13 @@ fn emit_point_in_world_copy(
         geometry::tiles::for_each_tile_in_bbox(&bbox, z, |tx, ty| {
             let tile_id = TileId::at(z, tx, ty);
             let (px, py) = localize_point(base, z, tx, ty);
-            mvt::encode_point(&mut scratch.geom_buf, px, py);
+            scratch.tile_geom.point((px, py));
             push_sort_record(
                 tile_id,
                 osm_id,
                 m.layer,
                 m.paint_rank,
-                GeomType::Point,
-                &scratch.geom_buf,
+                scratch.tile_geom.view(),
                 &scratch.attrs_buf,
                 records,
             );
@@ -797,7 +811,7 @@ fn emit_line_feature(
     let source_bbox = base.bbox();
     // Short connecting ways (e.g. motorway junction links) are physically
     // subpixel at low zoom but must survive to keep the network connected.
-    let skip_size_filter = matches!(m.layer, Layer::Boundaries | Layer::Streets);
+    let skip_size_filter = m.layer.keeps_subpixel_lines();
     let mut count = 0;
 
     // Every zoom below z14 simplifies the quantized SOURCE at that zoom's
@@ -830,18 +844,20 @@ fn emit_line_feature(
         for cell in cover.cells() {
             let rect = OSM_GRID.buffered_rect(cell);
             let mut emit_piece = |piece: &[_]| {
-                localize_piece(piece, cell, tile);
+                let ends = localize_piece(piece, cell, tile);
                 if tile.len() < 2 || (!skip_size_filter && z < MAX_ZOOM && line_is_subpixel(tile)) {
                     return;
                 }
-                mvt::encode_linestring(&mut scratch.geom_buf, tile);
+                scratch.tile_geom.clear();
+                if !scratch.tile_geom.push_line(tile.iter().copied(), ends) {
+                    return;
+                }
                 push_sort_record(
                     TileId::at(z, cell.tx(), cell.ty()),
                     osm_id,
                     m.layer,
                     m.paint_rank,
-                    GeomType::LineString,
-                    &scratch.geom_buf,
+                    scratch.tile_geom.view(),
                     &scratch.attrs_buf,
                     records,
                 );
@@ -940,22 +956,15 @@ fn emit_polygon_feature(
 
     clear_attrs_cache(&mut scratch.attrs_by_zoom);
     let pins = (!scratch.base_pins.is_empty()).then_some(&scratch.base_pins);
-    let dp_tol = |z| polygon_dp_tol(z, tol_scale);
-    let min_area = |z| polygon_min_area(z, m.layer);
-    let params = PyramidParams {
-        grid: OSM_GRID,
-        zooms: PyramidZooms::new(OSM_GRID, z_start, z_bottom)
-            .expect("a polygon zoom plan lies inside the profile grid"),
-        dp_tol: &dp_tol,
-        min_area: &min_area,
-        pins,
-        tile_filter: None,
-        simplifier: Simplifier::DouglasPeucker,
+    let policy = OsmPolygonPolicy {
+        min_area: m.layer.polygon_min_area(),
+        tol_scale,
     };
+    let params = osm_pyramid_params(z_start, z_bottom, pins, &policy);
     let mut count: u64 = 0;
     let attrs_by_zoom = &mut scratch.attrs_by_zoom;
     let pyramid = &mut scratch.pyramid;
-    let mut sink = |TileAddr { z, tx, ty }, geom: &[u32], _kind| {
+    let mut sink = |TileAddr { z, tx, ty }, geom: GeomView<'_>, _kind| {
         // Zooms above the window are constructed (see `polygon_zoom_plan`)
         // but not emitted.
         if z < z_lo {
@@ -975,14 +984,13 @@ fn emit_polygon_feature(
             osm_id,
             m.layer,
             m.paint_rank,
-            GeomType::Polygon,
             geom,
             attrs_buf,
             records,
         );
         count += 1;
     };
-    let emission = emit_shape_pyramid(&shape_base, &params, pyramid, &mut sink);
+    let emission = emit_shape_pyramid(&shape_base.source_view(), &params, pyramid, &mut sink);
     scratch.base_pool.recycle(shape_base.into_storage());
     record_ring_cap_stats(emission.stats);
     emission.result?;
@@ -1020,22 +1028,15 @@ fn emit_multipolygon_feature(
 
     clear_attrs_cache(&mut emit_scratch.attrs_by_zoom);
     let pins = (!pins.is_empty()).then_some(pins);
-    let dp_tol = |z| polygon_dp_tol(z, tol_scale);
-    let min_area = |z| polygon_min_area(z, m.layer);
-    let params = PyramidParams {
-        grid: OSM_GRID,
-        zooms: PyramidZooms::new(OSM_GRID, z_start, z_bottom)
-            .expect("a polygon zoom plan lies inside the profile grid"),
-        dp_tol: &dp_tol,
-        min_area: &min_area,
-        pins,
-        tile_filter: None,
-        simplifier: Simplifier::DouglasPeucker,
+    let policy = OsmPolygonPolicy {
+        min_area: m.layer.polygon_min_area(),
+        tol_scale,
     };
+    let params = osm_pyramid_params(z_start, z_bottom, pins, &policy);
     let mut count: u64 = 0;
     let attrs_by_zoom = &mut emit_scratch.attrs_by_zoom;
     let pyramid = &mut emit_scratch.pyramid;
-    let mut sink = |TileAddr { z, tx, ty }, geom: &[u32], _kind| {
+    let mut sink = |TileAddr { z, tx, ty }, geom: GeomView<'_>, _kind| {
         // Zooms above the window are constructed (see `polygon_zoom_plan`)
         // but not emitted.
         if z < z_lo {
@@ -1055,7 +1056,6 @@ fn emit_multipolygon_feature(
             osm_id,
             m.layer,
             m.paint_rank,
-            GeomType::Polygon,
             geom,
             attrs_buf,
             records,

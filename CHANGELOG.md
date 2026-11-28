@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Tile generation carries typed geometry through sorting and assembly.
+  The Denmark benchmark used less assembly time and allocated less memory.
+  Equal-key features with the same ID can change order within a tile.
+  The ocean artifact now requires policy v11. Rebuild it with
+  `elivagar ocean-build` before generating tiles with the artifact.
+
+- Below z14, line merging produces the same paths for any ordering of
+  the input segments. A segment supplied in both directions is kept in
+  the lexicographically smaller direction before joining.
+
 - OSM lines and points now share the polygon base grid. Lines simplify and
   clip in integer coordinates, and way polygons use the base grid for their
   first visible zoom.
@@ -21,11 +31,9 @@
   buffer, as polygons already did, so strokes join cleanly across tile
   seams. Tiles carry slightly more line geometry; points are unchanged.
 
-- The ocean artifact policy version is now 10. Rebuild any world ocean
-  artifact with `elivagar ocean-build`: older artifacts are refused.
-  Version 9 covers the polygon snapping change below, which altered ocean
+- Ocean policy version 9 covered the polygon snapping change below, which altered ocean
   tiles without a version bump, so v8 artifacts built before and after it
-  could not be told apart. Version 10 covers the polygon fixes that keep
+  could not be told apart. Version 10 covered the polygon fixes that keep
   tiny contours and clip world-edge geometry to its tile buffer.
 
 - `--compression-level` above 9 with gzip is now a configuration error

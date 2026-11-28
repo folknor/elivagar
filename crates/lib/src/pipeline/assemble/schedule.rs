@@ -7,7 +7,7 @@ use std::sync::{Condvar, Mutex, PoisonError, mpsc};
 
 use crate::archive::PmtilesWriter;
 use crate::shortbread::Layer;
-use crate::sort;
+use crate::sort::{self, FeatureOrder};
 use crate::telemetry::{WAIT, wait_span};
 use crate::tiling::TileId;
 
@@ -26,7 +26,7 @@ use super::{EncodedTile, PartitionItem, RawBatch};
 /// the ordered writer sees them as ordinary extra order slots and drains
 /// tiles in the same global Hilbert order as an unsplit run.
 enum UnionPartition<'a> {
-    Sort(&'a sort::SortPartition),
+    Sort(&'a sort::SortPartition<FeatureOrder>),
     SortPiece(SortPiece),
     ArtifactOnly { start: u64, end: u64 },
 }
@@ -136,8 +136,8 @@ fn choose_bucket_cuts(
 }
 
 #[allow(clippy::too_many_lines)]
-fn plan_pieces(
-    partition: &sort::SortPartition,
+fn plan_pieces<O: sort::RecordOrder>(
+    partition: &sort::SortPartition<O>,
     compression: sort::ChunkCompression,
     target_bytes: u64,
 ) -> std::io::Result<Option<Vec<SortPiece>>> {
@@ -377,7 +377,7 @@ fn batch_storage_bytes(batch: &PartitionBatch) -> usize {
 
 #[allow(clippy::too_many_lines)]
 pub(super) fn phase_assemble_partitions(
-    partitions: &[sort::SortPartition],
+    partitions: &[sort::SortPartition<FeatureOrder>],
     mut pmtiles: PmtilesWriter,
     contract: TileContract,
     compression: sort::ChunkCompression,
@@ -477,7 +477,7 @@ pub(super) fn phase_assemble_partitions(
                 while let Some(order) = claims.claim(partition_count) {
                     let result = match &union_ref[order] {
                         UnionPartition::Sort(partition) => {
-                            sort::SortPartitionReader::open(partition, compression)
+                            sort::SortPartitionReader::<FeatureOrder>::open(partition, compression)
                                 .map_err(PipelineError::from)
                                 .and_then(|reader| {
                                     read_encode_partition(
@@ -493,25 +493,27 @@ pub(super) fn phase_assemble_partitions(
                                     )
                                 })
                         }
-                        UnionPartition::SortPiece(piece) => sort::SortPartitionReader::open_slices(
-                            &piece.sources,
-                            compression,
-                            (piece.start_tile, piece.end_tile),
-                        )
-                        .map_err(PipelineError::from)
-                        .and_then(|reader| {
-                            read_encode_partition(
-                                order,
-                                reader,
+                        UnionPartition::SortPiece(piece) => {
+                            sort::SortPartitionReader::<FeatureOrder>::open_slices(
+                                &piece.sources,
+                                compression,
                                 (piece.start_tile, piece.end_tile),
-                                contract,
-                                assemble_budget,
-                                artifact_ctx,
-                                &tx,
-                                claims,
-                                &mut pool,
                             )
-                        }),
+                            .map_err(PipelineError::from)
+                            .and_then(|reader| {
+                                read_encode_partition(
+                                    order,
+                                    reader,
+                                    (piece.start_tile, piece.end_tile),
+                                    contract,
+                                    assemble_budget,
+                                    artifact_ctx,
+                                    &tx,
+                                    claims,
+                                    &mut pool,
+                                )
+                            })
+                        }
                         UnionPartition::ArtifactOnly { start, end } => artifact_ctx
                             .ok_or_else(|| {
                                 PipelineError::internal(
@@ -729,7 +731,7 @@ fn acquire_batch(
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn read_encode_partition<'a>(
     order: usize,
-    mut reader: sort::SortPartitionReader,
+    mut reader: sort::SortPartitionReader<FeatureOrder>,
     tile_range: (u64, u64),
     contract: TileContract,
     assemble_budget: usize,
@@ -926,7 +928,7 @@ pub(super) fn encode_and_send_partition_batch(
 }
 
 fn partition_union<'a>(
-    partitions: &'a [sort::SortPartition],
+    partitions: &'a [sort::SortPartition<FeatureOrder>],
     ocean: Option<&crate::ocean::OceanTiles>,
 ) -> Vec<UnionPartition<'a>> {
     let Some(ocean) = ocean else {
@@ -1106,19 +1108,32 @@ mod tests {
         // End to end: the forged record goes through a chunk file and the
         // partition reader, and assembly fails with the diagnostic.
         let dir = tempfile::tempdir().unwrap();
-        let mut writer =
-            sort::SortWriter::new(dir.path(), 1_000_000, sort::ChunkCompression::None).unwrap();
+        let mut writer = sort::SortWriter::<FeatureOrder>::new(
+            dir.path(),
+            1_000_000,
+            sort::ChunkCompression::None,
+        )
+        .unwrap();
         writer
             .push(sort::SortRecord {
                 key: forged,
-                data: Box::from([0u8; 16].as_slice()),
+                data: crate::wire_format::encode_feature_data(
+                    0,
+                    crate::mvt::GeomType::Point,
+                    &[9, 0, 0],
+                    &[],
+                    14,
+                ),
             })
             .unwrap();
         let mut reader = writer.finish().unwrap();
         let partitions = reader.take_partitions();
         let partition = &partitions[0];
-        let source =
-            sort::SortPartitionReader::open(partition, sort::ChunkCompression::None).unwrap();
+        let source = sort::SortPartitionReader::<FeatureOrder>::open(
+            partition,
+            sort::ChunkCompression::None,
+        )
+        .unwrap();
         let claims = ClaimGate::new(1 << 20);
         let (tx, _rx) = mpsc::channel();
         let contract = TileContract::Mvt {
@@ -1149,7 +1164,7 @@ mod tests {
     /// Records spread across one z14-block partition with a deliberately hot
     /// tile band, plus neighbor-partition records so chunks carry multiple
     /// sections. A leading flush forces a whole-file source as well.
-    fn push_piece_fixture(writer: &mut sort::SortWriter, partition: usize) {
+    fn push_piece_fixture(writer: &mut sort::SortWriter<sort::ByteOrder>, partition: usize) {
         let base = sort::partition_start_tile_id(partition).raw();
         let neighbor_base = sort::partition_start_tile_id(partition + 1).raw();
         for i in 0..50u64 {
@@ -1197,7 +1212,9 @@ mod tests {
     fn partition_pieces_concatenate_to_whole_partition() {
         for compression in [sort::ChunkCompression::None, sort::ChunkCompression::Lz4] {
             let dir = tempfile::tempdir().unwrap();
-            let mut writer = sort::SortWriter::new(dir.path(), 16 * 1024, compression).unwrap();
+            let mut writer =
+                sort::SortWriter::<sort::ByteOrder>::new(dir.path(), 16 * 1024, compression)
+                    .unwrap();
             let first_tile = TileId::at(14, 0, 0);
             let partition_index = key(first_tile, 0, 0).partition() + 5;
             push_piece_fixture(&mut writer, partition_index);
@@ -1211,7 +1228,8 @@ mod tests {
 
             let mut whole = Vec::new();
             let mut whole_bytes = 0u64;
-            let mut whole_reader = sort::SortPartitionReader::open(target, compression).unwrap();
+            let mut whole_reader =
+                sort::SortPartitionReader::<sort::ByteOrder>::open(target, compression).unwrap();
             while let Some(record) = whole_reader.next().unwrap() {
                 whole_bytes += 12 + record.data.len() as u64;
                 whole.push((record.key, record.data));
@@ -1240,7 +1258,7 @@ mod tests {
                     "pieces must tile the partition range"
                 );
                 prev_end = piece.end_tile;
-                let mut piece_reader = sort::SortPartitionReader::open_slices(
+                let mut piece_reader = sort::SortPartitionReader::<sort::ByteOrder>::open_slices(
                     &piece.sources,
                     compression,
                     (piece.start_tile, piece.end_tile),
@@ -1272,8 +1290,12 @@ mod tests {
     #[test]
     fn plan_pieces_refuses_unsplittable_ranges() {
         let dir = tempfile::tempdir().unwrap();
-        let mut writer =
-            sort::SortWriter::new(dir.path(), 1_000_000, sort::ChunkCompression::None).unwrap();
+        let mut writer = sort::SortWriter::<sort::ByteOrder>::new(
+            dir.path(),
+            1_000_000,
+            sort::ChunkCompression::None,
+        )
+        .unwrap();
         let z7_tile = TileId::at(7, 0, 0);
         let z7_key = key(z7_tile, 0, 0);
         writer

@@ -121,3 +121,12 @@ region = "code"
 test_code = "skip"
 must_scan = ["crates/lib/src/pipeline/mod.rs", "crates/lib/src/ocean/emit.rs"]
 message = "env knobs are resolved once in crate::resources; a knob is a flag or an env var, never both"
+
+[[textlint]]
+require_live_paths = true
+name = "geometry-imports-no-encoders"
+pattern = '\bcrate\s*::\s*(?:mvt|tile_model|wire_format|ocean)\b|\buse\s+crate\s*::\s*\{[^}]*\b(?:mvt|tile_model|wire_format|ocean)\b'
+paths = ["crates/lib/src/geometry/**/*.rs"]
+region = "code"
+must_scan = ["crates/lib/src/geometry/poly/frame/cell.rs", "crates/lib/src/geometry/poly/pyramid.rs"]
+message = "geometry owns the typed handoff and must not depend on its producers or consumers"

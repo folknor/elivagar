@@ -5,13 +5,16 @@ use pbfhogg::writer::{Compression as PbfCompression, PbfWriter};
 
 use crate::{TilegenConfig, mvt, resources::Resources};
 
+pub(crate) use crate::mvt::decode::polygon_rings;
+pub(crate) use crate::mvt::{encode_linestring, encode_polygon, view_words};
+
 pub(crate) fn test_resources(config: &TilegenConfig) -> Resources {
     Resources::resolve(config).expect("test config resolves")
 }
 
 /// Decode one sort record with the same reader used by the layer builder.
-pub(crate) fn decode_to_layer(data: &[u8]) -> mvt::LayerBuilder {
-    let mut layer = mvt::LayerBuilder::new("test");
+pub(crate) fn decode_to_layer(data: &[u8]) -> mvt::FixtureLayer {
+    let mut layer = mvt::FixtureLayer::new("test");
     crate::wire_format::add_feature_to_layer(&mut layer, data).expect("record decodes");
     layer
 }
@@ -495,4 +498,65 @@ fn growing_a_primitive_block_preserves_the_next_frame() {
 pub(crate) fn merc_as_e7(p: &crate::geometry::projection::Point) -> crate::node_index::LatLonE7 {
     let (lon, lat) = crate::geometry::projection::unproject(p);
     crate::node_index::LatLonE7::new((lat * 1e7).round() as i32, (lon * 1e7).round() as i32)
+}
+
+/// Adapt existing archive command fixtures to the typed producer interface.
+pub(crate) fn typed_geometry(
+    kind: mvt::GeomType,
+    words: &[u32],
+) -> crate::geometry::tile_geom::TileGeomBuf {
+    use crate::geometry::poly::polygon::RingRole;
+    use crate::geometry::tile_geom::{LineEnds, TileGeomBuf};
+    use crate::tile_model::commands::GeometryError;
+    use crate::tile_model::commands::{self, Command, CommandKind, CommandSink, Point, Words};
+
+    #[derive(Default)]
+    struct Paths(Vec<Vec<(i32, i32)>>);
+
+    impl CommandSink for Paths {
+        fn command(&mut self, command: Command) -> Result<(), GeometryError> {
+            if command.kind == CommandKind::MoveTo {
+                self.0.push(Vec::new());
+            }
+            Ok(())
+        }
+
+        fn point(&mut self, point: Point) -> Result<(), GeometryError> {
+            self.0
+                .last_mut()
+                .expect("fixture path")
+                .push(point.xy_i32()?);
+            Ok(())
+        }
+    }
+
+    let mut paths = Paths::default();
+    commands::decode(Words::slice(words), None, &mut paths).expect("valid fixture commands");
+    let mut geom = TileGeomBuf::default();
+    for mut points in paths.0 {
+        match kind {
+            mvt::GeomType::Point => geom.point(points[0]),
+            mvt::GeomType::LineString => {
+                let on_bound = |(x, y)| matches!(x, -128 | 4224) || matches!(y, -128 | 4224);
+                geom.push_line(
+                    points.iter().copied(),
+                    LineEnds {
+                        start_on_bound: on_bound(points[0]),
+                        end_on_bound: on_bound(points[points.len() - 1]),
+                    },
+                );
+            }
+            mvt::GeomType::Polygon => {
+                let role =
+                    if crate::geometry::polygon::signed_area_2x(points.iter().copied()).get() < 0 {
+                        RingRole::Hole
+                    } else {
+                        RingRole::Outer
+                    };
+                points.push(points[0]);
+                geom.push_ring(role, &points);
+            }
+        }
+    }
+    geom
 }

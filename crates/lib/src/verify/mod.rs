@@ -654,7 +654,7 @@ mod tests {
     use super::*;
     use crate::archive::{LonLatBbox, MapCenter, PmtilesConfig, PmtilesWriter};
     use crate::mvt::decode::{self, GeometryError, Words};
-    use crate::mvt::{Feature, GeomType, LayerBuilder, Value, encode_tile};
+    use crate::mvt::{FixtureFeature as Feature, FixtureLayer, GeomType, Value, encode_tile};
     use flate2::Compression;
     use std::error::Error as _;
 
@@ -750,7 +750,7 @@ mod tests {
             ),
             ("buildings", "unknown", Value::Int(3), false),
         ] {
-            let mut layer = LayerBuilder::new(name);
+            let mut layer = FixtureLayer::new(name);
             let k = layer.intern_key(key);
             let v = layer.intern_value(value);
             layer.add_feature(Feature {
@@ -899,7 +899,7 @@ mod tests {
     }
 
     fn land_tile(kinds: &[&str]) -> Vec<u8> {
-        let mut layer = LayerBuilder::new("land");
+        let mut layer = FixtureLayer::new("land");
         let key = layer.intern_key("kind");
         for (id, kind) in kinds.iter().enumerate() {
             let value = layer.intern_value(Value::String((*kind).to_string()));
@@ -1146,7 +1146,7 @@ mod tests {
             .expect("z2 Hilbert order must cross a seam boundary");
 
         // Not a paint-order-checked layer: the delta must be the only error.
-        let mut layer = LayerBuilder::new("water_lines");
+        let mut layer = FixtureLayer::new("water_lines");
         layer.add_feature(Feature {
             id: Some(1),
             geom_type: GeomType::LineString,
@@ -1216,7 +1216,7 @@ mod tests {
             .expect("interior z2 tiles include a consecutive pair");
 
         // Delta above even the non-seam limit, so the shared group errors.
-        let mut layer = LayerBuilder::new("water_lines");
+        let mut layer = FixtureLayer::new("water_lines");
         layer.add_feature(Feature {
             id: Some(1),
             geom_type: GeomType::LineString,
@@ -1286,7 +1286,7 @@ mod tests {
     fn layer_walk_reports_first_fault_across_both_checks() {
         // An order fault in the first layer and a geometry fault in the
         // second: the per-layer walk names the first layer's fault only.
-        let mut land = LayerBuilder::new("land");
+        let mut land = FixtureLayer::new("land");
         let key = land.intern_key("kind");
         for kind in ["forest", "residential"] {
             let value = land.intern_value(Value::String(kind.to_string()));
@@ -1297,7 +1297,7 @@ mod tests {
                 tags: vec![(key, value)],
             });
         }
-        let mut lines = LayerBuilder::new("water_lines");
+        let mut lines = FixtureLayer::new("water_lines");
         lines.add_feature(Feature {
             id: None,
             geom_type: GeomType::LineString,
@@ -1326,7 +1326,7 @@ mod tests {
     fn order_check_uses_street_details_without_every_boolean_key() {
         for name in ["streets", "street_polygons"] {
             for bridge_first in [false, true] {
-                let mut layer = LayerBuilder::new(name);
+                let mut layer = FixtureLayer::new(name);
                 let kind_key = layer.intern_key("kind");
                 let kind = layer.intern_string_value("service");
                 let bridge_key = layer.intern_key("bridge");
@@ -1384,7 +1384,7 @@ mod tests {
 
     #[test]
     fn order_check_fails_closed_on_undecodable_kind() {
-        let mut layer = LayerBuilder::new("land");
+        let mut layer = FixtureLayer::new("land");
         let key = layer.intern_key("kind");
         let value = layer.intern_value(Value::Bool(true));
         layer.add_feature(Feature {

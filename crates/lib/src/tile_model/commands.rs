@@ -27,6 +27,7 @@ use std::fmt;
 
 use protohoggr::Cursor;
 
+#[cfg(test)]
 #[inline]
 pub(crate) fn zigzag(v: i32) -> u32 {
     #[allow(clippy::cast_sign_loss)]
@@ -35,6 +36,7 @@ pub(crate) fn zigzag(v: i32) -> u32 {
     }
 }
 
+#[cfg(test)]
 #[inline]
 pub(crate) fn command(id: u32, count: u32) -> u32 {
     id | (count << 3)
@@ -175,12 +177,14 @@ impl From<GeometryError> for String {
 /// Where command words come from.
 pub(crate) enum Words<'a> {
     /// Our own encoder's output.
+    #[cfg(test)]
     Slice(std::slice::Iter<'a, u32>),
     /// A packed protobuf `geometry` field.
     Packed(Cursor<'a>),
 }
 
 impl<'a> Words<'a> {
+    #[cfg(test)]
     pub(crate) fn slice(words: &'a [u32]) -> Self {
         Self::Slice(words.iter())
     }
@@ -191,6 +195,7 @@ impl<'a> Words<'a> {
 
     fn next_word(&mut self) -> Result<Option<u32>, GeometryError> {
         match self {
+            #[cfg(test)]
             Self::Slice(iter) => Ok(iter.next().copied()),
             Self::Packed(cursor) => {
                 if cursor.is_empty() {

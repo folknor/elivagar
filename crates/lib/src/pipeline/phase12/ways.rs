@@ -16,7 +16,7 @@ use crate::node_index::{LatLonE7, NodeId, NodeStoreReader};
 use crate::pipeline::PipelineError;
 use crate::resources::WayAdmission;
 use crate::shortbread::{self, OsmGeomType, Tags};
-use crate::sort::{RecordTally, SpillCoalescer};
+use crate::sort::{FeatureOrder, RecordTally, SpillCoalescer};
 use crate::telemetry::{BUSY, WAIT, wait_span};
 use crate::tiling::ZoomRange;
 use crate::way_index::{WayId, WayIndexWriter};
@@ -83,7 +83,7 @@ pub(super) struct WayDispatchConfig {
     pub(super) fanout_caps: [Option<std::num::NonZeroU32>; shortbread::Layer::count()],
     pub(super) polygon_simplify_factor: f64,
     pub(super) sort_chunk_budget: usize,
-    pub(super) spill: Arc<SpillCoalescer>,
+    pub(super) spill: Arc<SpillCoalescer<FeatureOrder>>,
     pub(super) missing_ref_stats: Arc<MissingRefStatsAtomic>,
     pub(super) counters: Arc<WayCounters>,
 }
@@ -440,7 +440,7 @@ struct WayAcc<'a> {
 }
 
 impl<'a> WayAcc<'a> {
-    fn new(spill: &'a SpillCoalescer, threshold: usize) -> Self {
+    fn new(spill: &'a SpillCoalescer<FeatureOrder>, threshold: usize) -> Self {
         Self {
             sink: SpillRecordSink::new(spill, threshold),
             fanout: FanoutStats::new(),
@@ -924,8 +924,9 @@ mod spill_tests {
             panic!("expected a way");
         };
         let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("test directory");
-        let writer = SortWriter::new(dir.path(), 1, ChunkCompression::None).expect("sort writer");
-        let spill = SpillCoalescer::new(writer.chunk_sink(), 1);
+        let writer = SortWriter::<FeatureOrder>::new(dir.path(), 1, ChunkCompression::None)
+            .expect("sort writer");
+        let spill = SpillCoalescer::<FeatureOrder>::new(writer.chunk_sink(), 1);
         let mut acc = WayAcc::new(&spill, 1);
         let ctx = WayCtx {
             node_reader: None,

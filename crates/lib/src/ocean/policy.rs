@@ -7,8 +7,9 @@
 //! union, feature ordering, pyramid descent, overlay and MVT encoding.
 
 use crate::geometry::poly::frame::grid::{Cell, Grid};
-use crate::geometry::poly::pyramid::{PyramidParams, PyramidZooms, Simplifier};
-use crate::geometry::polygon::{Area, Area2x, ExtentUnits, MIN_POLY_AREA_AREA, RENDER_PX};
+use crate::geometry::poly::policy::{PolygonPolicy, Simplify, ZoomPolicy};
+use crate::geometry::poly::pyramid::{PyramidParams, PyramidZooms};
+use crate::geometry::polygon::{Area2x, MIN_POLY_AREA_AREA, RENDER_PX};
 
 /// Bump whenever a change affects durable ocean tile bytes.
 ///
@@ -71,13 +72,14 @@ use crate::geometry::polygon::{Area, Area2x, ExtentUnits, MIN_POLY_AREA_AREA, RE
 /// pyramid roots are clipped to their buffered rect when their bbox leaves
 /// it (world-edge geometry). Confirmed by rebuilding: the world artifact
 /// gained one unique z13 and six unique z14 tiles over v9.
-pub const OCEAN_POLICY_VERSION: u32 = 10;
+/// v11: typed payload and logical tie order. Ocean features with equal
+/// key and id may reorder inside a tile.
+pub const OCEAN_POLICY_VERSION: u32 = 11;
 
-pub(crate) const OCEAN_DP_TOL_PX: i64 = RENDER_PX.get();
 // This remains 256 in doubled-area units, which is true Area(128). The
 // independent min-area drop is Area(256). The existing code and golden fix
 // these values and their output, but no source explains the factor of two.
-pub(crate) const OCEAN_VW_AREA_2X: Area2x = RENDER_PX.squared_area_2x();
+const OCEAN_VW_AREA_2X: Area2x = RENDER_PX.squared_area_2x();
 
 // Piece IDs are zero-based Vec indices, so they cannot reach u64::MAX.
 // Keeping full fills identical across pieces preserves payload deduplication
@@ -100,18 +102,49 @@ pub(super) fn ocean_params<'a, const G: u8>(
     PyramidParams {
         grid,
         zooms,
-        dp_tol: &ocean_dp_tol,
-        min_area: &ocean_min_area,
+        policy: &OceanPolicy,
         pins: None,
         tile_filter,
-        simplifier: Simplifier::Visvalingam,
     }
 }
 
-fn ocean_dp_tol(_z: u8) -> ExtentUnits {
-    ExtentUnits::new(OCEAN_DP_TOL_PX)
+struct OceanPolicy;
+
+impl PolygonPolicy for OceanPolicy {
+    fn at(&self, _z: u8) -> ZoomPolicy {
+        ZoomPolicy {
+            simplify: Simplify::Vw {
+                area_2x: OCEAN_VW_AREA_2X,
+            },
+            min_area: MIN_POLY_AREA_AREA,
+            // Ocean deliberately runs the window DP pass in VW mode. It
+            // used to follow implicitly from an unused DP tolerance of 16
+            // exceeding WINDOW_DP_TOL; it is now stated.
+            thin_window: true,
+            convex_fast_path: true,
+        }
+    }
 }
 
-fn ocean_min_area(_z: u8) -> Area {
-    MIN_POLY_AREA_AREA
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geometry::polygon::Area;
+
+    #[test]
+    fn ocean_policy_is_pinned() {
+        for z in 0..=14 {
+            assert_eq!(
+                OceanPolicy.at(z),
+                ZoomPolicy {
+                    simplify: Simplify::Vw {
+                        area_2x: Area2x::new(256)
+                    },
+                    min_area: Area::from_u64(256),
+                    thin_window: true,
+                    convex_fast_path: true,
+                }
+            );
+        }
+    }
 }

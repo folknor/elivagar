@@ -21,7 +21,7 @@ use std::sync::atomic::Ordering;
 use crate::geometry::projection::MercBbox;
 use crate::node_index::NodeStore;
 use crate::resources::{Resources, WayAdmission};
-use crate::sort::{SortWriter, SpillCoalescer};
+use crate::sort::{FeatureOrder, SortWriter, SpillCoalescer};
 use crate::telemetry::{BUSY, WAIT, wait_span};
 use crate::way_index::WayIndexWriter;
 use pbfhogg::read::input::InputFile;
@@ -173,7 +173,7 @@ struct RouteCtx<'a> {
     pin_source: PinSource,
     admission: WayAdmission,
     sort_chunk_budget: usize,
-    spill: Arc<SpillCoalescer>,
+    spill: Arc<SpillCoalescer<FeatureOrder>>,
     missing_ref_stats: Arc<MissingRefStatsAtomic>,
     way_counters: Arc<WayCounters>,
 }
@@ -190,7 +190,7 @@ struct Router<'a> {
     way_index: Option<WayIndexWriter>,
     /// Every record reaches the sort through the spill coalescer; the writer
     /// stays here and only takes the tallies.
-    sort_writer: SortWriter,
+    sort_writer: SortWriter<FeatureOrder>,
     ways: Option<WayDispatch>,
     /// The relation plan's member-way set once the way phase starts, when
     /// membership comes from the plan rather than injected bitmaps.
@@ -203,7 +203,7 @@ struct Router<'a> {
 /// What the read hands to the relation tail and the stats.
 struct Routed {
     way_index: WayIndexWriter,
-    sort_writer: SortWriter,
+    sort_writer: SortWriter<FeatureOrder>,
     node_count: u64,
     features_emitted: u64,
     extent: CoordinateExtent,
@@ -445,12 +445,12 @@ pub(super) fn phase_read_and_process(
     config: &RunPlan,
     resources: &Resources,
     pbf: &PbfInput,
-) -> Result<(SortWriter, MercBbox, Phase12Stats), PipelineError> {
+) -> Result<(SortWriter<FeatureOrder>, MercBbox, Phase12Stats), PipelineError> {
     let window = config.window;
     eprintln!("\n--- Phase 1+2: Reading PBF + processing features ---");
 
     let sort_chunk_budget = resources.sort_chunk;
-    let sort_writer = SortWriter::new(
+    let sort_writer = SortWriter::<FeatureOrder>::new(
         &config.tmp_dir.join(SORT_CHUNKS_DIR),
         sort_chunk_budget,
         config.compress_sort_chunks,
@@ -514,7 +514,7 @@ pub(super) fn phase_read_and_process(
     // the drain writer and spill coalescer for concurrent, collision-free
     // writes; the coalescer outlives node workers, way tasks and the
     // relation tail, so it is finished only after all three.
-    let spill = Arc::new(SpillCoalescer::new(
+    let spill = Arc::new(SpillCoalescer::<FeatureOrder>::new(
         sort_writer.chunk_sink(),
         sort_chunk_budget,
     ));

@@ -6,21 +6,22 @@ use super::*;
 
 /// One merge input: its chunk reader and its current record, held in a
 /// buffer the source reuses for every record it reads.
-struct MergeSource {
+struct MergeSource<O: RecordOrder> {
     reader: ChunkReader,
+    order: PhantomData<O>,
     key: SortKey,
     buf: Vec<u8>,
     len: usize,
 }
 
-impl MergeSource {
+impl<O: RecordOrder> MergeSource<O> {
     fn data(&self) -> &[u8] {
         &self.buf[..self.len]
     }
 
     /// Read the next record into this source's buffer; false at its end.
     fn advance(&mut self) -> Result<bool, ChunkStoreError> {
-        match self.reader.read_record_into(&mut self.buf)? {
+        match self.reader.read_record_into::<O>(&mut self.buf)? {
             Some((key, len)) => {
                 self.key = key;
                 self.len = len;
@@ -32,28 +33,28 @@ impl MergeSource {
 }
 
 /// The merge order: the smaller record first by `record_cmp` (key, then
-/// payload bytes), and between identical records the source with the LARGER
+/// payload order), and between identical records the source with the LARGER
 /// index first - the order the earlier `BinaryHeap` of boxed records
 /// produced, kept exactly. Source indices are never renumbered, so an
 /// exhausted source leaves the others' ranks unchanged.
-fn merge_before(sources: &[MergeSource], a: usize, b: usize) -> bool {
+fn merge_before<O: RecordOrder>(sources: &[MergeSource<O>], a: usize, b: usize) -> bool {
     let (sa, sb) = (&sources[a], &sources[b]);
-    match record_cmp(sa.key, sa.data(), sb.key, sb.data()) {
+    match record_cmp::<O>(sa.key, sa.data(), sb.key, sb.data()) {
         Ordering::Less => true,
         Ordering::Greater => false,
         Ordering::Equal => a > b,
     }
 }
 
-struct PartitionMergeReader {
-    sources: Vec<MergeSource>,
+struct PartitionMergeReader<O: RecordOrder> {
+    sources: Vec<MergeSource<O>>,
     /// Binary min-heap, by `merge_before`, of the indices of sources that
     /// hold a record. A source's record is never changed while its index is
     /// in the heap except at the root, which is re-sifted at once.
     heap: Vec<usize>,
 }
 
-impl PartitionMergeReader {
+impl<O: RecordOrder> PartitionMergeReader<O> {
     /// Prime the merge heap from already-open (and possibly skipped-into)
     /// chunk readers.
     fn from_chunk_readers(chunk_readers: Vec<ChunkReader>) -> Result<Self, ChunkStoreError> {
@@ -66,6 +67,7 @@ impl PartitionMergeReader {
         for reader in chunk_readers {
             let mut source = MergeSource {
                 reader,
+                order: PhantomData,
                 key: SortKey::from_raw(0),
                 buf: Vec::new(),
                 len: 0,
@@ -141,7 +143,12 @@ impl PartitionMergeReader {
     ) -> Result<Self, ChunkStoreError> {
         let mut chunk_readers = Vec::with_capacity(sources.len());
         for source in sources {
-            chunk_readers.push(ChunkReader::open_source(source, compression, tile_range)?);
+            chunk_readers.push(ChunkReader::open_source(
+                source,
+                compression,
+                tile_range,
+                O::TAG,
+            )?);
         }
         Self::from_chunk_readers(chunk_readers)
     }
@@ -157,12 +164,13 @@ impl PartitionMergeReader {
 
 /// One tile-id range partition of sort chunk files.
 #[derive(Clone)]
-pub struct SortPartition {
+pub struct SortPartition<O: RecordOrder = ByteOrder> {
     pub index: usize,
+    order: PhantomData<O>,
     sources: Vec<SortPartitionSource>,
 }
 
-impl SortPartition {
+impl<O: RecordOrder> SortPartition<O> {
     /// Total on-disk source bytes behind this partition: exact record bytes
     /// for uncompressed chunks, compressed frame bytes otherwise. The
     /// assemble split threshold uses this as a size signal.
@@ -174,19 +182,19 @@ impl SortPartition {
         self.sources
             .iter()
             .cloned()
-            .map(|source| SourceSeek::new(source, compression, self.index))
+            .map(|source| SourceSeek::new(source, compression, self.index, O::TAG))
             .collect()
     }
 }
 
 /// A reader for one partition's chunk files.
-pub struct SortPartitionReader {
-    inner: PartitionMergeReader,
+pub struct SortPartitionReader<O: RecordOrder = ByteOrder> {
+    inner: PartitionMergeReader<O>,
 }
 
-impl SortPartitionReader {
+impl<O: RecordOrder> SortPartitionReader<O> {
     pub fn open(
-        partition: &SortPartition,
+        partition: &SortPartition<O>,
         compression: ChunkCompression,
     ) -> Result<Self, ChunkStoreError> {
         Ok(Self {
@@ -206,7 +214,7 @@ impl SortPartitionReader {
         let mut chunk_readers = Vec::with_capacity(slices.len());
         for slice in slices {
             let mut reader =
-                ChunkReader::open_source(&slice.source, compression, slice.tile_range)?;
+                ChunkReader::open_source(&slice.source, compression, slice.tile_range, O::TAG)?;
             if slice.skip_records > 0 {
                 reader.skip_records(slice.skip_records)?;
             }
@@ -251,11 +259,12 @@ impl SortPartitionReader {
 /// headers (filename grammar plus each multi file's section table); nothing
 /// persisted outside the files indexes them.
 /// Unpartitioned names and incompatible split zooms are rejected.
-pub struct SortReader {
+pub struct SortReader<O: RecordOrder = ByteOrder> {
     partitions: Vec<Vec<SortPartitionSource>>,
+    order: PhantomData<O>,
 }
 
-impl SortReader {
+impl<O: RecordOrder> SortReader<O> {
     /// Open all chunk files found in a directory and create a merge reader.
     ///
     /// `expected_chunks`: if `Some(n)`, verifies exactly `n` contiguous chunk files exist.
@@ -309,16 +318,20 @@ impl SortReader {
             match parse_chunk_filename(path)?.map(|(_, kind)| kind) {
                 Some(ChunkFileKind::Partition(partition)) => {
                     // Preserve eager validation of the whole-file count prefix.
-                    let _ = ChunkReader::open(path, compression)?;
+                    let _ = ChunkReader::open(path, compression, O::TAG)?;
                     let byte_extent = fs::metadata(path)
                         .map_err(ChunkStoreError::open)?
                         .len()
-                        .saturating_sub(4);
+                        .saturating_sub(if compression == ChunkCompression::None {
+                            WHOLE_CHUNK_HEADER_LEN
+                        } else {
+                            MAGIC_LEN
+                        });
                     partitions[partition]
                         .push(SortPartitionSource::whole(path.clone(), byte_extent));
                 }
                 Some(ChunkFileKind::Multi) => {
-                    for section in read_multi_chunk_sections(path, compression)? {
+                    for section in read_multi_chunk_sections(path, compression, O::TAG)? {
                         if section.count > 0 {
                             partitions[section.partition]
                                 .push(SortPartitionSource::section(path.clone(), section));
@@ -333,16 +346,23 @@ impl SortReader {
                 }
             }
         }
-        Ok(Self { partitions })
+        Ok(Self {
+            partitions,
+            order: PhantomData,
+        })
     }
 
     /// Take the ordered, nonempty partition groups for parallel assembly.
-    pub fn take_partitions(&mut self) -> Vec<SortPartition> {
+    pub fn take_partitions(&mut self) -> Vec<SortPartition<O>> {
         std::mem::take(&mut self.partitions)
             .into_iter()
             .enumerate()
             .filter(|(_, sources)| !sources.is_empty())
-            .map(|(index, sources)| SortPartition { index, sources })
+            .map(|(index, sources)| SortPartition {
+                index,
+                sources,
+                order: PhantomData,
+            })
             .collect()
     }
 }
@@ -404,8 +424,8 @@ mod tests {
     fn collect_records(mut reader: SortReader, compression: ChunkCompression) -> Vec<SortRecord> {
         let mut out = Vec::new();
         for partition in reader.take_partitions() {
-            let mut reader =
-                SortPartitionReader::open(&partition, compression).expect("sort test operation");
+            let mut reader = SortPartitionReader::<ByteOrder>::open(&partition, compression)
+                .expect("sort test operation");
             while let Some(record) = reader.next().expect("sort test operation") {
                 out.push(record);
             }
@@ -485,8 +505,8 @@ mod tests {
                     .expect("sort test operation");
                 paths.push(path);
             }
-            let reader =
-                SortReader::new(&paths, ChunkCompression::None).expect("sort test operation");
+            let reader = SortReader::<ByteOrder>::new(&paths, ChunkCompression::None)
+                .expect("sort test operation");
             let mut result = Vec::new();
             for record in collect_records(reader, ChunkCompression::None) {
                 result.push((record.key, record.data.into_vec()));
@@ -557,7 +577,8 @@ mod tests {
                     .prefix("spill-threshold")
                     .tempdir_in(".")
                     .expect("test directory");
-                let mut writer = SortWriter::new(dir.path(), budget, compression).expect("writer");
+                let mut writer =
+                    SortWriter::<ByteOrder>::new(dir.path(), budget, compression).expect("writer");
                 let spill = SpillCoalescer::new(writer.chunk_sink(), budget);
                 for batch in batches {
                     let mut payload = Vec::new();
@@ -621,9 +642,10 @@ mod tests {
                 .expect("sort test operation");
             paths.push(path);
         }
-        all.sort_by(|a, b| key::record_cmp(a.0, &a.1, b.0, &b.1));
+        all.sort_by(|a, b| key::record_cmp::<ByteOrder>(a.0, &a.1, b.0, &b.1));
 
-        let reader = SortReader::new(&paths, ChunkCompression::None).expect("sort test operation");
+        let reader = SortReader::<ByteOrder>::new(&paths, ChunkCompression::None)
+            .expect("sort test operation");
         let merged: Vec<(SortKey, Vec<u8>)> = collect_records(reader, ChunkCompression::None)
             .into_iter()
             .map(|r| (r.key, r.data.into_vec()))
@@ -632,13 +654,13 @@ mod tests {
 
         // The lending path appends the same records, in the same order, into
         // one slab.
-        let mut reader =
-            SortReader::new(&paths, ChunkCompression::None).expect("sort test operation");
+        let mut reader = SortReader::<ByteOrder>::new(&paths, ChunkCompression::None)
+            .expect("sort test operation");
         let mut slab = Vec::new();
         let mut lent = Vec::new();
         for partition in reader.take_partitions() {
             let mut partition_reader =
-                SortPartitionReader::open(&partition, ChunkCompression::None).unwrap();
+                SortPartitionReader::<ByteOrder>::open(&partition, ChunkCompression::None).unwrap();
             while let Some(peeked) = partition_reader.peek_key() {
                 let (key, range) = partition_reader.next_into(&mut slab).unwrap().unwrap();
                 assert_eq!(key, peeked);
@@ -725,9 +747,10 @@ mod tests {
                 ChunkStoreErrorKind::Stale
             );
             fs::write(&path, []).expect("sort test operation");
-            let error = SortReader::from_dir(dir.path(), Some(1), ChunkCompression::None)
-                .err()
-                .expect("unsupported chunk name must refuse directory loading");
+            let error =
+                SortReader::<ByteOrder>::from_dir(dir.path(), Some(1), ChunkCompression::None)
+                    .err()
+                    .expect("unsupported chunk name must refuse directory loading");
             assert_eq!(error.kind(), ChunkStoreErrorKind::Stale);
             fs::remove_file(path).expect("sort test operation");
         }
@@ -736,8 +759,9 @@ mod tests {
     #[test]
     fn corrupt_multi_section_tables_are_refused() {
         let dir = tempfile::tempdir().expect("create tempdir");
-        let mut writer = SortWriter::new(dir.path(), 1_000_000, ChunkCompression::None)
-            .expect("sort test operation");
+        let mut writer =
+            SortWriter::<ByteOrder>::new(dir.path(), 1_000_000, ChunkCompression::None)
+                .expect("sort test operation");
         let p0 = PARTITION_BASES[14];
         for key in [
             make_sort_key(partition_start(p0), 0, 0),
@@ -767,14 +791,17 @@ mod tests {
             ("header ends", 20, 0u64.to_le_bytes().to_vec()),
             ("zero records", 16, 0u32.to_le_bytes().to_vec()),
         ];
-        assert!(SortReader::from_dir(dir.path(), Some(1), ChunkCompression::None).is_ok());
+        assert!(
+            SortReader::<ByteOrder>::from_dir(dir.path(), Some(1), ChunkCompression::None).is_ok()
+        );
         for (needle, at, patch) in corruptions {
             let mut bytes = good.clone();
             bytes[at..at + patch.len()].copy_from_slice(&patch);
             fs::write(&path, &bytes).expect("sort test operation");
-            let err = SortReader::from_dir(dir.path(), Some(1), ChunkCompression::None)
-                .err()
-                .expect("corrupt table must be refused");
+            let err =
+                SortReader::<ByteOrder>::from_dir(dir.path(), Some(1), ChunkCompression::None)
+                    .err()
+                    .expect("corrupt table must be refused");
             assert_eq!(err.kind(), ChunkStoreErrorKind::Corrupt, "{needle}");
             assert!(err.to_string().contains(needle), "{needle}: {err}");
         }
@@ -783,8 +810,9 @@ mod tests {
     #[test]
     fn uncompressed_writer_coalesces_partition_sections_into_one_file() {
         let dir = tempfile::tempdir().expect("create tempdir");
-        let mut writer = SortWriter::new(dir.path(), 1_000_000, ChunkCompression::None)
-            .expect("sort test operation");
+        let mut writer =
+            SortWriter::<ByteOrder>::new(dir.path(), 1_000_000, ChunkCompression::None)
+                .expect("sort test operation");
 
         let p0 = PARTITION_BASES[14];
         let p1 = p0 + 1;
@@ -805,15 +833,16 @@ mod tests {
         assert_eq!(writer.chunk_count(), 1);
         assert_eq!(chunk_kind_for_id(dir.path(), 0), Some(ChunkFileKind::Multi));
 
-        let reader = SortReader::from_dir(dir.path(), Some(1), ChunkCompression::None)
+        let reader = SortReader::<ByteOrder>::from_dir(dir.path(), Some(1), ChunkCompression::None)
             .expect("sort test operation");
         assert_eq!(
             collect_keys(reader, ChunkCompression::None),
             vec![k0, k1, k1b]
         );
 
-        let mut reader = SortReader::from_dir(dir.path(), Some(1), ChunkCompression::None)
-            .expect("sort test operation");
+        let mut reader =
+            SortReader::<ByteOrder>::from_dir(dir.path(), Some(1), ChunkCompression::None)
+                .expect("sort test operation");
         let partitions = reader.take_partitions();
         assert_eq!(partitions.len(), 2);
         assert_eq!(partitions[0].index, p0);
@@ -821,8 +850,9 @@ mod tests {
         assert!(partitions[0].sources[0].section.is_some());
         assert!(partitions[1].sources[0].section.is_some());
 
-        let mut part0 = SortPartitionReader::open(&partitions[0], ChunkCompression::None)
-            .expect("sort test operation");
+        let mut part0 =
+            SortPartitionReader::<ByteOrder>::open(&partitions[0], ChunkCompression::None)
+                .expect("sort test operation");
         assert_eq!(
             part0
                 .next()
@@ -833,8 +863,9 @@ mod tests {
         );
         assert!(part0.next().expect("sort test operation").is_none());
 
-        let mut part1 = SortPartitionReader::open(&partitions[1], ChunkCompression::None)
-            .expect("sort test operation");
+        let mut part1 =
+            SortPartitionReader::<ByteOrder>::open(&partitions[1], ChunkCompression::None)
+                .expect("sort test operation");
         assert_eq!(
             part1
                 .next()
@@ -869,7 +900,7 @@ mod tests {
             records.push(payload_ref(key, off, 8));
         }
 
-        let sink = SortWriter::new(dir.path(), 1_000_000, ChunkCompression::None)
+        let sink = SortWriter::<ByteOrder>::new(dir.path(), 1_000_000, ChunkCompression::None)
             .expect("sort test operation")
             .chunk_sink();
         let paths = write_partitioned_payload_chunks(&mut records, &payload, &sink)
@@ -878,15 +909,15 @@ mod tests {
         assert_eq!(paths.len(), 1);
         assert_eq!(sink.chunk_count(), 1);
         assert_eq!(chunk_kind_for_id(dir.path(), 0), Some(ChunkFileKind::Multi));
-        let reader = SortReader::from_dir(dir.path(), Some(1), ChunkCompression::None)
+        let reader = SortReader::<ByteOrder>::from_dir(dir.path(), Some(1), ChunkCompression::None)
             .expect("sort test operation");
         assert_eq!(collect_keys(reader, ChunkCompression::None), vec![k0, k1]);
     }
 
     fn compressed_multi_round_trip(compression: ChunkCompression) {
         let dir = tempfile::tempdir().expect("create tempdir");
-        let mut writer =
-            SortWriter::new(dir.path(), 1_000_000, compression).expect("sort test operation");
+        let mut writer = SortWriter::<ByteOrder>::new(dir.path(), 1_000_000, compression)
+            .expect("sort test operation");
 
         let p0 = PARTITION_BASES[14];
         let p1 = p0 + 1;
@@ -907,17 +938,17 @@ mod tests {
         assert_eq!(writer.chunk_count(), 1);
         assert_eq!(chunk_kind_for_id(dir.path(), 0), Some(ChunkFileKind::Multi));
 
-        let reader =
-            SortReader::from_dir(dir.path(), Some(1), compression).expect("sort test operation");
+        let reader = SortReader::<ByteOrder>::from_dir(dir.path(), Some(1), compression)
+            .expect("sort test operation");
         assert_eq!(collect_keys(reader, compression), vec![k0, k1, k1b]);
 
-        let mut reader =
-            SortReader::from_dir(dir.path(), Some(1), compression).expect("sort test operation");
+        let mut reader = SortReader::<ByteOrder>::from_dir(dir.path(), Some(1), compression)
+            .expect("sort test operation");
         let partitions = reader.take_partitions();
         assert_eq!(partitions.len(), 2);
 
-        let mut part0 =
-            SortPartitionReader::open(&partitions[0], compression).expect("sort test operation");
+        let mut part0 = SortPartitionReader::<ByteOrder>::open(&partitions[0], compression)
+            .expect("sort test operation");
         let rec = part0
             .next()
             .expect("sort test operation")
@@ -926,8 +957,8 @@ mod tests {
         assert_eq!(&rec.data[..], key_bytes(k0).as_slice());
         assert!(part0.next().expect("sort test operation").is_none());
 
-        let mut part1 =
-            SortPartitionReader::open(&partitions[1], compression).expect("sort test operation");
+        let mut part1 = SortPartitionReader::<ByteOrder>::open(&partitions[1], compression)
+            .expect("sort test operation");
         assert_eq!(
             part1
                 .next()
@@ -977,7 +1008,8 @@ mod tests {
 
         write_sorted_chunk(&mut records, &path, compression).expect("sort test operation");
         let paths = vec![path];
-        let reader = SortReader::new(&paths, compression).expect("sort test operation");
+        let reader =
+            SortReader::<ByteOrder>::new(&paths, compression).expect("sort test operation");
         let decoded: Vec<_> = collect_records(reader, compression)
             .into_iter()
             .map(|record| (record.key, record.data.into_vec()))
@@ -996,7 +1028,8 @@ mod tests {
         write_sorted_payload_chunk(&mut payload_records, &payload, &payload_path, compression)
             .expect("sort test operation");
         let payload_paths = vec![payload_path];
-        let reader = SortReader::new(&payload_paths, compression).expect("sort test operation");
+        let reader =
+            SortReader::<ByteOrder>::new(&payload_paths, compression).expect("sort test operation");
         let decoded: Vec<_> = collect_records(reader, compression)
             .into_iter()
             .map(|record| (record.key, record.data.into_vec()))
@@ -1029,7 +1062,7 @@ mod tests {
             records.push(payload_ref(key, off, 8));
         }
 
-        let sink = SortWriter::new(dir.path(), 1_000_000, ChunkCompression::Lz4)
+        let sink = SortWriter::<ByteOrder>::new(dir.path(), 1_000_000, ChunkCompression::Lz4)
             .expect("sort test operation")
             .chunk_sink();
         let paths = write_partitioned_payload_chunks(&mut records, &payload, &sink)
@@ -1037,7 +1070,7 @@ mod tests {
 
         assert_eq!(paths.len(), 1);
         assert_eq!(chunk_kind_for_id(dir.path(), 0), Some(ChunkFileKind::Multi));
-        let reader = SortReader::from_dir(dir.path(), Some(1), ChunkCompression::Lz4)
+        let reader = SortReader::<ByteOrder>::from_dir(dir.path(), Some(1), ChunkCompression::Lz4)
             .expect("sort test operation");
         assert_eq!(collect_keys(reader, ChunkCompression::Lz4), vec![k0, k1]);
     }
@@ -1045,7 +1078,7 @@ mod tests {
     #[test]
     fn multi_chunk_compression_mismatch_fails_loud() {
         let dir = tempfile::tempdir().expect("create tempdir");
-        let mut writer = SortWriter::new(dir.path(), 1_000_000, ChunkCompression::Lz4)
+        let mut writer = SortWriter::<ByteOrder>::new(dir.path(), 1_000_000, ChunkCompression::Lz4)
             .expect("sort test operation");
 
         let p0 = PARTITION_BASES[14];
@@ -1061,10 +1094,11 @@ mod tests {
         }
         writer.flush().expect("sort test operation");
 
-        let err = match SortReader::from_dir(dir.path(), Some(1), ChunkCompression::None) {
-            Ok(_) => panic!("mismatched compression must not open"),
-            Err(err) => err,
-        };
+        let err =
+            match SortReader::<ByteOrder>::from_dir(dir.path(), Some(1), ChunkCompression::None) {
+                Ok(_) => panic!("mismatched compression must not open"),
+                Err(err) => err,
+            };
         assert_eq!(err.kind(), ChunkStoreErrorKind::CompressionMismatch);
         assert!(
             err.to_string().contains("compress-sort-chunks"),
@@ -1077,8 +1111,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("create tempdir");
 
         // Use a large chunk size so everything fits in one chunk.
-        let mut writer = SortWriter::new(dir.path(), 1_000_000, ChunkCompression::None)
-            .expect("sort test operation");
+        let mut writer =
+            SortWriter::<ByteOrder>::new(dir.path(), 1_000_000, ChunkCompression::None)
+                .expect("sort test operation");
 
         // Push 1000 records with random-ish keys.
         let mut expected_keys: Vec<u64> = Vec::with_capacity(1000);
@@ -1122,8 +1157,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("create tempdir");
 
         // Very small chunk size forces multiple chunks.
-        let mut writer =
-            SortWriter::new(dir.path(), 100, ChunkCompression::None).expect("sort test operation");
+        let mut writer = SortWriter::<ByteOrder>::new(dir.path(), 100, ChunkCompression::None)
+            .expect("sort test operation");
 
         let mut expected_keys: Vec<u64> = Vec::with_capacity(500);
         for i in 0u64..500 {
@@ -1169,7 +1204,7 @@ mod tests {
     fn empty_input() {
         let dir = tempfile::tempdir().expect("create tempdir");
 
-        let writer = SortWriter::new(dir.path(), 1_000_000, ChunkCompression::None)
+        let writer = SortWriter::<ByteOrder>::new(dir.path(), 1_000_000, ChunkCompression::None)
             .expect("sort test operation");
         let mut reader = writer.finish().expect("sort test operation");
 
@@ -1181,8 +1216,8 @@ mod tests {
         let dir = tempfile::tempdir().expect("create tempdir");
 
         // Very small chunk size to force multi-chunk even with few records.
-        let mut writer =
-            SortWriter::new(dir.path(), 50, ChunkCompression::None).expect("sort test operation");
+        let mut writer = SortWriter::<ByteOrder>::new(dir.path(), 50, ChunkCompression::None)
+            .expect("sort test operation");
 
         // 100 records all with the same key but different data.
         for i in 0u32..100 {
@@ -1209,8 +1244,8 @@ mod tests {
     fn data_integrity() {
         let dir = tempfile::tempdir().expect("create tempdir");
 
-        let mut writer =
-            SortWriter::new(dir.path(), 200, ChunkCompression::None).expect("sort test operation");
+        let mut writer = SortWriter::<ByteOrder>::new(dir.path(), 200, ChunkCompression::None)
+            .expect("sort test operation");
 
         // Push records with keys and payload that can be verified.
         for i in 0u64..50 {
@@ -1248,8 +1283,8 @@ mod tests {
     #[test]
     fn from_dir_accepts_matching_chunk_count() {
         let dir = tempfile::tempdir().expect("create tempdir");
-        let mut writer =
-            SortWriter::new(dir.path(), 100, ChunkCompression::None).expect("sort test operation");
+        let mut writer = SortWriter::<ByteOrder>::new(dir.path(), 100, ChunkCompression::None)
+            .expect("sort test operation");
         for i in 0u64..200 {
             writer
                 .push(SortRecord {
@@ -1264,15 +1299,15 @@ mod tests {
         let _ = writer.finish().expect("sort test operation");
 
         // Exact match passes
-        let reader = SortReader::from_dir(dir.path(), Some(n), ChunkCompression::None);
+        let reader = SortReader::<ByteOrder>::from_dir(dir.path(), Some(n), ChunkCompression::None);
         assert!(reader.is_ok());
     }
 
     #[test]
     fn from_dir_rejects_missing_expected_chunks() {
         let dir = tempfile::tempdir().expect("create tempdir");
-        let mut writer =
-            SortWriter::new(dir.path(), 100, ChunkCompression::None).expect("sort test operation");
+        let mut writer = SortWriter::<ByteOrder>::new(dir.path(), 100, ChunkCompression::None)
+            .expect("sort test operation");
         for i in 0u64..200 {
             writer
                 .push(SortRecord {
@@ -1285,7 +1320,8 @@ mod tests {
         let _ = writer.finish().expect("sort test operation");
 
         // Wrong count is rejected
-        let result = SortReader::from_dir(dir.path(), Some(n + 5), ChunkCompression::None);
+        let result =
+            SortReader::<ByteOrder>::from_dir(dir.path(), Some(n + 5), ChunkCompression::None);
         let err = result
             .err()
             .expect("expected error for mismatched chunk count");
@@ -1300,8 +1336,8 @@ mod tests {
     #[test]
     fn from_dir_accepts_chunks_without_an_expected_count() {
         let dir = tempfile::tempdir().expect("create tempdir");
-        let mut writer =
-            SortWriter::new(dir.path(), 100, ChunkCompression::None).expect("sort test operation");
+        let mut writer = SortWriter::<ByteOrder>::new(dir.path(), 100, ChunkCompression::None)
+            .expect("sort test operation");
         for i in 0u64..200 {
             writer
                 .push(SortRecord {
@@ -1313,15 +1349,16 @@ mod tests {
         let _ = writer.finish().expect("sort test operation");
 
         // None skips validation - always succeeds
-        let reader = SortReader::from_dir(dir.path(), None, ChunkCompression::None);
+        let reader = SortReader::<ByteOrder>::from_dir(dir.path(), None, ChunkCompression::None);
         assert!(reader.is_ok());
     }
 
     #[test]
     fn flush_makes_chunk_count_accurate() {
         let dir = tempfile::tempdir().expect("create tempdir");
-        let mut writer = SortWriter::new(dir.path(), 10_000_000, ChunkCompression::None)
-            .expect("sort test operation");
+        let mut writer =
+            SortWriter::<ByteOrder>::new(dir.path(), 10_000_000, ChunkCompression::None)
+                .expect("sort test operation");
 
         // Push some records (below chunk threshold)
         for i in 0u64..100 {
@@ -1346,15 +1383,20 @@ mod tests {
         let count_before = writer.chunk_count();
         let _ = writer.finish().expect("sort test operation");
         // Can't check count after finish (consumed), but from_dir validates
-        let reader = SortReader::from_dir(dir.path(), Some(count_before), ChunkCompression::None);
+        let reader = SortReader::<ByteOrder>::from_dir(
+            dir.path(),
+            Some(count_before),
+            ChunkCompression::None,
+        );
         assert!(reader.is_ok(), "count before finish should match disk");
     }
 
     #[test]
     fn flush_then_push_then_finish() {
         let dir = tempfile::tempdir().expect("create tempdir");
-        let mut writer = SortWriter::new(dir.path(), 10_000_000, ChunkCompression::None)
-            .expect("sort test operation");
+        let mut writer =
+            SortWriter::<ByteOrder>::new(dir.path(), 10_000_000, ChunkCompression::None)
+                .expect("sort test operation");
 
         // First batch
         for i in 0u64..50 {
@@ -1390,8 +1432,9 @@ mod tests {
         let dir = tempfile::tempdir().expect("create tempdir");
 
         // Main writer with one in-memory batch.
-        let mut writer = SortWriter::new(dir.path(), 10_000_000, ChunkCompression::None)
-            .expect("sort test operation");
+        let mut writer =
+            SortWriter::<ByteOrder>::new(dir.path(), 10_000_000, ChunkCompression::None)
+                .expect("sort test operation");
         writer
             .push(SortRecord {
                 key: SortKey::from_raw(40),
@@ -1448,8 +1491,8 @@ mod tests {
         // store's sink, so no two writes claim the same chunk id.
         let dir = tempfile::tempdir().expect("create tempdir");
         // chunk_size 1 forces a flush on every push.
-        let mut writer =
-            SortWriter::new(dir.path(), 1, ChunkCompression::None).expect("sort test operation");
+        let mut writer = SortWriter::<ByteOrder>::new(dir.path(), 1, ChunkCompression::None)
+            .expect("sort test operation");
         let sink = writer.chunk_sink();
         let payload = 10u64.to_le_bytes();
         let mut task_records = vec![payload_ref(SortKey::from_raw(10), 0, payload.len())];
@@ -1491,8 +1534,9 @@ mod tests {
     #[test]
     fn adopt_chunk_files_missing_or_corrupt_surfaces_error() {
         let dir = tempfile::tempdir().expect("create tempdir");
-        let mut writer = SortWriter::new(dir.path(), 10_000_000, ChunkCompression::None)
-            .expect("sort test operation");
+        let mut writer =
+            SortWriter::<ByteOrder>::new(dir.path(), 10_000_000, ChunkCompression::None)
+                .expect("sort test operation");
         writer
             .push(SortRecord {
                 key: SortKey::from_raw(1),
@@ -1508,8 +1552,9 @@ mod tests {
             .expect("missing adopted chunk should fail");
         assert_eq!(missing_err.kind(), ChunkStoreErrorKind::Missing);
 
-        let mut writer2 = SortWriter::new(dir.path(), 10_000_000, ChunkCompression::None)
-            .expect("sort test operation");
+        let mut writer2 =
+            SortWriter::<ByteOrder>::new(dir.path(), 10_000_000, ChunkCompression::None)
+                .expect("sort test operation");
         writer2
             .push(SortRecord {
                 key: SortKey::from_raw(2),
@@ -1545,11 +1590,11 @@ mod tests {
                 data: Box::from([7u8]),
             }];
             write_sorted_chunk(&mut records, &path, compression).expect("write chunk");
-            let mut reader =
-                SortReader::from_dir(dir.path(), Some(1), compression).expect("admit header");
+            let mut reader = SortReader::<ByteOrder>::from_dir(dir.path(), Some(1), compression)
+                .expect("admit header");
             let partition = reader.take_partitions().pop().expect("one partition");
             fs::write(&path, []).expect("truncate after admission");
-            let error = SortPartitionReader::open(&partition, compression)
+            let error = SortPartitionReader::<ByteOrder>::open(&partition, compression)
                 .err()
                 .expect("lazy read must fail");
             assert_eq!(error.kind(), ChunkStoreErrorKind::Corrupt);
@@ -1569,7 +1614,7 @@ mod tests {
             .tempdir_in(".")
             .expect("test directory");
         fs::write(chunk_path(dir.path(), 0, 0), []).expect("write extra chunk");
-        let error = SortReader::from_dir(dir.path(), Some(0), ChunkCompression::None)
+        let error = SortReader::<ByteOrder>::from_dir(dir.path(), Some(0), ChunkCompression::None)
             .err()
             .expect("extra chunk refused");
         assert_eq!(error.kind(), ChunkStoreErrorKind::CountMismatch);

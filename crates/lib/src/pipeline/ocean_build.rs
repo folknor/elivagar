@@ -5,7 +5,7 @@
 use super::{PipelineError, SORT_CHUNKS_DIR, assemble, validate_compression_level};
 use crate::geometry::projection::MercBbox;
 use crate::resources::ResourceRequest;
-use crate::sort;
+use crate::sort::{self, FeatureOrder};
 use crate::tiling::ZoomRange;
 use std::path::Path;
 
@@ -38,7 +38,7 @@ pub fn ocean_build(
     crate::ocean::retention::retain_outgoing_ocean_artifact(output_path)?;
     drop(std::fs::remove_dir_all(tmp_dir));
     let chunks_dir = tmp_dir.join(SORT_CHUNKS_DIR);
-    let mut writer = sort::SortWriter::new(
+    let mut writer = sort::SortWriter::<FeatureOrder>::new(
         &chunks_dir,
         crate::resources::DEFAULT_SORT_BUDGET,
         sort::ChunkCompression::None,

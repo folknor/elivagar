@@ -16,26 +16,27 @@ use super::plan::PassWindow;
 use super::policy::{FULL_FILL_FEATURE_ID, ocean_params};
 use super::shapefile::Shapefile;
 use crate::debug::RING_CAP;
+#[cfg(test)]
 use crate::geometry::overlay::Contour;
 use crate::geometry::poly::IntEmitScratch;
 use crate::geometry::poly::boolean::{intersect_rect_into, normalize_pieces_into};
 use crate::geometry::poly::frame::{
-    Base, Space,
+    Base,
     cell::RingCapError,
     grid::{Cell, Grid},
 };
-use crate::geometry::poly::polygon::{Draft, Normalized, Polygon, PolygonView, Rect, RingRole};
+use crate::geometry::poly::polygon::{Draft, Normalized, Polygon, Rect, SourcePolygonView};
 use crate::geometry::poly::pyramid::{
     FrontierItem, PyramidEmitKind, PyramidParams, PyramidScratch, PyramidStats, PyramidZooms,
     TileAddr, emit_shape_pyramid, emit_shape_pyramid_cell, split_for_parallel,
 };
 use crate::geometry::polygon::Area;
 use crate::geometry::projection::{MercBbox, Point};
-use crate::mvt::GeomType;
+use crate::geometry::tile_geom::GeomView;
 use crate::pipeline::PipelineError;
 use crate::shortbread::Layer;
-use crate::sort::{self, SortWriter};
-use crate::wire_format::{append_feature_data_with_attrs, encode_attrs_bytes};
+use crate::sort::{self, FeatureOrder, SortWriter};
+use crate::wire_format::{append_feature, encode_attrs_bytes};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::LocalKey;
@@ -174,27 +175,11 @@ impl<const G: u8> OceanSource<G> {
     }
 }
 
-impl<const G: u8> PolygonView<Base<G>> for OceanSource<G> {
-    fn space(&self) -> Space<Base<G>> {
+impl<const G: u8> OceanSource<G> {
+    fn view(&self) -> SourcePolygonView<'_, Base<G>> {
         match self {
-            Self::Draft(p) => p.space(),
-            Self::Normalized(p) => p.space(),
-        }
-    }
-
-    fn rings(&self) -> impl Iterator<Item = (RingRole, &Contour)> {
-        let (outer, holes) = match self {
-            Self::Draft(p) => (p.outer(), p.holes()),
-            Self::Normalized(p) => (p.outer(), p.holes()),
-        };
-        std::iter::once((RingRole::Outer, outer))
-            .chain(holes.iter().map(|hole| (RingRole::Hole, hole)))
-    }
-
-    fn ring_count(&self) -> usize {
-        match self {
-            Self::Draft(p) => p.ring_count(),
-            Self::Normalized(p) => p.ring_count(),
+            Self::Draft(p) => p.source_view(),
+            Self::Normalized(p) => p.source_view(),
         }
     }
 }
@@ -220,7 +205,8 @@ fn union_pieces<const G: u8>(pieces: Vec<OceanSource<G>>) -> Vec<OceanSource<G>>
     }
     let mut scratch = IntEmitScratch::new();
     let mut merged = Vec::new();
-    normalize_pieces_into(&mut scratch, &pieces, Area::ZERO, &mut merged);
+    let views: Vec<_> = pieces.iter().map(OceanSource::view).collect();
+    normalize_pieces_into(&mut scratch, &views, Area::ZERO, &mut merged);
     merged.into_iter().map(OceanSource::Normalized).collect()
 }
 // Cap each parallel fold accumulator's in-flight payload well below the
@@ -274,7 +260,7 @@ impl OceanAcc {
         }
     }
 
-    fn flush(&mut self, spill: &sort::SpillCoalescer) {
+    fn flush(&mut self, spill: &sort::SpillCoalescer<FeatureOrder>) {
         if self.records.is_empty() {
             return;
         }
@@ -299,7 +285,7 @@ impl OceanAcc {
         self.payload.clear();
     }
 
-    fn flush_if_full(&mut self, spill: &sort::SpillCoalescer, threshold: usize) {
+    fn flush_if_full(&mut self, spill: &sort::SpillCoalescer<FeatureOrder>, threshold: usize) {
         let bytes =
             self.payload.len() + self.records.len() * std::mem::size_of::<sort::PayloadRef>();
         if bytes >= threshold {
@@ -326,7 +312,7 @@ pub(crate) fn process_ocean_shapefile(
     data_bounds: &MercBbox,
     min_zoom: u8,
     max_zoom: u8,
-    sort_writer: &mut SortWriter,
+    sort_writer: &mut SortWriter<FeatureOrder>,
     band: Option<&OceanBand>,
 ) -> Result<u64, PipelineError> {
     let window = crate::tiling::ZoomRange::new(min_zoom, max_zoom)
@@ -342,7 +328,7 @@ pub(crate) fn process_ocean_shapefile_with_hashes(
     path: &std::path::Path,
     data_bounds: &MercBbox,
     window: PassWindow,
-    sort_writer: &mut SortWriter,
+    sort_writer: &mut SortWriter<FeatureOrder>,
 ) -> Result<(u64, OceanShapefileHashes), PipelineError> {
     let (count, hashes) =
         process_ocean_shapefile_inner(path, data_bounds, window, sort_writer, None, true, None)?;
@@ -361,7 +347,7 @@ pub(crate) fn process_ocean_shapefile_checked(
     path: &std::path::Path,
     data_bounds: &MercBbox,
     window: PassWindow,
-    sort_writer: &mut SortWriter,
+    sort_writer: &mut SortWriter<FeatureOrder>,
     band: Option<&OceanBand>,
     expected_hashes: OceanShapefileHashes,
 ) -> Result<u64, PipelineError> {
@@ -390,7 +376,7 @@ fn process_ocean_shapefile_inner(
     path: &std::path::Path,
     data_bounds: &MercBbox,
     window: PassWindow,
-    sort_writer: &mut SortWriter,
+    sort_writer: &mut SortWriter<FeatureOrder>,
     band: Option<&OceanBand>,
     capture_hashes: bool,
     expected_hashes: Option<OceanShapefileHashes>,
@@ -471,7 +457,7 @@ fn process_pass<const G: u8>(
     window: PassWindow,
     band: Option<&OceanBand>,
     pass_grid: Option<band::PassGrid<G>>,
-    sort_writer: &mut SortWriter,
+    sort_writer: &mut SortWriter<FeatureOrder>,
     hashes: Option<OceanShapefileHashes>,
 ) -> Result<(u64, Option<OceanShapefileHashes>), PipelineError> {
     let pass = window.pass();
@@ -585,7 +571,10 @@ fn process_pass<const G: u8>(
 
     // Ocean chunks share the current partitioned filename grammar and chunk
     // ID sequence with PBF chunks, so resume scans find the complete set.
-    let spill = sort::SpillCoalescer::new(sort_writer.chunk_sink(), sort_writer.chunk_size_bytes());
+    let spill = sort::SpillCoalescer::<FeatureOrder>::new(
+        sort_writer.chunk_sink(),
+        sort_writer.chunk_size_bytes(),
+    );
     let chunk_size = sort_writer.chunk_size_bytes().min(OCEAN_CHUNK_SIZE_LIMIT);
     let flush_if_full = |acc: &mut OceanAcc| acc.flush_if_full(&spill, chunk_size);
 
@@ -630,7 +619,7 @@ fn process_pass<const G: u8>(
                     flush_if_full,
                 );
                 let emission = split_for_parallel(
-                    piece,
+                    &piece.view(),
                     &params,
                     SPLIT_ITEMS_PER_PIECE,
                     &mut scratch,
@@ -746,21 +735,20 @@ fn ocean_sink<'a>(
     first_emitted: u8,
     acc: &'a mut OceanAcc,
     mut after_record: impl FnMut(&mut OceanAcc) + 'a,
-) -> impl FnMut(TileAddr, &[u32], PyramidEmitKind) + 'a {
-    move |cell: TileAddr, geom: &[u32], kind: PyramidEmitKind| {
+) -> impl FnMut(TileAddr, GeomView<'_>, PyramidEmitKind) + 'a {
+    move |cell: TileAddr, geom: GeomView<'_>, kind: PyramidEmitKind| {
         if cell.z < first_emitted {
             return;
         }
         let tile_id = crate::tiling::TileId::at(cell.z, cell.tx, cell.ty);
         let key = sort::SortKey::new(tile_id, Layer::Ocean, 0);
-        let range = append_feature_data_with_attrs(
+        let range = append_feature(
             &mut acc.payload,
             if kind == PyramidEmitKind::FullFill {
                 FULL_FILL_FEATURE_ID
             } else {
                 feature_id
             },
-            GeomType::Polygon,
             geom,
             attrs_bytes,
         );
@@ -798,7 +786,7 @@ fn emit_ocean_piece<const G: u8>(
         );
         let emission = match item.kind {
             OceanWorkKind::Whole(piece_idx) => {
-                emit_shape_pyramid(&pieces[piece_idx], params, &mut scratch, &mut sink)
+                emit_shape_pyramid(&pieces[piece_idx].view(), params, &mut scratch, &mut sink)
             }
             OceanWorkKind::Cell(item) => {
                 emit_shape_pyramid_cell(item, params, &mut scratch, &mut sink)
@@ -909,11 +897,17 @@ mod tests {
         };
         let frontier = || {
             let mut scratch = PyramidScratch::new();
-            let item = split_for_parallel(&pieces[0], &params, 1, &mut scratch, &mut |_, _, _| {})
-                .result
-                .expect("frontier succeeds")
-                .pop()
-                .expect("one item");
+            let item = split_for_parallel(
+                &pieces[0].view(),
+                &params,
+                1,
+                &mut scratch,
+                &mut |_, _, _| {},
+            )
+            .result
+            .expect("frontier succeeds")
+            .pop()
+            .expect("one item");
             OceanWorkKind::Cell(item)
         };
         let whole = emit(OceanWorkKind::Whole(0));
@@ -922,23 +916,33 @@ mod tests {
         assert_eq!(emit(frontier()), cell);
     }
 
+    fn sink_fixture() -> crate::geometry::tile_geom::TileGeomBuf {
+        let mut geom = crate::geometry::tile_geom::TileGeomBuf::default();
+        assert!(geom.push_ring(
+            crate::geometry::poly::polygon::RingRole::Outer,
+            &[(0, 0), (1, 0), (1, 1), (0, 0)]
+        ));
+        geom
+    }
+
     #[test]
     fn ocean_sink_spills_before_the_traversal_returns() {
         let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("test directory");
-        let writer =
-            SortWriter::new(dir.path(), 1, sort::ChunkCompression::None).expect("sort writer");
-        let spill = sort::SpillCoalescer::new(writer.chunk_sink(), 1);
+        let writer = SortWriter::<FeatureOrder>::new(dir.path(), 1, sort::ChunkCompression::None)
+            .expect("sort writer");
+        let spill = sort::SpillCoalescer::<FeatureOrder>::new(writer.chunk_sink(), 1);
         let mut acc = OceanAcc::new();
         let mut attrs = Vec::new();
         encode_attrs_bytes(&mut attrs, &[], 1);
         let cell = TileAddr { z: 1, tx: 0, ty: 0 };
+        let geometry = sink_fixture();
         {
             let mut sink = ocean_sink(77, &attrs, 1, &mut acc, |acc| acc.flush_if_full(&spill, 1));
-            sink(Z0_CELL, &[9, 0, 0], PyramidEmitKind::Fragment);
+            sink(Z0_CELL, geometry.view(), PyramidEmitKind::Fragment);
             assert_eq!(writer.chunk_count(), 0, "skip zooms outside the window");
-            sink(cell, &[9, 0, 0], PyramidEmitKind::Fragment);
+            sink(cell, geometry.view(), PyramidEmitKind::Fragment);
             assert_eq!(writer.chunk_count(), 1);
-            sink(cell, &[9, 0, 0], PyramidEmitKind::FullFill);
+            sink(cell, geometry.view(), PyramidEmitKind::FullFill);
             assert_eq!(writer.chunk_count(), 2);
         }
         assert!(acc.records.is_empty());
@@ -990,7 +994,7 @@ mod tests {
         let mut fragment_sink = ocean_sink(0, &attrs, 0, &mut fragment_acc, |_| {});
         let mut scratch = PyramidScratch::new();
         emit_shape_pyramid(
-            &draft_source(grid)(piece_zero),
+            &draft_source(grid)(piece_zero).view(),
             &params,
             &mut scratch,
             &mut |at: TileAddr, geom, kind| {
@@ -1009,7 +1013,7 @@ mod tests {
         let mut fill_sink = ocean_sink(1, &attrs, 0, &mut fill_acc, |_| {});
         let mut scratch = PyramidScratch::new();
         emit_shape_pyramid(
-            &draft_source(grid)(piece_one),
+            &draft_source(grid)(piece_one).view(),
             &params,
             &mut scratch,
             &mut |at: TileAddr, geom, kind| {
@@ -1037,10 +1041,11 @@ mod tests {
     #[test]
     fn full_fill_uses_canonical_id_and_fragment_keeps_piece_id() {
         let mut acc = OceanAcc::new();
-        let attrs = Vec::new();
+        let attrs = [0];
+        let geometry = sink_fixture();
         let mut sink = ocean_sink(77, &attrs, 0, &mut acc, |_| {});
-        sink(Z0_CELL, &[9, 0, 0], PyramidEmitKind::FullFill);
-        sink(Z0_CELL, &[9, 0, 0], PyramidEmitKind::Fragment);
+        sink(Z0_CELL, geometry.view(), PyramidEmitKind::FullFill);
+        sink(Z0_CELL, geometry.view(), PyramidEmitKind::Fragment);
         drop(sink);
         let first = acc.records[0];
         assert_eq!(
@@ -1049,7 +1054,7 @@ mod tests {
         );
         assert_eq!(record_osm_id(acc.records[1].bytes(&acc.payload)), 77);
         let mut sink = ocean_sink(88, &attrs, 0, &mut acc, |_| {});
-        sink(Z0_CELL, &[9, 0, 0], PyramidEmitKind::FullFill);
+        sink(Z0_CELL, geometry.view(), PyramidEmitKind::FullFill);
         drop(sink);
         assert_eq!(
             first.bytes(&acc.payload),
@@ -1066,17 +1071,16 @@ mod tests {
         // truncated record and add_feature_to_layer rejects it.
         let mut attrs = Vec::new();
         encode_attrs_bytes(&mut attrs, &[], 14);
+        let geometry = sink_fixture();
         let mut sink = ocean_sink(0, &attrs, 0, &mut acc, |_| {});
-        sink(Z0_CELL, &[9, 0, 0], PyramidEmitKind::Fragment);
+        sink(Z0_CELL, geometry.view(), PyramidEmitKind::Fragment);
         drop(sink);
         let data = acc.records[0].bytes(&acc.payload);
-        let mut layer = crate::mvt::LayerBuilder::new("ocean");
+        let mut layer = crate::mvt::FixtureLayer::new("ocean");
         crate::wire_format::add_feature_to_layer(&mut layer, data).unwrap();
         assert_eq!(layer.features()[0].id, Some(0));
 
-        let mut encoded = Vec::new();
-        let mut scratch = crate::mvt::EncodeScratch::new();
-        crate::mvt::encode_tile_into(&mut encoded, &[&layer], &mut scratch);
+        let encoded = crate::mvt::encode_tile(&[&layer]);
         // Feature id 0 is present as the explicit varint field form, not
         // elided as a protobuf default.
         assert!(encoded.windows(2).any(|bytes| bytes == [8, 0]));
@@ -1100,12 +1104,9 @@ mod tests {
         ];
         let mut scratch = IntEmitScratch::new();
         let mut merged = Vec::new();
-        normalize_pieces_into(
-            &mut scratch,
-            &pieces.clone().map(draft_source(Grid::<7>::new())),
-            Area::ZERO,
-            &mut merged,
-        );
+        let sources = pieces.clone().map(draft_source(Grid::<7>::new()));
+        let views = sources.each_ref().map(OceanSource::view);
+        normalize_pieces_into(&mut scratch, &views, Area::ZERO, &mut merged);
         assert_eq!(merged.len(), 1);
         // The guard: the union's outer must keep the pieces' positive
         // winding, so a reversed outer out of the soup path fails here.
@@ -1189,13 +1190,13 @@ mod tests {
         let emit_shapes = |shapes: &[Shape]| -> Emitted {
             let params = ocean_params(grid, PyramidZooms::new(grid, 0, MAXZ).unwrap(), None);
             let mut out: Emitted = Vec::new();
-            let mut sink = |cell: TileAddr, geom: &[u32], _kind: PyramidEmitKind| {
-                out.push((cell.z, cell.tx, cell.ty, geom.to_vec()));
+            let mut sink = |cell: TileAddr, geom: GeomView<'_>, _kind: PyramidEmitKind| {
+                out.push((cell.z, cell.tx, cell.ty, crate::mvt::view_words(geom)));
             };
             let mut scratch = PyramidScratch::new();
             for shape in shapes {
                 emit_shape_pyramid(
-                    &draft_source(grid)(shape.clone()),
+                    &draft_source(grid)(shape.clone()).view(),
                     &params,
                     &mut scratch,
                     &mut sink,
@@ -1338,7 +1339,8 @@ mod tests {
         write_test_polygon_shapefile(&shp_path);
 
         let mut sort_writer =
-            SortWriter::new(dir.path(), 1 << 20, sort::ChunkCompression::None).unwrap();
+            SortWriter::<FeatureOrder>::new(dir.path(), 1 << 20, sort::ChunkCompression::None)
+                .unwrap();
         let bounds = MercBbox {
             min_x: 0.0,
             min_y: 0.0,
@@ -1354,8 +1356,11 @@ mod tests {
         let mut reader = sort_writer.finish().unwrap();
         let mut count = 0u64;
         for partition in reader.take_partitions() {
-            let mut pr =
-                sort::SortPartitionReader::open(&partition, sort::ChunkCompression::None).unwrap();
+            let mut pr = sort::SortPartitionReader::<FeatureOrder>::open(
+                &partition,
+                sort::ChunkCompression::None,
+            )
+            .unwrap();
             while pr.next().unwrap().is_some() {
                 count += 1;
             }
@@ -1365,15 +1370,19 @@ mod tests {
 
     fn sorted_records(
         dir: &Path,
-        run: impl FnOnce(&mut SortWriter),
+        run: impl FnOnce(&mut SortWriter<FeatureOrder>),
     ) -> Vec<(sort::SortKey, Box<[u8]>)> {
-        let mut sort_writer = SortWriter::new(dir, 1 << 20, sort::ChunkCompression::None).unwrap();
+        let mut sort_writer =
+            SortWriter::<FeatureOrder>::new(dir, 1 << 20, sort::ChunkCompression::None).unwrap();
         run(&mut sort_writer);
         let mut reader = sort_writer.finish().unwrap();
         let mut records = Vec::new();
         for partition in reader.take_partitions() {
-            let mut pr =
-                sort::SortPartitionReader::open(&partition, sort::ChunkCompression::None).unwrap();
+            let mut pr = sort::SortPartitionReader::<FeatureOrder>::open(
+                &partition,
+                sort::ChunkCompression::None,
+            )
+            .unwrap();
             while let Some(record) = pr.next().unwrap() {
                 records.push((record.key, record.data));
             }
@@ -1457,7 +1466,8 @@ mod tests {
         write_test_polygon_shapefile(&shp_path);
 
         let mut sort_writer =
-            SortWriter::new(dir.path(), 1 << 20, sort::ChunkCompression::None).unwrap();
+            SortWriter::<FeatureOrder>::new(dir.path(), 1 << 20, sort::ChunkCompression::None)
+                .unwrap();
         // Mercator data bounds outside [0,1] should not intersect any valid projected shape.
         let disjoint_bounds = MercBbox {
             min_x: 2.0,
@@ -1480,7 +1490,8 @@ mod tests {
         write_test_polygon_with_hole_shapefile(&shp_path);
 
         let mut sort_writer =
-            SortWriter::new(dir.path(), 1 << 20, sort::ChunkCompression::None).unwrap();
+            SortWriter::<FeatureOrder>::new(dir.path(), 1 << 20, sort::ChunkCompression::None)
+                .unwrap();
         let bounds = MercBbox {
             min_x: 0.0,
             min_y: 0.0,
@@ -1498,26 +1509,19 @@ mod tests {
             .into_iter()
             .next()
             .expect("expected at least one partition");
-        let rec = sort::SortPartitionReader::open(&partition, sort::ChunkCompression::None)
+        let rec = sort::SortPartitionReader::<FeatureOrder>::open(
+            &partition,
+            sort::ChunkCompression::None,
+        )
+        .unwrap()
+        .next()
+        .unwrap()
+        .expect("expected at least one record");
+        let rings = crate::wire_format::FeatureRecord::read(&rec.data)
             .unwrap()
-            .next()
-            .unwrap()
-            .expect("expected at least one record");
-        // Walk the MVT command stream (after the 8-byte id, type byte and
-        // u32 command count) and count rings by their MoveTo commands. A
-        // single feature with two rings is the outer plus its hole; a hole
-        // misread as an outer would union away at z0 and leave one ring.
-        let cmd_count = u32::from_le_bytes(rec.data[9..13].try_into().unwrap()) as usize;
-        let words: Vec<u32> = (0..cmd_count)
-            .map(|i| u32::from_le_bytes(rec.data[13 + i * 4..17 + i * 4].try_into().unwrap()))
-            .collect();
-        let mut rings = 0;
-        let mut i = 0;
-        while i < words.len() {
-            let (id, count) = (words[i] & 7, (words[i] >> 3) as usize);
-            rings += usize::from(id == 1);
-            i += 1 + if id == 7 { 0 } else { 2 * count };
-        }
+            .geom
+            .parts()
+            .count();
         assert_eq!(emitted, 1, "one z0 feature");
         assert_eq!(rings, 2, "the hole survives emission");
     }
@@ -1538,7 +1542,8 @@ mod tests {
         let band = OceanBand::for_bounds(&world());
         assert!(band.is_empty(), "world bounds leave no computed band");
         let mut sort_writer =
-            SortWriter::new(dir.path(), 1 << 20, sort::ChunkCompression::None).unwrap();
+            SortWriter::<FeatureOrder>::new(dir.path(), 1 << 20, sort::ChunkCompression::None)
+                .unwrap();
         let emitted =
             process_ocean_shapefile(&missing, &world(), 0, 0, &mut sort_writer, Some(&band))
                 .unwrap();
@@ -1554,7 +1559,8 @@ mod tests {
         write_u32_le(&mut shp, 108, 3); // a malformed shape type
         fs::write(&shp_path, shp).unwrap();
         let mut sort_writer =
-            SortWriter::new(dir.path(), 1 << 20, sort::ChunkCompression::None).unwrap();
+            SortWriter::<FeatureOrder>::new(dir.path(), 1 << 20, sort::ChunkCompression::None)
+                .unwrap();
         let window = OceanPass::Low
             .emission(crate::tiling::ZoomRange::new(0, 0).unwrap())
             .unwrap();
@@ -1583,7 +1589,8 @@ mod tests {
         let shp_path = dir.path().join("ocean_hash_input.shp");
         write_test_polygon_shapefile(&shp_path);
         let mut sort_writer =
-            SortWriter::new(dir.path(), 1 << 20, sort::ChunkCompression::None).unwrap();
+            SortWriter::<FeatureOrder>::new(dir.path(), 1 << 20, sort::ChunkCompression::None)
+                .unwrap();
         let window = OceanPass::Low
             .emission(crate::tiling::ZoomRange::new(0, 0).unwrap())
             .unwrap();
@@ -1620,7 +1627,8 @@ mod tests {
         );
         let chunks = dir.path().join("chunks");
         let mut sort_writer =
-            SortWriter::new(&chunks, 1 << 20, sort::ChunkCompression::None).unwrap();
+            SortWriter::<FeatureOrder>::new(&chunks, 1 << 20, sort::ChunkCompression::None)
+                .unwrap();
         let err = process_ocean_shapefile(&shp_path, &world(), 0, 0, &mut sort_writer, None)
             .expect_err("unclosed ring fails the pass");
         assert!(err.to_string().contains("not closed"));
@@ -1640,7 +1648,8 @@ mod tests {
         write_u32_le(&mut shp, 100 + 8 + 44, 6);
         fs::write(&shp_path, shp).unwrap();
         let mut sort_writer =
-            SortWriter::new(dir.path(), 1 << 20, sort::ChunkCompression::None).unwrap();
+            SortWriter::<FeatureOrder>::new(dir.path(), 1 << 20, sort::ChunkCompression::None)
+                .unwrap();
         let err = process_ocean_shapefile(&shp_path, &world(), 0, 0, &mut sort_writer, None)
             .expect_err("out-of-range part index should fail");
         let cause = std::error::Error::source(&err)

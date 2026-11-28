@@ -46,7 +46,7 @@ z2/2/1 ocean feat id=539 hole decoded at (440,1045) in our decoder but
 wrong-reference hypothesis exactly.
 
 Why it survived three months - the durable lesson: our own decoders
-(diag, svg, verify, mvt/decode) mirrored the SAME wrong convention, so
+(diagnostics, SVG, verify and the MVT command reader) mirrored the SAME wrong convention, so
 every internal round-trip was self-consistent; R12's @mapbox "proof of
 innocence" faithfully re-encoded an already-displaced decode; a March
 merge.rs "cursor-reset fix" codified the bug rather than fixing it;
@@ -55,15 +55,13 @@ encoder/decoder convention violation is invisible to any single-decoder
 round-trip. Only an independent oracle (earcut's own `classifyRings`)
 catches it.
 
-Fix (active in the tree): the encoder `mvt/mod.rs`, every decoder,
-the merge `mvt/merge.rs` and the tests all moved to spec semantics;
-`mvt/tests.rs` enforces "ClosePath does not move the cursor." The
-decoders were later consolidated: every in-crate reader of a command
-stream (tile_detail, verify, svg, diag, the line merger, MLT, tests)
-now decodes through `mvt/decode.rs`, which owns the cursor rule once.
-That removes the copies but not the trap: one in-crate decoder still
-round-trips symmetrically with the encoder, so the literal-word tests
-and the earcut oracle remain the independent check.
+The encoder and archive readers moved to spec semantics. The MVT encoder's
+literal-word fixtures enforce that ClosePath leaves the cursor at the last
+LineTo vertex. Archive readers such as tile detail, verify, SVG and
+diagnostics share the decoder in `tile_model/commands.rs`. Assembly and MLT
+read typed geometry before any command stream exists. The earcut oracle
+still exercises the independent consumer path.
+
 
 ## R24 - resolution
 

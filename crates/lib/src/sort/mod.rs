@@ -247,6 +247,10 @@ pub use error::{ChunkStoreError, ChunkStoreErrorKind};
 mod format;
 mod key;
 mod merge;
+mod order;
+pub(crate) use order::FeatureOrder;
+pub use order::{ByteOrder, RecordInvalid, RecordOrder};
+use std::marker::PhantomData;
 mod write;
 
 use crate::tiling::{MAX_ZOOM, ZOOM_COUNT};

@@ -24,7 +24,6 @@ use super::{
 
 use super::{Contour, IntPoint};
 use crate::geometry::polygon::{self, Area2x, ExtentUnits};
-use crate::ocean::OCEAN_VW_AREA_2X;
 
 use std::{cmp::Reverse, collections::BinaryHeap};
 
@@ -47,14 +46,6 @@ struct VwEntry {
     y: i32,
     generation: u32,
     idx: u32,
-}
-
-pub(super) fn vw_area_threshold(dp_tol: ExtentUnits) -> Area2x {
-    if dp_tol.get() <= 0 {
-        Area2x::ZERO
-    } else {
-        OCEAN_VW_AREA_2X
-    }
 }
 
 /// Reusable temporaries for `simplify_shape_dp`. The DP simplifier ran at
@@ -480,7 +471,6 @@ mod tests {
     use super::super::ring::signed_area_2x;
     use super::super::test_support::p;
     use super::*;
-    use crate::ocean::OCEAN_DP_TOL_PX;
 
     fn tol(value: i64) -> ExtentUnits {
         ExtentUnits::new(value)
@@ -698,18 +688,13 @@ mod tests {
         simplify_shape_vw(
             &mut IntEmitScratch::new(),
             &mut vw_shape,
-            OCEAN_VW_AREA_2X,
+            ExtentUnits::new(16).squared_area_2x(),
             None,
         );
         let vw_lost = one_sided_lost(&fjord, &vw_shape);
 
         let mut dp_shape = vec![fjord.clone()];
-        simplify_shape_dp(
-            &mut IntEmitScratch::new(),
-            &mut dp_shape,
-            tol(OCEAN_DP_TOL_PX),
-            None,
-        );
+        simplify_shape_dp(&mut IntEmitScratch::new(), &mut dp_shape, tol(16), None);
         let dp_lost = one_sided_lost(&fjord, &dp_shape);
 
         assert!(vw_lost <= 8, "VW lost {vw_lost} of the thin finger");

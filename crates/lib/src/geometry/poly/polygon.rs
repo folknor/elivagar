@@ -443,7 +443,7 @@ mod view_sealed {
     pub trait Sealed {}
 
     impl<Sp, St> Sealed for super::Polygon<Sp, St> {}
-    impl<const G: u8> Sealed for crate::ocean::emit::OceanSource<G> {}
+    impl<Sp> Sealed for super::SourcePolygonView<'_, Sp> {}
 }
 
 pub(crate) trait PolygonView<Sp: SpaceTag>: view_sealed::Sealed {
@@ -461,6 +461,38 @@ impl<Sp: SpaceTag, St> PolygonView<Sp> for Polygon<Sp, St> {
     }
     fn ring_count(&self) -> usize {
         self.ring_count()
+    }
+}
+
+/// One source polygon, with its outer and ordered holes supplied explicitly.
+pub(crate) struct SourcePolygonView<'a, Sp> {
+    pub space: Space<Sp>,
+    pub outer: &'a Contour,
+    pub holes: &'a [Contour],
+}
+
+impl<Sp: SpaceTag> PolygonView<Sp> for SourcePolygonView<'_, Sp> {
+    fn space(&self) -> Space<Sp> {
+        self.space
+    }
+
+    fn rings(&self) -> impl Iterator<Item = (RingRole, &Contour)> {
+        std::iter::once((RingRole::Outer, self.outer))
+            .chain(self.holes.iter().map(|hole| (RingRole::Hole, hole)))
+    }
+
+    fn ring_count(&self) -> usize {
+        1 + self.holes.len()
+    }
+}
+
+impl<Sp: SpaceTag, St> Polygon<Sp, St> {
+    pub(crate) fn source_view(&self) -> SourcePolygonView<'_, Sp> {
+        SourcePolygonView {
+            space: self.space(),
+            outer: self.outer(),
+            holes: self.holes(),
+        }
     }
 }
 
@@ -499,7 +531,7 @@ impl<Sp: SpaceTag> Polygon<Sp, Draft> {
         self.compact_polygon(pool, keep)
     }
 
-    pub(super) fn copy_from_view(view: &impl PolygonView<Sp>, pool: &mut ContourPool) -> Self {
+    pub(super) fn copy_from_view(view: &SourcePolygonView<'_, Sp>, pool: &mut ContourPool) -> Self {
         debug_assert!(view.ring_count() > 0);
         let mut rings = pool.take_shell(view.ring_count());
         for (_, source) in view.rings() {
@@ -740,7 +772,7 @@ impl<Sp: SpaceTag> Polygon<Sp, Fragment> {
     }
 
     pub(super) fn copy_verbatim(&self, pool: &mut ContourPool) -> Self {
-        let draft = Polygon::copy_from_view(self, pool);
+        let draft = Polygon::copy_from_view(&self.source_view(), pool);
         Self {
             rings: draft.rings,
             state: PhantomData,

@@ -4,25 +4,24 @@
 use super::grid::{Cell, Grid};
 use super::{Base, Space, SpaceTag, sealed};
 use crate::geometry::poly::boolean::{intersect_rect_into, normalize_into};
+use crate::geometry::poly::policy::Simplify;
 use crate::geometry::poly::polygon::{
     ContourPool, Draft, Fragment, Normalized, PinSet, Pinned, PinnedPolygonBuilder, PinnedRef,
     PinnedRings, Polygon, Rect, RingRole,
 };
 use crate::geometry::poly::pyramid::{
-    PyramidEmitKind, PyramidParams, PyramidScratch, PyramidSink, PyramidStats, Simplifier, TileAddr,
+    PyramidEmitKind, PyramidParams, PyramidScratch, PyramidSink, PyramidStats, TileAddr,
 };
 use crate::geometry::poly::ring::{
     PinnedRingMut, contour_area_is_below, is_convex_ring, ring_is_valid,
 };
-use crate::geometry::poly::simplify::{
-    DpScratch, simplify_pinned_dp, simplify_pinned_vw, vw_area_threshold,
-};
+use crate::geometry::poly::simplify::{DpScratch, simplify_pinned_dp, simplify_pinned_vw};
 use crate::geometry::poly::space::{TILE_BUFFER_I32, TILE_EXTENT_I32, shift_round, split_rect};
 use crate::geometry::poly::{Contour, IntEmitScratch, IntPoint};
-use crate::geometry::polygon::{self, Area, Area2x, WINDOW_DP_TOL};
-use crate::mvt;
-use crate::tile_model::consumer_limits::MAX_FEATURE_RINGS;
-use std::ops::Range;
+use crate::geometry::polygon::{Area, WINDOW_DP_TOL};
+#[cfg(test)]
+use crate::geometry::tile_geom::GeomView;
+use crate::geometry::tile_geom::{MAX_FEATURE_RINGS, TileGeomBuf};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Zoom;
@@ -219,19 +218,18 @@ pub(in crate::geometry::poly) fn emit_cell<const G: u8>(
         cell_scratch: scratch,
         ..
     } = scratch;
-    let dp_tol = (params.dp_tol)(cell.z());
-    let min_area = (params.min_area)(cell.z());
+    let policy = params.policy.at(cell.z());
+    let min_area = policy.min_area;
     for shape in frag {
         let edges = build_edge_flags(shape, params, frame, &mut scratch.edge_flags);
         let pool = int.overlay.contour_pool();
         let Some(pinned) = rescale(frame, &edges, pool, &mut scratch.flags_z) else {
             continue;
         };
-        let simplified = match params.simplifier {
-            Simplifier::DouglasPeucker => simplify_pinned_dp(pinned, dp_tol, pool, &mut int.dp),
-            Simplifier::Visvalingam => {
-                simplify_pinned_vw(pinned, vw_area_threshold(dp_tol), pool, &mut int.vw)
-            }
+        let simplified = match policy.simplify {
+            Simplify::None => Some(pinned),
+            Simplify::Dp { tol } => simplify_pinned_dp(pinned, tol, pool, &mut int.dp),
+            Simplify::Vw { area_2x } => simplify_pinned_vw(pinned, area_2x, pool, &mut int.vw),
         };
         let Some(simplified) = simplified else {
             continue;
@@ -242,10 +240,8 @@ pub(in crate::geometry::poly) fn emit_cell<const G: u8>(
         // pinned window runs with a second DP at WINDOW_DP_TOL while
         // retaining source junctions. Window runs drop to 2-unit fidelity.
         // Cross-side seam drift is bounded by 2 zoom units (sub-pixel at
-        // render) instead of zero; the seam-window test budget matches. This runs for VW too because dp_tol controls this
-        // supplemental pass, not the selected primary simplifier. The strict
-        // gate stays dp_tol > WINDOW_DP_TOL; seam-deferral layers stay verbatim.
-        if dp_tol > WINDOW_DP_TOL {
+        // render) instead of zero; the seam-window test budget matches.
+        if policy.thin_window {
             let source_pins_z = if let Some(pins) = params.pins {
                 scratch.collect_source_pins_z(int, frame, shape, pins);
                 (!scratch.source_pins_z.is_empty()).then_some(&scratch.source_pins_z)
@@ -265,11 +261,11 @@ pub(in crate::geometry::poly) fn emit_cell<const G: u8>(
             shape_z = thinned;
         }
 
-        if dp_tol.get() > 0 {
+        if policy.convex_fast_path {
             match admit_convex(&shape_z, min_area) {
                 ConvexAdmission::Encode(encodable) => {
                     localize(encodable, frame.origin, int);
-                    emit_fragment(sink, frame.cell, &int.geom_buf);
+                    emit_fragment(sink, frame.cell, &int.tile_geom);
                     int.recycle_polygon(shape_z);
                     continue;
                 }
@@ -308,7 +304,7 @@ fn emit_normalized<const G: u8>(
         |int: &mut IntEmitScratch, shapes: &[Polygon<Zoom, Normalized>], sink: PyramidSink<'_>| {
             for tile_shape in shapes {
                 localize(Encodable::normalized(tile_shape), frame.origin, int);
-                emit_fragment(sink, frame.cell, &int.geom_buf);
+                emit_fragment(sink, frame.cell, &int.tile_geom);
             }
         };
     if !normalized
@@ -335,7 +331,7 @@ fn emit_normalized<const G: u8>(
     result
 }
 
-fn emit_fragment<const G: u8>(sink: PyramidSink<'_>, cell: Cell<G>, geom: &[u32]) {
+fn emit_fragment<const G: u8>(sink: PyramidSink<'_>, cell: Cell<G>, geom: &TileGeomBuf) {
     if !geom.is_empty() {
         sink(
             TileAddr {
@@ -343,7 +339,7 @@ fn emit_fragment<const G: u8>(sink: PyramidSink<'_>, cell: Cell<G>, geom: &[u32]
                 tx: cell.tx(),
                 ty: cell.ty(),
             },
-            geom,
+            geom.view(),
             PyramidEmitKind::Fragment,
         );
     }
@@ -598,69 +594,21 @@ fn admit_convex(polygon: &Polygon<Zoom, Draft>, min_area: Area) -> ConvexAdmissi
 }
 
 fn localize(tile_shape: Encodable<'_>, (ox, oy): (i32, i32), scratch: &mut IntEmitScratch) {
-    scratch.geom_buf.clear();
-    scratch.tile_points.clear();
-    scratch.tile_ranges.clear();
+    scratch.tile_geom.clear();
     let (outer, holes) = tile_shape.0.split_first().expect("encodable outer");
-    append_translated_ring(
-        outer,
-        ox,
-        oy,
-        RingRole::Outer,
-        &mut scratch.tile_points,
-        &mut scratch.tile_ranges,
-    );
-    if scratch.tile_ranges.is_empty() {
-        return;
+    let rings = std::iter::once((RingRole::Outer, outer))
+        .chain(holes.iter().map(|hole| (RingRole::Hole, hole)));
+    for (role, ring) in rings {
+        let points = &mut scratch.translated_ring;
+        points.clear();
+        points.extend(ring.iter().map(|p| (p.x - ox, p.y - oy)));
+        if points.first() != points.last()
+            && let Some(&first) = points.first()
+        {
+            points.push(first);
+        }
+        scratch.tile_geom.push_ring(role, points);
     }
-    for hole in holes {
-        append_translated_ring(
-            hole,
-            ox,
-            oy,
-            RingRole::Hole,
-            &mut scratch.tile_points,
-            &mut scratch.tile_ranges,
-        );
-    }
-
-    mvt::encode_polygon_ranges(
-        &mut scratch.geom_buf,
-        &scratch.tile_points,
-        &scratch.tile_ranges,
-    );
-}
-
-fn append_translated_ring(
-    contour: &Contour,
-    ox: i32,
-    oy: i32,
-    role: RingRole,
-    points: &mut Vec<(i32, i32)>,
-    ranges: &mut Vec<Range<usize>>,
-) {
-    debug_assert!(contour.len() >= 3);
-    // Positive shoelace renders clockwise in y-down tiles.
-    let start = points.len();
-    points.extend(contour.iter().map(|p| (p.x - ox, p.y - oy)));
-    if points[start..].first() != points[start..].last()
-        && let Some(&first) = points.get(start)
-    {
-        points.push(first);
-    }
-    let expected = role.orientation();
-    if polygon::should_reverse(signed_area_tile_2x(&points[start..]), expected) {
-        points[start..].reverse();
-    }
-    if points.len() >= start + 4 {
-        ranges.push(start..points.len());
-    } else {
-        points.truncate(start);
-    }
-}
-
-fn signed_area_tile_2x(ring: &[(i32, i32)]) -> Area2x {
-    polygon::signed_area_2x(ring.iter().copied())
 }
 
 #[cfg(test)]
@@ -669,7 +617,7 @@ pub(in crate::geometry::poly) fn encode_fixture(
     tx: u32,
     ty: u32,
     scratch: &mut IntEmitScratch,
-    sink: &mut dyn FnMut(u32, u32, &[u32]),
+    sink: &mut dyn FnMut(u32, u32, GeomView<'_>),
 ) {
     let polygon = Polygon::from_cleaned(Space::<Zoom>::new(), shape.clone());
     let origin = |t| i32::try_from(t).expect("fixture index fits") * TILE_EXTENT_I32;
@@ -678,8 +626,8 @@ pub(in crate::geometry::poly) fn encode_fixture(
         (origin(tx), origin(ty)),
         scratch,
     );
-    if !scratch.geom_buf.is_empty() {
-        sink(tx, ty, &scratch.geom_buf);
+    if !scratch.tile_geom.is_empty() {
+        sink(tx, ty, scratch.tile_geom.view());
     }
 }
 
@@ -697,7 +645,7 @@ mod tests {
         fixture, fragment_fixture, p, shape, xor_shapes_area,
     };
     use crate::geometry::poly::{RawPolygonFixture as Shape, RawPolygonFixtures as Shapes};
-    use crate::mvt::decode::polygon_rings;
+    use crate::test_support::polygon_rings;
 
     fn buffered_tile_rect(tx: u32, ty: u32) -> Rect<Zoom> {
         let grid = Grid::<0>::new();
@@ -741,7 +689,7 @@ mod tests {
         );
         let mut scratch = IntEmitScratch::new();
         localize(Encodable::normalized(&malformed), (0, 0), &mut scratch);
-        assert!(scratch.geom_buf.is_empty());
+        assert!(scratch.tile_geom.is_empty());
     }
 
     fn decoded_cycles(bufs: &[Vec<u32>]) -> Vec<Vec<(i32, i32)>> {
@@ -783,14 +731,14 @@ mod tests {
                 panic!("convex fixture must take the encoder bypass");
             };
             localize(encodable, (0, 0), &mut scratch);
-            let fast = vec![scratch.geom_buf.clone()];
+            let fast = vec![crate::test_support::view_words(scratch.tile_geom.view())];
 
             let mut normalized = Vec::new();
             normalize_into(&mut scratch, draft, Area::ZERO, &mut normalized);
             let mut normal = Vec::new();
             for shape in &normalized {
                 localize(Encodable::normalized(shape), (0, 0), &mut scratch);
-                normal.push(scratch.geom_buf.clone());
+                normal.push(crate::test_support::view_words(scratch.tile_geom.view()));
             }
             assert_eq!(decoded_cycles(&fast), decoded_cycles(&normal));
         }

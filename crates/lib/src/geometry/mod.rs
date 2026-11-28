@@ -12,6 +12,7 @@ pub mod polygon;
 pub mod projection;
 pub(crate) mod rotation;
 pub(crate) mod surface;
+pub(crate) mod tile_geom;
 pub mod tiles;
 
 /// OSM lines, points and polygons quantize on the profile's top-zoom grid

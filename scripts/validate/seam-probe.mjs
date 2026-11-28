@@ -66,8 +66,8 @@ let bytes = new Uint8Array(tile.data);
 if (bytes[0] === 0x1f && bytes[1] === 0x8b) bytes = gunzipSync(bytes);
 const vt = new VectorTile(new PbfReader(bytes));
 
-// Segments tagged with their ring index: merge_same_attr_geometries folds
-// adjacent same-attribute polygons into one multi-geometry feature at
+// Segments tagged with their ring index: assembly's same-attribute grouping
+// folds adjacent same-attribute polygons into one multi-geometry feature at
 // assemble time, so a cross-POLYGON seam usually lives between two rings of
 // the same feature - the pair unit is the ring, not the feature.
 function segmentsOfFeature(feat, ringBase) {

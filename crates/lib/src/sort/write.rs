@@ -6,16 +6,18 @@ use std::sync::atomic::AtomicUsize;
 /// The store creates this sink at its current next chunk id. Producers can
 /// share clones without constructing or initializing an allocator themselves.
 #[derive(Clone)]
-pub struct ChunkSink {
+pub struct ChunkSink<O: RecordOrder = ByteOrder> {
     tmp_dir: PathBuf,
     next_chunk_id: Arc<AtomicUsize>,
+    order: PhantomData<O>,
     compression: ChunkCompression,
 }
 
-impl ChunkSink {
+impl<O: RecordOrder> ChunkSink<O> {
     fn new(tmp_dir: PathBuf, next_chunk_id: usize, compression: ChunkCompression) -> Self {
         Self {
             tmp_dir,
+            order: PhantomData,
             next_chunk_id: Arc::new(AtomicUsize::new(next_chunk_id)),
             compression,
         }
@@ -39,7 +41,7 @@ impl ChunkSink {
 /// Buffered writer that accepts sort records, flushes sorted chunks to disk
 /// when the buffer exceeds the target size, and produces a `SortReader` for
 /// the merge phase.
-pub struct SortWriter {
+pub struct SortWriter<O: RecordOrder = ByteOrder> {
     tmp_dir: PathBuf,
     buffer: Vec<SortRecord>,
     buffer_bytes: usize,
@@ -47,10 +49,10 @@ pub struct SortWriter {
     chunk_paths: Vec<PathBuf>,
     compression: ChunkCompression,
     tally: RecordTally,
-    chunk_sink: ChunkSink,
+    chunk_sink: ChunkSink<O>,
 }
 
-impl SortWriter {
+impl<O: RecordOrder> SortWriter<O> {
     /// Create a new sort writer. `chunk_size_bytes` is the flush threshold in
     /// payload bytes plus record sizes. A `push` can overshoot by one record,
     /// and a flush retains the record vector's capacity for reuse.
@@ -104,7 +106,7 @@ impl SortWriter {
         }
 
         // Validate retained headers before deleting leftovers or writing new chunks.
-        let _ = SortReader::new(&chunk_paths, compression)?;
+        let _ = SortReader::<O>::new(&chunk_paths, compression)?;
 
         // Delete leftover chunks from a previous run. Scan beyond gaps to
         // catch stale chunks that would otherwise contaminate a later sort.
@@ -177,7 +179,7 @@ impl SortWriter {
     }
 
     /// Clone the store-owned sink for concurrent or direct chunk producers.
-    pub fn chunk_sink(&self) -> ChunkSink {
+    pub fn chunk_sink(&self) -> ChunkSink<O> {
         self.chunk_sink.clone()
     }
 
@@ -196,9 +198,9 @@ impl SortWriter {
 
     /// Flush the remaining buffer and return a `SortReader` for the k-way
     /// merge phase.
-    pub fn finish(mut self) -> Result<SortReader, ChunkStoreError> {
+    pub fn finish(mut self) -> Result<SortReader<O>, ChunkStoreError> {
         self.flush()?;
-        SortReader::new(&self.chunk_paths, self.compression)
+        SortReader::<O>::new(&self.chunk_paths, self.compression)
     }
 
     /// Read accessor for the temporary directory.
@@ -228,10 +230,15 @@ impl SortWriter {
         if self.buffer.is_empty() {
             return Ok(());
         }
-        sort_records_total(&mut self.buffer);
+        sort_records_total::<O>(&mut self.buffer);
         let chunk_no = self.chunk_sink.allocate_chunk_id();
-        let path =
-            write_partitioned_sort_chunk(&self.buffer, &self.tmp_dir, chunk_no, self.compression)?;
+        let path = write_partitioned_sort_chunk(
+            &self.buffer,
+            &self.tmp_dir,
+            chunk_no,
+            self.compression,
+            O::TAG,
+        )?;
 
         self.chunk_paths.push(path);
         self.buffer.clear();
@@ -260,8 +267,8 @@ pub fn write_sorted_chunk(
     path: &Path,
     compression: ChunkCompression,
 ) -> io::Result<()> {
-    sort_records_total(records);
-    write_chunk_records_presorted(records, path, compression)
+    sort_records_total::<ByteOrder>(records);
+    write_chunk_records_presorted(records, path, compression, ByteOrder::TAG)
 }
 
 /// Write arena-backed records as a sorted chunk file in the standard format.
@@ -276,8 +283,8 @@ pub fn write_sorted_payload_chunk(
     path: &Path,
     compression: ChunkCompression,
 ) -> io::Result<()> {
-    sort_payload_records_total(records, payload);
-    write_payload_chunk_records_presorted(records, payload, path, compression)
+    sort_payload_records_total::<ByteOrder>(records, payload);
+    write_payload_chunk_records_presorted(records, payload, path, compression, ByteOrder::TAG)
 }
 
 /// Write arena-backed records as partition-pure sorted chunk files.
@@ -285,18 +292,24 @@ pub fn write_sorted_payload_chunk(
 /// The chunk store provides a shared sink to direct producers. Returned paths
 /// are suitable for `SortWriter::adopt_chunk_files` on that store.
 #[hotpath::measure]
-pub fn write_partitioned_payload_chunks(
+pub fn write_partitioned_payload_chunks<O: RecordOrder>(
     records: &mut [PayloadRef],
     payload: &[u8],
-    sink: &ChunkSink,
+    sink: &ChunkSink<O>,
 ) -> io::Result<Vec<PathBuf>> {
     if records.is_empty() {
         return Ok(Vec::new());
     }
-    sort_payload_records_total(records, payload);
+    sort_payload_records_total::<O>(records, payload);
     let id = sink.allocate_chunk_id();
-    let path =
-        write_partitioned_payload_chunk(records, payload, &sink.tmp_dir, id, sink.compression)?;
+    let path = write_partitioned_payload_chunk(
+        records,
+        payload,
+        &sink.tmp_dir,
+        id,
+        sink.compression,
+        O::TAG,
+    )?;
     Ok(vec![path])
 }
 
@@ -338,10 +351,10 @@ impl CoalesceBuf {
 /// failed, no `finish` ever returns paths again. The verdict at `finish` is
 /// only sound once every producer has stopped appending: a writer still in
 /// flight could fail after the check.
-pub struct SpillCoalescer {
+pub struct SpillCoalescer<O: RecordOrder = ByteOrder> {
     buf: std::sync::Mutex<CoalesceBuf>,
     budget: usize,
-    sink: ChunkSink,
+    sink: ChunkSink<O>,
     paths: std::sync::Mutex<Vec<PathBuf>>,
     /// Fast discard hint for `append`; `failure` decides the verdict.
     failed: std::sync::atomic::AtomicBool,
@@ -358,7 +371,7 @@ enum SpillFailure {
     Reported,
 }
 
-impl SpillCoalescer {
+impl<O: RecordOrder> SpillCoalescer<O> {
     /// `budget` is the per-buffer flush threshold in payload bytes plus
     /// `size_of::<PayloadRef>()` per record. One buffer fills while each
     /// concurrent spill can hold a detached buffer until its write returns.
@@ -373,7 +386,7 @@ impl SpillCoalescer {
     /// equal-key run. Each write uses a 1 MiB file buffer and partition
     /// metadata. Compression adds at most 1 MiB of serialization staging
     /// plus the codec's block buffers per write.
-    pub fn new(sink: ChunkSink, budget: usize) -> Self {
+    pub fn new(sink: ChunkSink<O>, budget: usize) -> Self {
         Self {
             buf: std::sync::Mutex::new(CoalesceBuf::default()),
             budget,
@@ -501,8 +514,8 @@ mod resume_tests {
         let dir = tempfile::tempdir().expect("create tempdir");
 
         // Write checkpoint chunks and stale chunks to disk.
-        let mut writer =
-            SortWriter::new(dir.path(), 120, ChunkCompression::None).expect("sort test operation");
+        let mut writer = SortWriter::<ByteOrder>::new(dir.path(), 120, ChunkCompression::None)
+            .expect("sort test operation");
         for i in 0u64..300 {
             writer
                 .push(SortRecord {
@@ -516,7 +529,7 @@ mod resume_tests {
         let _ = writer.finish().expect("sort test operation");
 
         // Resume from checkpoint that keeps only first 2 chunks.
-        let resumed = SortWriter::resume(dir.path(), 120, 2, ChunkCompression::None)
+        let resumed = SortWriter::<ByteOrder>::resume(dir.path(), 120, 2, ChunkCompression::None)
             .expect("sort test operation");
         assert_eq!(resumed.chunk_count(), 2);
 
@@ -532,8 +545,8 @@ mod resume_tests {
         let dir = tempfile::tempdir().expect("create tempdir");
 
         // Create two chunks, then remove chunk_0001 to simulate corrupted checkpoint state.
-        let mut writer =
-            SortWriter::new(dir.path(), 120, ChunkCompression::None).expect("sort test operation");
+        let mut writer = SortWriter::<ByteOrder>::new(dir.path(), 120, ChunkCompression::None)
+            .expect("sort test operation");
         for i in 0u64..200 {
             writer
                 .push(SortRecord {
@@ -547,7 +560,7 @@ mod resume_tests {
         let missing_path = chunk_path_for_id(dir.path(), 1).expect("chunk 1 exists");
         std::fs::remove_file(missing_path).expect("sort test operation");
 
-        let err = SortWriter::resume(dir.path(), 120, 2, ChunkCompression::None)
+        let err = SortWriter::<ByteOrder>::resume(dir.path(), 120, 2, ChunkCompression::None)
             .err()
             .expect("resume should fail");
         assert_eq!(err.kind(), ChunkStoreErrorKind::Missing);
@@ -557,7 +570,7 @@ mod resume_tests {
     #[test]
     fn resume_on_empty_directory_produces_no_partitions() {
         let dir = tempfile::tempdir().expect("create tempdir");
-        let writer = SortWriter::resume(dir.path(), 1024, 0, ChunkCompression::None)
+        let writer = SortWriter::<ByteOrder>::resume(dir.path(), 1024, 0, ChunkCompression::None)
             .expect("sort test operation");
         assert_eq!(writer.chunk_count(), 0);
         let mut reader = writer.finish().expect("sort test operation");
@@ -569,8 +582,8 @@ mod resume_tests {
         let dir = tempfile::tempdir().expect("create tempdir");
 
         // Seed stale chunks from a previous interrupted run.
-        let mut seeded =
-            SortWriter::new(dir.path(), 120, ChunkCompression::None).expect("sort test operation");
+        let mut seeded = SortWriter::<ByteOrder>::new(dir.path(), 120, ChunkCompression::None)
+            .expect("sort test operation");
         for i in 0u64..200 {
             seeded
                 .push(SortRecord {
@@ -584,8 +597,9 @@ mod resume_tests {
         assert!(chunk_path_for_id(dir.path(), 0).is_some());
 
         // Empty-checkpoint resume should prune all stale chunks and start clean.
-        let mut resumed = SortWriter::resume(dir.path(), 120, 0, ChunkCompression::None)
-            .expect("sort test operation");
+        let mut resumed =
+            SortWriter::<ByteOrder>::resume(dir.path(), 120, 0, ChunkCompression::None)
+                .expect("sort test operation");
         assert_eq!(resumed.chunk_count(), 0);
         assert!(chunk_path_for_id(dir.path(), 0).is_none());
         assert!(chunk_path_for_id(dir.path(), 1).is_none());
@@ -609,15 +623,15 @@ mod resume_tests {
             .expect("test directory");
         let retained = multi_chunk_path(dir.path(), 0);
         let leftover = multi_chunk_path(dir.path(), 1);
-        fs::write(&retained, MULTI_CHUNK_MAGIC_LZ4).expect("write retained magic");
+        fs::write(&retained, b"ELVGSRL1").expect("write retained magic");
         fs::write(&leftover, b"leftover").expect("write leftover");
-        let error = SortWriter::resume(dir.path(), 1024, 1, ChunkCompression::None)
+        let error = SortWriter::<ByteOrder>::resume(dir.path(), 1024, 1, ChunkCompression::None)
             .err()
             .expect("compression mismatch");
         assert_eq!(error.kind(), ChunkStoreErrorKind::CompressionMismatch);
         assert!(leftover.exists());
         fs::write(&retained, b"short").expect("truncate retained chunk");
-        let error = SortWriter::resume(dir.path(), 1024, 1, ChunkCompression::None)
+        let error = SortWriter::<ByteOrder>::resume(dir.path(), 1024, 1, ChunkCompression::None)
             .err()
             .expect("corrupt retained header");
         assert_eq!(error.kind(), ChunkStoreErrorKind::Corrupt);
@@ -633,7 +647,8 @@ mod spill_tests {
     fn a_failed_chunk_write_is_reported_and_terminal() {
         let dir = tempfile::tempdir().expect("tempdir");
         let chunks = dir.path().join("chunks");
-        let writer = SortWriter::new(&chunks, 1 << 20, ChunkCompression::None).expect("writer");
+        let writer =
+            SortWriter::<ByteOrder>::new(&chunks, 1 << 20, ChunkCompression::None).expect("writer");
         let spill = SpillCoalescer::new(writer.chunk_sink(), 1);
         // The chunk directory is gone, so the budget-tripping write fails.
         fs::remove_dir_all(&chunks).expect("remove chunk dir");

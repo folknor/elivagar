@@ -190,6 +190,13 @@ simplifies to its two-sweep chord keeps the out-and-back stroke. A clipped
 piece emits only if it retains a nonzero edge after rescaling, so a chord
 whose endpoints round together emits nothing at that zoom.
 
+Below z14, the line merger sorts directed tile-local segments
+lexicographically by their coordinate sequences before deduplication and
+endpoint graph construction. If a segment and its reverse are both present,
+the least supplied direction survives. A segment supplied in only one
+direction retains that direction at deduplication. Chain traversal then
+uses endpoint coordinates and the canonical segment indices.
+
 For a fixed annotated base cycle, the choice of retained vertices is
 independent of where the source starts. The anchor search and
 Douglas-Peucker simplification use a canonical rotation ordered by
@@ -238,4 +245,12 @@ curve), and `sort/key.rs`.
 The integer polygon path tags base polygons, rectangles and vertex pins with
 their grid zoom. Quantization checks representability, and cells validate their
 zoom and indices before descent. Each cell rescales its base fragments to
-zoom coordinates and localizes them before emitting tile commands.
+zoom coordinates and localizes them into typed tile geometry. Polygon parts
+carry their outer or hole role. Line parts carry a flag at each endpoint
+that lands on the buffered tile rectangle after localization and
+consecutive duplicate removal. The flags apply at every zoom. Below z14
+any flagged endpoint prevents a join through that coordinate.
+
+Sort records store absolute tile-local coordinates and part descriptors.
+The MVT encoder converts those coordinates to deltas when it writes the
+tile.

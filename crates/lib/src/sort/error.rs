@@ -6,8 +6,10 @@ use std::{fmt, io};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ChunkStoreErrorKind {
-    /// A multi-chunk header names another compression algorithm.
+    /// A chunk header names another compression algorithm.
     CompressionMismatch,
+    /// A chunk header names another record order.
+    OrderMismatch,
     /// Duplicate chunk ids or an unsupported filename/split zoom.
     Stale,
     /// A required chunk is absent.

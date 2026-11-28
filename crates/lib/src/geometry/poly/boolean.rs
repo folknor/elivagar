@@ -306,7 +306,7 @@ pub(crate) fn is_nonzero_fixed_point<Sp: SpaceTag>(
     shape: &Polygon<Sp, Normalized>,
 ) -> bool {
     let mut normalized = Vec::new();
-    let draft = Polygon::copy_from_view(shape, scratch.overlay.contour_pool());
+    let draft = Polygon::copy_from_view(&shape.source_view(), scratch.overlay.contour_pool());
     normalize_into(scratch, draft, Area::ZERO, &mut normalized);
     let same = if let [rebuilt] = normalized.as_slice() {
         same_contours(shape, rebuilt)

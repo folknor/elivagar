@@ -421,6 +421,9 @@ corpus rotation. Policy v8 reserves `u64::MAX` for full-tile fill feature IDs,
 keeping them distinct from zero-based source-piece fragment IDs while
 preserving identical full-fill payloads for deduplication. Rebuild the artifact
 and adjudicate the new output before rotating the artifact-active corpus.
+Policy v11 stores typed geometry in sort records and compares equal-key
+records by logical fields. Ocean features with the same key and feature ID
+may be written in a different order within a tile.
 Artifact builds hash the opened shapefile and index buffers
 used by each pass, so replacing an input path during the build cannot attach
 another file's hash to the geometry.

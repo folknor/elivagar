@@ -5,15 +5,16 @@ use crate::geometry::projection::MercBbox;
 use crate::mvt;
 use crate::pipeline::{OceanMode, RunPlan};
 use crate::shortbread::AttrValue;
-use crate::sort::SortRecord;
+use crate::sort::{FeatureOrder, SortRecord};
 use crate::test_support::{test_resources, write_synthetic_pbf};
 use pbfhogg::block_builder::HeaderBuilder;
 use pbfhogg::writer::Compression as PbfCompression;
 use std::borrow::Cow;
 
-fn one_tile_sort_reader(chunks_dir: &std::path::Path) -> sort::SortReader {
-    let mut writer = sort::SortWriter::new(chunks_dir, 1024, sort::ChunkCompression::None)
-        .expect("create sort writer");
+fn one_tile_sort_reader(chunks_dir: &std::path::Path) -> sort::SortReader<FeatureOrder> {
+    let mut writer =
+        sort::SortWriter::<FeatureOrder>::new(chunks_dir, 1024, sort::ChunkCompression::None)
+            .expect("create sort writer");
     let attrs = [("kind", AttrValue::Str(Cow::Borrowed("city")), 0)];
     let feature =
         crate::wire_format::encode_feature_data(1, mvt::GeomType::Point, &[9, 0, 0], &attrs, 14);
@@ -31,8 +32,9 @@ fn tile_features_ordered_by_paint_rank() {
     let dir = tempfile::tempdir().expect("create sort directory");
     // A one-record budget forces each adversarial producer append into a separate
     // chunk, so this exercises both chunk sorting and the k-way merge.
-    let mut writer = sort::SortWriter::new(dir.path(), 1, sort::ChunkCompression::None)
-        .expect("create sort writer");
+    let mut writer =
+        sort::SortWriter::<FeatureOrder>::new(dir.path(), 1, sort::ChunkCompression::None)
+            .expect("create sort writer");
     let tile_id = TileId::at(10, 1, 1);
     let ranks = [5u8, 0, 3, 2];
     for (osm_id, rank) in ranks.into_iter().enumerate() {
@@ -40,7 +42,13 @@ fn tile_features_ordered_by_paint_rank() {
         writer
             .push(SortRecord {
                 key: sort::SortKey::new(tile_id, Layer::Land, rank),
-                data: Box::from([osm_id]),
+                data: crate::wire_format::encode_feature_data(
+                    u64::from(osm_id),
+                    mvt::GeomType::Point,
+                    &[9, 0, 0],
+                    &[],
+                    14,
+                ),
             })
             .expect("push rank-tagged record");
     }
@@ -49,8 +57,11 @@ fn tile_features_ordered_by_paint_rank() {
     grouped.begin_tile(tile_id).expect("open tile");
     let mut observed = Vec::new();
     for partition in reader.take_partitions() {
-        let mut reader = sort::SortPartitionReader::open(&partition, sort::ChunkCompression::None)
-            .expect("open sort partition");
+        let mut reader = sort::SortPartitionReader::<FeatureOrder>::open(
+            &partition,
+            sort::ChunkCompression::None,
+        )
+        .expect("open sort partition");
         while let Some(record) = reader.next().expect("read sorted record") {
             assert_eq!(record.key.tile(), tile_id);
             assert_eq!(record.key.layer(), Some(Layer::Land));

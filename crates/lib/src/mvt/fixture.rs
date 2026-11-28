@@ -267,17 +267,17 @@ pub(crate) fn parse_single_layer_single_feature(
 mod tests {
     use super::*;
     use crate::mvt::{
-        Feature, GeomType, LayerBuilder, Value, encode_linestring, encode_point, encode_tile,
+        FixtureFeature, FixtureLayer, GeomType, Value, encode_linestring, encode_point, encode_tile,
     };
 
     #[test]
     fn fixture_parser_supports_multi_layer_multi_feature_tiles() {
-        let mut layer_a = LayerBuilder::new("layer_a");
+        let mut layer_a = FixtureLayer::new("layer_a");
         let ka = layer_a.intern_key("kind");
         let va = layer_a.intern_value(Value::String("a".to_string()));
         let mut ga1 = Vec::new();
         encode_point(&mut ga1, 1, 2);
-        layer_a.add_feature(Feature {
+        layer_a.add_feature(FixtureFeature {
             id: Some(1),
             geom_type: GeomType::Point,
             geometry: ga1,
@@ -285,19 +285,19 @@ mod tests {
         });
         let mut ga2 = Vec::new();
         encode_point(&mut ga2, 3, 4);
-        layer_a.add_feature(Feature {
+        layer_a.add_feature(FixtureFeature {
             id: Some(2),
             geom_type: GeomType::Point,
             geometry: ga2,
             tags: vec![(ka, va)],
         });
 
-        let mut layer_b = LayerBuilder::new("layer_b");
+        let mut layer_b = FixtureLayer::new("layer_b");
         let kb = layer_b.intern_key("kind");
         let vb = layer_b.intern_value(Value::String("b".to_string()));
         let mut gb = Vec::new();
         encode_linestring(&mut gb, &[(0, 0), (8, 8)]);
-        layer_b.add_feature(Feature {
+        layer_b.add_feature(FixtureFeature {
             id: Some(3),
             geom_type: GeomType::LineString,
             geometry: gb,

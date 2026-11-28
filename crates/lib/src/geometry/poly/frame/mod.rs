@@ -15,6 +15,7 @@ use super::polygon::{Draft, Pinned, Polygon, Rect};
 use rustc_hash::FxHashSet;
 
 pub(crate) mod cell;
+pub(super) mod full;
 pub(crate) mod grid;
 
 mod sealed {

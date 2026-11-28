@@ -49,7 +49,7 @@ use crate::geometry::projection::MercBbox;
 use crate::ocean::OceanBand;
 use crate::provenance::{Effective, InputIdentity};
 use crate::shortbread;
-use crate::sort;
+use crate::sort::{self, FeatureOrder};
 use crate::tiling::ZoomRange;
 
 use pbfhogg::ElementReader;
@@ -861,7 +861,7 @@ fn process_pbf(
     config: &RunPlan,
     input: &PbfInput,
     phase_span: Option<PhaseSpan<'_>>,
-) -> Result<(PbfSource, Phase12Report, sort::SortWriter), PipelineError> {
+) -> Result<(PbfSource, Phase12Report, sort::SortWriter<FeatureOrder>), PipelineError> {
     // The cleanup must succeed: a partial one could leave an earlier run's
     // records beside the chunks this run writes, so a later resume would
     // read them as describing those chunks.
@@ -935,7 +935,7 @@ fn process_ocean(
     window: ZoomRange,
     data_bounds: &MercBbox,
     band: &OceanBand,
-    sort_writer: &mut sort::SortWriter,
+    sort_writer: &mut sort::SortWriter<FeatureOrder>,
 ) -> Result<Option<OceanReport>, PipelineError> {
     // Only the artifact-served run leaves tiles to someone else.
     let producer_band = matches!(ocean, ResolvedOcean::Artifact { .. }).then_some(band);
@@ -1041,7 +1041,7 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
             let pbf_chunks = resume.checkpoint.pbf.chunks;
             eprintln!("--- Skipping PBF phase ({pbf_chunks} chunks from checkpoint) ---");
             checkpoint::ChunkCompletion::clear(&config.tmp_dir)?;
-            let writer = sort::SortWriter::resume(
+            let writer = sort::SortWriter::<FeatureOrder>::resume(
                 &config.tmp_dir.join(SORT_CHUNKS_DIR),
                 resources.sort_chunk,
                 pbf_chunks,
@@ -1099,7 +1099,9 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
         let _wait = wait_span(&WAIT.sort_flush);
         sw.flush()?;
     }
-    let sort_chunks = sort_writer.as_ref().map(sort::SortWriter::chunk_count);
+    let sort_chunks = sort_writer
+        .as_ref()
+        .map(sort::SortWriter::<FeatureOrder>::chunk_count);
     if let Some(count) = sort_chunks {
         checkpoint::ChunkCompletion::new(count, ocean.chunks()).save(&config.tmp_dir)?;
     }
@@ -1115,7 +1117,7 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
         sw.finish()?
     } else {
         let _wait = wait_span(&WAIT.sort_open);
-        sort::SortReader::from_dir(
+        sort::SortReader::<FeatureOrder>::from_dir(
             &config.tmp_dir.join(SORT_CHUNKS_DIR),
             expected_sort_chunks,
             config.compress_sort_chunks,

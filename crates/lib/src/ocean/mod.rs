@@ -31,8 +31,5 @@ pub(crate) use key::OceanShapefileHashes;
 pub use key::{OceanArtifactKey, OceanSourceKey, ShapefilePair, Xxh128};
 pub(crate) use plan::{OceanPass, OceanPlan};
 #[cfg(test)]
-pub(crate) use policy::OCEAN_DP_TOL_PX;
-#[cfg(test)]
 pub use policy::OCEAN_POLICY_VERSION;
-pub(crate) use policy::OCEAN_VW_AREA_2X;
 pub(crate) use shapefile::ShapefileError;
