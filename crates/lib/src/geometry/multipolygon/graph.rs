@@ -11,6 +11,14 @@ type Vertex = (Position, i64);
 pub(super) struct Cycle {
     pub(super) points: Vec<Position>,
     pub(super) role: MemberRole,
+    /// Parity unit of the cycle when it resolves to an outer. A member that
+    /// closes on itself is a ring the mapper drew and is a unit alone. A
+    /// walked cycle shares its unit with every cycle of the same
+    /// vertex-biconnected block of its pass's chain graph: inside a block
+    /// the pairing of chains at a junction is the walk's choice, so only
+    /// parity over the block is independent of it. Two loops meeting at
+    /// one articulation node are separate blocks and keep their pairing.
+    pub(super) unit: usize,
 }
 
 struct Member {
@@ -58,12 +66,20 @@ pub(super) fn select(input: &[MemberWay], stats: &mut AssemblyStats) -> Vec<Cycl
         .collect();
     let mut pending = vec![true; members.len()];
     let mut cycles = Vec::new();
+    let mut units = 0;
     for by_id in [true, false] {
         for role in [MemberRole::Outer, MemberRole::Inner] {
-            run_pass(&members, &mut pending, Some(role), by_id, &mut cycles);
+            run_pass(
+                &members,
+                &mut pending,
+                Some(role),
+                by_id,
+                &mut units,
+                &mut cycles,
+            );
         }
     }
-    run_pass(&members, &mut pending, None, false, &mut cycles);
+    run_pass(&members, &mut pending, None, false, &mut units, &mut cycles);
     stats.unclosed_chains = pending.into_iter().filter(|&edge| edge).count() as u64;
     cycles.retain(|cycle| {
         let first = cycle.points[0];
@@ -104,6 +120,7 @@ fn run_pass(
     pending: &mut [bool],
     role: Option<MemberRole>,
     by_id: bool,
+    units: &mut usize,
     cycles: &mut Vec<Cycle>,
 ) {
     let mut adj = Adjacency::new();
@@ -125,7 +142,9 @@ fn run_pass(
             cycles.push(Cycle {
                 points: member.points[..member.points.len() - 1].to_vec(),
                 role: member.role,
+                unit: *units,
             });
+            *units += 1;
             pending[edge] = false;
         } else {
             adj.entry(a).or_default().insert(edge);
@@ -141,7 +160,9 @@ fn run_pass(
         let chains = contract(&adj, &endpoints, members);
         let drop = odd_remainder(&adj, &chains);
         if drop.is_empty() {
-            walk(&chains, role.is_none(), pending, cycles);
+            let (blocks, count) = blocks(&chains);
+            walk(&chains, &blocks, *units, role.is_none(), pending, cycles);
+            *units += count;
             break;
         }
         for edge in drop {
@@ -371,7 +392,100 @@ fn odd_remainder(adj: &Adjacency, chains: &[Chain]) -> Vec<usize> {
     edges
 }
 
-fn walk(chains: &[Chain], mixed: bool, pending: &mut [bool], cycles: &mut Vec<Cycle>) {
+/// Vertex-biconnected blocks of the contracted chain multigraph: the block
+/// index of every chain and the block count. A loop chain is a block alone,
+/// and parallel chains between two vertices share one.
+fn blocks(chains: &[Chain]) -> (Vec<usize>, usize) {
+    struct Frame {
+        at: Vertex,
+        parent_edge: Option<usize>,
+        next: usize,
+    }
+    let mut block = vec![usize::MAX; chains.len()];
+    let mut count = 0;
+    let mut adj: BTreeMap<Vertex, Vec<usize>> = BTreeMap::new();
+    for (index, chain) in chains.iter().enumerate() {
+        let [a, b] = chain.ends();
+        if a == b {
+            block[index] = count;
+            count += 1;
+        } else {
+            adj.entry(a).or_default().push(index);
+            adj.entry(b).or_default().push(index);
+        }
+    }
+    let mut disc: BTreeMap<Vertex, usize> = BTreeMap::new();
+    let mut low: BTreeMap<Vertex, usize> = BTreeMap::new();
+    let mut edges = Vec::new();
+    for &root in adj.keys() {
+        if disc.contains_key(&root) {
+            continue;
+        }
+        disc.insert(root, disc.len());
+        low.insert(root, disc[&root]);
+        let mut stack = vec![Frame {
+            at: root,
+            parent_edge: None,
+            next: 0,
+        }];
+        while let Some(frame) = stack.last_mut() {
+            let at = frame.at;
+            if let Some(&edge) = adj[&at].get(frame.next) {
+                frame.next += 1;
+                if Some(edge) == frame.parent_edge {
+                    continue;
+                }
+                let [a, b] = chains[edge].ends();
+                let next = if a == at { b } else { a };
+                if let Some(&seen) = disc.get(&next) {
+                    if seen < disc[&at] {
+                        edges.push(edge);
+                        let entry = low.get_mut(&at).expect("visited vertex");
+                        *entry = (*entry).min(seen);
+                    }
+                } else {
+                    edges.push(edge);
+                    let time = disc.len();
+                    disc.insert(next, time);
+                    low.insert(next, time);
+                    stack.push(Frame {
+                        at: next,
+                        parent_edge: Some(edge),
+                        next: 0,
+                    });
+                }
+            } else {
+                let done = stack.pop().expect("active DFS frame");
+                let Some(parent) = stack.last() else {
+                    continue;
+                };
+                let done_low = low[&done.at];
+                let entry = low.get_mut(&parent.at).expect("visited vertex");
+                *entry = (*entry).min(done_low);
+                if done_low >= disc[&parent.at] {
+                    let tree_edge = done.parent_edge.expect("DFS tree edge");
+                    while let Some(edge) = edges.pop() {
+                        block[edge] = count;
+                        if edge == tree_edge {
+                            break;
+                        }
+                    }
+                    count += 1;
+                }
+            }
+        }
+    }
+    (block, count)
+}
+
+fn walk(
+    chains: &[Chain],
+    blocks: &[usize],
+    base: usize,
+    mixed: bool,
+    pending: &mut [bool],
+    cycles: &mut Vec<Cycle>,
+) {
     let mut adj = Adjacency::new();
     let mut unused: BTreeSet<_> = (0..chains.len()).collect();
     for (edge, chain) in chains.iter().enumerate() {
@@ -404,6 +518,8 @@ fn walk(chains: &[Chain], mixed: bool, pending: &mut [bool], cycles: &mut Vec<Cy
             if let Some(split) = positions.get(&next).copied() {
                 let mut points = Vec::new();
                 let mut roles = 0;
+                // A simple cycle lies inside one block.
+                let unit = base + blocks[path[split].0];
                 for (edge, reverse) in path.drain(split..) {
                     let chain = &chains[edge];
                     if reverse {
@@ -419,6 +535,7 @@ fn walk(chains: &[Chain], mixed: bool, pending: &mut [bool], cycles: &mut Vec<Cy
                 cycles.push(Cycle {
                     points,
                     role: agreed_role(roles),
+                    unit,
                 });
             } else {
                 positions.insert(next, path.len());

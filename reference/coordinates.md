@@ -74,9 +74,16 @@ unspecified inferred roles. In the mixed-role pass, explicit role continuity
 takes precedence at a junction. Canonical chain order decides remaining
 ties, and the resulting cycle split can affect inferred roles.
 
-Cycles with the same role and a shared exact E7 position fill together by
-integer parity, even when their node ids differ. Two nested explicit outers
-that share a position can therefore make a shell with a hole. Integer
+Outer cycles fill by integer parity only within a parity unit: a member way
+that closes on itself is a unit alone, and walked cycles share a unit when
+they lie in one vertex-biconnected block of their pass's chain graph, where
+the pairing of chains at a junction is the walk's choice rather than the
+mapper's. Separate units are separate regions, so outers of one relation
+that overlap or nest both fill where they are drawn, as a nonzero renderer
+fills two overlapping polygons; they are not merged into one geometry, and
+the relation's area counts an overlap once per outer. Inner cycles with a
+shared exact E7 position fill together by integer parity, even when their
+node ids differ. Integer
 region containment assigns an inner to the smallest enclosing outer, or to
 multiple overlapping outers when their union encloses it. An inner that
 reaches past its outers stays a hole of the outers it overlaps while at

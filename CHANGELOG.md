@@ -17,15 +17,14 @@
   first visible zoom.
 
 - Multipolygon relations assemble by endpoint node identity with exact E7
-  salvage, and fill connected same-role networks by integer parity.
+  salvage, and fill connected inner networks and ambiguous outer junction
+  blocks by integer parity. Outer rings mapped as separate closed ways
+  fill where they overlap, even when they share nodes.
   World-winding relations and lift groups spanning a world are refused.
   The `multipolygon_` counters now include `duplicate_members`,
   `winding_relations`, and `unrepresentable_relations`.
-  `unclosed_chains` now counts unrecovered member edges. Outer rings of
-  one relation that share a node and overlap now cancel where they
-  overlap, as nested rings do in other OSM renderers, where both used to
-  fill. A member listed twice counts once, so a doubled hole is a hole
-  rather than fill.
+  `unclosed_chains` now counts unrecovered member edges. A member listed
+  twice counts once, so a doubled hole is a hole rather than fill.
 
 - Lines near a tile edge now also appear in the neighbouring tile's
   buffer, as polygons already did, so strokes join cleanly across tile

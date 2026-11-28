@@ -105,10 +105,33 @@ fn root(parents: &mut [usize], mut i: usize) -> usize {
     i
 }
 
+/// Parity networks. Outer cycles fill by parity only within their unit
+/// (see `Cycle::unit`), so outers the mapper drew as separate rings stay
+/// separate hosts and separate components even where they share nodes and
+/// overlap: they fill as a union where they are drawn, the way a nonzero
+/// renderer fills two overlapping polygons. Parity over every outer sharing
+/// a position used to cancel such overlaps, erasing for example the blocks
+/// relation 73804 maps both in its outline and as separate outers.
+///
+/// Inner cycles still join by any shared exact E7 position. Splitting them
+/// changes the subtraction, not only the fill: two nested inners sharing a
+/// vertex clip their annulus as one network but the whole larger ring as
+/// two, and an inner network that a shell mostly contains keeps its
+/// outside part empty where a separate piece outside the shell would be
+/// promoted to fill.
 fn networks(cycles: &[Cycle]) -> BTreeMap<usize, Vec<&Cycle>> {
     let mut parents: Vec<_> = (0..cycles.len()).collect();
     let mut seen = FxHashMap::default();
+    let mut units = FxHashMap::default();
     for (i, cycle) in cycles.iter().enumerate() {
+        if cycle.role == MemberRole::Outer {
+            if let Some(j) = units.insert(cycle.unit, i) {
+                let a = root(&mut parents, i);
+                let b = root(&mut parents, j);
+                parents[a.max(b)] = a.min(b);
+            }
+            continue;
+        }
         for &point in &cycle.points {
             if let Some(j) = seen.insert((cycle.role, point), i) {
                 let a = root(&mut parents, i);

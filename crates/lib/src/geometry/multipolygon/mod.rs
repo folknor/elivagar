@@ -10,9 +10,17 @@
 //!   is split by canonical chain order. Roles are assigned per cycle before
 //!   networks form, so that split can change inferred roles and the fill;
 //!   parity removes decomposition dependence only within a network.
-//! - Same-role cycles sharing an exact E7 position fill together by parity
-//!   even when their node ids differ, so a nested explicit outer touching
-//!   its host becomes a hole of it.
+//! - Outer rings fill by parity only within one parity unit: a member that
+//!   closes on itself, or one vertex-biconnected block of walked chains.
+//!   Separate units stay separate components, so overlapping or nested
+//!   outers both fill. Inside a block the input has lost which chains pair
+//!   at a junction, so two overlapping outers split into open ways that
+//!   cross at two shared nodes still cancel where they overlap.
+//! - Inner cycles sharing an exact E7 position fill together by parity even
+//!   when their node ids differ.
+//! - Overlapping outers are not merged into one geometry: a hole is cut only
+//!   from the outers it is assigned to, and a feature's area counts an
+//!   overlap once per outer.
 //! - Blank or conflicting cycles take containment depth from one
 //!   off-boundary sample on lifted Mercator cycles, before quantization.
 //! - World-winding relations and lift groups spanning a world or more are

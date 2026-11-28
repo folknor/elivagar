@@ -450,15 +450,51 @@ fn relation_with_only_inner_members_emits_nothing() {
 }
 
 #[test]
-fn coincident_corner_different_ids_share_a_network() {
+fn nested_outer_ring_touching_its_host_still_fills() {
     let ways = [
         rect(Outer, 1, 1000, 1000, 5500, 5500),
         ring(Outer, 2, &[(1000, 1000), (4500, 2500), (2500, 4500)]),
     ];
     let (components, _) = assembled(&ways);
-    assert_eq!(components.len(), 1);
-    assert!(!fill(&components, (2600, 2600)));
+    assert_eq!(components.len(), 2);
+    assert!(fill(&components, (2600, 2600)));
     assert!(fill(&components, (5000, 5000)));
+}
+
+#[test]
+fn overlapping_outer_rings_sharing_nodes_both_fill() {
+    // Relation 73804's shape: an outline and a block mapped as separate
+    // closed outers that share nodes and overlap.
+    let ways = [
+        rect(Outer, 1, 1000, 1000, 5000, 5000),
+        ring(
+            Outer,
+            2,
+            &[(1000, 1000), (3000, 1000), (6000, 3000), (3000, 6000)],
+        ),
+    ];
+    let (components, _) = assembled(&ways);
+    assert_eq!(components.len(), 2);
+    for p in [(2000, 1500), (3500, 3500), (4500, 4800), (5500, 3000)] {
+        assert!(fill(&components, p), "{p:?}");
+    }
+}
+
+#[test]
+fn two_loops_at_one_articulation_node_both_fill() {
+    // Two overlapping rings, each split into open ways at the shared node
+    // J = (1000, 1000) and one private node. The loops are separate blocks,
+    // so the overlap is not cancelled.
+    let ways = [
+        member(Outer, 1, 2, &[(1000, 1000), (5000, 1000), (5000, 5000)]),
+        member(Outer, 2, 1, &[(5000, 5000), (1000, 5000), (1000, 1000)]),
+        member(Outer, 1, 3, &[(1000, 1000), (3000, 2000), (6000, 2000)]),
+        member(Outer, 3, 1, &[(6000, 2000), (6000, 5500), (1000, 1000)]),
+    ];
+    let (components, _) = assembled(&ways);
+    assert!(fill(&components, (4500, 3000)));
+    assert!(fill(&components, (2000, 4000)));
+    assert!(fill(&components, (5500, 4000)));
 }
 
 #[test]
