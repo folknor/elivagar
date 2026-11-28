@@ -70,14 +70,6 @@ before any sort sees them. The order has to reach the sort key or the
 merge grouping, for example as a paint rank derived from the clamped
 `layer` value.
 
-## BUG-077 - water_polygons_labels advertises z4 in metadata but emits from z14
-
-`shortbread/mod.rs` declares `WaterPolygonsLabels` with `min_zoom = 4`,
-while its matcher floors every label at z14 with `zoom_floor(14)`. The
-archive metadata's vector_layers entry therefore claims z4-z14 for a layer
-that never has a feature below z14. Either the descriptor should say 14 or
-the descriptor's min_zoom should be derived from what its matcher can
-produce; changing it alters archive metadata and so the corpus contract.
 ---
 
 # Emission and lines

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The `vector_layers` metadata now advertises `water_polygons_labels`
+  from z14 and `water_lines_labels` from z12, the zooms their features
+  actually start at, rather than z4 and z9. An archive whose zoom range
+  ends below those floors no longer lists the layer. Tiles are unchanged.
+
 - `railway=rail` and `railway=narrow_gauge` zooms in `streets` now follow
   Shortbread 1.0: mainline track, with no or an empty `service` tag,
   appears from z8, and sidings, yards and spurs with a `service` value from

@@ -239,7 +239,8 @@ macro_rules! define_layers {
                 self.spec().tile_order
             }
 
-            /// Minimum zoom floor for features in this layer.
+            /// Minimum zoom floor for features in this layer, and the
+            /// `minzoom` the archive metadata advertises for it.
             pub const fn min_zoom(self) -> u8 {
                 self.spec().min_zoom
             }
@@ -341,14 +342,14 @@ define_layers! {
         paint_rank = None,
         descending_by = None;
     WaterPolygonsLabels, "water_polygons_labels",
-        tile_order = 1, min_zoom = 4, fanout_cap = false,
+        tile_order = 1, min_zoom = 14, fanout_cap = false,
         keep_subpixel_lines = false,
         polygon_min_area = Standard,
         accepts = [ClosedWay, MultiPolygon], polygon_point = Some(PolygonPointStrategy::Centroid),
         fields = [Kind, Name, NameEn, NameDe, WayArea],
         matcher = Matcher::Rows(
             TagMatcher::new(water::WATER_POLYGONS, Shape::Point)
-                .named().zoom_floor(14).way_area(),
+                .named().way_area(),
         ),
         paint_rank = None,
         descending_by = Some(AttrKey::WayArea);
@@ -364,14 +365,14 @@ define_layers! {
         paint_rank = None,
         descending_by = None;
     WaterLinesLabels, "water_lines_labels",
-        tile_order = 3, min_zoom = 9, fanout_cap = false,
+        tile_order = 3, min_zoom = 12, fanout_cap = false,
         keep_subpixel_lines = false,
         polygon_min_area = Standard,
         accepts = [OpenWay, ClosedWay], polygon_point = None,
         fields = [Kind, Tunnel, Bridge, Name, NameEn, NameDe],
         matcher = Matcher::Rows(
             TagMatcher::new(water::WATER_LINES, Shape::Line)
-                .named().zoom_floor(12).with_attrs(water::append_flags),
+                .named().with_attrs(water::append_flags),
         ),
         paint_rank = None,
         descending_by = None;

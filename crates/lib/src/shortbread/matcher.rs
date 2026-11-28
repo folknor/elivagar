@@ -57,7 +57,6 @@ pub(super) struct TagMatcher {
     shape: Shape,
     any_value: bool,
     require_name: bool,
-    min_zoom: u8,
     way_area: bool,
     attrs: Option<fn(&Tags<'_>, &mut MatchAttrs)>,
 }
@@ -69,7 +68,6 @@ impl TagMatcher {
             shape,
             any_value: false,
             require_name: false,
-            min_zoom: 0,
             way_area: false,
             attrs: None,
         }
@@ -84,12 +82,6 @@ impl TagMatcher {
     /// Require a nonempty name and append name attributes after kind.
     pub(super) const fn named(mut self) -> Self {
         self.require_name = true;
-        self
-    }
-
-    /// Raise the zoom floor when reusing another layer's classification.
-    pub(super) const fn zoom_floor(mut self, zoom: u8) -> Self {
-        self.min_zoom = zoom;
         self
     }
 
@@ -128,7 +120,10 @@ impl TagMatcher {
             };
             let matched = LayerMatch {
                 layer,
-                min_zoom: zoom.unwrap_or(layer.min_zoom()).max(self.min_zoom),
+                // The layer floor is also what the archive metadata
+                // advertises, so it clamps row zooms shared with a layer
+                // that starts lower (water labels reuse the water rows).
+                min_zoom: zoom.unwrap_or(layer.min_zoom()).max(layer.min_zoom()),
                 geom_expect,
                 paint_rank: 0,
                 attrs,
