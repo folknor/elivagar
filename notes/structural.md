@@ -43,10 +43,16 @@ Reported by every hunt.
   as its true area tends to zero. Use a translation-invariant edge integral.
 - The pre-quantization role inference sample can accept a crossing inner
   when its first off-boundary sample lies inside the shell.
-- `.plans/coordinate-integer/` is a stale tree copy that can pollute
-  repository-wide searches.
 - Record the refused-world-winding relation census on a planet build
   using `multipolygon_winding_relations`.
 - Closed-line simplification still chooses its Mercator start with
   `least_rotation`. Raw input also pins its source start by design because
   block-local pins cannot see junctions outside their own block.
+
+# Typed geometry scratch copies
+
+- The registered checkout at `.brokkr/typed-geometry/control/` and the
+  draft crate trees under `.plans/typed-geometry/brick2-draft/` and
+  `.plans/typed-geometry/brick4a-draft/` can surface duplicate source in
+  searches that include ignored paths. Check which artifacts the typed
+  geometry review still requires before removing these copies.
