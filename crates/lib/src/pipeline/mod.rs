@@ -1259,6 +1259,7 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
         report.stats.emit_resource_counters();
     }
     assembly.emit_diagnostics();
+    crate::telemetry::emit_fifo_drops();
     Ok(())
 }
 

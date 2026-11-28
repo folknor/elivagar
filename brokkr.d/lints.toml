@@ -41,7 +41,7 @@ message = "markers are reserved for PHASE12, OCEAN, SORT and ASSEMBLE START/END;
 
 [[textlint]]
 require_live_paths = true
-name = "marker-fifo-only-in-debug"
+name = "marker-fifo-only-in-telemetry"
 pattern = 'BROKKR_MARKER_FIFO'
 paths = ["crates/lib/src/**/*.rs", "crates/cli/src/**/*.rs"]
 exclude = ["crates/lib/src/telemetry/fifo.rs"]

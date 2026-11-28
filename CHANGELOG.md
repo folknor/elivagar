@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Sidecar marker and counter stamps are boot-clock microseconds since
+  process start, as brokkr's sidecar contract requires, instead of
+  monotonic time since the first FIFO open. Each line goes out in one
+  write of at most 512 bytes to a descriptor that must be a FIFO, and
+  undelivered lines are reported as the `sidecar_fifo_dropped_lines`
+  counter at the end of a successful run. The channel is Linux-only.
+
 - Tile generation carries typed geometry through sorting and assembly.
   The Denmark benchmark used less assembly time and allocated less memory.
   Equal-key features with the same ID can change order within a tile.

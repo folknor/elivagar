@@ -5,8 +5,11 @@
 //! use `{timestamp_us} @{name}={value}\n`. Brokkr drops counter lines whose
 //! value fails to parse as `i64`. The channel carries integers only.
 //!
-//! The FIFO protocol caches the descriptor by path in a `OnceLock` and opens
-//! it with `O_NONBLOCK`. An unset `BROKKR_MARKER_FIFO` silently disables writes.
+//! Stamps are boot-clock microseconds since process start, each line goes out
+//! in one non-blocking write, and undelivered lines are counted; the `fifo`
+//! module doc states the clock, delivery and host rules. An unset
+//! `BROKKR_MARKER_FIFO` silently disables writes, and the channel exists on
+//! Linux only.
 //!
 //! [`Phase`] defines the four phases of [`crate::pipeline::run`] (`PHASE12`,
 //! `OCEAN`, `SORT`, and `ASSEMBLE`) and their `_START` and `_END` markers.
@@ -34,4 +37,4 @@ pub(crate) use counters::{
     BUSY, BusyCounter, MULTIPOLYGON, OSM_LINE, OSM_POLYGON, RING_CAP, WAIT, emit_run_counters,
     layer_stats_enabled, reset_run_counters, wait_span,
 };
-pub(crate) use fifo::{Phase, emit_counter, emit_counter_u64, emit_counter_usize};
+pub(crate) use fifo::{Phase, emit_counter, emit_counter_u64, emit_counter_usize, emit_fifo_drops};

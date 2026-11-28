@@ -176,6 +176,7 @@ pub(crate) fn reset_run_counters() {
     MULTIPOLYGON.reset();
     OSM_POLYGON.reset();
     OSM_LINE.reset();
+    super::fifo::reset_fifo();
 }
 
 /// Drain accumulated stall, busy, ring-cap, multipolygon and OSM copy refusal
