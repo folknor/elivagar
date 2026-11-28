@@ -216,9 +216,9 @@ Reported by the relations hunter; narrowed after the graph and parity
 rewrite replaced the greedy chain joiner.
 
 Mechanism. Role inference for blank or conflicting cycles tests every such
-cycle against every other cycle with `ring_contains_ring`, which rescans
-coordinates for bboxes, boundary membership and point-in-polygon with no
-spatial rejection first. Host pairing is bbox-prefiltered but still tries
+cycle against every other cycle with `ring_contains_ring` after a linear bbox and
+longitude-extent prefilter; each call rescans the outer for boundary
+membership and point-in-polygon with no spatial index. Host pairing is bbox-prefiltered but still tries
 candidates linearly.
 
 Redesign. Cached ring bounds and area, a spatial index over candidate

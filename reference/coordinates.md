@@ -67,10 +67,18 @@ refused.
 Blank and conflicting cycle roles use containment depth on lifted Mercator
 coordinates before quantization. Each candidate pair aligns by the nearest
 whole-world bbox-centre shift. The containment test uses one off-boundary
-vertex or edge midpoint. It can misclassify crossing cycles. Member edges
-should meet only at endpoints and should avoid overlaps and retracing.
-Inputs that violate these conditions still produce deterministic fill, with
-unspecified inferred roles. In the mixed-role pass, explicit role continuity
+vertex or edge midpoint. Member edges should meet only at endpoints and
+should avoid overlaps and retracing, and no two cycles may cross, judged on
+the aligned lifted Mercator cycles the test reads. A crossing at a shared
+node, where the edges of two cycles alternate around it, violates this as
+much as a crossing through edge interiors, and projection can make cycles
+cross that do not cross with straight segments in longitude and latitude.
+Under this precondition any off-boundary point decides depth correctly.
+A crossing pair has no nesting depth that recovers the intended fill, so
+the test stays a single sample rather than a full crossing check: inputs
+that violate these conditions still produce deterministic fill, with
+unspecified inferred roles, and the integer half-area rule for inners does
+not repair them. In the mixed-role pass, explicit role continuity
 takes precedence at a junction. Canonical chain order decides remaining
 ties, and the resulting cycle split can affect inferred roles.
 

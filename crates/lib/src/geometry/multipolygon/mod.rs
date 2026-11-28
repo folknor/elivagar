@@ -3,7 +3,9 @@
 //!
 //! Stated limits:
 //! - Precondition: member edges meet only at member endpoints, do not
-//!   overlap, and no member retraces itself. Inputs that violate it still
+//!   overlap, no member retraces itself, and no two cycles cross on the
+//!   aligned lifted Mercator frame, including at a shared node where their
+//!   edges alternate. Inputs that violate it still
 //!   fill deterministically and independently of member order, but their
 //!   inferred roles are unspecified.
 //! - In the mixed-role pass, a junction that role continuity does not decide

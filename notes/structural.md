@@ -61,8 +61,6 @@ the path should resolve from the repository root.
   label area is that planar ring's, not the spherical cap it may bound (a
   constant-latitude loop measures zero). The caller needs an interior
   convention or should skip area for winding ways.
-- The pre-quantization role inference sample can accept a crossing inner
-  when its first off-boundary sample lies inside the shell.
 - Record the refused-world-winding relation census on a planet build
   using `multipolygon_winding_relations`.
 - Closed-line simplification still chooses its Mercator start with

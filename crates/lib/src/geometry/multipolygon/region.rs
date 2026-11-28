@@ -751,6 +751,16 @@ fn compose_outer(
 /// OSM rings one such point suffices; scanning every inner vertex against the
 /// entire outer would be quadratic in ring size. Repairing intersecting or
 /// coincident contours belongs to topology normalization.
+///
+/// The single sample is deliberate, not an approximation awaiting a full
+/// test. For simple noncrossing cycles in this aligned frame a tangential
+/// contact leaves the inner on one side, and with overlaps excluded an edge
+/// midpoint is off the shell even when every vertex touches it. A pair that
+/// crosses, through edge interiors or by alternating at a shared node, has
+/// no depth that recovers the intended fill: strict containment would turn
+/// a mostly-inside crossing ring into an overlapping outer instead of a
+/// hole, which is no better. Such input is outside the stated precondition
+/// and gets deterministic but unspecified roles.
 fn ring_contains_ring(outer: &[Point], inner: &[Point], shift: f64) -> bool {
     if outer.len() < 3 || inner.len() < 3 {
         return false;
