@@ -163,6 +163,19 @@ out are not attempted: they put the base world's vertices outside the
 overlay interval. Any other copy with a vertex outside that interval is
 refused and counted whole, even where its visible part is representable.
 
+That whole-copy refusal is the policy, a rendering limit rather than a
+pending fix. The lifted way is kept in f64 and each copy is shifted and
+then checked on its own, so a copy is lost only when one of its own
+vertices rounds outside the interval: a way reaching roughly 15 worlds
+beyond the world it is visible in. A lifted step is at most half a world,
+so that takes dozens of same-sense seam crossings, such as a line with a
+visible approach ending in a many-turn polar spiral. Rendering such a copy
+would need its geometry reduced before it enters the i32 engine, for
+example by clipping to a far window, which needs its own simplification
+and line-identity rules and a revisited shift cap; that is not done. For
+ways, the counters count attempted copies refused among the shifts within
+the cap, per layer match, not lost visible geometry.
+
 Lines clip in base space against each selected cell's closed buffered
 rectangle. A bounding box wholly inside the rectangle takes the direct path.
 A segment along a bound can emit on that bound, while a touch at a single

@@ -91,7 +91,12 @@ impl CopyReach {
 
 /// Copies beyond this many worlds put the base world's vertices (every lift
 /// starts there) outside the overlay interval of 16 worlds each way, so they
-/// are never representable and are not attempted.
+/// are never representable and are not attempted, and not counted. An
+/// attempted copy with any vertex rounding outside that interval is refused
+/// whole by its emitter: a deliberate rendering limit for ways reaching
+/// roughly 15 worlds beyond their visible world (the f64 lifted way is
+/// already the wide source, checked per copy after its shift). See
+/// reference/coordinates.md "Tile coordinates".
 const MAX_WAY_SHIFT: i64 = 17;
 
 /// Whole-world shifts of a lifted way whose copy meets the world under
@@ -935,6 +940,9 @@ fn emit_line_feature(
         piece,
         tile,
     } = &mut scratch.geometry;
+    // Whole-copy refusal is the policy even where the visible part fits:
+    // keeping it would need the copy reduced before the i32 engine, with
+    // its own simplification and line-identity rules (see MAX_WAY_SHIFT).
     if quantize_line(merc, preserve_vertex_mask, closed, start_required, base).is_err() {
         crate::telemetry::OSM_LINE
             .copy_unrepresentable
@@ -1019,7 +1027,9 @@ fn emit_line_feature(
 
 /// A polygon copy whose coordinates the integer engine cannot represent emits
 /// nothing and is counted; see `poly::frame::grid::Unrepresentable` for why that is a
-/// property of the input rather than of the z14 grid.
+/// property of the input rather than of the z14 grid. For ways this is the
+/// deliberate whole-copy limit described at `MAX_WAY_SHIFT`; relation
+/// component copies count here too.
 fn count_unrepresentable_copy() {
     crate::telemetry::OSM_POLYGON
         .copy_unrepresentable

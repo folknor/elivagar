@@ -38,15 +38,6 @@ Reported by every hunt.
 
 # Follow-ups from relation assembly
 
-- An out-of-interval vertex can suppress a visible way copy. Each world
-  copy (`way_world_shifts` in emit.rs) quantizes the whole lifted way, so
-  a way spanning roughly 15 or more worlds of longitude has copies refused
-  whole (`osm_line_copy_unrepresentable`, `osm_polygon_copy_unrepresentable`)
-  although their visible part fits. Keeping them needs a wide integer
-  source with a per-copy representability check, plus a way to render or
-  safely reduce a copy that still exceeds the overlay interval. Slicing per
-  world was refused: it changes simplification and line identity for every
-  crossing way.
 - Record the refused-world-winding relation census on a planet build
   using `multipolygon_winding_relations`.
 - Closed-line simplification still chooses its Mercator start with
