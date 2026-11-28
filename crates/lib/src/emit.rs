@@ -1109,7 +1109,7 @@ mod antimeridian_tests {
             pins.push(pins[0]);
             let coords: Vec<_> = ring.iter().map(crate::test_support::merc_as_e7).collect();
             let lift = geometry::multipolygon::lift_way(&coords, &mut ring, true);
-            assert!(lift.crosses && !lift.winds);
+            assert!(lift.crosses && lift.winding.is_none());
             let mut records = Vec::new();
             emit_match(
                 42,
@@ -1174,16 +1174,103 @@ mod antimeridian_tests {
             ring.push(ring[0]);
             let coords: Vec<_> = ring.iter().map(crate::test_support::merc_as_e7).collect();
             let lift = geometry::multipolygon::lift_way(&coords, &mut ring, true);
-            assert!(lift.crosses && lift.winds);
+            let winding = lift.winding.expect("the cycle winds the world");
+            assert!(lift.crosses);
+            assert_eq!(winding.worlds, 1);
             let anchor = (original.len() - start) % original.len();
+            assert_eq!(winding.start, anchor);
             let predecessor = (anchor + original.len() - 1) % original.len();
             assert!((ring[anchor].x - ring[predecessor].x).abs() > 0.5);
             assert!(ring.iter().all(|p| (0.0..=1.0).contains(&p.x)));
             assert!(line_is_closed(&ring));
-            let mut line = crate::geometry::line::BaseLine::default();
-            quantize_line(&ring, &[], true, false, &mut line).expect("representable way");
-            line.canonicalize_cycle();
-            assert_eq!(line.points.first(), line.points.last());
+        }
+    }
+
+    /// A ring winding the world draws as the open line it travels, closing
+    /// edge included, identically from every source start, never as the
+    /// lifted plane's chord back across the world.
+    #[test]
+    fn winding_closed_way_unrolls_to_the_line_it_travels() {
+        // Longitudes -170, -50, 70 at one latitude: every edge runs 120
+        // degrees east, so the real closing edge is 70 to 190.
+        let original = [
+            Point::new(10.0 / 360.0, 0.375),
+            Point::new(130.0 / 360.0, 0.375),
+            Point::new(250.0 / 360.0, 0.375),
+        ];
+        let m = LayerMatch {
+            layer: Layer::Boundaries,
+            min_zoom: 0,
+            geom_expect: GeomExpect::Line,
+            paint_rank: 0,
+            attrs: SmallVec::new(),
+        };
+        let ctx = EmitCtx {
+            window: ZoomRange::new(2, 2).expect("valid zoom range"),
+            fanout_caps: &[],
+            polygon_simplify_factor: 1.0,
+        };
+        let emit = |start: usize| {
+            let mut ring = original.to_vec();
+            ring.rotate_left(start);
+            ring.push(ring[0]);
+            let mut pins = vec![false; ring.len()];
+            // A closing-vertex pin folds into the first vertex.
+            *pins.last_mut().expect("closing vertex") = true;
+            let coords: Vec<_> = ring.iter().map(crate::test_support::merc_as_e7).collect();
+            let lift = geometry::multipolygon::lift_way(&coords, &mut ring, true);
+            let winding = lift.winding.expect("the cycle winds the world");
+            let (mut line, mut line_pins) = (Vec::new(), Vec::new());
+            geometry::multipolygon::unroll_winding(
+                &ring,
+                &pins,
+                winding,
+                false,
+                &mut line,
+                &mut line_pins,
+            );
+            assert_eq!(line.len(), original.len() + 1);
+            assert!(
+                line.windows(2)
+                    .all(|e| (e[1].x - e[0].x - 1.0 / 3.0).abs() < 1e-9)
+            );
+            assert!(!line_is_closed(&line));
+            let source_start = (original.len() - start) % original.len();
+            let expected_pins: Vec<bool> = (0..=original.len())
+                .map(|i| (source_start + i).is_multiple_of(original.len()))
+                .collect();
+            assert_eq!(line_pins, expected_pins, "start {start}");
+            let mut records = Vec::new();
+            emit_match(
+                42,
+                FeatureGeometry::Way {
+                    coords: &line,
+                    pins: &vec![false; line.len()],
+                    line_start_required: false,
+                    crosses_seam: false,
+                    line: &mut LineEmitScratch::new(),
+                    polygon: &mut PolygonEmitScratch::new(),
+                    fanout: &mut FanoutStats::new(),
+                },
+                &m,
+                &ctx,
+                &mut records,
+                &mut PointEmitScratch::new(),
+            )
+            .expect("emit winding line");
+            let mut records: Vec<_> = records.into_iter().map(|rec| (rec.key, rec.data)).collect();
+            records.sort_unstable();
+            records
+        };
+        let expected = emit(0);
+        let mut tiles: Vec<_> = expected.iter().map(|(key, _)| key.tile().coord()).collect();
+        tiles.sort_unstable();
+        tiles.dedup();
+        // Every column of the z2 row, the closing edge's x in 0.69..1.03
+        // included, appears once.
+        assert_eq!(tiles, vec![(2, 0, 1), (2, 1, 1), (2, 2, 1), (2, 3, 1)]);
+        for start in 1..original.len() {
+            assert_eq!(emit(start), expected, "rotated start {start}");
         }
     }
 }

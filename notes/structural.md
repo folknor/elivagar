@@ -38,12 +38,21 @@ Reported by every hunt.
 
 # Follow-ups from relation assembly
 
-- A closed way that winds the world (`lift.winds`) still gets
-  `area_sq_meters` in phase12 ways. `lift_way` closes it in the lifted plane
-  by an artificial edge back to the first lifted vertex, so its boundary
-  label area is that planar ring's, not the spherical cap it may bound (a
-  constant-latitude loop measures zero). The caller needs an interior
-  convention or should skip area for winding ways.
+- Way world-copy selection (`antimeridian_shifts_for_bbox` in emit.rs)
+  tries only shifts 0 and one world either way, from strict bbox tests. A
+  lifted way, winding or not, whose excursion reaches further than one
+  world from the base world loses that content, even at net winding one
+  (lifted longitudes -170 out to 550 and back to 190). A way ending at or
+  near x 0 or 1 gets no copy for the neighbouring tile's buffer, so the
+  buffer continuation across the seam is missing. Selection would need to
+  follow lifted extent and buffered coverage, and to bound pieces so a
+  distant vertex cannot make a visible copy unrepresentable.
+- A zero-net closed way lift spanning a world or more (out one world and
+  back) is not winding, so it still fills and measures as a planar ring
+  that can overlap its own world copies. Relations refuse that span; ways
+  do not. The exact half-world tie keeps its signed delta, so whether a
+  ring through the antimeridian winds can depend on whether a vertex is
+  written as +180 or -180.
 - Record the refused-world-winding relation census on a planet build
   using `multipolygon_winding_relations`.
 - Closed-line simplification still chooses its Mercator start with

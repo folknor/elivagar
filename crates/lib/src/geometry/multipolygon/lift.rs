@@ -24,14 +24,26 @@ fn step(from: i32, to: i32) -> i64 {
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct WayLift {
     pub(crate) crosses: bool,
-    pub(crate) winds: bool,
+    /// Set for a closed way whose cycle winds the world.
+    pub(crate) winding: Option<Winding>,
+}
+
+/// A closed way's net longitude winding, closing edge included.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Winding {
+    /// The least-rotation index the lift walked from.
+    pub(crate) start: usize,
+    /// Net whole worlds travelled round the cycle, never zero.
+    pub(crate) worlds: i64,
 }
 
 /// Lift a way's projected points by whole worlds from its E7 deltas, without
 /// moving any point: masks and the source start keep their indices. A closed
 /// way lifts from the least rotation of its E7 cycle, so a winding ring puts
 /// its discontinuity on the edge entering that start; its closing point is
-/// set to the lifted first point.
+/// set to the lifted first point. A winding ring has no planar interior and
+/// that closing edge is not one it travels: the caller reads `winding` and
+/// draws it as the open line [`unroll_winding`] builds.
 pub(crate) fn lift_way(coords: &[LatLonE7], points: &mut [Point], closed: bool) -> WayLift {
     debug_assert_eq!(coords.len(), points.len());
     let mut result = WayLift::default();
@@ -65,10 +77,48 @@ pub(crate) fn lift_way(coords: &[LatLonE7], points: &mut [Point], closed: bool) 
         previous = coords[i].lon;
     }
     if closed {
-        result.winds = world + step(previous, coords[start].lon) != 0;
+        let worlds = world + step(previous, coords[start].lon);
+        if worlds != 0 {
+            result.winding = Some(Winding { start, worlds });
+        }
         points[len] = points[0];
     }
     result
+}
+
+/// Unroll a lifted winding closed way into the open line it travels: from the
+/// canonical start round the cycle and back to that start shifted by the net
+/// worlds, so the closing edge is the real one rather than a chord back
+/// across the world. `points` and `pins` are the closed way as [`lift_way`]
+/// left it (closing point included). The closing vertex's pin folds into the
+/// first vertex, which both endpoints then carry. With `pin_source_start`
+/// the source's first vertex is pinned wherever the rotation puts it. For a
+/// fixed set of required vertices the result is independent of the source
+/// start.
+pub(crate) fn unroll_winding(
+    points: &[Point],
+    pins: &[bool],
+    winding: Winding,
+    pin_source_start: bool,
+    out_points: &mut Vec<Point>,
+    out_pins: &mut Vec<bool>,
+) {
+    debug_assert_eq!(points.len(), pins.len());
+    let len = points.len() - 1;
+    let pin = |i: usize| pins[i] || (i == 0 && (pins[len] || pin_source_start));
+    out_points.clear();
+    out_pins.clear();
+    for i in (winding.start..len).chain(0..winding.start) {
+        out_points.push(points[i]);
+        out_pins.push(pin(i));
+    }
+    let mut end = points[winding.start];
+    #[allow(clippy::cast_precision_loss)]
+    {
+        end.x += winding.worlds as f64;
+    }
+    out_points.push(end);
+    out_pins.push(pin(winding.start));
 }
 
 pub(super) struct Lifted {

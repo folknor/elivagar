@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- A closed way that winds the world no longer emits a fill, an interior
+  label or a `way_area` measured from the chord its lift closed it with;
+  those matches are refused and counted as
+  `osm_way_winding_interior_matches_refused`. Its lines draw the real
+  closing edge instead of retracing the way back across the world.
+
 - Boundary label `way_area` and its area-based minimum zoom integrate each
   ring edge exactly instead of with a midpoint rule. A ring lifted across
   the antimeridian measures the same as its unlifted copy, and thin rings

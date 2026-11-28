@@ -119,7 +119,7 @@ counter_group!(MultipolygonCounters, "multipolygon_" {
 });
 
 // OSM polygon copies refused because a vertex quantizes outside the overlay
-// engine's coordinate interval (pipeline/emit.rs). One count per
+// engine's coordinate interval (emit.rs). One count per
 // attempted world copy per layer match, not per source polygon: antimeridian
 // unwrapping follows each previous vertex without bound, so a path winding
 // round the globe many times can reach it. Before the refusal such a copy
@@ -131,6 +131,15 @@ counter_group!(OsmPolygonCounters, "osm_polygon_" {
 // One refusal per attempted OSM line world copy per layer match.
 counter_group!(OsmLineCounters, "osm_line_" {
     copy_unrepresentable,
+});
+
+// Layer matches dropped from closed ways that wind the world, one per
+// dropped match (a way losing a fill and a label counts two). Such a way has
+// no interior in the lifted plane, so every match that needs one - a polygon,
+// a centroid or point-on-surface label, an area rule - is refused before
+// area finalization; its line matches still emit.
+counter_group!(OsmWayCounters, "osm_way_" {
+    winding_interior_matches_refused,
 });
 
 // Phase12 work spans cover node-block processing, per-way plan building,
@@ -167,6 +176,9 @@ pub(crate) static OSM_POLYGON: OsmPolygonCounters = OsmPolygonCounters::new();
 /// Process-global OSM line refusal tallies; drained with [`WAIT`].
 pub(crate) static OSM_LINE: OsmLineCounters = OsmLineCounters::new();
 
+/// Process-global OSM way interior refusal tallies; drained with [`WAIT`].
+pub(crate) static OSM_WAY: OsmWayCounters = OsmWayCounters::new();
+
 /// Discard totals left by a previous failed run before starting the next one.
 /// Pipeline runs must be sequential because these accumulators are shared.
 pub(crate) fn reset_run_counters() {
@@ -176,6 +188,7 @@ pub(crate) fn reset_run_counters() {
     MULTIPOLYGON.reset();
     OSM_POLYGON.reset();
     OSM_LINE.reset();
+    OSM_WAY.reset();
     super::fifo::reset_fifo();
 }
 
@@ -189,6 +202,7 @@ pub(crate) fn emit_run_counters() {
     MULTIPOLYGON.drain(emit_counter_u64);
     OSM_POLYGON.drain(emit_counter_u64);
     OSM_LINE.drain(emit_counter_u64);
+    OSM_WAY.drain(emit_counter_u64);
 }
 
 /// RAII guard timing one interval. On drop it adds elapsed nanoseconds to the

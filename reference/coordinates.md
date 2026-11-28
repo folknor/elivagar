@@ -62,7 +62,7 @@ cannot represent a lifted vertex or aligned region, the whole relation is
 refused and counted in `multipolygon_unrepresentable_relations`. A refused
 relation is absent from every relation-fed layer; the ocean path does not
 use relation assembly and is unaffected. Winding closed ways are not
-refused.
+refused as lines; their interior-dependent matches are (see below).
 
 Blank and conflicting cycle roles use containment depth on lifted Mercator
 coordinates before quantization. Each candidate pair aligns by the nearest
@@ -134,8 +134,9 @@ let `ts = 4096 << (14 - z)` and `b = 128 << (14 - z)`. The inclusive
 indices are `(min - b - 1).div_euclid(ts)` through
 `(max + b).div_euclid(ts)`, intersected with the world's tile indices.
 An empty intersection on either axis covers no tiles. Ways emit only their
-unshifted copy and the copies shifted one world width either way, so an
-unwrapped way winding further than that loses the content beyond them.
+unshifted copy and the copies shifted one world width either way, so the
+content of a lifted way reaching further than that from the base world is
+lost.
 
 Lines clip in base space against each selected cell's closed buffered
 rectangle. A bounding box wholly inside the rectangle takes the direct path.
@@ -222,9 +223,15 @@ cannot see junctions with ways in other blocks, so on that path a closed
 line also requires its source start,
 which makes raw-input output start-dependent by construction. A closed way
 crossing the antimeridian lifts from the least rotation of its E7 cycle,
-ordered by (longitude, latitude). A winding closed way puts its unavoidable
-discontinuity on the edge entering that canonical start and keeps its
-closing vertex equal to its first.
+ordered by (longitude, latitude). A winding closed way, whose cycle
+travels a net nonzero number of worlds, bounds no planar region. Its
+polygon, centroid, point-on-surface and area-rule matches are refused,
+one count per match in `osm_way_winding_interior_matches_refused`, so it
+gets no fill, no interior label and no `way_area`. Its line matches draw
+the open line it travels: from the canonical start round the cycle to that
+start shifted by the net worlds, the real closing edge included. Its pins
+rotate with it, the closing vertex's pin folds into the first vertex, and
+on the block-local path the source start is pinned wherever it lands.
 
 The same surviving source position in the same world copy and tile encodes
 to the same integer pair across layers and geometry kinds. Pins,

@@ -202,6 +202,18 @@ impl Hits {
     pub(crate) fn finish_without_area(self) -> SmallVec<[LayerMatch; 4]> {
         self.finish(|| unreachable!("an area rule matched an element without area"))
     }
+
+    /// Finish an element that is a line only: a closed way winding the
+    /// world, which has no interior. Every hit with a pending area rule or a
+    /// geometry other than a line is dropped; returns the kept matches and
+    /// how many were dropped.
+    pub(crate) fn finish_line_only(mut self) -> (SmallVec<[LayerMatch; 4]>, u64) {
+        let before = self.0.len();
+        self.0
+            .retain(|hit| hit.area_rule.is_none() && hit.matched.geom_expect == GeomExpect::Line);
+        let dropped = u64::try_from(before - self.0.len()).expect("hit count fits u64");
+        (self.finish_without_area(), dropped)
+    }
 }
 
 /// Apply the boundary label attributes and zoom policy that depend on area.
@@ -328,6 +340,29 @@ fn check_match(matched: &LayerMatch, geom_type: OsmGeomType) {
         recovered.unwrap_or(0),
         "{name} paint rank differs from its attributes"
     );
+}
+
+#[cfg(test)]
+#[test]
+fn finishing_line_only_drops_interior_matches_without_measuring() {
+    let matched = |layer, geom_expect| LayerMatch {
+        layer,
+        min_zoom: 0,
+        geom_expect,
+        paint_rank: 0,
+        attrs: SmallVec::new(),
+    };
+    let mut hits = Hits::new();
+    hits.push(matched(Layer::Boundaries, GeomExpect::Line));
+    hits.push(matched(Layer::WaterPolygons, GeomExpect::Polygon));
+    hits.push_pending(
+        matched(Layer::BoundaryLabels, GeomExpect::PolygonPointOnSurface),
+        AreaRule::BoundaryLabel(AdminLevel::Country),
+    );
+    let (kept, dropped) = hits.finish_line_only();
+    assert_eq!(dropped, 2);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].layer, Layer::Boundaries);
 }
 
 #[cfg(test)]

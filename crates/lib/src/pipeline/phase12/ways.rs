@@ -679,15 +679,53 @@ fn process_planned_way_into(
     );
     let lift = geometry::multipolygon::lift_way(&coords_e7, &mut acc.merc, is_closed);
 
-    {
+    // Injected pins are global: a closed way start shared by another way
+    // occurs twice outside closure positions and is pinned. Block-local
+    // detection cannot vouch for it.
+    let mut line_start_required = is_closed && matches!(ctx.pins, PinSource::BlockLocal);
+    let mut crosses_seam = lift.crosses;
+    let unrolled_points;
+    let unrolled_pins;
+    let (merc, pins, matches) = if let Some(winding) = lift.winding {
+        // A ring winding the world bounds no planar region, so its area,
+        // fill and interior labels are undefined: those matches are refused
+        // and counted, and the way draws as the open line it travels.
+        let (matches, refused) = hits.finish_line_only();
+        crate::telemetry::OSM_WAY
+            .winding_interior_matches_refused
+            .fetch_add(refused, std::sync::atomic::Ordering::Relaxed);
+        let (mut points, mut mask) = (Vec::new(), Vec::new());
+        geometry::multipolygon::unroll_winding(
+            &acc.merc,
+            &preserve_vertex_mask,
+            winding,
+            line_start_required,
+            &mut points,
+            &mut mask,
+        );
+        unrolled_points = points;
+        unrolled_pins = mask;
+        // The unrolled line starts at the canonical vertex and its endpoints
+        // differ by whole worlds, so it is an open line already in canonical
+        // form, with the source start pinned in its mask.
+        line_start_required = false;
+        crosses_seam = false;
+        (
+            unrolled_points.as_slice(),
+            unrolled_pins.as_slice(),
+            matches,
+        )
+    } else {
         let merc = acc.merc.as_slice();
-
         let matches = if is_closed {
             hits.finish(|| geometry::polygon::area_sq_meters(merc))
         } else {
             hits.finish_without_area()
         };
+        (merc, preserve_vertex_mask.as_slice(), matches)
+    };
 
+    {
         let emit_ctx = EmitCtx {
             window: ctx.window,
             fanout_caps: ctx.fanout_caps,
@@ -698,13 +736,10 @@ fn process_planned_way_into(
             emit_match(
                 osm_id,
                 FeatureGeometry::Way {
-                    crosses_seam: lift.crosses || lift.winds,
+                    crosses_seam,
                     coords: merc,
-                    pins: &preserve_vertex_mask,
-                    // Injected pins are global: a closed way start shared by
-                    // another way occurs twice outside closure positions and
-                    // is pinned. Block-local detection cannot vouch for it.
-                    line_start_required: is_closed && matches!(ctx.pins, PinSource::BlockLocal),
+                    pins,
+                    line_start_required,
                     line: &mut acc.line_emit,
                     polygon: &mut acc.polygon_emit,
                     fanout: &mut acc.fanout,
