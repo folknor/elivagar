@@ -167,8 +167,17 @@ fn has_tag(case: &[Tag<'_>], key: &str, value: &str) -> bool {
     case.iter().any(|(k, v)| *k == key && v.as_ref() == value)
 }
 
-/// The one sample-schema zoom override the profile deliberately does not
-/// follow. The sample gives water_polygons_labels the `water_zoom_overrides`
+/// The sample-schema zoom overrides the profile deliberately does not
+/// follow.
+///
+/// The sample puts `rail` and `narrow_gauge` with a non-empty `service` at
+/// z8 and the rest at z10. Shortbread 1.0 says the opposite in plain words,
+/// "ways with service=* on zoom level 10+, other ways on zoom level 8+",
+/// and the Shortbread authors' Tilemaker profile implements that reading,
+/// so the profile follows the text: missing or empty service z8, any other
+/// value z10.
+///
+/// The sample also gives water_polygons_labels the `water_zoom_overrides`
 /// anchor it shares with water_polygons, where it raises dock and canal from
 /// the z4 default to z10; on the label layer, default z14, the same anchor
 /// lowers them to z10 instead. Shortbread 1.0 states no zoom for this layer
@@ -176,9 +185,16 @@ fn has_tag(case: &[Tag<'_>], key: &str, value: &str) -> bool {
 /// the profile floors every water polygon label at z14. Every other override
 /// is followed as written, Shortbread 1.0 agreeing with the sample on link
 /// roads, sand and beach, and capitals of every settlement place.
-fn expected_zoom(layer: Layer, zoom: u8) -> u8 {
+fn expected_zoom(layer: Layer, zoom: u8, case: &[Tag<'_>]) -> u8 {
+    let rail_kind = has_tag(case, "railway", "rail") || has_tag(case, "railway", "narrow_gauge");
     match layer {
         Layer::WaterPolygonsLabels => 14,
+        Layer::Streets if rail_kind => {
+            let service = case
+                .iter()
+                .any(|(k, v)| *k == "service" && !v.as_ref().is_empty());
+            if service { 10 } else { 8 }
+        }
         _ => zoom,
     }
 }
@@ -208,7 +224,7 @@ fn check_zoom_overrides(layer: Layer, geom: OsmGeomType, min_zoom: &Value, inclu
             let hit = require_layer_match(layer, geom, &case, area);
             assert_eq!(
                 hit.min_zoom,
-                expected_zoom(layer, zoom),
+                expected_zoom(layer, zoom, &case),
                 "{layer:?} {geom:?}: {case:?}",
             );
         }

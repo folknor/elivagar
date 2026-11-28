@@ -191,12 +191,14 @@ fn street_match(tags: &Tags<'_>) -> Option<(StreetKind, u8)> {
             ("railway", "monorail", (Road(C::Monorail), 10)),
         ],
     )?;
-    // The z8 service override applies to both rail kinds with a non-empty
-    // service value. Empty and missing service follow the z10 rule.
+    // Shortbread 1.0 for rail and narrow_gauge: "ways with service=* on
+    // zoom level 10+, other ways on zoom level 8+". Mainline track, with
+    // service missing or empty, starts at z8; sidings, yards and spurs keep
+    // the table's z10. Planetiler's sample schema inverts this; the spec
+    // text and the Shortbread authors' Tilemaker profile do not, and the
+    // text is followed.
     if matches!(kind, Road(C::Rail | C::NarrowGauge))
-        && tags
-            .get("service")
-            .is_some_and(|service| !service.is_empty())
+        && tags.get("service").is_none_or(str::is_empty)
     {
         zoom = 8;
     }

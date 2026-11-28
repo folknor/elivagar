@@ -1300,6 +1300,15 @@ fn check_spec_matches(
         let hit = hits.remove(index);
         let context = format!("{context} {layer_name}");
         if let Some(zoom) = spec_zoom(&output["min_zoom"]) {
+            let zoom = match (name, layer) {
+                // Shortbread 1.0: rail and narrow_gauge "ways with service=*
+                // on zoom level 10+, other ways on zoom level 8+". The
+                // examples follow Planetiler's sample schema, which inverts
+                // the two; the profile follows the spec text.
+                ("rail with service", Layer::Streets) => 10,
+                ("narrow_gauge without service", Layer::Streets) => 8,
+                _ => zoom,
+            };
             assert_eq!(hit.min_zoom, zoom, "{context}: minimum zoom");
         }
         if let Some(geometry) = output["geometry"].as_str() {
@@ -1745,7 +1754,7 @@ fn test_specific_tag_rows_fall_through_and_keep_priority() {
             OsmGeomType::OpenWay,
             Layer::Streets,
             "rail",
-            10,
+            8,
         ),
         (
             &[
@@ -1756,7 +1765,7 @@ fn test_specific_tag_rows_fall_through_and_keep_priority() {
             OsmGeomType::OpenWay,
             Layer::Streets,
             "rail",
-            8,
+            10,
         ),
         (
             &[
@@ -1767,28 +1776,28 @@ fn test_specific_tag_rows_fall_through_and_keep_priority() {
             OsmGeomType::OpenWay,
             Layer::Streets,
             "narrow_gauge",
-            8,
+            10,
         ),
         (
             &[("railway", "narrow_gauge")],
             OsmGeomType::OpenWay,
             Layer::Streets,
             "narrow_gauge",
-            10,
+            8,
         ),
         (
             &[("railway", "narrow_gauge"), ("service", "")],
             OsmGeomType::OpenWay,
             Layer::Streets,
             "narrow_gauge",
-            10,
+            8,
         ),
         (
             &[("railway", "rail"), ("service", "")],
             OsmGeomType::OpenWay,
             Layer::Streets,
             "rail",
-            10,
+            8,
         ),
         (
             &[("aeroway", "gate"), ("railway", "tram")],

@@ -59,15 +59,6 @@ needs a source-closure input beside `OsmGeomType`, threaded to both the
 area-tag rule in `match_element` and the boundaries matcher's `own_line`
 check (which must keep a boundary relation's line on such a member).
 
-## BUG-074 - The railway table in the spec-divergence note misstates narrow_gauge with service
-
-`notes/website-spec-divergences.md` gives elivagar z10 for `narrow_gauge`
-with `service=*`, but `streets.rs` `street_match` moves both rail and
-narrow_gauge with a non-empty `service` to z8, so that cell should read z8.
-The note also predates the ruling that the Shortbread 1.0 text wins over
-the sample schema; its "match Planetiler" decision for the inverted rail
-zooms has not been re-read against that ruling.
-
 ## BUG-075 - water_lines is not ordered by the OSM layer tag
 
 Shortbread 1.0 says `water_lines` features are sorted by their OSM `layer`

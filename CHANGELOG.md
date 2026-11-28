@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- `railway=rail` and `railway=narrow_gauge` zooms in `streets` now follow
+  Shortbread 1.0: mainline track, with no or an empty `service` tag,
+  appears from z8, and sidings, yards and spurs with a `service` value from
+  z10. The two were inverted, as in Planetiler's sample schema.
+
 - Three zooms now follow Shortbread 1.0. `motorway_link` and
   `trunk_link` appear in `streets` with their parent road, from z5 and z6
   rather than z9. `natural=sand` and `natural=beach` appear in `land` from
