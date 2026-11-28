@@ -98,6 +98,80 @@ counter_group!(RingCapCounters, "ring_cap_" {
     pieces,
 });
 
+// Rect-cut routes of the polygon pyramid (geometry/poly/clip_rect.rs), one
+// count per shape visit, kept apart for the two producers so a computed-ocean
+// run can tell its ocean cuts from its OSM ones. skip: bbox outside the rect;
+// identity: bbox inside; fast: the half-plane clip handled it; refused_*: the
+// exact boolean ran because the crossing walk could not pair (chain), the snap
+// certificate refused a rounded pass (snap), or several outers kept a hole
+// (split_holes). The fallback rate of real cuts is refused over fast plus
+// refused. Ring-cap partitions and the ocean data-rect clip call the boolean
+// directly and are not counted here.
+counter_group!(RectClipOsmCounters, "rect_clip_osm_" {
+    skip,
+    identity,
+    fast,
+    refused_chain,
+    refused_snap,
+    refused_split_holes,
+});
+
+counter_group!(RectClipOceanCounters, "rect_clip_ocean_" {
+    skip,
+    identity,
+    fast,
+    refused_chain,
+    refused_snap,
+    refused_split_holes,
+});
+
+macro_rules! add_rect_clip {
+    ($group:expr, $tally:expr) => {{
+        let t = $tally;
+        for (counter, value) in [
+            (&$group.skip, t.skip),
+            (&$group.identity, t.identity),
+            (&$group.fast, t.fast),
+            (&$group.refused_chain, t.refused_chain),
+            (&$group.refused_snap, t.refused_snap),
+            (&$group.refused_split_holes, t.refused_split_holes),
+        ] {
+            if value > 0 {
+                counter.fetch_add(value, Ordering::Relaxed);
+            }
+        }
+    }};
+}
+
+/// Which producer ran a pyramid emission.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PyramidProducer {
+    Osm,
+    Ocean,
+}
+
+/// Add one emission's pyramid stats to the run totals. Only nonzero fields
+/// touch the shared atomics.
+pub(crate) fn record_pyramid_stats(
+    producer: PyramidProducer,
+    stats: crate::geometry::poly::pyramid::PyramidStats,
+) {
+    if stats.ring_cap_partitions > 0 {
+        RING_CAP
+            .partitions
+            .fetch_add(stats.ring_cap_partitions, Ordering::Relaxed);
+    }
+    if stats.ring_cap_pieces > 0 {
+        RING_CAP
+            .pieces
+            .fetch_add(stats.ring_cap_pieces, Ordering::Relaxed);
+    }
+    match producer {
+        PyramidProducer::Osm => add_rect_clip!(RECT_CLIP_OSM, stats.rect_clip),
+        PyramidProducer::Ocean => add_rect_clip!(RECT_CLIP_OCEAN, stats.rect_clip),
+    }
+}
+
 // Relation assembly salvage and refusals (geometry/multipolygon/).
 // `unclosed_chains` counts member edges still unrecovered after the
 // mixed-role pass, `degenerate_rings` selected cycles with fewer than 3
@@ -167,6 +241,12 @@ pub(crate) static BUSY: BusyCounters = BusyCounters::new();
 /// `pieces` counts the resulting pieces.
 pub(crate) static RING_CAP: RingCapCounters = RingCapCounters::new();
 
+/// Process-global rect-cut route tallies of OSM polygons; drained with [`WAIT`].
+pub(crate) static RECT_CLIP_OSM: RectClipOsmCounters = RectClipOsmCounters::new();
+
+/// Process-global rect-cut route tallies of ocean polygons; drained with [`WAIT`].
+pub(crate) static RECT_CLIP_OCEAN: RectClipOceanCounters = RectClipOceanCounters::new();
+
 /// Process-global multipolygon salvage tallies; drained with [`WAIT`].
 pub(crate) static MULTIPOLYGON: MultipolygonCounters = MultipolygonCounters::new();
 
@@ -185,6 +265,8 @@ pub(crate) fn reset_run_counters() {
     WAIT.reset();
     BUSY.reset();
     RING_CAP.reset();
+    RECT_CLIP_OSM.reset();
+    RECT_CLIP_OCEAN.reset();
     MULTIPOLYGON.reset();
     OSM_POLYGON.reset();
     OSM_LINE.reset();
@@ -192,13 +274,15 @@ pub(crate) fn reset_run_counters() {
     super::fifo::reset_fifo();
 }
 
-/// Drain accumulated stall, busy, ring-cap, multipolygon and OSM copy refusal
+/// Drain accumulated stall, busy, ring-cap, rect-cut route, multipolygon and OSM copy refusal
 /// totals to the sidecar. Call once at end of run; a no-op per counter when
 /// nothing accumulated.
 pub(crate) fn emit_run_counters() {
     WAIT.drain(emit_counter_u64);
     BUSY.drain(emit_counter_u64);
     RING_CAP.drain(emit_counter_u64);
+    RECT_CLIP_OSM.drain(emit_counter_u64);
+    RECT_CLIP_OCEAN.drain(emit_counter_u64);
     MULTIPOLYGON.drain(emit_counter_u64);
     OSM_POLYGON.drain(emit_counter_u64);
     OSM_LINE.drain(emit_counter_u64);

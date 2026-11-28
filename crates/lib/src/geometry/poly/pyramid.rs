@@ -21,6 +21,7 @@
 //! every polygon layer.
 
 use super::boolean::normalize_into;
+pub(crate) use super::clip_rect::RectClipTally;
 use super::clip_rect::intersect_shapes_with_rect;
 use super::frame::Base;
 use super::frame::cell::{CellScratch, RingCapError, emit_cell};
@@ -113,6 +114,16 @@ pub(crate) struct PyramidStats {
     pub ring_cap_partitions: u64,
     /// Pieces produced by those partitions.
     pub ring_cap_pieces: u64,
+    /// Route of every rect cut, from root placement through descent.
+    pub rect_clip: RectClipTally,
+}
+
+impl std::ops::AddAssign for PyramidStats {
+    fn add_assign(&mut self, other: Self) {
+        self.ring_cap_partitions += other.ring_cap_partitions;
+        self.ring_cap_pieces += other.ring_cap_pieces;
+        self.rect_clip += other.rect_clip;
+    }
 }
 
 #[must_use]
@@ -212,8 +223,9 @@ pub(crate) fn emit_shape_pyramid<const G: u8>(
         };
     }
 
-    let roots = root_fragments(shape_base, params, scratch);
-    emit_roots(roots, params, scratch, sink)
+    let mut stats = PyramidStats::default();
+    let roots = root_fragments(shape_base, params, scratch, &mut stats);
+    emit_roots(roots, params, scratch, sink, stats)
 }
 
 pub(crate) fn emit_normalized_pyramid<const G: u8>(
@@ -229,8 +241,9 @@ pub(crate) fn emit_normalized_pyramid<const G: u8>(
     ));
     let mut normalized = scratch.take_batch();
     normalized.push(shape_base.copy_normalized(scratch.int.overlay.contour_pool()));
-    let roots = place_roots(normalized, params, scratch);
-    emit_roots(roots, params, scratch, sink)
+    let mut stats = PyramidStats::default();
+    let roots = place_roots(normalized, params, scratch, &mut stats);
+    emit_roots(roots, params, scratch, sink, stats)
 }
 
 fn emit_roots<const G: u8>(
@@ -238,8 +251,8 @@ fn emit_roots<const G: u8>(
     params: &PyramidParams<'_, G>,
     scratch: &mut PyramidScratch<G>,
     sink: PyramidSink<'_>,
+    mut stats: PyramidStats,
 ) -> PyramidEmission<()> {
-    let mut stats = PyramidStats::default();
     let mut roots = roots.into_iter();
     while let Some((cell, frag)) = roots.next() {
         if let Err(err) = descend(cell, frag, params, scratch, sink, &mut stats) {
@@ -310,7 +323,7 @@ pub(crate) fn split_for_parallel<const G: u8>(
     }
 
     let target = target_items.max(1);
-    let mut items = root_fragments(shape_base, params, scratch);
+    let mut items = root_fragments(shape_base, params, scratch, &mut stats);
     // Expand items one level at a time - largest fragment first - until
     // the pool is large enough for the parallel fan-out AND no item is
     // oversized. Expansion emits the expanded cell (and resolves
@@ -362,6 +375,7 @@ pub(crate) fn split_for_parallel<const G: u8>(
                 &frag,
                 params.grid.buffered_rect(child),
                 &mut child_frag,
+                &mut stats.rect_clip,
             );
             if child_frag.is_empty() {
                 scratch.return_batch(child_frag);
@@ -386,17 +400,19 @@ fn root_fragments<const G: u8>(
     shape_base: &SourcePolygonView<'_, Base<G>>,
     params: &PyramidParams<'_, G>,
     scratch: &mut PyramidScratch<G>,
+    stats: &mut PyramidStats,
 ) -> Vec<(Cell<G>, Vec<Polygon<Base<G>, Fragment>>)> {
     let mut normalized = scratch.take_batch();
     let root_shape = Polygon::copy_from_view(shape_base, scratch.int.overlay.contour_pool());
     normalize_into(&mut scratch.int, root_shape, Area::ZERO, &mut normalized);
-    place_roots(normalized, params, scratch)
+    place_roots(normalized, params, scratch, stats)
 }
 
 fn place_roots<const G: u8>(
     normalized: Vec<Polygon<Base<G>, Normalized>>,
     params: &PyramidParams<'_, G>,
     scratch: &mut PyramidScratch<G>,
+    stats: &mut PyramidStats,
 ) -> Vec<(Cell<G>, Vec<Polygon<Base<G>, Fragment>>)> {
     // An empty batch is the only way to have no bbox.
     let Some(bbox) = batch_bbox(&normalized) else {
@@ -419,13 +435,19 @@ fn place_roots<const G: u8>(
             || bbox.max_y() > rect.max_y()
         {
             let mut clipped = scratch.take_batch();
-            intersect_shapes_with_rect(&mut scratch.int, &normalized, rect, &mut clipped);
+            intersect_shapes_with_rect(
+                &mut scratch.int,
+                &normalized,
+                rect,
+                &mut clipped,
+                &mut stats.rect_clip,
+            );
             scratch.return_batch(normalized);
             normalized = clipped;
         }
     }
     let mut roots = Vec::new();
-    root_bisect(range, normalized, params, scratch, &mut roots);
+    root_bisect(range, normalized, params, scratch, &mut roots, stats);
     roots
 }
 
@@ -441,6 +463,7 @@ fn root_bisect<const G: u8>(
     params: &PyramidParams<'_, G>,
     scratch: &mut PyramidScratch<G>,
     out: &mut Vec<(Cell<G>, Vec<Polygon<Base<G>, Fragment>>)>,
+    stats: &mut PyramidStats,
 ) {
     if frag.is_empty() {
         scratch.return_batch(frag);
@@ -457,8 +480,9 @@ fn root_bisect<const G: u8>(
             &frag,
             params.grid.buffered_range_rect(half),
             &mut half_frag,
+            &mut stats.rect_clip,
         );
-        root_bisect(half, half_frag, params, scratch, out);
+        root_bisect(half, half_frag, params, scratch, out, stats);
     }
     scratch.return_batch(frag);
 }
@@ -496,6 +520,7 @@ fn descend<const G: u8>(
                 &frag,
                 params.grid.buffered_rect(child),
                 &mut child_frag,
+                &mut stats.rect_clip,
             );
             result = descend(child, child_frag, params, scratch, sink, stats);
             if result.is_err() {
@@ -1310,13 +1335,10 @@ mod tests {
         let mut sink = |_, _: GeomView<'_>, _| {};
         let whole = emit_shape_pyramid(&source.source_view(), &params, &mut scratch, &mut sink);
         whole.result.expect("whole pyramid emission succeeds");
-        assert_eq!(
-            whole.stats,
-            PyramidStats {
-                ring_cap_partitions: 2,
-                ring_cap_pieces: 4,
-            }
-        );
+        assert_eq!(whole.stats.ring_cap_partitions, 2);
+        assert_eq!(whole.stats.ring_cap_pieces, 4);
+        // The z0 root takes no cut; its four z1 children each cut the shape.
+        assert!(whole.stats.rect_clip.visits() >= 4);
 
         let frontier =
             split_for_parallel(&source.source_view(), &params, 2, &mut scratch, &mut sink);
@@ -1325,8 +1347,7 @@ mod tests {
         for item in frontier.result.expect("frontier preparation succeeds") {
             let worker = emit_shape_pyramid_cell(item, &params, &mut scratch, &mut sink);
             worker.result.expect("frontier emission succeeds");
-            combined.ring_cap_partitions += worker.stats.ring_cap_partitions;
-            combined.ring_cap_pieces += worker.stats.ring_cap_pieces;
+            combined += worker.stats;
         }
         assert_eq!(combined, whole.stats);
     }
@@ -1391,7 +1412,15 @@ mod tests {
         let source = shape(&[(7800, 500), (8100, 500), (8100, 1400), (7800, 1400)], &[]);
         let mut scratch = PyramidScratch::new();
         let typed = fixture(Grid::<2>::new().space(), source.clone()).expect("outer");
-        let roots = root_fragments(&typed.source_view(), &params::<0, 2>(1, 1), &mut scratch);
+        let mut stats = PyramidStats::default();
+        let roots = root_fragments(
+            &typed.source_view(),
+            &params::<0, 2>(1, 1),
+            &mut scratch,
+            &mut stats,
+        );
+        // A contained singleton root takes no cut.
+        assert_eq!(stats.rect_clip.visits(), 0);
         assert_eq!(
             roots,
             vec![(

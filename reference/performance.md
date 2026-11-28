@@ -897,11 +897,13 @@ Readings at the landing (`b6b6844`), all on plantasjen:
   it) would draw it. Shortbread's ocean is a plain fill.
 - **`elivagar verify`**: PASS on both the archive (1,296,998 tiles, 26
   layers) and the artifact (9,177,102 tiles, `--unique-payloads`).
-- **Counters**: `ring_cap_partitions` / `ring_cap_pieces` read ZERO in the
-  gate build, and that is correct rather than a wiring fault - an
-  artifact-active extract takes its interior tiles from the artifact, so the
-  two denmark offenders were partitioned during `ocean-build`, which is not
-  a measured command and attaches no sidecar. (The 20 `*_wait_ns` counters
+- **Counters**: `ring_cap_partitions` / `ring_cap_pieces` were absent from
+  the gate build's sidecar (the drain omits a zero tally), and that is
+  correct rather than a wiring fault - an artifact-active extract takes its
+  interior tiles from the artifact, so the two denmark offenders were
+  partitioned during `ocean-build`, which at the time was not a measured
+  command. (It is now the `ocean-build` bench, and drains the same
+  end-of-run counters as a run.) (The 20 `*_wait_ns` counters
   in the same run come through the same `counter_group!` macro and the same
   end-of-run flush, which is what rules out the wiring fault.) The spec's
   expectation of "partitions 2" holds only for an artifact-absent run.
@@ -1461,3 +1463,49 @@ ring-cap and boundary-line gates all counted zero. The corpus rotation
 changed 1093 leaf runs, all at z5 to z13, and left z0 to z4 and z14
 untouched. The ring-grouping oracle and the corpus `rings` dump, both in
 tile ID order, were byte-equal over 1767807 polygon feature records.
+
+## Rect-cut routes and the snap certificate (2026-11-28, plantasjen)
+
+The per-pass snap certificate of `4f4a038` was priced against its parent
+`6a78e88`, the only change between them. Denmark ran the `locations`
+variant under the `computed` tilegen block (both shapefiles, no artifact),
+because the parent's ocean policy v12 refuses the active v13 artifact and
+the computed block puts every ocean cut on the clipper.
+
+| Run | Commit | Mode | Result |
+|---|---|---|---|
+| `70a6788b` | `6a78e88` | timing, best of 3 | 14897 ms |
+| `de7786ea` | `4f4a038` | timing, best of 3 | 20.3 s |
+| `ca7c7a9b` | `e91d83c` | timing, best of 3 | 20.5 s |
+| `bfd35b03` | `e91d83c` plus the route counters, dirty | timing, best of 3 | 20.3 s |
+| `038c2dcf` | `6a78e88` | hotpath, 1 run | 15493 ms |
+| `267242d3` | route counters, dirty | hotpath, 1 run | 20763 ms |
+| `cc92c2c2` | `6a78e88` | world ocean-build, 1 run | 5m03s |
+| `f46cee0a` | `4f4a038` | world ocean-build, 1 run | 5m04s |
+| `e5aedb06` | route counters, dirty | world ocean-build, 1 run | 5m09s |
+
+On denmark the certificate costs 5.4 s, 36 percent of the parent's wall.
+The sidecar puts 5.2 s of it in the OCEAN phase (7922 to 13074 ms, CPU
+jiffies 9762 to 16225, `--compare 70a6788b de7786ea`); the other phases
+are flat. The exact boolean `intersect_rect_into` rose from 19,840 calls
+and 53.0 thread-s to 65,168 calls and 114.9 thread-s, and is now the
+largest hotpath entry. Increased boolean work is the leading explanation;
+the direct cost of the certificate check itself is not isolated, and the
+certificate also changes the fragments later cuts receive. The world
+ocean-build is flat within single-run variance.
+
+Route counters of the counter tree, one per shape visit (`bfd35b03`,
+`e5aedb06`):
+
+| Producer | skip | identity | fast | refused_chain | refused_snap | refused_split_holes |
+|---|---|---|---|---|---|---|
+| denmark OSM | 9,323,922 | 2,889,448 | 850,914 | 3,412 | 11,023 | 1,385 |
+| denmark ocean | 252,934 | 8,630 | 291,082 | 2,180 | 42,217 | 4,905 |
+| world ocean | 12,435,477 | 189,722 | 31,429,343 | 13,058 | 314,748 | 42,300 |
+
+The certificate refuses 12.4 percent of the real denmark ocean cuts and
+1.0 percent of the world's. Snap refusals describe routing; they are not a
+one-for-one count of the extra boolean calls. The counters themselves cost
+nothing visible: the counter tree's 20.3 s matches its base `e91d83c` at
+20.5 s. The world build also reported `ring_cap_partitions` 3 and
+`ring_cap_pieces` 13, the first ocean-build sidecar to carry them.

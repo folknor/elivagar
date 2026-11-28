@@ -23,8 +23,9 @@
 //! the suffix from the counter kind.
 //!
 //! [`emit_run_counters`] drains the process-global wait, busy, ring-cap,
-//! multipolygon, and OSM polygon accumulators at run end. `pipeline::run`
-//! resets these and the ocean and sort accumulators at entry. Run pipeline
+//! rect-cut route, multipolygon, and OSM accumulators at run end.
+//! `pipeline::run` and `pipeline::ocean_build` reset these and the ocean and
+//! sort accumulators at entry and drain them at the end. Run pipeline
 //! calls sequentially. [`emit_alloc_boundary`] snapshots glibc heap usage at
 //! run and phase boundaries.
 
@@ -34,7 +35,7 @@ mod fifo;
 
 pub(crate) use allocator::emit_alloc_boundary;
 pub(crate) use counters::{
-    BUSY, BusyCounter, MULTIPOLYGON, OSM_LINE, OSM_POLYGON, OSM_WAY, RING_CAP, WAIT,
-    emit_run_counters, layer_stats_enabled, reset_run_counters, wait_span,
+    BUSY, BusyCounter, MULTIPOLYGON, OSM_LINE, OSM_POLYGON, OSM_WAY, PyramidProducer, WAIT,
+    emit_run_counters, layer_stats_enabled, record_pyramid_stats, reset_run_counters, wait_span,
 };
 pub(crate) use fifo::{Phase, emit_counter, emit_counter_u64, emit_counter_usize, emit_fifo_drops};

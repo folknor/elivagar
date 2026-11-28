@@ -107,6 +107,10 @@ pub fn ocean_build(
     // expected absence of run-shaped provenance without opening a PBF.
     let spec = assemble::AssembleSpec::ocean_artifact(key, output_path, tmp_dir)?;
     let _ = assemble::phase_assemble_with_ocean(&mut reader, spec, &resources)?;
+    // Same end-of-run drains as a run, so the bench sidecar carries the ocean
+    // input, ring-cap and rect-cut route totals of the world build.
+    crate::ocean::emit_ocean_counters();
+    crate::telemetry::emit_run_counters();
     crate::telemetry::emit_fifo_drops();
     Ok(())
 }

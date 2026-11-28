@@ -299,7 +299,7 @@ Paths are relative to `crates/lib/src/`.
 
 - `archive/` - PMTiles v3 I/O.
 - `config.rs` - tile generation configuration types.
-- `telemetry/` - sidecar FIFO protocol, typed phase markers and counters, allocator snapshots (`debug.rs` re-exports it).
+- `telemetry/` - sidecar FIFO protocol, typed phase markers and counters, allocator snapshots.
 - `decode_error.rs` - shared decode errors.
 - `diag.rs` - tile diagnostics.
 - `emit.rs` - feature-to-sort-record emission shared by the way and relation paths.

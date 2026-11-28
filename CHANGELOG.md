@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- New sidecar counters `rect_clip_osm_*` and `rect_clip_ocean_*` count
+  every polygon tile cut by route: skipped, copied whole, clipped by the
+  fast path, or sent to the exact boolean, with the reason. `ocean-build`
+  now reports its ring-cap, ocean and other end-of-run counters to the
+  sidecar like a run does. Output is unchanged.
+
 - `--fanout-cap` now counts each polygon feature once: the tile count is
   the union over every world copy of a way and every world copy of every
   component of a multipolygon relation. A seam-crossing polygon or a

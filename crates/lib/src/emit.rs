@@ -5,7 +5,6 @@ use std::borrow::Cow;
 use std::num::NonZeroU32;
 use std::sync::atomic::Ordering;
 
-use crate::debug::RING_CAP;
 use crate::geometry::line::{
     LineScratch,
     clip::for_each_piece,
@@ -21,7 +20,7 @@ use crate::geometry::poly::policy::{PolygonPolicy, Simplify, ZoomPolicy};
 use crate::geometry::poly::polygon::PinnedRings;
 use crate::geometry::poly::polygon::{ContourPool, PinSet, Rect};
 use crate::geometry::poly::pyramid::{
-    PyramidParams, PyramidScratch, PyramidStats, PyramidZooms, TileAddr, emit_normalized_pyramid,
+    PyramidParams, PyramidScratch, PyramidZooms, TileAddr, emit_normalized_pyramid,
     emit_shape_pyramid,
 };
 use crate::geometry::poly::space::TILE_BUFFER_I32;
@@ -39,6 +38,7 @@ use crate::shortbread::{
     GeomExpect, Layer, LayerMatch, MinAreaPolicy, OsmGeomType, PolygonPointStrategy,
 };
 use crate::sort::{self, LayerZoom, RecordTally, SortRecord};
+use crate::telemetry::{PyramidProducer, record_pyramid_stats};
 use crate::tiling::{MAX_ZOOM, TileId, ZOOM_COUNT, ZoomRange};
 use crate::wire_format::{append_feature, encode_attrs_bytes, encode_feature};
 
@@ -1026,17 +1026,6 @@ fn count_unrepresentable_copy() {
         .fetch_add(1, Ordering::Relaxed);
 }
 
-fn record_ring_cap_stats(stats: PyramidStats) {
-    if stats != PyramidStats::default() {
-        RING_CAP
-            .partitions
-            .fetch_add(stats.ring_cap_partitions, Ordering::Relaxed);
-        RING_CAP
-            .pieces
-            .fetch_add(stats.ring_cap_pieces, Ordering::Relaxed);
-    }
-}
-
 #[hotpath::measure]
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn emit_polygon_feature(
@@ -1126,7 +1115,7 @@ fn emit_polygon_feature(
     };
     let emission = emit_shape_pyramid(&shape_base.source_view(), &params, pyramid, &mut sink);
     scratch.base_pool.recycle(shape_base.into_storage());
-    record_ring_cap_stats(emission.stats);
+    record_pyramid_stats(PyramidProducer::Osm, emission.stats);
     emission.result?;
     Ok(count)
 }
@@ -1187,7 +1176,7 @@ fn emit_multipolygon_feature(
         count += 1;
     };
     let emission = emit_normalized_pyramid(shape_base, &params, pyramid, &mut sink);
-    record_ring_cap_stats(emission.stats);
+    record_pyramid_stats(PyramidProducer::Osm, emission.stats);
     emission.result?;
     Ok(count)
 }

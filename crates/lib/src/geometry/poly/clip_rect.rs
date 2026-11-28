@@ -22,11 +22,16 @@ use crate::geometry::polygon::{Area, Area2x};
 /// - otherwise a snap-rounded integer half-plane chain with multi-crossing
 ///   reconnection; ambiguous crossing pairs fall back to the in-tree
 ///   polygon boolean engine.
+///
+/// Every shape visit lands in exactly one field of `tally`: skip, identity,
+/// fast (including a fast cut that leaves nothing), or the reason the fast
+/// path refused it. A fallback counts once however many fragments it yields.
 pub(super) fn intersect_shapes_with_rect<Sp: SpaceTag>(
     scratch: &mut IntEmitScratch,
     shapes: &[Polygon<Sp, Fragment>],
     rect: Rect<Sp>,
     out: &mut Vec<Polygon<Sp, Fragment>>,
+    tally: &mut RectClipTally,
 ) {
     scratch.recycle_batch(out);
     let mut clipped = Vec::new();
@@ -37,6 +42,7 @@ pub(super) fn intersect_shapes_with_rect<Sp: SpaceTag>(
             || bb.min_y() > rect.max_y()
             || bb.max_y() < rect.min_y()
         {
+            tally.skip += 1;
             continue;
         }
         if bb.min_x() >= rect.min_x()
@@ -49,16 +55,84 @@ pub(super) fn intersect_shapes_with_rect<Sp: SpaceTag>(
             // is the most-hit tier in the descent, one copy per contained
             // shape per cell).
             out.push(shape.copy_verbatim(scratch.overlay.contour_pool()));
+            tally.identity += 1;
             continue;
         }
-        if clip_shape_rect_fast(shape, rect, out) {
-            continue;
+        match clip_shape_rect_fast(shape, rect, out) {
+            FastClip::Handled => {
+                tally.fast += 1;
+                continue;
+            }
+            FastClip::Refused(FastRefusal::Chain) => tally.refused_chain += 1,
+            FastClip::Refused(FastRefusal::Snap) => tally.refused_snap += 1,
+            FastClip::Refused(FastRefusal::SplitHoles) => tally.refused_split_holes += 1,
         }
         intersect_rect_into(scratch, shape, rect, Area::ZERO, &mut clipped);
         let mut converted = into_fragments(clipped);
         out.append(&mut converted);
         clipped = super::polygon::retag_empty(converted);
     }
+}
+
+/// Route counts of [`intersect_shapes_with_rect`], one per shape visit.
+/// Observability only: the sidecar reads them through the producers, and
+/// they say which route ran, not what the route cost. A snap refusal is a
+/// shape the certificate sent to the boolean; the same shape might have been
+/// refused later for another reason had the pass gone through.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RectClipTally {
+    /// Bbox strictly outside the rect.
+    pub skip: u64,
+    /// Bbox inside the rect: verbatim copy.
+    pub identity: u64,
+    /// Clipped by the fast half-plane path.
+    pub fast: u64,
+    /// Fast path refused by a crossing walk it cannot pair.
+    pub refused_chain: u64,
+    /// Fast path refused by the snap certificate.
+    pub refused_snap: u64,
+    /// Fast path refused because several outers kept a hole.
+    pub refused_split_holes: u64,
+}
+
+impl RectClipTally {
+    /// Shape visits counted, one per field increment.
+    #[cfg(test)]
+    pub(crate) fn visits(&self) -> u64 {
+        self.skip
+            + self.identity
+            + self.fast
+            + self.refused_chain
+            + self.refused_snap
+            + self.refused_split_holes
+    }
+}
+
+impl std::ops::AddAssign for RectClipTally {
+    fn add_assign(&mut self, other: Self) {
+        self.skip += other.skip;
+        self.identity += other.identity;
+        self.fast += other.fast;
+        self.refused_chain += other.refused_chain;
+        self.refused_snap += other.refused_snap;
+        self.refused_split_holes += other.refused_split_holes;
+    }
+}
+
+/// What [`clip_shape_rect_fast`] did with a shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastClip {
+    /// Result components, possibly none, were appended.
+    Handled,
+    /// The caller must run the exact boolean.
+    Refused(FastRefusal),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FastRefusal {
+    Chain,
+    Snap,
+    SplitHoles,
 }
 
 /// Fast rect clip of one shape via four half-plane passes with full
@@ -83,7 +157,7 @@ fn clip_shape_rect_fast<Sp: SpaceTag>(
     shape: &Polygon<Sp, Fragment>,
     rect: Rect<Sp>,
     out: &mut Vec<Polygon<Sp, Fragment>>,
-) -> bool {
+) -> FastClip {
     let passes: [(Axis, i32, bool); 4] = [
         (Axis::X, rect.min_x(), false),
         (Axis::X, rect.max_x(), true),
@@ -106,24 +180,24 @@ fn clip_shape_rect_fast<Sp: SpaceTag>(
             if clip_ring_half_plane_multi(ring, axis, bound, keep_le, &mut rings, &mut moved)
                 .is_none()
             {
-                return false;
+                return FastClip::Refused(FastRefusal::Chain);
             }
         }
         if rings.is_empty() {
             // Outer vanished: holes are subsets of it, the whole shape's
             // intersection is empty. Handled.
-            return true;
+            return FastClip::Handled;
         }
         let outer_count = rings.len();
         for ring in &holes {
             if clip_ring_half_plane_multi(ring, axis, bound, keep_le, &mut rings, &mut moved)
                 .is_none()
             {
-                return false;
+                return FastClip::Refused(FastRefusal::Chain);
             }
         }
         if !moved.is_empty() && !snap_is_certified(&rings, &moved, axis) {
-            return false;
+            return FastClip::Refused(FastRefusal::Snap);
         }
         holes = rings.split_off(outer_count);
         outers = std::mem::take(&mut rings);
@@ -133,7 +207,7 @@ fn clip_shape_rect_fast<Sp: SpaceTag>(
     let has_area = |ring: &Contour| signed_area_2x(ring) != Area2x::ZERO;
     outers.retain(has_area);
     if outers.is_empty() {
-        return true;
+        return FastClip::Handled;
     }
     holes.retain(has_area);
 
@@ -153,7 +227,7 @@ fn clip_shape_rect_fast<Sp: SpaceTag>(
             component.push_clipped_hole(hole);
         }
         out.push(component);
-        return true;
+        return FastClip::Handled;
     }
 
     // Several outers and at least one hole: ownership is undecidable here.
@@ -164,14 +238,14 @@ fn clip_shape_rect_fast<Sp: SpaceTag>(
     // a unique strict hit) attaches it to whichever outer it tries first.
     // The exact boolean nodes outers and holes jointly and binds by sweep.
     if !holes.is_empty() {
-        return false;
+        return FastClip::Refused(FastRefusal::SplitHoles);
     }
     out.extend(
         outers
             .into_iter()
             .map(|outer| Polygon::from_clipped_outer(shape.space(), outer, 0)),
     );
-    true
+    FastClip::Handled
 }
 
 /// Half-plane clip of one simple ring with multi-crossing reconnection:
@@ -622,11 +696,10 @@ mod tests {
         let first = Rect::new(GRID.space(), 4, 0, 12, 12);
         let second = Rect::new(GRID.space(), 6, 0, 12, 12);
         let mut fragments = Vec::new();
-        assert!(super::clip_shape_rect_fast(
-            &fragment(&raw),
-            first,
-            &mut fragments
-        ));
+        assert_eq!(
+            super::clip_shape_rect_fast(&fragment(&raw), first, &mut fragments),
+            FastClip::Handled
+        );
         let [cut] = fragments.as_slice() else {
             panic!("single surviving outer")
         };
@@ -637,7 +710,9 @@ mod tests {
         assert_eq!(hole.iter().filter(|p| p.x == 4).count(), 2);
         let mut scratch = IntEmitScratch::new();
         let mut next = Vec::new();
-        super::intersect_shapes_with_rect(&mut scratch, &fragments, second, &mut next);
+        let mut tally = RectClipTally::default();
+        super::intersect_shapes_with_rect(&mut scratch, &fragments, second, &mut next, &mut tally);
+        assert_eq!(tally.visits(), 1);
         let mut exact = Vec::new();
         intersect_rect_into(
             &mut scratch,
@@ -672,11 +747,10 @@ mod tests {
         ];
         let rect = Rect::new(GRID.space(), 4, 0, 12, 12);
         let mut fragments = Vec::new();
-        assert!(super::clip_shape_rect_fast(
-            &fragment(&raw),
-            rect,
-            &mut fragments
-        ));
+        assert_eq!(
+            super::clip_shape_rect_fast(&fragment(&raw), rect, &mut fragments),
+            FastClip::Handled
+        );
         let [cut] = fragments.as_slice() else {
             panic!("single surviving outer")
         };
@@ -711,19 +785,17 @@ mod tests {
         ];
         let rect = Rect::new(GRID.space(), 0, -100, 100, 100);
         let mut fragments = Vec::new();
-        assert!(!super::clip_shape_rect_fast(
-            &fragment(&raw),
-            rect,
-            &mut fragments
-        ));
+        assert_eq!(
+            super::clip_shape_rect_fast(&fragment(&raw), rect, &mut fragments),
+            FastClip::Refused(FastRefusal::Snap)
+        );
         assert!(fragments.is_empty());
         // Without the hole the two snapped arms still overlap, so the snap
         // certificate refuses the hole-free cut as well.
-        assert!(!super::clip_shape_rect_fast(
-            &fragment(&raw[..1].to_vec()),
-            rect,
-            &mut fragments
-        ));
+        assert_eq!(
+            super::clip_shape_rect_fast(&fragment(&raw[..1].to_vec()), rect, &mut fragments),
+            FastClip::Refused(FastRefusal::Snap)
+        );
         assert!(fragments.is_empty());
     }
 
@@ -754,16 +826,14 @@ mod tests {
         ];
         let rect = Rect::new(GRID.space(), 0, -100, 100, 100);
         let mut fragments = Vec::new();
-        assert!(!super::clip_shape_rect_fast(
-            &fragment(&raw),
-            rect,
-            &mut fragments
-        ));
-        assert!(super::clip_shape_rect_fast(
-            &fragment(&raw[..1].to_vec()),
-            rect,
-            &mut fragments
-        ));
+        assert_eq!(
+            super::clip_shape_rect_fast(&fragment(&raw), rect, &mut fragments),
+            FastClip::Refused(FastRefusal::SplitHoles)
+        );
+        assert_eq!(
+            super::clip_shape_rect_fast(&fragment(&raw[..1].to_vec()), rect, &mut fragments),
+            FastClip::Handled
+        );
         assert_eq!(fragments.len(), 2);
     }
 
@@ -787,11 +857,10 @@ mod tests {
         ];
         let rect = Rect::new(GRID.space(), 0, -100, 100, 100);
         let mut fragments = Vec::new();
-        assert!(!super::clip_shape_rect_fast(
-            &fragment(&raw),
-            rect,
-            &mut fragments
-        ));
+        assert_eq!(
+            super::clip_shape_rect_fast(&fragment(&raw), rect, &mut fragments),
+            FastClip::Refused(FastRefusal::Snap)
+        );
         assert!(fragments.is_empty());
     }
 
@@ -810,11 +879,10 @@ mod tests {
         ]];
         let rect = Rect::new(GRID.space(), 0, -5, 11, 5);
         let mut fragments = Vec::new();
-        assert!(!super::clip_shape_rect_fast(
-            &fragment(&raw),
-            rect,
-            &mut fragments
-        ));
+        assert_eq!(
+            super::clip_shape_rect_fast(&fragment(&raw), rect, &mut fragments),
+            FastClip::Refused(FastRefusal::Snap)
+        );
         assert!(fragments.is_empty());
     }
 
@@ -838,11 +906,10 @@ mod tests {
         ];
         let rect = Rect::new(GRID.space(), 0, -100, 100, 100);
         let mut fragments = Vec::new();
-        assert!(super::clip_shape_rect_fast(
-            &fragment(&raw),
-            rect,
-            &mut fragments
-        ));
+        assert_eq!(
+            super::clip_shape_rect_fast(&fragment(&raw), rect, &mut fragments),
+            FastClip::Handled
+        );
         let [cut] = fragments.as_slice() else {
             panic!("single surviving outer")
         };
@@ -855,7 +922,8 @@ mod tests {
 
     fn clip_shape_rect_fast(input: &Shape, rect: Rect<Base<0>>, out: &mut Shapes) -> bool {
         let mut typed = Vec::new();
-        let handled = super::clip_shape_rect_fast(&fragment(input), rect, &mut typed);
+        let handled =
+            super::clip_shape_rect_fast(&fragment(input), rect, &mut typed) == FastClip::Handled;
         out.extend(typed.into_iter().map(Polygon::into_storage));
         handled
     }
@@ -868,7 +936,13 @@ mod tests {
     ) {
         let typed: Vec<_> = input.iter().map(fragment).collect();
         let mut result = Vec::new();
-        super::intersect_shapes_with_rect(scratch, &typed, rect, &mut result);
+        super::intersect_shapes_with_rect(
+            scratch,
+            &typed,
+            rect,
+            &mut result,
+            &mut RectClipTally::default(),
+        );
         out.extend(result.into_iter().map(Polygon::into_storage));
     }
 

@@ -15,7 +15,6 @@ use super::plan::OceanPass;
 use super::plan::PassWindow;
 use super::policy::{FULL_FILL_FEATURE_ID, ocean_params};
 use super::shapefile::Shapefile;
-use crate::debug::RING_CAP;
 #[cfg(test)]
 use crate::geometry::overlay::Contour;
 use crate::geometry::poly::IntEmitScratch;
@@ -27,8 +26,8 @@ use crate::geometry::poly::frame::{
 };
 use crate::geometry::poly::polygon::{Draft, Normalized, Polygon, Rect, SourcePolygonView};
 use crate::geometry::poly::pyramid::{
-    FrontierItem, PyramidEmitKind, PyramidParams, PyramidScratch, PyramidStats, PyramidZooms,
-    TileAddr, emit_shape_pyramid, emit_shape_pyramid_cell, split_for_parallel,
+    FrontierItem, PyramidEmitKind, PyramidParams, PyramidScratch, PyramidZooms, TileAddr,
+    emit_shape_pyramid, emit_shape_pyramid_cell, split_for_parallel,
 };
 use crate::geometry::polygon::Area;
 use crate::geometry::projection::{MercBbox, Point};
@@ -36,6 +35,7 @@ use crate::geometry::tile_geom::GeomView;
 use crate::pipeline::PipelineError;
 use crate::shortbread::Layer;
 use crate::sort::{self, FeatureOrder, SortWriter};
+use crate::telemetry::{PyramidProducer, record_pyramid_stats};
 use crate::wire_format::{append_feature, encode_attrs_bytes};
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -625,7 +625,7 @@ fn process_pass<const G: u8>(
                     &mut scratch,
                     &mut sink,
                 );
-                record_ring_cap_stats(emission.stats);
+                record_pyramid_stats(PyramidProducer::Ocean, emission.stats);
                 emission.result?
             };
             acc.flush(&spill);
@@ -793,20 +793,9 @@ fn emit_ocean_piece<const G: u8>(
             }
         };
         *parked = scratch.regrid();
-        record_ring_cap_stats(emission.stats);
+        record_pyramid_stats(PyramidProducer::Ocean, emission.stats);
         emission.result
     })
-}
-
-fn record_ring_cap_stats(stats: PyramidStats) {
-    if stats != PyramidStats::default() {
-        RING_CAP
-            .partitions
-            .fetch_add(stats.ring_cap_partitions, Ordering::Relaxed);
-        RING_CAP
-            .pieces
-            .fetch_add(stats.ring_cap_pieces, Ordering::Relaxed);
-    }
 }
 
 #[cfg(test)]

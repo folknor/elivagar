@@ -71,7 +71,6 @@ extern crate alloc;
 mod config;
 pub use config::{FanoutCaps, OceanInputs, SimplifyFactor};
 pub mod archive;
-pub(crate) mod debug;
 mod decode_error;
 pub mod diag;
 pub(crate) mod emit;

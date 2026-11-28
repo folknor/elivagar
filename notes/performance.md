@@ -977,21 +977,27 @@ contour pool instead of two linear scans in `take_vec_with_capacity`; stop
 `fragment_split` allocating `FragmentBuffer::empty()` each pass. Workspace
 reservation defects are in the bug document.
 
-## PERF-039 - The rect-clip fallback rate and the snap certificate are unmeasured
+## PERF-040 - The snap certificate costs 36 percent of a computed-ocean denmark run
 
-Measurement gap, found by the scout of the rect-clip snap landing.
-`intersect_shapes_with_rect` (poly/clip_rect.rs) chooses per shape between
-`clip_shape_rect_fast` and the exact `intersect_rect_into`, and the per-pass
-snap certificate (`snap_is_certified`) now sends more shapes to the boolean
-than before, on top of the multi-outer plus surviving hole deferral. Neither
-`clip_shape_rect_fast` nor `clip_ring_half_plane_multi` carries
-`hotpath::measure`, and no sidecar counter records fast versus fallback
-calls, so the only frequency evidence is a July 2026 denmark hotpath row
-(6,550 `intersect_rect_into` calls from all callers, before either change).
-The landing recorded only plain wall times (world ocean-build and denmark
-plain tilegen), not a bench. Add a fast/fallback counter pair, then price
-the certificate and the extra fallbacks with a denmark and a world-ocean
-bench against the commit before the certificate.
+Regression, measured when the rect-cut route counters landed (see
+reference/performance.md, "Rect-cut routes and the snap certificate").
+Denmark locations under the `computed` block went from 14.9 s at
+`6a78e88` to 20.3 s at `4f4a038`, 5.2 s of it in the OCEAN phase, with
+`intersect_rect_into` up from 19,840 calls and 53 thread-s to 65,168 calls
+and 115 thread-s. `rect_clip_ocean_refused_snap` is 12.4 percent of real
+ocean cuts on denmark against 1.0 percent on the world build, which is flat.
+The artifact-active default block was not priced (the parent cannot open
+the v13 artifact); its boundary band runs the same clipper, so it likely
+pays a share. Not yet isolated: how much is the boolean on large extract
+ocean fragments and how much the certificate check itself (a hotpath
+measure on `snap_is_certified` would split it), and why extract fragments
+are refused twelve times as often as world ones (the data-rect clip in
+`push_quantized_pieces` and the low-zoom union both shape what reaches the
+pyramid). Candidate shapes: a certificate that clears more passes, a local
+exact repair of a refused pass instead of a whole-shape boolean, or a
+cheaper rect-specialized boolean. Any of them changes which route a shape
+takes, so it meets the neighbour-route rounding question in notes/bugs.md
+head on.
 
 ---
 

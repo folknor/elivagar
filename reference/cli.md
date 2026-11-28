@@ -177,7 +177,20 @@ under nonzero fill. The sidecar carries `ring_cap_partitions` and
 `ring_cap_pieces`; the gate is `scripts/validate/ring-cap-census.mjs` at zero
 over the cap. An artifact-active extract reads its interior tiles from the
 artifact, so these counters cover only its boundary-band computation.
-Partitioning already performed during `ocean-build` is not counted again.
+Partitioning already performed during `ocean-build` is not counted again;
+`ocean-build` drains the same end-of-run counters as a run, so its own
+sidecar carries them.
+
+Every pyramid rect cut is counted by route, per shape visit, as
+`rect_clip_osm_*` and `rect_clip_ocean_*`: `skip` (bbox outside the rect),
+`identity` (bbox inside), `fast` (the integer half-plane clip handled it),
+and the three reasons the exact boolean ran instead - `refused_chain` (a
+crossing walk the fast path cannot pair), `refused_snap` (the snap
+certificate refused a rounded pass), `refused_split_holes` (several outers
+kept a hole). The fallback rate of real cuts is the refusals over `fast`
+plus the refusals. These are diagnostics of which route ran, not of its
+cost; ring-cap partitions and the ocean data-rect clip call the boolean
+directly and are not counted. A zero tally is absent from the sidecar.
 
 **The `.pmtiles` artifact is a cache over the shapefiles, not a substitute for
 them**, and is rejected on its own. Two things force this. An extract still
