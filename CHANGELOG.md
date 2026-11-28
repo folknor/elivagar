@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- The rect-clip snap certificate no longer refuses a hole cut by the same
+  line as its outer, which sent most such cuts to the exact boolean: a
+  computed-ocean denmark run drops from 20.3 s to 15.7 s and the
+  artifact-active one from 8.5 s to 8.0 s. Ocean policy is v14; older
+  ocean artifacts must be rebuilt.
+
 - New sidecar counters `rect_clip_osm_*` and `rect_clip_ocean_*` count
   every polygon tile cut by route: skipped, copied whole, clipped by the
   fast path, or sent to the exact boolean, with the reason. `ocean-build`

@@ -318,10 +318,11 @@ fn clip_ring_half_plane_multi(
 
     // Walk edges from an OUTSIDE vertex so every kept chain is contiguous:
     // entry crossing, kept vertices, exit crossing. `rounded` records, per
-    // chain, whether its entry and its exit crossing were rounded.
+    // chain, the rounding side of its entry and its exit crossing (zero when
+    // the crossing is exact).
     let mut chains: Vec<Contour> = Vec::new();
-    let mut rounded: Vec<(bool, bool)> = Vec::new();
-    let mut current: Option<(Contour, bool)> = None;
+    let mut rounded: Vec<(i8, i8)> = Vec::new();
+    let mut current: Option<(Contour, i8)> = None;
     for k in 0..n {
         let a = ring[(start + k) % n];
         let b = ring[(start + k + 1) % n];
@@ -337,7 +338,7 @@ fn clip_ring_half_plane_multi(
             // `a` or `b` may be a crossing an earlier pass rounded: the
             // crossing is of this pass's segment, not the source edge.
             let c = crossing_point(a, b, axis, bound);
-            let inexact = !on_segment_line(a, b, c);
+            let inexact = rounding_side(a, b, c, axis, bound);
             if a_in {
                 let (mut chain, entry_rounded) = current.take()?;
                 if chain.last().copied() != Some(c) {
@@ -391,8 +392,9 @@ fn clip_ring_half_plane_multi(
     }
 
     let mut visited = vec![false; chains.len()];
-    // (index in ring_out, crossing is the chain entry) per rounded crossing.
-    let mut ring_moves: Vec<(usize, bool)> = Vec::new();
+    // (index in ring_out, crossing is the chain entry, rounding side) per
+    // rounded crossing.
+    let mut ring_moves: Vec<(usize, bool, i8)> = Vec::new();
     for start_chain in 0..chains.len() {
         if visited[start_chain] {
             continue;
@@ -408,11 +410,11 @@ fn clip_ring_half_plane_multi(
                     ring_out.push(p);
                 }
                 let at = ring_out.len() - 1;
-                if k == 0 && rounded[c].0 {
-                    ring_moves.push((at, true));
+                if k == 0 && rounded[c].0 != 0 {
+                    ring_moves.push((at, true, rounded[c].0));
                 }
-                if k == chain.len() - 1 && rounded[c].1 {
-                    ring_moves.push((at, false));
+                if k == chain.len() - 1 && rounded[c].1 != 0 {
+                    ring_moves.push((at, false, rounded[c].1));
                 }
             }
             c = exit_to_entry[c];
@@ -432,14 +434,14 @@ fn clip_ring_half_plane_multi(
 /// to the pass output.
 fn push_reconnected(
     mut ring_out: Contour,
-    ring_moves: &mut [(usize, bool)],
+    ring_moves: &mut [(usize, bool, i8)],
     out: &mut Vec<Contour>,
     moved: &mut Vec<MovedCrossing>,
 ) {
     if ring_out.len() >= 2 && ring_out.first() == ring_out.last() {
         let last = ring_out.len() - 1;
         ring_out.pop();
-        for (at, _) in ring_moves.iter_mut() {
+        for (at, _, _) in ring_moves.iter_mut() {
             if *at == last {
                 *at = 0;
             }
@@ -450,7 +452,7 @@ fn push_reconnected(
     }
     let ring = out.len();
     let len = ring_out.len();
-    moved.extend(ring_moves.iter().map(|&(at, entry)| {
+    moved.extend(ring_moves.iter().map(|&(at, entry, side)| {
         // An entry is followed by its kept vertex and preceded by the
         // bridge; an exit is the reverse.
         let prev = (at + len - 1) % len;
@@ -462,6 +464,7 @@ fn push_reconnected(
                 apex: next,
                 edge: at,
                 bridge: prev,
+                side,
             }
         } else {
             MovedCrossing {
@@ -470,6 +473,7 @@ fn push_reconnected(
                 apex: prev,
                 edge: prev,
                 bridge: at,
+                side,
             }
         }
     }));
@@ -479,7 +483,9 @@ fn push_reconnected(
 /// A crossing that `crossing_point` rounded, inside one pass's output. The
 /// ring is an index into that output; `at` and `apex` are vertex indices
 /// (the rounded point and its kept neighbour); `edge` and `bridge` are
-/// segment indices, segment `j` running from vertex `j` to `j + 1`.
+/// segment indices, segment `j` running from vertex `j` to `j + 1`. `side`
+/// is `+1` when the exact crossing lies at a greater position along the cut
+/// line than the rounded point, `-1` when at a lesser one.
 #[derive(Clone, Copy, Debug)]
 struct MovedCrossing {
     ring: usize,
@@ -487,18 +493,39 @@ struct MovedCrossing {
     apex: usize,
     edge: usize,
     bridge: usize,
+    side: i8,
 }
 
-/// True when `c` lies exactly on the line through `a` and `b`, i.e. the
-/// crossing was not rounded.
-fn on_segment_line(a: IntPoint, b: IntPoint, c: IntPoint) -> bool {
-    orient(pt(a), pt(b), pt(c)) == 0
+/// Where the exact crossing of segment `a`-`b` with the cut line lies
+/// relative to its rounded point `c` along the line: `0` when `c` is
+/// exact, otherwise the sign of exact minus rounded.
+fn rounding_side(a: IntPoint, b: IntPoint, c: IntPoint, axis: Axis, bound: i32) -> i8 {
+    // Exact position along the line is `a_along + num / den`; compare it
+    // with `c_along` after scaling by `den`, made positive.
+    let (a_cut, a_along, b_cut, b_along, c_along) = match axis {
+        Axis::X => (a.x, a.y, b.x, b.y, c.y),
+        Axis::Y => (a.y, a.x, b.y, b.x, c.x),
+    };
+    let mut den = i128::from(b_cut) - i128::from(a_cut);
+    let mut num =
+        (i128::from(b_along) - i128::from(a_along)) * (i128::from(bound) - i128::from(a_cut));
+    if den < 0 {
+        den = -den;
+        num = -num;
+    }
+    let diff = i128::from(a_along) * den + num - i128::from(c_along) * den;
+    match diff.signum() {
+        0 => 0,
+        1 => 1,
+        _ => -1,
+    }
 }
 
 type P = (i64, i64);
 
+/// A grid point in doubled coordinates, so half-unit offsets stay integer.
 fn pt(p: IntPoint) -> P {
-    (i64::from(p.x), i64::from(p.y))
+    (2 * i64::from(p.x), 2 * i64::from(p.y))
 }
 
 fn orient(a: P, b: P, c: P) -> i128 {
@@ -510,8 +537,10 @@ fn orient(a: P, b: P, c: P) -> i128 {
 /// Rounding a crossing `c` to `c'` (at most half a unit along the cut
 /// line) moves the edge `(c, v)` to its kept neighbour `v` onto `(c', v)`
 /// and slides the incident bridge endpoint along the line. That sweep stays
-/// inside the triangle `(c, c', v)`, which lies inside the integer triangle
-/// `T = hull(c' - 1, c' + 1, v)` (offsets along the line). The pass output
+/// inside the triangle `(c, c', v)`. `c` lies within half a unit of `c'`
+/// on the side the rounding recorded, so that triangle lies inside
+/// `T = hull(c', c' + side / 2, v)` (offset along the line), exact in
+/// doubled integer coordinates. The pass output
 /// is the exact half-plane clip deformed locally inside these triangles, so
 /// it keeps the exact clip's topology - no new crossing, no hole moved
 /// through its shell, no overlap between outers - when:
@@ -522,9 +551,13 @@ fn orient(a: P, b: P, c: P) -> i128 {
 /// - no segment of any output ring meets a triangle, other than the moved
 ///   edge and its own bridge (by occurrence, not by position), and segments
 ///   ending at `v` whose other end lies strictly outside the triangle's
-///   closed cone at `v`.
+///   closed cone at `v`, and segments lying on the cut line that cover the
+///   whole closed base (see [`on_line_covering_base`]).
 ///
-/// Every test is closed, so touching refuses. Rounding is the only thing
+/// Every other test is closed, so touching refuses. A covering on-line
+/// segment can itself be another crossing's bridge; its moving endpoints
+/// have bases disjoint from the covered one (the triangle-pair test), so it
+/// covers the base throughout the slide. Rounding is the only thing
 /// certified here: the on-line-vertex rule can still emit weakly simple
 /// rings that retrace a passed cut line, and a later perpendicular cut
 /// through such a run hits the crossing tie guard.
@@ -536,10 +569,13 @@ fn snap_is_certified(rings: &[Contour], moved: &[MovedCrossing], axis: Axis) -> 
     let tris: Vec<[P; 3]> = moved
         .iter()
         .map(|m| {
+            // Doubled coordinates: the exact crossing lies within one doubled
+            // unit of `c'`, on the side `m.side` names.
             let c = pt(rings[m.ring][m.at]);
+            let (lo, hi) = if m.side > 0 { (0, 1) } else { (-1, 0) };
             [
-                along_offset(c, -1),
-                along_offset(c, 1),
+                along_offset(c, lo),
+                along_offset(c, hi),
                 pt(rings[m.ring][m.apex]),
             ]
         })
@@ -589,13 +625,36 @@ fn snap_is_certified(rings: &[Contour], moved: &[MovedCrossing], axis: Axis) -> 
                     Some(w) => w != apex && in_closed_cone(apex, tri[0], tri[1], w),
                     None => segment_meets_triangle(s0, s1, *tri),
                 };
-                if hit {
+                if hit && !on_line_covering_base(s0, s1, *tri, axis) {
                     return false;
                 }
             }
         }
     }
     true
+}
+
+/// True when segment `s0`-`s1` lies on the cut line and covers the
+/// triangle's whole closed base. The apex lies strictly off the line (a
+/// kept neighbour on the line would have made the crossing exact), so such
+/// a segment meets the triangle in the base alone: the rounded point and
+/// the exact crossing both lie on it, so the contact slides along the cut
+/// line without passing any off-line attachment (a shared run can shrink
+/// to a point at a retrace tip, which weak simplicity allows). This is the
+/// common case of a hole cut by the line, whose crossings sit on the
+/// outer's bridge; before this exemption it sent about 97 percent of the
+/// refused ocean passes of a computed denmark run to the boolean. A
+/// segment covering only part of the base still refuses, since the slide
+/// could carry the contact past its end.
+fn on_line_covering_base(s0: P, s1: P, tri: [P; 3], axis: Axis) -> bool {
+    let (line, s0_line, s1_line, s0_along, s1_along, lo, hi) = match axis {
+        Axis::X => (tri[0].0, s0.0, s1.0, s0.1, s1.1, tri[0].1, tri[1].1),
+        Axis::Y => (tri[0].1, s0.1, s1.1, s0.0, s1.0, tri[0].0, tri[1].0),
+    };
+    s0_line == line
+        && s1_line == line
+        && s0_along.min(s1_along) <= lo
+        && s0_along.max(s1_along) >= hi
 }
 
 fn base_interval(t: [P; 3], axis: Axis) -> (i64, i64) {
@@ -922,6 +981,49 @@ mod tests {
             panic!("single surviving outer")
         };
         assert_eq!(cut.holes().len(), 1);
+    }
+
+    /// A hole cut by the line rounds its upper crossing (exact y = 1/2) to
+    /// y = 1, onto the outer's bridge along x = 0. The bridge covers the
+    /// whole one-sided base, so the pass is certified; a perpendicular cut
+    /// through the half-unit extension of the hole's run is certified too.
+    #[test]
+    fn fast_clip_certifies_hole_crossing_on_outer_bridge() {
+        let raw = vec![
+            vec![
+                IntPoint::new(-2, -6),
+                IntPoint::new(4, 0),
+                IntPoint::new(-2, 6),
+            ],
+            vec![
+                IntPoint::new(-1, -4),
+                IntPoint::new(-1, -1),
+                IntPoint::new(1, 2),
+            ],
+        ];
+        let rect = Rect::new(GRID.space(), 0, -100, 100, 100);
+        let mut fragments = Vec::new();
+        assert_eq!(
+            super::clip_shape_rect_fast(&fragment(&raw), rect, &mut fragments),
+            FastClip::Handled
+        );
+        let [cut] = fragments.as_slice() else {
+            panic!("single surviving outer")
+        };
+        let [hole] = cut.holes() else {
+            panic!("hole survives")
+        };
+        assert!(hole.contains(&IntPoint::new(0, 1)));
+        let upper = Rect::new(GRID.space(), 0, 1, 100, 100);
+        let mut next = Vec::new();
+        assert_eq!(
+            super::clip_shape_rect_fast(cut, upper, &mut next),
+            FastClip::Handled
+        );
+        let [upper_cut] = next.as_slice() else {
+            panic!("single surviving outer")
+        };
+        assert_eq!(upper_cut.holes().len(), 1);
     }
 
     fn fragment(input: &Shape) -> Polygon<Base<0>, Fragment> {

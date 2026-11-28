@@ -34,6 +34,33 @@ with that decision in the consolidations file, now drained and deleted.
 
 Reported by every hunt.
 
+## reference/performance.md cites a validator that is not in the repository
+
+The ring-cap partition close ("The cut line is not a seam") rests its
+adjudication on `scripts/validate/cut-seam-probe.mjs`, which sweeps the cut
+line for path coverage. The file is not in `scripts/validate/` and has no
+history in any branch, so the instrument behind that reading cannot be
+rerun. Either recover and commit it or reword the paragraph to say the
+probe was a throwaway.
+
+## reference/technical-implementation-spec.md cites a missing notes file
+
+Its prior-art clause names `notes/rendering-fix-log.md` as "the ledger of
+every tried and rejected approach (R01-R20, S01-S09)". The file does not
+exist (reference/rendering-postmortem.md says that ledger lives in git
+history), and a durable document may not cite `notes/` at all. Point it at
+the postmortem or at the git history instead.
+
+## Validator and detector references in AGENTS.md and reference/corpus.md
+
+- AGENTS.md "Scripts" omits `scripts/validate/line-edge-diff.mjs`, whose
+  header declares it a GATE for line-merging changes.
+- reference/corpus.md "Limitations" names "the recorded seam-gap
+  candidate" as a baseline-free detector without saying what or where it
+  is; the only record is the needle-detector candidate in
+  notes/planet-30gb-roadmap.md, which nothing durable may cite. State the
+  candidate inline or drop it.
+
 ---
 
 # Follow-ups from relation assembly

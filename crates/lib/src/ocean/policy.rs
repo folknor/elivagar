@@ -81,7 +81,11 @@ use crate::geometry::polygon::{Area2x, MIN_POLY_AREA_AREA, RENDER_PX};
 /// against all rings of the shape; a rounded edge whose sweep could reach
 /// another ring, another rounded edge or its own ring sends the shape to the
 /// exact boolean.
-pub const OCEAN_POLICY_VERSION: u32 = 13;
+/// v14: the certificate's sweep triangle uses the one-sided half-unit base
+/// the rounding direction gives, and an on-line segment covering that whole
+/// base (a hole crossing on the outer's bridge) no longer refuses, so far
+/// fewer cuts go to the boolean and their bytes change.
+pub const OCEAN_POLICY_VERSION: u32 = 14;
 
 // This remains 256 in doubled-area units, which is true Area(128). The
 // independent min-area drop is Area(256). The existing code and golden fix

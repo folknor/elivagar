@@ -1509,3 +1509,31 @@ one-for-one count of the extra boolean calls. The counters themselves cost
 nothing visible: the counter tree's 20.3 s matches its base `e91d83c` at
 20.5 s. The world build also reported `ring_cap_partitions` 3 and
 `ring_cap_pieces` 13, the first ocean-build sidecar to carry them.
+
+### Pricing and narrowing the certificate (policy v14, plantasjen)
+
+All rows are denmark `locations`, best of 3. Runs at `ec9d749` with the
+working-tree edit named, so dirty (stored, never compared):
+
+| Run | Block | Tree | Result | OCEAN phase |
+|---|---|---|---|---|
+| `8cedc549` | default | `ec9d749` clean | 8.5 s | 2315 ms |
+| `75e7d0a8` | default | certificate skipped | 8.0 s | |
+| `5ed37f38` | default | certificate run, result ignored | 8.0 s | 1786 ms |
+| `90248c7c` | computed | certificate run, result ignored | 15.9 s | |
+| `0c5ea39b` | computed | v14 certificate | 15.7 s | |
+| `97390c02` | default | v14 certificate, v13 artifact | 8.0 s | |
+
+The check itself is free; its cost was the booleans it ordered: 0.5 s
+(6 percent) of the artifact-active run, all in the boundary band, and
+about 4.4 s of the computed one. Instrumenting the refusing clause on the
+computed run put about 97 percent of the refusals on one case: a hole cut
+by the line, whose rounded crossings sit on the outer's bridge along the
+same line. v14 records each rounding's side, shrinks the sweep base to the
+one-sided half unit (doubled coordinates), and exempts an on-line segment
+covering the whole base. The narrower base alone moved ocean snap
+refusals only from 42,217 to 41,963; with the exemption they fall to 846
+(OSM 11,023 to 175) on the computed run and from 254 to 4 on the
+artifact-active band. `refused_split_holes` rises (ocean 4,905 to
+10,752) because passes now get further. The world artifact build was not
+re-timed.

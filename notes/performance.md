@@ -977,27 +977,22 @@ contour pool instead of two linear scans in `take_vec_with_capacity`; stop
 `fragment_split` allocating `FragmentBuffer::empty()` each pass. Workspace
 reservation defects are in the bug document.
 
-## PERF-040 - The snap certificate costs 36 percent of a computed-ocean denmark run
+## PERF-042 - Split-hole deferrals are now the largest rect-cut refusal
 
-Regression, measured when the rect-cut route counters landed (see
-reference/performance.md, "Rect-cut routes and the snap certificate").
-Denmark locations under the `computed` block went from 14.9 s at
-`6a78e88` to 20.3 s at `4f4a038`, 5.2 s of it in the OCEAN phase, with
-`intersect_rect_into` up from 19,840 calls and 53 thread-s to 65,168 calls
-and 115 thread-s. `rect_clip_ocean_refused_snap` is 12.4 percent of real
-ocean cuts on denmark against 1.0 percent on the world build, which is flat.
-The artifact-active default block was not priced (the parent cannot open
-the v13 artifact); its boundary band runs the same clipper, so it likely
-pays a share. Not yet isolated: how much is the boolean on large extract
-ocean fragments and how much the certificate check itself (a hotpath
-measure on `snap_is_certified` would split it), and why extract fragments
-are refused twelve times as often as world ones (the data-rect clip in
-`push_quantized_pieces` and the low-zoom union both shape what reaches the
-pyramid). Candidate shapes: a certificate that clears more passes, a local
-exact repair of a refused pass instead of a whole-shape boolean, or a
-cheaper rect-specialized boolean. Any of them changes which route a shape
-takes, so it meets the neighbour-route rounding question in notes/bugs.md
-head on.
+Measured. Once the v14 certificate stopped refusing holes cut on the
+outer's bridge (reference/performance.md, "Pricing and narrowing the
+certificate"), `rect_clip_ocean_refused_split_holes` became the dominant
+fallback: 10,752 of 14,694 ocean refusals on a computed denmark run (up
+from 4,905), 129 of 191 in the artifact-active band. Each sends the whole
+shape to the boolean because several outers survive with a hole and no
+point probe may assign it. Computed denmark still sits at 15.7 s against
+14.9 s before policy v12/v13. Candidate: decide ownership from the pass's
+own bridge structure (which outer's bridge interval covers the hole's
+on-line run, or which outer's chains enclose an uncut hole), refusing only
+where that is ambiguous. Unpriced; changes routes and so bytes. Also open:
+why the world build refused snaps at 1.0 percent against 12.4 percent on
+the extract was not settled, and the world ocean-build was not re-timed
+under v14.
 
 ---
 
@@ -1102,6 +1097,21 @@ dissolving arbitrary batches and descending them separately reintroduces the
 seams. Replacing low topology may change contour decomposition or feature
 identity at equal coverage, which is observable and needs separate
 adjudication.
+
+## PERF-041 - The world ocean-build bench cannot be profiled
+
+Measurement gap, found by the scout of the rect-cut route counter landing.
+`[bench.ocean-build]` in brokkr.d/benches.toml sets no `hotpath_features`
+or `alloc_features`, and benches/run/ocean-build.lua marks its measured
+child with no `hotpath =` stage, so `brokkr bench --hotpath ocean-build`
+and `--alloc ocean-build` are unavailable; the bench also emits no phase
+markers, so `brokkr sidecar --durations` has nothing to show. Its sidecar
+does carry the end-of-run counters since the route counters landed. The
+world build is the largest polygon workload the project runs (one large
+arrangement on one core, PERF-027; the route mix PERF-042 compares
+against extract ocean), yet its only per-function numbers are plain wall
+times. Add the two feature lists and the stage mark (a bench `version`
+bump per the benches.toml header), then take a hotpath reading.
 
 ---
 

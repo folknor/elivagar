@@ -461,7 +461,12 @@ fast rect-clip pass that rounds a crossing: rounding moves the edge from the
 crossing to its kept vertex, and when that sweep could reach any other ring of
 the shape, another rounded edge, or the edge's own ring, the shape goes to the
 exact boolean. A hole can no longer protrude from a snapped shell and two
-pieces of one cut no longer overlap.
+pieces of one cut no longer overlap. Policy v14 bounds that sweep by the
+half unit on the side the crossing actually rounded toward, and lets a
+rounded crossing slide along a segment of another ring that lies on the cut
+line and covers the whole sweep base, the usual shape of a hole cut by the
+same line as its outer. Far fewer cuts go to the boolean, so ocean bytes
+change.
 Artifact builds hash the opened shapefile and index buffers
 used by each pass, so replacing an input path during the build cannot attach
 another file's hash to the geometry.
