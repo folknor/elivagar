@@ -43,14 +43,6 @@ history in any branch, so the instrument behind that reading cannot be
 rerun. Either recover and commit it or reword the paragraph to say the
 probe was a throwaway.
 
-## reference/technical-implementation-spec.md cites a missing notes file
-
-Its prior-art clause names `notes/rendering-fix-log.md` as "the ledger of
-every tried and rejected approach (R01-R20, S01-S09)". The file does not
-exist (reference/rendering-postmortem.md says that ledger lives in git
-history), and a durable document may not cite `notes/` at all. Point it at
-the postmortem or at the git history instead.
-
 ## Validator and detector references in AGENTS.md and reference/corpus.md
 
 - AGENTS.md "Scripts" omits `scripts/validate/line-edge-diff.mjs`, whose

@@ -91,8 +91,9 @@ Specifications are saved to the ./notes folder.
    load-bearing work. A survey that prices a hot path traces the premise
    through the actual caller ordering at the priced call site - what the
    structure admits is not what the callers do. For geometry work the
-   survey includes the failure history: `notes/rendering-fix-log.md` is
-   the ledger of every tried and rejected approach (R01-R20, S01-S09); a
+   survey includes the failure history. Start with
+   `reference/rendering-postmortem.md` and consult the full ledger in git
+   history for details of the rejected approaches (R01-R20, S01-S09). A
    spec that re-proposes a logged failure without addressing why it failed
    is refuted by its own survey. Specs authored as a batch reconcile their
    surveys against siblings covering the same ground before any is
@@ -102,10 +103,9 @@ Specifications are saved to the ./notes folder.
    teardown stops, and what is out of scope, is stated explicitly.
 10. **The standing references.** Every spec MUST cite, by path: this document
     (`reference/technical-implementation-spec.md`) as the contract it is
-    written against, AND the document the spec was spawned from (the item's
-    source naming the problem - e.g. the owning `notes/*.md` writeup, or a
-    durable record such as `reference/rendering-postmortem.md`), if it
-    exists.
+    written against, AND the document naming the problem, if it exists and
+    the spec can cite it. A durable spec whose source is transient carries
+    the relevant context inline.
     The measurement record is `reference/performance.md` plus
     brokkr's bench store (`brokkr results`): a spec that claims a performance effect, or whose
     changes touch a measured path, states the pre-change baseline (host +

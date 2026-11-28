@@ -1133,16 +1133,6 @@ Local. Reported by the emission and sort hunters. Production node processing
 the boxes into `RecordSink` and frees them, and builds point scratch per
 matched node; pass the arena sink directly and keep scratch in the worker.
 
-## PERF-036 - Node iteration decodes dense-node metadata nobody reads
-
-Local. Reported by the phase12-actors, node-way-resolution and
-shortbread-matching hunters. Node workers use `for_each_element`, whose dense
-iterator advances metadata elivagar never consumes; pbfhogg has
-`elements_skip_metadata`. The shortbread hunter warns that the two pbfhogg
-iteration APIs visit plain and dense nodes in different orders within a group,
-and the sorted store requires increasing ids, so switching needs that settled
-first (see the bug document).
-
 ## PERF-037 - Node cache swaps 2 KiB entries by value
 
 Local, potentially substantial on the raw path. Reported by the
