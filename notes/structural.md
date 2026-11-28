@@ -49,10 +49,8 @@ Reported by every hunt.
   `least_rotation`. Raw input also pins its source start by design because
   block-local pins cannot see junctions outside their own block.
 
-# Typed geometry scratch copies
+# Brick 4b draft sources
 
-- The registered checkout at `.brokkr/typed-geometry/control/` and the
-  draft crate trees under `.plans/typed-geometry/brick2-draft/` and
-  `.plans/typed-geometry/brick4a-draft/` can surface duplicate source in
-  searches that include ignored paths. Check which artifacts the typed
-  geometry review still requires before removing these copies.
+- `.plans/typed-geometry/brick4b-draft/` contains four Rust files that can
+  surface alongside the landed crate sources in searches of ignored paths.
+  Decide whether to retain the draft as a compressed snapshot or discard it.
