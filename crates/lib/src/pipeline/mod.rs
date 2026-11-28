@@ -235,8 +235,10 @@ pub struct TilegenConfig {
     /// (the chunk writer and readers and their `ChunkStoreError`), so moving
     /// this type out would narrow nothing.
     pub compress_sort_chunks: sort::ChunkCompression,
-    /// Per-layer fanout caps: maximum bbox tiles a polygon feature may touch
-    /// at any zoom. When exceeded, the feature is skipped at that zoom.
+    /// Per-layer fanout caps: maximum distinct buffered bbox tiles a polygon
+    /// feature, over all its world copies and relation components, may touch
+    /// at any zoom. When exceeded, the feature is skipped at that zoom and
+    /// every deeper one (reference/cli.md).
     /// An absent cap is uncapped. Only supported polygon layers accept caps.
     pub fanout_caps: crate::FanoutCaps,
     /// Simplification tolerance multiplier for polygon layers. 1.0 = standard

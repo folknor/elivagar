@@ -515,21 +515,18 @@ pub(super) fn process_prepared_relation_into(
             }
             continue;
         }
-        for component in &components {
-            emit_match(
-                rel.osm_id,
-                FeatureGeometry::Area {
-                    component: &component.polygon,
-                    pins: &component.pins,
-                    polygon: multipolygon_emit,
-                    fanout,
-                },
-                m,
-                &ctx,
-                sink,
-                point_emit,
-            )?;
-        }
+        emit_match(
+            rel.osm_id,
+            FeatureGeometry::Area {
+                components: &components,
+                polygon: multipolygon_emit,
+                fanout,
+            },
+            m,
+            &ctx,
+            sink,
+            point_emit,
+        )?;
     }
     Ok(())
 }

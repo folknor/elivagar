@@ -182,8 +182,9 @@ struct RunArgs {
 
     /// Per-layer fanout caps for OSM polygons: conservative bbox tile count
     /// including the 128-unit buffer on each tile edge.
-    /// Comma-separated, format: layer=N. Features exceeding the cap are skipped
-    /// at that zoom. Example: water_polygons=2048,buildings=4096
+    /// Counted per feature over all its world copies and relation components.
+    /// Comma-separated, format: layer=N. A feature exceeding the cap is skipped
+    /// at that zoom and deeper. Example: water_polygons=2048,buildings=4096
     #[arg(long, value_delimiter = ',')]
     fanout_cap: Vec<String>,
 

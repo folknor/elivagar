@@ -364,7 +364,7 @@ emits the resolved values as `res_*` sidecar counters.
 | flag | meaning |
 |---|---|
 | `--fanout-cap-default <N>` | default fanout cap for OSM polygon layers that support caps. 0 or omitted = uncapped |
-| `--fanout-cap <layer=N,...>` | per-layer fanout caps; takes precedence over the default. Features whose buffered bbox tile count exceeds the cap are skipped at that zoom. Layers that do not support caps are rejected |
+| `--fanout-cap <layer=N,...>` | per-layer fanout caps; takes precedence over the default. A polygon feature whose buffered bbox tile count exceeds the cap is skipped at that zoom and every deeper one. Layers that do not support caps are rejected |
 | `--polygon-simplify-factor <F>` | simplification multiplier for polygon layers. Default 1.0 (same as lines). Higher simplifies harder, cutting sort volume; fills tolerate this better than stroked lines do |
 
 Per-layer fanout caps are supported by `water_polygons`, `dam_polygons`,
@@ -375,6 +375,23 @@ The tile count includes the 128-unit MVT buffer (8 rendered pixels) on each
 tile edge. It is a conservative upper bound from the bounding box, including
 possible boundary-only contacts, rather than a count of nonempty clipped
 polygons. Ocean does not support caps and is unaffected by the default.
+
+The unit is one polygon feature of one layer: a way, or a multipolygon
+relation, matched to that layer. At each zoom the count is the number of
+distinct tiles in the union of the buffered bounding-box covers of all its
+parts - every world copy of a way, and every world copy of every assembled
+relation component, that would emit (a copy refused because it or its
+pins leave the coordinate interval counts nothing) - counting only parts
+whose own first zoom has been reached. A seam-crossing polygon is counted once over both edge columns,
+and a relation of many components once over all of them. The first zoom
+whose count exceeds the cap ends the feature there and at every deeper
+zoom, even where a deeper count would fit again (the buffer is fixed in
+tile units, so a buffer-only neighbour can drop out one zoom down). The
+verdict comes from the feature's full zoom range, so a run whose window
+starts deeper skips the same zooms a full build does. The count bounds how
+far a feature descends, not its records: overlapping components, and the
+clipped or ring-cap-partitioned pieces of one component, each emit their
+own records in a tile.
 
 ## `elivagar ocean-build --ocean <SPEC> -o <OUTPUT>`
 

@@ -54,7 +54,7 @@ elivagar run <input.osm.pbf> -o <output.pmtiles> [options]
 | `--tile-compression gzip\|brotli` | Tile compression algorithm (default: `gzip`, MVT only) |
 | `--compress-sort-chunks lz4\|snappy` | Compress sort chunk files (off by default). Reduces disk I/O at the cost of CPU |
 | `--fanout-cap-default N` | Default fanout cap for supported OSM polygon layers (0 = uncapped); ocean is unaffected |
-| `--fanout-cap layer=N,...` | Per-layer fanout caps (e.g. `water_polygons=4096`). Features whose bbox tile count, including the 128-unit buffer, exceeds the cap are skipped at that zoom. Conservative upper bound; unsupported layers are rejected. Comma-separated |
+| `--fanout-cap layer=N,...` | Per-layer fanout caps (e.g. `water_polygons=4096`). A feature whose bbox tile count, including the 128-unit buffer and counted once over all its world copies and relation components, exceeds the cap is skipped at that zoom and deeper. Conservative upper bound; unsupported layers are rejected. Comma-separated |
 | `--polygon-simplify-factor F` | Simplification multiplier for polygon layers (default: 1.0, same as lines). Higher simplifies harder, cutting sort volume; fills tolerate this better than stroked lines do |
 | `-j N` / `--threads N` | Thread count, at least 1 (default: logical CPUs) |
 

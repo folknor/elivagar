@@ -2202,8 +2202,10 @@ fn line_away_from_tile_edges_keeps_its_tile_and_geometry() {
 fn area_plain_point_and_line_are_explicit_skips() {
     // Entire square fits inside tile (2048, 2048) at z12.
     let outer = square(0.500_10, 0.500_11);
-    let keys = BasePins::default();
-    let component = normalized_fixture(&outer);
+    let components = [Component {
+        polygon: normalized_fixture(&outer),
+        pins: BasePins::default(),
+    }];
     let mut polygon = MultipolygonEmitScratch::new();
     let mut point = PointEmitScratch::new();
     let mut fanout = FanoutStats::new();
@@ -2225,8 +2227,7 @@ fn area_plain_point_and_line_are_explicit_skips() {
             emit_match(
                 7,
                 FeatureGeometry::Area {
-                    component: &component,
-                    pins: &keys,
+                    components: &components,
                     polygon: &mut polygon,
                     fanout: &mut fanout,
                 },
@@ -2251,7 +2252,7 @@ fn emit_mercator_fixture(
     hi: u8,
     records: &mut impl FeatureRecordSink,
     scratch: &mut MultipolygonEmitScratch,
-    cap: Option<NonZeroU32>,
+    cap: Option<u8>,
     tolerance: f64,
 ) -> Result<u64, RingCapError> {
     use crate::geometry::poly::{IntEmitScratch, boolean};
@@ -2306,6 +2307,7 @@ fn relation_world_copies_translate_pins_exactly() {
         .expect("valid pins");
     assert!(moved.contains(copy.outer()[0]));
     assert!(!moved.contains(polygon.outer()[0]));
+    let components = [Component { polygon, pins }];
 
     // The dispatch itself must emit the seam copy: the component's right
     // half lands in the last column, its wrapped left half in column 0.
@@ -2323,8 +2325,7 @@ fn relation_world_copies_translate_pins_exactly() {
     let count = emit_match(
         7,
         FeatureGeometry::Area {
-            component: &polygon,
-            pins: &pins,
+            components: &components,
             polygon: &mut scratch,
             fanout: &mut fanout,
         },
@@ -2383,7 +2384,11 @@ fn relation_world_copy_simplifier_sees_translated_pins() {
         fanout_caps: &caps,
         polygon_simplify_factor: 1.0,
     };
-    let wrapped_points = |pins: &BasePins| {
+    let wrapped_points = |pins: BasePins| {
+        let components = [Component {
+            polygon: component.clone(),
+            pins,
+        }];
         let mut scratch = MultipolygonEmitScratch::new();
         let mut point = PointEmitScratch::new();
         let mut fanout = FanoutStats::new();
@@ -2391,8 +2396,7 @@ fn relation_world_copy_simplifier_sees_translated_pins() {
         emit_match(
             7,
             FeatureGeometry::Area {
-                component: &component,
-                pins,
+                components: &components,
                 polygon: &mut scratch,
                 fanout: &mut fanout,
             },
@@ -2417,8 +2421,8 @@ fn relation_world_copy_simplifier_sees_translated_pins() {
             localize_point(shifted, z, tx, ty),
         )
     };
-    let (pinned_pts, expected) = wrapped_points(&target_pins);
-    let (plain_pts, _) = wrapped_points(&BasePins::default());
+    let (pinned_pts, expected) = wrapped_points(target_pins);
+    let (plain_pts, _) = wrapped_points(BasePins::default());
     assert!(
         contains_point_near(&pinned_pts, expected),
         "expected {expected:?}, pinned={pinned_pts:?}, plain={plain_pts:?}",
@@ -2442,7 +2446,7 @@ fn fanout_count_includes_buffer_neighbours() {
         rect.max_x() << 12,
         rect.max_y() << 12,
     );
-    assert_eq!(tile_count_for_base_rect(rect_base, 2), 4);
+    assert_eq!(OSM_GRID.cover(rect_base, 2, TILE_BUFFER_I32).count(), 4);
 }
 
 fn pt(x: f64, y: f64) -> Point {
@@ -2494,32 +2498,160 @@ fn zoom_set_parity_bruteforce() {
     assert!(planned_zoom_set(tiny, 0, 13).is_empty());
 }
 
+fn base_rect(min: (f64, f64), max: (f64, f64)) -> Rect<Base<MAX_ZOOM>> {
+    let a = OSM_GRID.quantize_point(pt(min.0, min.1)).expect("in world");
+    let b = OSM_GRID.quantize_point(pt(max.0, max.1)).expect("in world");
+    Rect::new(OSM_GRID.space(), a.x, a.y, b.x, b.y)
+}
+
+fn capped(fanout: &FanoutStats, z: u8) -> (u64, u64) {
+    fanout.capped_at(LayerZoom::new(Layer::Buildings, z).expect("profile zoom"))
+}
+
 #[test]
 fn cap_suffix_property() {
-    let mut pool = ContourPool::default();
-    let shape = OSM_GRID
-        .quantize_into(&square(0.1, 0.9), &[], &mut pool)
-        .expect("an in-world square is representable")
-        .expect("a square survives quantization");
-    let mut cap_events = Vec::new();
-    let z_bottom = polygon_z_bottom_after_caps(
-        shape.bbox(),
+    let shape = CapShape {
+        bbox: base_rect((0.1, 0.1), (0.9, 0.9)),
+        z_start: 0,
+    };
+    let mut fanout = FanoutStats::new();
+    let cap = NonZeroU32::new(4).expect("nonzero");
+    let floor = match_cap_floor(&[shape], 0, 4, Layer::Buildings, 777, cap, &mut fanout);
+    assert_eq!(floor, 1);
+    assert_eq!(capped(&fanout, 1), (0, 0));
+    let tiles: Vec<u64> = (2..=4)
+        .map(|z| {
+            let (features, tiles) = capped(&fanout, z);
+            assert_eq!(features, 1);
+            tiles
+        })
+        .collect();
+    assert!(tiles.windows(2).all(|w| w[0] <= w[1]), "{tiles:?}");
+}
+
+#[test]
+fn cap_counts_a_seam_match_once_over_both_copies() {
+    // Each copy alone covers one z1 tile; together they cover two edge
+    // columns, so the match as a whole exceeds cap 1 at z1.
+    let east = CapShape {
+        bbox: base_rect((0.999_0, 0.3), (0.999_9, 0.31)),
+        z_start: 0,
+    };
+    let west = CapShape {
+        bbox: base_rect((0.000_1, 0.3), (0.001_0, 0.31)),
+        z_start: 0,
+    };
+    let cap = NonZeroU32::new(1).expect("nonzero");
+    let mut fanout = FanoutStats::new();
+    assert_eq!(
+        match_cap_floor(&[east], 0, 3, Layer::Buildings, 7, cap, &mut fanout),
+        3
+    );
+    assert_eq!(
+        match_cap_floor(&[east, west], 0, 3, Layer::Buildings, 7, cap, &mut fanout),
+        0
+    );
+    // One event per suppressed zoom for the match, not one per copy.
+    assert_eq!(capped(&fanout, 1), (1, 2));
+    assert_eq!(capped(&fanout, 3).0, 1);
+}
+
+#[test]
+fn cell_range_union_counts_each_cell_once() {
+    let grid = Grid::<2>::new();
+    let range = |lo, hi| grid.cover(Rect::new(grid.space(), lo, lo, hi, hi), 2, 0);
+    let a = range(100, 5000);
+    let b = range(5000, 9000);
+    let far = range(13000, 13100);
+    assert_eq!((a.count(), b.count()), (4, 4));
+    assert_eq!(CellRange::union_count(&[a, b]), 7);
+    assert_eq!(CellRange::union_count(&[a, b, far, a]), 8);
+    assert_eq!(CellRange::<2>::union_count(&[]), 0);
+}
+
+#[test]
+fn cap_counts_overlapping_components_once_per_tile() {
+    // Two components covering the same four z1 tiles: the sum is eight,
+    // the union four, and cap 4 admits z1; z2 covers sixteen.
+    let shape = CapShape {
+        bbox: base_rect((0.2, 0.2), (0.8, 0.8)),
+        z_start: 0,
+    };
+    let cap = NonZeroU32::new(4).expect("nonzero");
+    let mut fanout = FanoutStats::new();
+    let floor = match_cap_floor(&[shape, shape], 0, 2, Layer::Buildings, 7, cap, &mut fanout);
+    assert_eq!(floor, 1);
+    assert_eq!(capped(&fanout, 1), (0, 0));
+    assert_eq!(capped(&fanout, 2).0, 1);
+}
+
+#[test]
+fn cap_ignores_shapes_before_their_root_and_records_window_zooms_only() {
+    // The quadrant shape covers 1, 4 and 16 tiles at z1..z3. The small
+    // component lies in a tile of its own and roots at z3: counted from
+    // z2 it would make five and trip cap 4 there, but it waits for its
+    // root, so the overflow is z3.
+    let quadrant = CapShape {
+        bbox: base_rect((0.1, 0.1), (0.4, 0.4)),
+        z_start: 0,
+    };
+    let small = CapShape {
+        bbox: base_rect((0.7, 0.7), (0.700_1, 0.700_1)),
+        z_start: 3,
+    };
+    let cap = NonZeroU32::new(4).expect("nonzero");
+    let mut fanout = FanoutStats::new();
+    let floor = match_cap_floor(
+        &[quadrant, small],
         0,
         4,
         Layer::Buildings,
-        777,
-        NonZeroU32::new(4),
-        &mut cap_events,
-    )
-    .expect("low zooms stay below cap");
-    assert_eq!(z_bottom, 1);
-    let capped_zooms: Vec<u8> = cap_events.iter().map(|event| event.at.zoom()).collect();
-    assert_eq!(capped_zooms, vec![2, 3, 4]);
-    assert!(
-        cap_events
-            .windows(2)
-            .all(|w| w[0].bbox_tiles <= w[1].bbox_tiles)
+        7,
+        cap,
+        &mut fanout,
     );
+    assert_eq!(floor, 2);
+    assert_eq!(capped(&fanout, 2), (0, 0));
+    assert_eq!(capped(&fanout, 3), (1, 17));
+    // A floor above the small component's root refuses it entirely.
+    let m = test_layer_match(Layer::Buildings, GeomExpect::Polygon);
+    assert_eq!(polygon_zoom_plan(small.bbox, &m, 0, 4, Some(floor)), None);
+
+    // An overflow below the window keeps its floor, and only window zooms
+    // are recorded.
+    let wide = CapShape {
+        bbox: base_rect((0.1, 0.1), (0.9, 0.9)),
+        z_start: 0,
+    };
+    let mut fanout = FanoutStats::new();
+    let floor = match_cap_floor(&[wide], 3, 4, Layer::Buildings, 7, cap, &mut fanout);
+    assert_eq!(floor, 1);
+    assert_eq!(capped(&fanout, 2), (0, 0));
+    assert_eq!(capped(&fanout, 3).0, 1);
+    assert_eq!(polygon_zoom_plan(wide.bbox, &m, 3, 4, Some(floor)), None);
+}
+
+#[test]
+fn cap_cutoff_holds_when_a_deeper_count_fits_again() {
+    // A thin shape 96 zoom-space units from a z1 tile boundary reaches the
+    // neighbour's 128-unit buffer at z1 but not at z2, where the gap is 192.
+    let tile = 1_i64 << (OSM_GRID.shift(1) + 12);
+    let unit = 1_i64 << OSM_GRID.shift(1);
+    let x0 = i32::try_from(tile - 96 * unit - 1000 * unit).expect("fits");
+    let x1 = i32::try_from(tile - 96 * unit).expect("fits");
+    let y0 = i32::try_from(tile / 2 + 100 * unit).expect("fits");
+    let y1 = i32::try_from(tile - 300 * unit).expect("fits");
+    let bbox = Rect::new(OSM_GRID.space(), x0, y0, x1, y1);
+    assert_eq!(OSM_GRID.cover(bbox, 1, TILE_BUFFER_I32).count(), 2);
+    assert_eq!(OSM_GRID.cover(bbox, 2, TILE_BUFFER_I32).count(), 1);
+    let cap = NonZeroU32::new(1).expect("nonzero");
+    let mut fanout = FanoutStats::new();
+    let shape = CapShape { bbox, z_start: 0 };
+    assert_eq!(
+        match_cap_floor(&[shape], 0, 3, Layer::Buildings, 7, cap, &mut fanout),
+        0
+    );
+    assert_eq!(capped(&fanout, 2), (1, 1));
 }
 
 #[test]

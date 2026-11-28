@@ -254,19 +254,23 @@ pub(crate) struct FanoutStats {
     pub(super) sum_tiles: PerLayerZoom<u64>,
     /// Log2 histogram for each layer and zoom.
     pub(super) hist: PerLayerZoom<[u32; FANOUT_HIST_BUCKETS]>,
-    /// Features capped (skipped at this zoom due to fanout cap).
+    /// Polygon matches suppressed at this zoom by their fanout cap, one per
+    /// match whatever its world copies and components.
     pub(super) capped_features: PerLayerZoom<u64>,
-    /// Estimated tiles saved by capping (sum of bbox tile counts).
+    /// Sum of the suppressed matches' distinct buffered cover tiles: candidate
+    /// tiles, not records, since components overlapping one tile each emit.
     pub(super) capped_tiles: PerLayerZoom<u64>,
     /// Top capped features by bbox tile count.
     pub(super) top_capped: Vec<CapEvent>,
 }
 
-/// One feature skipped by its layer's fanout cap at one zoom.
+/// One polygon match suppressed by its layer's fanout cap at one zoom.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CapEvent {
     pub(crate) at: LayerZoom,
-    /// Tiles the feature's bbox covers at that zoom.
+    /// Distinct buffered bbox cover tiles over the match's shapes at that
+    /// zoom. Past the first overflow it can be at or below the cap: the
+    /// cutoff suppresses every deeper zoom.
     pub(crate) bbox_tiles: u64,
     pub(crate) osm_id: u64,
 }
@@ -304,7 +308,13 @@ impl FanoutStats {
         self.hist[idx][bucket] += 1;
     }
 
-    /// Record that a feature was capped (skipped) at (layer, zoom) with bbox tile count.
+    #[cfg(test)]
+    pub(crate) fn capped_at(&self, at: LayerZoom) -> (u64, u64) {
+        (self.capped_features[at], self.capped_tiles[at])
+    }
+
+    /// Record that a polygon match was suppressed at (layer, zoom) by its
+    /// fanout cap, with the match's distinct buffered cover tile count there.
     pub(crate) fn record_cap(&mut self, event: CapEvent) {
         let CapEvent { at, bbox_tiles, .. } = event;
         self.capped_features[at] += 1;
@@ -439,6 +449,9 @@ impl FanoutStats {
         if cf > 0 {
             emit_counter_u64(&format!("fanout_capped_features_{name}_z{z}"), cf);
             emit_counter_u64(&format!("fanout_capped_tiles_{name}_z{z}"), ct);
+            // A rough scale, not avoided sort volume: candidate tiles times
+            // the mean record size, blind to how many components or how
+            // little geometry would have reached each tile.
             let avg_bytes = bytes.checked_div(records).unwrap_or(0);
             emit_counter_u64(
                 &format!("fanout_capped_bytes_estimated_{name}_z{z}"),

@@ -33,6 +33,12 @@ use crate::telemetry::emit_counter;
 const CHECKPOINT_FILE: &str = "checkpoint.txt";
 const COMPLETION_FILE: &str = "chunks_complete.json";
 
+/// v16 changes no field, only what a recorded fanout cap means: the cap is
+/// evaluated once per polygon match over the union of every world copy and
+/// relation component, where v15 chunks capped each copy and component on
+/// its own. A v15 checkpoint with caps names the same config over chunks
+/// built the old way, so it is refused rather than reused.
+///
 /// v15 replaces geometry commands with typed parts and absolute points in
 /// the sort payload, and persists the logical record order in chunk headers.
 ///
@@ -71,7 +77,7 @@ const COMPLETION_FILE: &str = "chunks_complete.json";
 ///
 /// The version moves whenever chunks built under unchanged recorded identity
 /// would differ. It is shared by both records.
-pub(super) const CHECKPOINT_VERSION: u32 = 15;
+pub(super) const CHECKPOINT_VERSION: u32 = 16;
 
 /// What produced the PBF chunks, and what phase12 derived from the input.
 ///

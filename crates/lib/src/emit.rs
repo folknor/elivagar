@@ -1,6 +1,7 @@
 //! Convert matched OSM features into sort records.
 
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::num::NonZeroU32;
 use std::sync::atomic::Ordering;
 
@@ -13,7 +14,8 @@ use crate::geometry::line::{
     simplify::simplify,
     tile::{line_is_subpixel, localize_piece, localize_point},
 };
-use crate::geometry::multipolygon::{BasePins, BasePolygon, WORLD_BASE};
+use crate::geometry::multipolygon::{BasePins, BasePolygon, Component, WORLD_BASE};
+use crate::geometry::poly::frame::grid::CellRange;
 use crate::geometry::poly::frame::{Base, cell::RingCapError};
 use crate::geometry::poly::policy::{PolygonPolicy, Simplify, ZoomPolicy};
 use crate::geometry::poly::polygon::PinnedRings;
@@ -178,7 +180,6 @@ pub(crate) struct PolygonEmitScratch {
     pyramid: PyramidScratch<MAX_ZOOM>,
     attrs_by_zoom: [Option<Vec<u8>>; ZOOM_COUNT],
     base_pins: PinSet<Base<MAX_ZOOM>>,
-    cap_events: Vec<CapEvent>,
     /// Quantized base polygon storage, recycled across features
     /// (H6: one fresh base polygon per feature was 5.2 GB per denmark build).
     base_pool: ContourPool,
@@ -191,7 +192,6 @@ impl PolygonEmitScratch {
             pyramid: PyramidScratch::new(),
             attrs_by_zoom: std::array::from_fn(|_| None),
             base_pins: PinSet::default(),
-            cap_events: Vec::new(),
             base_pool: ContourPool::default(),
             flags_base: PinnedRings::default(),
         }
@@ -202,7 +202,6 @@ pub(crate) struct MultipolygonEmitScratch {
     pyramid: PyramidScratch<MAX_ZOOM>,
     attrs_by_zoom: [Option<Vec<u8>>; ZOOM_COUNT],
     pub(crate) assembly: geometry::poly::IntEmitScratch,
-    cap_events: Vec<CapEvent>,
 }
 
 impl MultipolygonEmitScratch {
@@ -211,7 +210,6 @@ impl MultipolygonEmitScratch {
             pyramid: PyramidScratch::new(),
             attrs_by_zoom: std::array::from_fn(|_| None),
             assembly: geometry::poly::IntEmitScratch::new(),
-            cap_events: Vec::new(),
         }
     }
 }
@@ -432,47 +430,84 @@ fn polygon_z_start_base(bbox: Rect<Base<MAX_ZOOM>>, z_lo: u8, z_hi: u8) -> Optio
     (z_lo..=z_hi).find(|&z| !subpixel_at(bbox, z))
 }
 
-fn tile_count_for_base_rect(rect: Rect<Base<MAX_ZOOM>>, z: u8) -> u64 {
-    OSM_GRID.cover(rect, z, TILE_BUFFER_I32).count()
-}
-
-fn polygon_z_bottom_after_caps(
+/// One shape of a polygon match as its fanout cap sees it: a quantized world
+/// copy of a way, or a world copy of one relation component.
+#[derive(Clone, Copy)]
+struct CapShape {
     bbox: Rect<Base<MAX_ZOOM>>,
     z_start: u8,
+}
+
+impl CapShape {
+    /// `None` when the shape has no zoom at or above `z_hi`, so it can
+    /// neither emit nor count.
+    fn new(bbox: Rect<Base<MAX_ZOOM>>, m: &LayerMatch, z_hi: u8) -> Option<Self> {
+        polygon_z_start_base(bbox, m.min_zoom, MAX_ZOOM)
+            .filter(|&z_start| z_start <= z_hi)
+            .map(|z_start| Self { bbox, z_start })
+    }
+}
+
+/// The fanout cap of one polygon match, evaluated over the whole match.
+///
+/// The unit is the match: every world copy of a way, and every world copy of
+/// every component of a relation, together. At each zoom the count is the
+/// number of distinct buffered bbox cover tiles over the shapes whose root
+/// zoom has been reached. The first zoom whose count exceeds the cap ends the
+/// match there and at every deeper zoom, even if a deeper count would fit
+/// again: the 128-unit buffer is fixed in zoom space, so a buffer-only
+/// neighbour can drop out one zoom down, and the cap bounds how far the
+/// match descends rather than admitting zooms one by one.
+///
+/// The search starts at the earliest root, which comes from the layer range
+/// and not the run window, so a raised window keeps the full build's
+/// verdict. Returns the deepest admitted zoom; a floor above every shape's
+/// root refuses the whole match. z0 has one tile and a cap is at least one,
+/// so the first overflow is never z0. One `CapEvent` per suppressed window
+/// zoom carries that zoom's union count.
+fn match_cap_floor(
+    shapes: &[CapShape],
+    z_lo: u8,
     z_hi: u8,
     layer: Layer,
     osm_id: u64,
-    fanout_cap: Option<NonZeroU32>,
-    cap_events: &mut Vec<CapEvent>,
-) -> Option<u8> {
-    let Some(fanout_cap) = fanout_cap else {
-        return Some(z_hi);
+    cap: NonZeroU32,
+    fanout: &mut FanoutStats,
+) -> u8 {
+    let Some(first) = shapes.iter().map(|shape| shape.z_start).min() else {
+        return z_hi;
     };
-    let mut z_bottom = z_hi;
-    let event = |z: u8, bbox_tiles: u64| CapEvent {
-        at: LayerZoom::new(layer, z).expect("OSM polygon zooms are profile zooms"),
-        bbox_tiles,
-        osm_id,
+    let cap = u64::from(cap.get());
+    let mut covers = Vec::with_capacity(shapes.len());
+    // Exact union count at `z`, or `None` when the plain sum of the covers
+    // already fits the cap (the union cannot exceed the sum) and
+    // `need_exact` is false.
+    let mut count_at = |z: u8, need_exact: bool| {
+        covers.clear();
+        covers.extend(
+            shapes
+                .iter()
+                .filter(|shape| shape.z_start <= z)
+                .map(|shape| OSM_GRID.cover(shape.bbox, z, TILE_BUFFER_I32)),
+        );
+        let sum = covers.iter().map(|cover| cover.count()).sum::<u64>();
+        (need_exact || sum > cap).then(|| CellRange::union_count(&covers))
     };
-    for z in z_start..=z_hi {
-        let bbox_tiles = tile_count_for_base_rect(bbox, z);
-        if bbox_tiles > u64::from(fanout_cap.get()) {
-            cap_events.push(event(z, bbox_tiles));
-            if z == z_start {
-                return None;
-            }
-            z_bottom = z - 1;
-            for capped_z in z + 1..=z_hi {
-                let capped_tiles = tile_count_for_base_rect(bbox, capped_z);
-                cap_events.push(event(capped_z, capped_tiles));
-            }
-            break;
-        }
+    let Some(trip) = (first..=z_hi).find(|&z| count_at(z, false).is_some_and(|n| n > cap)) else {
+        return z_hi;
+    };
+    for z in trip.max(z_lo)..=z_hi {
+        fanout.record_cap(CapEvent {
+            at: LayerZoom::new(layer, z).expect("OSM polygon zooms are profile zooms"),
+            bbox_tiles: count_at(z, true).expect("an exact count was requested"),
+            osm_id,
+        });
     }
-    Some(z_bottom)
+    trip - 1
 }
 
-/// The zoom plan of one OSM polygon under a run's zoom window `z_lo..=z_hi`.
+/// The zoom plan of one OSM polygon shape under a run's zoom window
+/// `z_lo..=z_hi`, given its match's cap floor (`None` when uncapped).
 ///
 /// Construction is canonical: the first zoom comes from the layer's own range
 /// (`m.min_zoom..=MAX_ZOOM`), not the window, because the pyramid clips
@@ -480,31 +515,20 @@ fn polygon_z_bottom_after_caps(
 /// would reach that zoom along a different path than a full build does. Only
 /// the descent's floor is cut at the window's top, which cannot change a
 /// shallower zoom, and the sink drops zooms below the window. Returns
-/// `(z_top, z_bottom)` for the pyramid, or `None` when the polygon has no tile
-/// in the window. Cap events describe the requested archive: only zooms in
-/// the window are kept.
-#[allow(clippy::too_many_arguments)]
+/// `(z_top, z_bottom)` for the pyramid, or `None` when the shape has no tile
+/// in the window.
 fn polygon_zoom_plan(
     bbox: Rect<Base<MAX_ZOOM>>,
-    z_start: Option<u8>,
     m: &LayerMatch,
     z_lo: u8,
     z_hi: u8,
-    osm_id: u64,
-    fanout_cap: Option<NonZeroU32>,
-    cap_events: &mut Vec<CapEvent>,
+    cap_floor: Option<u8>,
 ) -> Option<(u8, u8)> {
     // `z_lo..=z_hi` is the layer range already intersected with the window
     // (`emit_match`), so the layer's own bounds contain it.
-    let z_start = z_start?;
-    if z_start > z_hi {
-        return None;
-    }
-    let z_bottom =
-        polygon_z_bottom_after_caps(bbox, z_start, z_hi, m.layer, osm_id, fanout_cap, cap_events);
-    cap_events.retain(|event| event.at.zoom() >= z_lo);
-    let z_bottom = z_bottom?;
-    (z_bottom >= z_lo).then_some((z_start, z_bottom))
+    let z_start = polygon_z_start_base(bbox, m.min_zoom, MAX_ZOOM)?;
+    let z_bottom = cap_floor.map_or(z_hi, |floor| floor.min(z_hi));
+    (z_start <= z_bottom && z_bottom >= z_lo).then_some((z_start, z_bottom))
 }
 
 fn clear_attrs_cache(cache: &mut [Option<Vec<u8>>; ZOOM_COUNT]) {
@@ -540,9 +564,10 @@ pub(crate) enum FeatureGeometry<'a> {
         polygon: &'a mut PolygonEmitScratch,
         fanout: &'a mut FanoutStats,
     },
+    /// Every assembled component of one relation: a polygon match is one
+    /// fanout-cap unit over all of them.
     Area {
-        component: &'a BasePolygon,
-        pins: &'a BasePins,
+        components: &'a [Component],
         polygon: &'a mut MultipolygonEmitScratch,
         fanout: &'a mut FanoutStats,
     },
@@ -551,14 +576,20 @@ pub(crate) enum FeatureGeometry<'a> {
     },
 }
 
-fn harvest_cap_events(events: &mut Vec<CapEvent>, fanout: &mut FanoutStats) {
-    for event in events.drain(..) {
-        fanout.record_cap(event);
-    }
+/// A relation component's world copy at a nonzero `shift`, with its pins, or
+/// `None` when the copy leaves the coordinate interval. Planning and emission
+/// both call it, so the cap counts exactly the copies that emit.
+fn relation_copy(component: &Component, shift: i64) -> Option<(BasePolygon, BasePins)> {
+    let shape = component.polygon.translated_x(shift).ok()?;
+    let mut pins = BasePins::default();
+    pins.extend_translated(&component.pins, shift).ok()?;
+    Some((shape, pins))
 }
 
-/// The only LayerMatch dispatch. Harvest after each polygon call, before the
-/// next shifted copy or component can clear the emitter's event buffer.
+/// The only LayerMatch dispatch. A polygon match is planned whole before it
+/// emits: its fanout cap sees every world copy and component at once
+/// (`match_cap_floor`), then each shape emits in component-major,
+/// copy-minor order.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(crate) fn emit_match(
     osm_id: u64,
@@ -615,47 +646,58 @@ pub(crate) fn emit_match(
             };
             match geometry {
                 FeatureGeometry::Area {
-                    component,
-                    pins,
+                    components,
                     polygon,
                     fanout,
                 } if m.geom_expect == GeomExpect::Polygon => {
-                    let mut count = 0;
-                    for shift in relation_world_shifts(component) {
-                        let shifted;
-                        let mut shifted_pins = BasePins::default();
-                        let (component, pins) = if shift == 0 {
-                            (component, pins)
-                        } else {
-                            shifted = match component.translated_x(shift) {
-                                Ok(shape) => shape,
-                                Err(_) => {
-                                    count_unrepresentable_copy();
-                                    continue;
+                    let cap_floor = match cap {
+                        None => None,
+                        Some(cap) => {
+                            let mut shapes = Vec::new();
+                            for component in components {
+                                for shift in relation_world_shifts(&component.polygon) {
+                                    let bbox = if shift == 0 {
+                                        component.polygon.bbox()
+                                    } else if let Some((shape, _)) = relation_copy(component, shift)
+                                    {
+                                        shape.bbox()
+                                    } else {
+                                        continue;
+                                    };
+                                    shapes.extend(CapShape::new(bbox, m, z_hi));
                                 }
-                            };
-                            if shifted_pins.extend_translated(pins, shift).is_err() {
+                            }
+                            Some(match_cap_floor(
+                                &shapes, z_lo, z_hi, m.layer, osm_id, cap, fanout,
+                            ))
+                        }
+                    };
+                    let mut count = 0;
+                    for component in components {
+                        for shift in relation_world_shifts(&component.polygon) {
+                            let shifted;
+                            let (shape, pins) = if shift == 0 {
+                                (&component.polygon, &component.pins)
+                            } else if let Some(copy) = relation_copy(component, shift) {
+                                shifted = copy;
+                                (&shifted.0, &shifted.1)
+                            } else {
                                 count_unrepresentable_copy();
                                 continue;
-                            }
-                            (&shifted, &shifted_pins)
-                        };
-                        let emitted = emit_multipolygon_feature(
-                            osm_id,
-                            component,
-                            pins,
-                            m,
-                            z_lo,
-                            z_hi,
-                            &mut records,
-                            polygon,
-                            cap,
-                            ctx.polygon_simplify_factor,
-                        );
-                        // Harvest before propagating, so a failure leaves no
-                        // stale events in the scratch.
-                        harvest_cap_events(&mut polygon.cap_events, fanout);
-                        count += emitted?;
+                            };
+                            count += emit_multipolygon_feature(
+                                osm_id,
+                                shape,
+                                pins,
+                                m,
+                                z_lo,
+                                z_hi,
+                                &mut records,
+                                polygon,
+                                cap_floor,
+                                ctx.polygon_simplify_factor,
+                            )?;
+                        }
                     }
                     Ok(count)
                 }
@@ -678,17 +720,45 @@ pub(crate) fn emit_match(
                     } else {
                         CopyReach::Interior
                     };
-                    for shift in way_world_shifts(&bbox, reach) {
-                        let shifted;
-                        let coords = if shift == 0.0 {
-                            coords
+                    let shifts = way_world_shifts(&bbox, reach);
+                    let copy_at = |shift: f64| -> Cow<'_, [Point]> {
+                        if shift == 0.0 {
+                            Cow::Borrowed(coords)
                         } else {
-                            shifted = coords
-                                .iter()
-                                .map(|p| Point::new(p.x + shift, p.y))
-                                .collect::<Vec<_>>();
-                            &shifted
-                        };
+                            Cow::Owned(
+                                coords
+                                    .iter()
+                                    .map(|p| Point::new(p.x + shift, p.y))
+                                    .collect(),
+                            )
+                        }
+                    };
+                    let cap_floor = match cap {
+                        None => None,
+                        Some(cap) => {
+                            // Plan from the same quantization emission runs;
+                            // the pinned variant keeps the same points.
+                            let mut shapes = SmallVec::<[CapShape; 3]>::new();
+                            for &shift in &shifts {
+                                let copy = copy_at(shift);
+                                if copy.len() < 4 {
+                                    continue;
+                                }
+                                if let Ok(Some(shape)) =
+                                    OSM_GRID.quantize_into(&copy, &[], &mut polygon.base_pool)
+                                {
+                                    shapes.extend(CapShape::new(shape.bbox(), m, z_hi));
+                                    polygon.base_pool.recycle(shape.into_storage());
+                                }
+                            }
+                            Some(match_cap_floor(
+                                &shapes, z_lo, z_hi, m.layer, osm_id, cap, fanout,
+                            ))
+                        }
+                    };
+                    for &shift in &shifts {
+                        let copy = copy_at(shift);
+                        let coords = &*copy;
                         if m.geom_expect == GeomExpect::Line {
                             count += emit_line_feature(
                                 osm_id,
@@ -704,7 +774,7 @@ pub(crate) fn emit_match(
                                 line,
                             );
                         } else {
-                            let emitted = emit_polygon_feature(
+                            count += emit_polygon_feature(
                                 osm_id,
                                 coords,
                                 pins,
@@ -713,11 +783,9 @@ pub(crate) fn emit_match(
                                 z_hi,
                                 &mut records,
                                 polygon,
-                                cap,
+                                cap_floor,
                                 ctx.polygon_simplify_factor,
-                            );
-                            harvest_cap_events(&mut polygon.cap_events, fanout);
-                            count += emitted?;
+                            )?;
                         }
                     }
                     Ok(count)
@@ -980,10 +1048,9 @@ fn emit_polygon_feature(
     z_hi: u8,
     records: &mut impl FeatureRecordSink,
     scratch: &mut PolygonEmitScratch,
-    fanout_cap: Option<NonZeroU32>,
+    cap_floor: Option<u8>,
     tol_scale: f64,
 ) -> Result<u64, RingCapError> {
-    scratch.cap_events.clear();
     if merc.len() < 4 {
         return Ok(0);
     }
@@ -1015,16 +1082,8 @@ fn emit_polygon_feature(
         }
     };
 
-    let Some((z_start, z_bottom)) = polygon_zoom_plan(
-        shape_base.bbox(),
-        polygon_z_start_base(shape_base.bbox(), m.min_zoom, MAX_ZOOM),
-        m,
-        z_lo,
-        z_hi,
-        osm_id,
-        fanout_cap,
-        &mut scratch.cap_events,
-    ) else {
+    let Some((z_start, z_bottom)) = polygon_zoom_plan(shape_base.bbox(), m, z_lo, z_hi, cap_floor)
+    else {
         scratch.base_pool.recycle(shape_base.into_storage());
         return Ok(0);
     };
@@ -1083,21 +1142,11 @@ fn emit_multipolygon_feature(
     z_hi: u8,
     records: &mut impl FeatureRecordSink,
     emit_scratch: &mut MultipolygonEmitScratch,
-    fanout_cap: Option<NonZeroU32>,
+    cap_floor: Option<u8>,
     tol_scale: f64,
 ) -> Result<u64, RingCapError> {
-    emit_scratch.cap_events.clear();
-    let bbox = shape_base.bbox();
-    let Some((z_start, z_bottom)) = polygon_zoom_plan(
-        bbox,
-        polygon_z_start_base(bbox, m.min_zoom, MAX_ZOOM),
-        m,
-        z_lo,
-        z_hi,
-        osm_id,
-        fanout_cap,
-        &mut emit_scratch.cap_events,
-    ) else {
+    let Some((z_start, z_bottom)) = polygon_zoom_plan(shape_base.bbox(), m, z_lo, z_hi, cap_floor)
+    else {
         return Ok(0);
     };
 

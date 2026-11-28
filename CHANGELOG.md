@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- `--fanout-cap` now counts each polygon feature once: the tile count is
+  the union over every world copy of a way and every world copy of every
+  component of a multipolygon relation. A seam-crossing polygon or a
+  relation of many components could previously pass a cap that the
+  feature as a whole exceeds. The first zoom over the cap still ends the
+  feature at every deeper zoom, and `fanout_capped_*` counters count one
+  event per feature and zoom. Runs without caps are unaffected. Resume
+  checkpoints move to v16, so a checkpoint written before this change is
+  refused.
+
 - Ways crossing the antimeridian emit every world copy that reaches the
   world, not only the copies one world either way, so a way lifted further
   out keeps that content. A line ending near the antimeridian now also

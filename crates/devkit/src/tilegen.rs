@@ -315,7 +315,8 @@ pub struct TilegenConfig {
     /// Entry cap for the PMTiles payload dedup map. Plain integer, no size
     /// suffix. Absent = elivagar's default.
     pub dedup_cap: Option<u64>,
-    /// Default fanout cap for all polygon layers. 0 or absent = uncapped.
+    /// Default fanout cap for the OSM polygon layers that support caps.
+    /// 0 or absent = uncapped.
     pub fanout_cap_default: Option<u32>,
     /// Per-layer fanout caps; take precedence over the default.
     #[serde(default)]

@@ -326,6 +326,36 @@ impl<const G: u8> Cell<G> {
     }
 }
 
+/// Segment tree over compressed row edges: the covered row length of the
+/// sweep's active ranges.
+struct CoverTree<'a> {
+    ys: &'a [u64],
+    cover: Vec<i32>,
+    len: Vec<u64>,
+}
+
+impl CoverTree<'_> {
+    fn update(&mut self, node: usize, l: usize, r: usize, lo: usize, hi: usize, delta: i32) {
+        if hi <= l || r <= lo {
+            return;
+        }
+        if lo <= l && r <= hi {
+            self.cover[node] += delta;
+        } else {
+            let mid = (l + r) / 2;
+            self.update(2 * node, l, mid, lo, hi, delta);
+            self.update(2 * node + 1, mid, r, lo, hi, delta);
+        }
+        self.len[node] = if self.cover[node] > 0 {
+            self.ys[r] - self.ys[l]
+        } else if r - l == 1 {
+            0
+        } else {
+            self.len[2 * node] + self.len[2 * node + 1]
+        };
+    }
+}
+
 /// Inclusive, world-clamped range of cells at one zoom.
 #[derive(Clone, Copy)]
 pub(crate) struct CellRange<const G: u8> {
@@ -350,6 +380,46 @@ impl<const G: u8> CellRange<G> {
     pub(crate) fn count(self) -> u64 {
         u64::from(self.tx1.saturating_add(1).saturating_sub(self.tx0))
             * u64::from(self.ty1.saturating_add(1).saturating_sub(self.ty0))
+    }
+
+    /// Distinct cells in the union of `ranges`, which must share one zoom.
+    /// An area-of-union sweep over half-open cell intervals, so overlapping
+    /// ranges count each cell once.
+    pub(crate) fn union_count(ranges: &[Self]) -> u64 {
+        match ranges {
+            [] => return 0,
+            [one] => return one.count(),
+            _ => {}
+        }
+        debug_assert!(ranges.iter().all(|r| r.z == ranges[0].z));
+        let mut ys: Vec<u64> = ranges
+            .iter()
+            .flat_map(|r| [u64::from(r.ty0), u64::from(r.ty1) + 1])
+            .collect();
+        ys.sort_unstable();
+        ys.dedup();
+        let slot = |y: u64| ys.binary_search(&y).expect("edge was collected");
+        let mut events: Vec<(u64, i32, usize, usize)> = Vec::with_capacity(2 * ranges.len());
+        for r in ranges {
+            let (lo, hi) = (slot(u64::from(r.ty0)), slot(u64::from(r.ty1) + 1));
+            events.push((u64::from(r.tx0), 1, lo, hi));
+            events.push((u64::from(r.tx1) + 1, -1, lo, hi));
+        }
+        events.sort_unstable_by_key(|e| e.0);
+        let mut tree = CoverTree {
+            ys: &ys,
+            cover: vec![0; 4 * ys.len()],
+            len: vec![0; 4 * ys.len()],
+        };
+        let segments = ys.len() - 1;
+        let mut total = 0;
+        let mut prev_x = events[0].0;
+        for (x, delta, lo, hi) in events {
+            total += tree.len[1] * (x - prev_x);
+            tree.update(1, 0, segments, lo, hi, delta);
+            prev_x = x;
+        }
+        total
     }
 
     pub(crate) fn cells(self) -> impl Iterator<Item = Cell<G>> {

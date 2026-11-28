@@ -47,13 +47,12 @@ Reported by every hunt.
   safely reduce a copy that still exceeds the overlay interval. Slicing per
   world was refused: it changes simplification and line identity for every
   crossing way.
-- Fanout caps are evaluated per world copy, while reference/cli.md
-  describes them per feature. Each way copy and relation component copy
-  gets its own cover count, cutoff and cap events, so a seam polygon can
-  pass cap 1 in each edge column and touch two tiles, and refused copies
-  can count `capped_features` more than once per feature and zoom. Either
-  evaluate the union of the copies' covers once per zoom, or document the
-  unit as the copy.
+- The node emit context passes `fanout_caps: &[]` (phase12/nodes.rs),
+  while `emit_match` indexes the slice by layer for every polygon match.
+  It holds only because node rules never match polygons; a polygon match
+  on the node path would panic rather than emit uncapped. Give every
+  context a full cap slot table, or make the node context unable to reach
+  the polygon arm.
 - Record the refused-world-winding relation census on a planet build
   using `multipolygon_winding_relations`.
 - Closed-line simplification still chooses its Mercator start with
