@@ -34,6 +34,14 @@ with that decision in the consolidations file, now drained and deleted.
 
 Reported by every hunt.
 
+## reference/performance.md names the overlay engine at its pre-workspace path
+
+The i_overlay extraction paragraph and the simplify removal paragraph cite
+`src/geometry/overlay/` and `src/geometry/overlay/port/simplify.rs`; the
+engine has lived under `crates/lib/src/geometry/overlay/` since the
+workspace split. Reword so the path reads as the location at the time, or
+point at the current one.
+
 ---
 
 # Follow-ups from relation assembly
@@ -48,9 +56,3 @@ Reported by every hunt.
 - Closed-line simplification still chooses its Mercator start with
   `least_rotation`. Raw input also pins its source start by design because
   block-local pins cannot see junctions outside their own block.
-
-# Brick 4b draft sources
-
-- `.plans/typed-geometry/brick4b-draft/` contains four Rust files that can
-  surface alongside the landed crate sources in searches of ignored paths.
-  Decide whether to retain the draft as a compressed snapshot or discard it.

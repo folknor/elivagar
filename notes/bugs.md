@@ -68,3 +68,15 @@ profile choices; nothing records which.
 ---
 
 # Polygon engine
+
+## BUG-069 - Upstream i_overlay 9.2.1 changed the hole binder; the port was never checked against it
+
+Found while scouting the overlay port's provenance. i_overlay 9.2.1
+(upstream PR "fix/ogc_hole_bind", "add hole segments to holebinder") differs
+from 9.2.0 only in `iOverlay/src/bind/solver.rs` (+9/-1) plus its tests. The
+in-tree port's hole binder lives in `crates/lib/src/geometry/overlay/port/extract.rs`
+and follows the locked 9.2.0. Nobody has examined whether the 9.2.1 change
+fixes a defect the port also carries. Read the upstream diff and its new
+test cases; if they apply, port the fix behind a differential test (with the
+oracle bumped to a release containing it) and bump OCEAN_POLICY_VERSION if
+result bits change.
