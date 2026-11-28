@@ -34,6 +34,23 @@ with that decision in the consolidations file, now drained and deleted.
 
 Reported by every hunt.
 
+## reference/coordinates.md says the topology engine truncates axis-aligned crossings
+
+The rect-clip section of `reference/coordinates.md` ends "The topology
+engine uses its own snap arithmetic, including truncation for axis-aligned
+segments." Since the i_overlay 9.2.0 snapping port (13615e9) axis-aligned
+crossings round to nearest, ties toward zero (`port/cross.rs`, and the
+CHANGELOG entry for that port). Reword the sentence to the current rule or
+drop the specific.
+
+## OCEAN_POLICY_VERSION is cited at a pre-workspace path
+
+`crates/lib/src/geometry/overlay/mod.rs` (module doc) and the failure
+message in `crates/lib/tests/ocean_policy_golden.rs` name
+`src/ocean/policy.rs`; the file is `crates/lib/src/ocean/policy.rs`. The
+golden test's message is what a developer reads when the digest moves, so
+the path should resolve from the repository root.
+
 ---
 
 # Follow-ups from relation assembly
