@@ -38,15 +38,22 @@ Reported by every hunt.
 
 # Follow-ups from relation assembly
 
-- Way world-copy selection (`antimeridian_shifts_for_bbox` in emit.rs)
-  tries only shifts 0 and one world either way, from strict bbox tests. A
-  lifted way, winding or not, whose excursion reaches further than one
-  world from the base world loses that content, even at net winding one
-  (lifted longitudes -170 out to 550 and back to 190). A way ending at or
-  near x 0 or 1 gets no copy for the neighbouring tile's buffer, so the
-  buffer continuation across the seam is missing. Selection would need to
-  follow lifted extent and buffered coverage, and to bound pieces so a
-  distant vertex cannot make a visible copy unrepresentable.
+- An out-of-interval vertex can suppress a visible way copy. Each world
+  copy (`way_world_shifts` in emit.rs) quantizes the whole lifted way, so
+  a way spanning roughly 15 or more worlds of longitude has copies refused
+  whole (`osm_line_copy_unrepresentable`, `osm_polygon_copy_unrepresentable`)
+  although their visible part fits. Keeping them needs a wide integer
+  source with a per-copy representability check, plus a way to render or
+  safely reduce a copy that still exceeds the overlay interval. Slicing per
+  world was refused: it changes simplification and line identity for every
+  crossing way.
+- Fanout caps are evaluated per world copy, while reference/cli.md
+  describes them per feature. Each way copy and relation component copy
+  gets its own cover count, cutoff and cap events, so a seam polygon can
+  pass cap 1 in each edge column and touch two tiles, and refused copies
+  can count `capped_features` more than once per feature and zoom. Either
+  evaluate the union of the copies' covers once per zoom, or document the
+  unit as the copy.
 - A zero-net closed way lift spanning a world or more (out one world and
   back) is not winding, so it still fills and measures as a planar ring
   that can overlap its own world copies. Relations refuse that span; ways

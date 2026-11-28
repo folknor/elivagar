@@ -133,10 +133,22 @@ Lines select cells from the simplified base bounding box. For each axis,
 let `ts = 4096 << (14 - z)` and `b = 128 << (14 - z)`. The inclusive
 indices are `(min - b - 1).div_euclid(ts)` through
 `(max + b).div_euclid(ts)`, intersected with the world's tile indices.
-An empty intersection on either axis covers no tiles. Ways emit only their
-unshifted copy and the copies shifted one world width either way, so the
-content of a lifted way reaching further than that from the base world is
-lost.
+An empty intersection on either axis covers no tiles.
+
+A way is considered for emission in every whole-world x shift whose copy
+meets the world, however far its lift reaches. Selection uses the base-grid
+bounding box obtained by rounding the shifted Mercator extrema, the same
+rounding the copy itself gets. A line copy is considered if that box meets
+the closed world rectangle grown on every side by the tile buffer at the
+lowest zoom of the layer and run window, so a line near the antimeridian
+continues into the buffer of the edge tile across it. Simplification, cover
+and clipping then decide per emitted zoom. A polygon copy is considered if
+its box meets the open world interval on both axes, since a fill meeting a
+tile only in its buffer adds no visible area. Relation components use the
+same open test after integer world translation. Copies more than 17 worlds
+out are not attempted: they put the base world's vertices outside the
+overlay interval. Any other copy with a vertex outside that interval is
+refused and counted whole, even where its visible part is representable.
 
 Lines clip in base space against each selected cell's closed buffered
 rectangle. A bounding box wholly inside the rectangle takes the direct path.

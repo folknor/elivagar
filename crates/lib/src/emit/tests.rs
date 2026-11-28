@@ -10,27 +10,13 @@ fn zxy(tile_id: TileId) -> (u8, u32, u32) {
 }
 
 #[test]
-fn antimeridian_shifts_for_bbox_returns_wrap_shifts() {
-    let bbox = MercBbox {
-        min_x: 0.99,
-        min_y: 0.1,
-        max_x: 1.01,
-        max_y: 0.2,
-    };
-    let shifts = antimeridian_shifts_for_bbox(&bbox);
-    assert_eq!(shifts.len(), 2);
-    assert!(shifts.contains(&0.0));
-    assert!(shifts.contains(&-1.0));
-}
-
-#[test]
 fn antimeridian_wrapped_line_emits_both_seam_tiles_without_duplicates() {
     let m = test_layer_match(Layer::Streets, GeomExpect::Line);
     let coords = vec![Point { x: 0.995, y: 0.25 }, Point { x: 1.005, y: 0.25 }];
     let bbox = merc_bbox(&coords);
     let mut records = Vec::new();
     let mut scratch = LineEmitScratch::new();
-    for shift in antimeridian_shifts_for_bbox(&bbox) {
+    for shift in way_world_shifts(&bbox, CopyReach::line(1)) {
         if shift == 0.0 {
             let _ = emit_line_feature(
                 7001,
@@ -99,7 +85,7 @@ fn antimeridian_wrapped_polygon_emits_both_seam_tiles_without_duplicates() {
     let bbox = merc_bbox(&coords);
     let mut records = Vec::new();
     let mut scratch = PolygonEmitScratch::new();
-    for shift in antimeridian_shifts_for_bbox(&bbox) {
+    for shift in way_world_shifts(&bbox, CopyReach::Interior) {
         if shift == 0.0 {
             let _ = emit_polygon_feature(
                 7002,
@@ -169,7 +155,7 @@ fn antimeridian_wrapped_multipolygon_emits_both_seam_tiles_without_duplicates() 
     let bbox = merc_bbox(&outer);
     let mut records = Vec::new();
     let mut emit_scratch = MultipolygonEmitScratch::new();
-    for shift in antimeridian_shifts_for_bbox(&bbox) {
+    for shift in way_world_shifts(&bbox, CopyReach::Interior) {
         if shift == 0.0 {
             let _ = emit_mercator_fixture(
                 7003,
@@ -2309,7 +2295,7 @@ fn relation_world_copies_translate_pins_exactly() {
     let polygon = normalized_fixture(&square(0.999_99, 1.000_01));
     assert_eq!(
         relation_world_shifts(&polygon).collect::<Vec<_>>(),
-        [0, -WORLD_BASE]
+        [-WORLD_BASE, 0]
     );
     let mut pins = BasePins::default();
     pins.insert(polygon.outer()[0]);
@@ -2388,7 +2374,7 @@ fn relation_world_copy_simplifier_sees_translated_pins() {
     let component = normalized_fixture(&outer);
     assert_eq!(
         relation_world_shifts(&component).collect::<Vec<_>>(),
-        [0, -WORLD_BASE]
+        [-WORLD_BASE, 0]
     );
     let mut target_pins = BasePins::default();
     target_pins.insert(OSM_GRID.quantize_point(target).expect("valid base point"));

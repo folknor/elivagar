@@ -41,8 +41,9 @@ use crate::tiling::{MAX_ZOOM, TileId, ZOOM_COUNT, ZoomRange};
 use crate::wire_format::{append_feature, encode_attrs_bytes, encode_feature};
 
 // ---------------------------------------------------------------------------
-// Antimeridian helpers for Mercator ways and points (relations copy in
-// base-grid integers, see `relation_world_shifts`)
+// World copies. Ways and relations share one admission rule on the z14
+// base grid: every whole-world x shift whose copy meets the world is
+// considered for emission, however far the lifted geometry reaches.
 // ---------------------------------------------------------------------------
 
 #[inline]
@@ -50,14 +51,81 @@ fn wrap_unit_x(x: f64) -> f64 {
     x.rem_euclid(1.0)
 }
 
-fn antimeridian_shifts_for_bbox(bbox: &MercBbox) -> SmallVec<[f64; 3]> {
-    let mut shifts = SmallVec::new();
-    shifts.push(0.0);
-    if bbox.min_x < 0.0 {
-        shifts.push(1.0);
+/// How far beyond the world a copy may lie and still be considered.
+#[derive(Clone, Copy, Debug)]
+enum CopyReach {
+    /// Fills need the open world interior: MapLibre clips fills at tile
+    /// edges, so a copy meeting the world only in a tile buffer adds no
+    /// visible fill (the same policy as `place_roots` in the pyramid).
+    Interior,
+    /// Lines need the closed world grown by this many base units on every
+    /// side, so a line near the antimeridian also reaches the buffer of the
+    /// edge tile across it.
+    Buffered(i64),
+}
+
+impl CopyReach {
+    /// The tile buffer at the window's lowest zoom bounds the buffer of every
+    /// finer zoom, and simplification keeps source vertices, so a copy this
+    /// excludes has no piece in any `line_cover` of the window.
+    fn line(z_lo: u8) -> Self {
+        Self::Buffered(i64::from(TILE_BUFFER_I32) << OSM_GRID.shift(z_lo))
     }
-    if bbox.max_x > 1.0 {
-        shifts.push(-1.0);
+
+    fn admits(self, lo: i64, hi: i64) -> bool {
+        match self {
+            Self::Interior => hi > 0 && lo < WORLD_BASE,
+            Self::Buffered(reach) => hi >= -reach && lo <= WORLD_BASE + reach,
+        }
+    }
+
+    fn reach(self) -> i64 {
+        match self {
+            Self::Interior => 0,
+            Self::Buffered(reach) => reach,
+        }
+    }
+}
+
+/// Copies beyond this many worlds put the base world's vertices (every lift
+/// starts there) outside the overlay interval of 16 worlds each way, so they
+/// are never representable and are not attempted.
+const MAX_WAY_SHIFT: i64 = 17;
+
+/// Whole-world shifts of a lifted way whose copy meets the world under
+/// `reach`. The test rounds the shifted Mercator extrema exactly as the
+/// quantizer rounds the shifted copy, so it judges the box the emitter will
+/// see. Rounding is monotone, so the extrema bound every vertex.
+fn way_world_shifts(bbox: &MercBbox, reach: CopyReach) -> SmallVec<[f64; 3]> {
+    let finite = [bbox.min_x, bbox.min_y, bbox.max_x, bbox.max_y]
+        .iter()
+        .all(|v| v.is_finite());
+    if !finite {
+        // The emitter refuses and counts the copy.
+        return smallvec::smallvec![0.0];
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let world = WORLD_BASE as f64;
+    #[allow(clippy::cast_possible_truncation)]
+    let base = |v: f64| (v * world).round() as i64;
+    let mut shifts = SmallVec::new();
+    if !reach.admits(base(bbox.min_y), base(bbox.max_y)) {
+        return shifts;
+    }
+    // Candidate range widened by the reach plus a rounding allowance; the
+    // exact test below decides.
+    #[allow(clippy::cast_precision_loss)]
+    let slack = (reach.reach() + 1) as f64 / world;
+    #[allow(clippy::cast_possible_truncation)]
+    let first = ((-bbox.max_x - slack).floor() as i64 - 1).max(-MAX_WAY_SHIFT);
+    #[allow(clippy::cast_possible_truncation)]
+    let last = ((1.0 - bbox.min_x + slack).ceil() as i64 + 1).min(MAX_WAY_SHIFT);
+    for k in first..=last {
+        #[allow(clippy::cast_precision_loss)]
+        let shift = k as f64;
+        if reach.admits(base(bbox.min_x + shift), base(bbox.max_x + shift)) {
+            shifts.push(shift);
+        }
     }
     shifts
 }
@@ -605,7 +673,12 @@ pub(crate) fn emit_match(
                     // never from the quantized ones.
                     let closed = line_is_closed(coords);
                     let mut count = 0;
-                    for shift in antimeridian_shifts_for_bbox(&bbox) {
+                    let reach = if m.geom_expect == GeomExpect::Line {
+                        CopyReach::line(z_lo)
+                    } else {
+                        CopyReach::Interior
+                    };
+                    for shift in way_world_shifts(&bbox, reach) {
                         let shifted;
                         let coords = if shift == 0.0 {
                             coords
@@ -658,16 +731,18 @@ pub(crate) fn emit_match(
     }
 }
 
+/// Base-grid shifts, in ascending order, of a relation component whose copy
+/// meets the open world interior. Relations refuse a lift span of a world or
+/// more, so at most two copies qualify.
 fn relation_world_shifts(component: &BasePolygon) -> impl Iterator<Item = i64> + '_ {
     let bbox = component.bbox();
-    [0, -WORLD_BASE, WORLD_BASE]
-        .into_iter()
-        .filter(move |&shift| {
-            i64::from(bbox.min_x()) + shift < WORLD_BASE
-                && i64::from(bbox.max_x()) + shift > 0
-                && bbox.max_y() > 0
-                && i64::from(bbox.min_y()) < WORLD_BASE
-        })
+    let (lo, hi) = (i64::from(bbox.min_x()), i64::from(bbox.max_x()));
+    let rows = CopyReach::Interior.admits(i64::from(bbox.min_y()), i64::from(bbox.max_y()));
+    let first = (-hi).div_euclid(WORLD_BASE);
+    let last = (WORLD_BASE - lo).div_euclid(WORLD_BASE);
+    (first..=last)
+        .map(|k| k * WORLD_BASE)
+        .filter(move |&shift| rows && CopyReach::Interior.admits(lo + shift, hi + shift))
 }
 
 // ---------------------------------------------------------------------------
@@ -1272,5 +1347,117 @@ mod antimeridian_tests {
         for start in 1..original.len() {
             assert_eq!(emit(start), expected, "rotated start {start}");
         }
+    }
+
+    /// Tiles at z2 holding records of one lifted way emitted through the
+    /// production dispatch.
+    fn z2_way_tiles(coords: &[Point], geom_expect: GeomExpect) -> Vec<(u8, u32, u32)> {
+        let m = LayerMatch {
+            layer: if geom_expect == GeomExpect::Line {
+                Layer::Streets
+            } else {
+                Layer::Buildings
+            },
+            min_zoom: 0,
+            geom_expect,
+            paint_rank: 0,
+            attrs: SmallVec::new(),
+        };
+        let caps = [None; Layer::count()];
+        let ctx = EmitCtx {
+            window: ZoomRange::new(2, 2).expect("valid zoom range"),
+            fanout_caps: &caps,
+            polygon_simplify_factor: 1.0,
+        };
+        let mut records = Vec::new();
+        emit_match(
+            42,
+            FeatureGeometry::Way {
+                coords,
+                pins: &vec![false; coords.len()],
+                line_start_required: false,
+                crosses_seam: false,
+                line: &mut LineEmitScratch::new(),
+                polygon: &mut PolygonEmitScratch::new(),
+                fanout: &mut FanoutStats::new(),
+            },
+            &m,
+            &ctx,
+            &mut records,
+            &mut PointEmitScratch::new(),
+        )
+        .expect("emit way");
+        let mut tiles: Vec<_> = records.iter().map(|rec| rec.key.tile().coord()).collect();
+        tiles.sort_unstable();
+        tiles.dedup();
+        tiles
+    }
+
+    /// A lifted way reaching two worlds east keeps its far content: the leg
+    /// past x = 2 shows in the base world through the -2 copy.
+    #[test]
+    fn way_reaching_two_worlds_out_keeps_its_far_content() {
+        let step = 1.0 / 3.0;
+        let mut line: Vec<Point> = (0..7)
+            .map(|i| Point::new(10.0 / 360.0 + f64::from(i) * step, 0.375))
+            .collect();
+        // The last leg, x 1.69..2.03, runs into row 2.
+        line[6].y = 0.625;
+        let tiles = z2_way_tiles(&line, GeomExpect::Line);
+        assert!(tiles.contains(&(2, 0, 2)), "{tiles:?}");
+    }
+
+    /// A line ending just short of the antimeridian continues into the
+    /// buffer of the edge tile across it; one ending further away does not.
+    /// A fill there adds no visible area, so it stays out of that tile.
+    #[test]
+    fn line_near_the_seam_reaches_the_edge_tile_buffer_and_fills_do_not() {
+        let near = [Point::new(0.9, 0.375), Point::new(0.999, 0.375)];
+        assert_eq!(
+            z2_way_tiles(&near, GeomExpect::Line),
+            vec![(2, 0, 1), (2, 3, 1)]
+        );
+        let far = [Point::new(0.9, 0.375), Point::new(0.99, 0.375)];
+        assert_eq!(z2_way_tiles(&far, GeomExpect::Line), vec![(2, 3, 1)]);
+        let fill = [
+            Point::new(0.9, 0.3),
+            Point::new(0.999, 0.3),
+            Point::new(0.999, 0.4),
+            Point::new(0.9, 0.4),
+            Point::new(0.9, 0.3),
+        ];
+        assert_eq!(z2_way_tiles(&fill, GeomExpect::Polygon), vec![(2, 3, 1)]);
+    }
+
+    #[test]
+    fn way_world_shifts_follow_reach_and_extent() {
+        let bbox = |min_x, max_x| MercBbox {
+            min_x,
+            min_y: 0.1,
+            max_x,
+            max_y: 0.2,
+        };
+        let reach = CopyReach::line(2);
+        assert_eq!(
+            way_world_shifts(&bbox(0.99, 1.01), CopyReach::Interior).as_slice(),
+            [-1.0, 0.0]
+        );
+        assert_eq!(
+            way_world_shifts(&bbox(0.5, 0.999), reach).as_slice(),
+            [-1.0, 0.0]
+        );
+        assert_eq!(
+            way_world_shifts(&bbox(0.5, 0.999), CopyReach::Interior).as_slice(),
+            [0.0]
+        );
+        assert_eq!(
+            way_world_shifts(&bbox(-0.2, 2.03), CopyReach::Interior).as_slice(),
+            [-2.0, -1.0, 0.0, 1.0]
+        );
+        // A copy touching the world only at its edge has no interior there.
+        assert_eq!(
+            way_world_shifts(&bbox(0.5, 1.0), CopyReach::Interior).as_slice(),
+            [0.0]
+        );
     }
 }

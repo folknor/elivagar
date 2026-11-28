@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Ways crossing the antimeridian emit every world copy that reaches the
+  world, not only the copies one world either way, so a way lifted further
+  out keeps that content. A line ending near the antimeridian now also
+  appears in the buffer of the edge tile across it. A way polygon copy
+  that only touches the world edge is no longer clamped into the edge
+  tile.
+
 - A polygon whose tile cut splits it into several pieces while it still
   has holes is now clipped by the exact boolean, which decides which piece
   owns each hole. The fast clipper used to attach a hole to the first
