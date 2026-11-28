@@ -2,10 +2,13 @@
 //! partitioned assembly. This driver lives beside [`super::run()`] so the
 //! ocean producer can remain independent of assembly.
 
-use super::{PipelineError, SORT_CHUNKS_DIR, assemble, validate_compression_level};
+use super::{
+    PhaseMarker, PhaseSpan, PipelineError, SORT_CHUNKS_DIR, assemble, validate_compression_level,
+};
 use crate::geometry::projection::MercBbox;
 use crate::resources::ResourceRequest;
 use crate::sort::{self, FeatureOrder};
+use crate::telemetry::Phase;
 use crate::tiling::ZoomRange;
 use std::path::Path;
 
@@ -55,6 +58,7 @@ pub fn ocean_build(
         crate::ocean::artifact::ARTIFACT_MAX_ZOOM,
     )
     .expect("the artifact zoom contract is a profile range");
+    let ocean_span = PhaseSpan::enter(Phase::Ocean, &PhaseMarker::emit);
     let mut pass_hashes = Vec::with_capacity(crate::ocean::OceanPass::ALL.len());
     for pass in crate::ocean::OceanPass::ALL {
         let window = pass.emission(artifact_zooms).ok_or_else(|| {
@@ -90,8 +94,12 @@ pub fn ocean_build(
         source,
         compression_level,
     };
+    drop(ocean_span);
+
+    let sort_span = PhaseSpan::enter(Phase::Sort, &PhaseMarker::emit);
     writer.flush()?;
     let mut reader = writer.finish()?;
+    drop(sort_span);
     // Every budget at its default; the builder has no run config to ask.
     let resources = crate::resources::Resources::resolve_request(&ResourceRequest {
         threads,
@@ -106,7 +114,9 @@ pub fn ocean_build(
     // metadata consumed by brokkr and OceanTiles::open. Assembly counts the
     // expected absence of run-shaped provenance without opening a PBF.
     let spec = assemble::AssembleSpec::ocean_artifact(key, output_path, tmp_dir)?;
+    let assemble_span = PhaseSpan::enter(Phase::Assemble, &PhaseMarker::emit);
     let _ = assemble::phase_assemble_with_ocean(&mut reader, spec, &resources)?;
+    drop(assemble_span);
     // Same end-of-run drains as a run, so the bench sidecar carries the ocean
     // input, ring-cap and rect-cut route totals of the world build.
     crate::ocean::emit_ocean_counters();

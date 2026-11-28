@@ -115,13 +115,16 @@ params.verbose = { choices = ["yes", "no"], default = "no", help = "yes: print t
 [bench.ocean-build]
 script_file = "../benches/run/ocean-build.lua"
 description = "elivagar ocean-build of the world ocean artifact from the host's split shapefiles"
-version = 1
-date = 2026-11-27
+version = 2
+date = 2026-11-28
 changelog = [
   { version = 1, date = 2026-11-27, note = "Measure one world ocean build from the host block's split shapefiles, with iteration-local output and tmp paths" },
+  { version = 2, date = 2026-11-28, note = "Capture timing and allocation profiles and report ocean, sort and assembly phase durations" },
 ]
 target = "elivagar"
 profile = "release"
+hotpath_features = ["hotpath"]
+alloc_features = ["hotpath-alloc"]
 iterations = 1
 params.tilegen = { from = "host.tilegen", default = "default", help = "the host tilegen block whose split ocean shapefiles to build from" }
 

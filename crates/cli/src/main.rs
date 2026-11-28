@@ -384,6 +384,17 @@ fn pipeline_failure(error: &elivagar::PipelineError) -> ! {
     fail(error, error.kind().exit_code())
 }
 
+fn start_profile() {
+    // Held by the signal policy, so a SIGTERM or SIGINT mid-run (brokkr's
+    // `stop_at`) still writes the report before exiting 128 + signo.
+    signals::hold_profile(
+        hotpath::HotpathGuardBuilder::new("elivagar::main")
+            .percentiles(&[50.0, 95.0, 99.0])
+            .functions_limit(0)
+            .build(),
+    );
+}
+
 fn ocean_build_command(args: &OceanBuildArgs) {
     let inputs = elivagar::OceanInputs::parse_build_specs(&args.ocean).unwrap_or_else(|e| usage(e));
     let full = &inputs.full;
@@ -394,6 +405,7 @@ fn ocean_build_command(args: &OceanBuildArgs) {
         .num_threads(threads.get())
         .build_global()
         .expect("failed to configure rayon thread pool");
+    start_profile();
     if let Err(e) = elivagar::ocean_build(
         full,
         inputs.simplified.as_deref(),
@@ -404,6 +416,7 @@ fn ocean_build_command(args: &OceanBuildArgs) {
     ) {
         pipeline_failure(&e);
     }
+    signals::finish_profile();
 }
 
 fn main() {
@@ -569,14 +582,7 @@ fn run(args: RunArgs) {
             .unwrap_or_else(|e| usage(e)),
     };
 
-    // Held by the signal policy, so a SIGTERM or SIGINT mid-run (brokkr's
-    // `stop_at`) still writes the report before exiting 128 + signo.
-    signals::hold_profile(
-        hotpath::HotpathGuardBuilder::new("elivagar::main")
-            .percentiles(&[50.0, 95.0, 99.0])
-            .functions_limit(0)
-            .build(),
-    );
+    start_profile();
 
     if let Err(e) = elivagar::run(&config) {
         // The hotpath guard's report is skipped on failure, as it always was:

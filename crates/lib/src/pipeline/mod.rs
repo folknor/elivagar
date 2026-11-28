@@ -781,6 +781,13 @@ struct PhaseSpan<'a> {
     emit: &'a dyn Fn(PhaseMarker),
 }
 
+impl<'a> PhaseSpan<'a> {
+    fn enter(phase: Phase, emit: &'a dyn Fn(PhaseMarker)) -> Self {
+        emit(PhaseMarker::Start(phase));
+        Self { phase, emit }
+    }
+}
+
 impl Drop for PhaseSpan<'_> {
     fn drop(&mut self) {
         (self.emit)(PhaseMarker::End(self.phase));
@@ -831,10 +838,7 @@ impl Start {
             Self::ResumeSort(_) => matches!(phase, Phase::Sort | Phase::Assemble),
             Self::ResumeAssemble(_) => matches!(phase, Phase::Assemble),
         };
-        runs.then(|| {
-            emit(PhaseMarker::Start(phase));
-            PhaseSpan { phase, emit }
-        })
+        runs.then(|| PhaseSpan::enter(phase, emit))
     }
 }
 

@@ -31,7 +31,7 @@ function validate(params, keys)
 end
 
 function bench(params, keys)
-    binary_with({ measured = true }, "ocean-build",
+    binary_with({ measured = true, hotpath = "ocean-build" }, "ocean-build",
         "-o", output("ocean-tiles.pmtiles"), "--tmp-dir", scratch("ocean-build_tmp"),
         table.unpack(ocean_flags(params, keys))):ok()
 end

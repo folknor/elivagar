@@ -1098,21 +1098,6 @@ seams. Replacing low topology may change contour decomposition or feature
 identity at equal coverage, which is observable and needs separate
 adjudication.
 
-## PERF-041 - The world ocean-build bench cannot be profiled
-
-Measurement gap, found by the scout of the rect-cut route counter landing.
-`[bench.ocean-build]` in brokkr.d/benches.toml sets no `hotpath_features`
-or `alloc_features`, and benches/run/ocean-build.lua marks its measured
-child with no `hotpath =` stage, so `brokkr bench --hotpath ocean-build`
-and `--alloc ocean-build` are unavailable; the bench also emits no phase
-markers, so `brokkr sidecar --durations` has nothing to show. Its sidecar
-does carry the end-of-run counters since the route counters landed. The
-world build is the largest polygon workload the project runs (one large
-arrangement on one core, PERF-027; the route mix PERF-042 compares
-against extract ocean), yet its only per-function numbers are plain wall
-times. Add the two feature lists and the stage mark (a bench `version`
-bump per the benches.toml header), then take a hotpath reading.
-
 ---
 
 # Labels

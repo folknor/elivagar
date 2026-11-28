@@ -25,7 +25,7 @@ local function check_call(r, low_path)
     assert(#c.argv == 9, words)
     assert(c.argv[6] == "--ocean" and c.argv[7] == "z0-z7:" .. low_path, words)
     assert(c.argv[8] == "--ocean" and c.argv[9] == HIGH, words)
-    assert(c.measured == true and c.stop_at == nil, words)
+    assert(c.measured == true and c.hotpath == "ocean-build" and c.stop_at == nil, words)
     assert(r.verdict == nil, tostring(r.verdict))
 end
 
