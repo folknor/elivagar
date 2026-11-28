@@ -67,6 +67,12 @@ pub(super) fn intersect_shapes_with_rect<Sp: SpaceTag>(
             FastClip::Refused(FastRefusal::Snap) => tally.refused_snap += 1,
             FastClip::Refused(FastRefusal::SplitHoles) => tally.refused_split_holes += 1,
         }
+        // The route is chosen from this shape alone, so a neighbour sharing
+        // an edge may take the other one. Both agree on an edge crossing one
+        // rect line; at a corner cut the fast path's second crossing comes
+        // from its first rounded one, about a unit across the edge, and later
+        // cuts in descent re-round from the diverged endpoints, so the gap
+        // can grow (reference/coordinates.md, "Tile coordinates").
         intersect_rect_into(scratch, shape, rect, Area::ZERO, &mut clipped);
         let mut converted = into_fragments(clipped);
         out.append(&mut converted);
@@ -328,6 +334,8 @@ fn clip_ring_half_plane_multi(
             chain.push(a);
         }
         if a_in != b_in {
+            // `a` or `b` may be a crossing an earlier pass rounded: the
+            // crossing is of this pass's segment, not the source edge.
             let c = crossing_point(a, b, axis, bound);
             let inexact = !on_segment_line(a, b, c);
             if a_in {

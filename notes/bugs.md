@@ -69,17 +69,41 @@ profile choices; nothing records which.
 
 # Polygon engine
 
-## Neighbours on different rect-clip routes may round a shared edge differently
+## Neighbours on different rect-clip routes diverge at corner cuts and the gap grows with descent
 
-Not reproduced. `intersect_shapes_with_rect` picks the fast clipper or the
-exact boolean per shape, and reference/coordinates.md documents different
-rounding rules for the two (fast: displacement from the endpoint with the
-smaller clipped coordinate, ties away from zero; overlay: from the target
-segment's first endpoint, ties toward zero). Two shapes sharing an edge
-that crosses a cut can therefore get different crossing points when one
-takes the fast path and the other falls back, leaving a one-unit sliver or
-overlap along the shared edge. Predates the snap certificate, which only
-moves which shapes fall back. Measure whether it occurs (e.g. seam-probe
-on ocean or landuse neighbours) before designing a shared rule.
+Reproduced in a unit probe, not yet measured on real data. The tie rules
+are not the cause: an edge crossing ONE line of a rect got identical
+crossings from the fast clipper and the boolean in 20000 random edges,
+including about 100 exact half-integer ties. The cause is the fast path's
+four sequential passes: on an edge crossing two lines of one rect (a
+corner cut) the second crossing is computed from the first, already
+rounded, crossing, while the boolean crosses the original fragment edge.
+About 10 percent of corner cuts disagree; example edge
+(1937,1251)-(2285,1254), rect x >= 2000, y >= 1253: fast x=2143, boolean
+x=2169 (exact). Along the cut this can be tens of units for a shallow
+edge; across the shared edge it is about one unit.
+
+It compounds: each later cut re-rounds from the diverged endpoint, at most
+one unit along the cut per cut (a level can cut both axes). Constructed
+case, z14 base units relative to a z11 cell origin, shared edge
+(-3617,-4167)-(3521,4019), following the upper-left descendants: the z11
+corner gives x -877 fast versus -876 boolean, then -431/-429, -208/-205,
+-97/-93 at z12 to z14 with both neighbours on the fast path; at visible
+x=128 the edges are about 2.84 units apart across the edge, about 0.18 px
+on a 256 px tile. Fixture: fast side a, b, (9000,4019), (9000,-4167);
+fallback side a, b, (3521,9000), (-2000,9000), (-1024,7000),
+(-2500,6000), (-3617,9000), whose outside tangency at (-1024,7000) makes
+the fast x pass refuse it (arithmetic checked, fixture not executed).
+
+Next: count mixed-route neighbour gaps inside visible tiles on real data
+(ocean pieces in the z8-z14 per-piece pass and landuse neighbours are the
+candidates). If it pays, the candidate fix is carrying each edge's source
+segment and surviving parameter interval through descent and computing
+every crossing on both routes from it, with exact parameters deciding
+which side of a corner the edge crosses; the snap certificate's triangle
+base then has to cover the current-segment exact crossing too. Pre-noding
+the fallback with the fast crossings was rejected: it feeds the boolean the
+deformation that made the fast path refuse. A boolean-only route does not
+help either, since it still clips rounded parent fragments.
 
 ---

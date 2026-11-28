@@ -170,14 +170,30 @@ vertex contributes no edge. Quantization can move a near-boundary segment
 onto the bound or change where it enters. Cut endpoints on the bounds
 rescale to -128 or 4224 along the clipped axis.
 
-The line clipper and polygon rectangle clipper compute axis crossings from
-the original segment endpoints. They order the endpoints by the clipped
-axis, then round the displacement from the endpoint with smaller clipped
-coordinate to nearest, with ties away from zero. Subtractions and rational
-products use i128. Opposite traversals of the same edge give the same
-crossing. For an axis-aligned crossing, the topology engine rounds the
-displacement from its target segment's first endpoint to nearest, with ties
-toward zero.
+The line clipper and polygon rectangle clipper share one crossing rule.
+They order the endpoints by the clipped axis, then round the displacement
+from the endpoint with smaller clipped coordinate to nearest, with ties away
+from zero. Subtractions and rational products use i128. Opposite traversals
+of the same edge give the same crossing. The line clipper applies it to the
+original segment endpoints, using exact crossing parameters. The polygon
+fast clipper cuts in four sequential passes, so on an edge cut by two lines
+of one rect the second crossing is computed from the segment the first pass
+left, whose endpoint is already rounded. Pyramid descent likewise clips the
+rounded fragments of the parent cell. For an axis-aligned crossing, the
+topology engine rounds the displacement from its target segment's first
+endpoint to nearest, with ties toward zero, and it crosses the fragment
+edges it is given, subject to its own snapping.
+
+The fast clipper and the boolean fallback are chosen per shape, so two
+neighbours sharing an edge can take different routes at the same cut. An
+edge crossing one line of the rect gets the same crossing on both routes.
+At a corner cut the second crossing can differ by tens of units along the
+cut line for a shallow edge, roughly one unit across the shared edge. Later
+cuts re-round from the diverged endpoints, adding at most one unit along
+the cut per cut, so the gap between the two neighbours can grow with
+descent: a constructed edge reaches about three units across the edge
+inside the visible z14 tile from a one-unit corner difference at z11.
+Neither route carries the source segment through descent.
 
 The polygon pyramid selects root cells from the unbuffered shape bounds.
 As it descends, it intersects parent fragments with each child's buffered
