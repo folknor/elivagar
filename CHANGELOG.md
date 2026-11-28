@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- A way is closed when its first and last node are the same node, as in
+  Planetiler's OSM reader, rather than when its endpoint coordinates
+  coincide. A way whose two distinct end nodes share a location is now an
+  open line: no fill, its `area` tag ignored, and both ends kept through
+  simplification. The denmark output is unchanged.
+
 - `water_polygons_labels` and `boundary_labels` features are now ordered
   by `way_area`, largest first, and `place_labels` by `population`, as
   Shortbread 1.0 specifies. Equal values keep the previous order. Only

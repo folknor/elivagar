@@ -137,7 +137,7 @@ fn way_world_shifts(bbox: &MercBbox, reach: CopyReach) -> SmallVec<[f64; 3]> {
     shifts
 }
 
-fn line_is_closed(points: &[Point]) -> bool {
+pub(crate) fn line_is_closed(points: &[Point]) -> bool {
     points.len() > 1
         && points
             .first()
@@ -564,6 +564,13 @@ pub(crate) enum FeatureGeometry<'a> {
         /// With pbfhogg's injected global pins, closed-line simplification is
         /// start-independent. Polygons ignore this flag.
         line_start_required: bool,
+        /// The line is a cycle: its source endpoints are one OSM node (and
+        /// so bit-identical in `coords`). Decided by the caller from node
+        /// identity, never from coordinates: distinct endpoint nodes that
+        /// share a location are an open line, simplified with both ends
+        /// kept, because a connector may join either one. An unrolled
+        /// winding way is open too. Polygons ignore this flag.
+        closed: bool,
         crosses_seam: bool,
         line: &'a mut LineEmitScratch,
         polygon: &'a mut PolygonEmitScratch,
@@ -710,15 +717,17 @@ pub(crate) fn emit_match(
                     coords,
                     pins,
                     line_start_required,
+                    closed,
                     crosses_seam,
                     line,
                     polygon,
                     fanout,
                 } => {
                     let bbox = merc_bbox(coords);
-                    // Closure comes from the bit-identical source endpoints,
-                    // never from the quantized ones.
-                    let closed = line_is_closed(coords);
+                    debug_assert!(
+                        !closed || line_is_closed(coords),
+                        "a closed way's source endpoints must coincide"
+                    );
                     let mut count = 0;
                     let reach = if m.geom_expect == GeomExpect::Line {
                         CopyReach::line(z_lo)
@@ -1240,6 +1249,7 @@ mod antimeridian_tests {
                     coords: &ring,
                     pins: &pins,
                     line_start_required: false,
+                    closed: true,
                     crosses_seam: true,
                     line: &mut LineEmitScratch::new(),
                     polygon: &mut PolygonEmitScratch::new(),
@@ -1370,6 +1380,7 @@ mod antimeridian_tests {
                     coords: &line,
                     pins: &vec![false; line.len()],
                     line_start_required: false,
+                    closed: false,
                     crosses_seam: false,
                     line: &mut LineEmitScratch::new(),
                     polygon: &mut PolygonEmitScratch::new(),
@@ -1424,6 +1435,7 @@ mod antimeridian_tests {
                 coords,
                 pins: &vec![false; coords.len()],
                 line_start_required: false,
+                closed: line_is_closed(coords),
                 crosses_seam: false,
                 line: &mut LineEmitScratch::new(),
                 polygon: &mut PolygonEmitScratch::new(),

@@ -540,7 +540,7 @@ fn process_planned_way_into(
     // tags of its own, so it skips the filter too. Matching reads only the
     // tags and the geometry type, so a probe's result is the match for its
     // type and is kept; the type the way actually has is decided below from
-    // its resolved coordinates, and a type the short-circuit left unprobed
+    // its node identity and resolved geometry, and a type the short-circuit left unprobed
     // is matched then.
     let mut closed_probe = None;
     let mut open_probe = None;
@@ -605,7 +605,33 @@ fn process_planned_way_into(
         ));
     }
 
-    let is_closed = coords_e7.len() >= 4 && coords_e7.first() == coords_e7.last();
+    // Closure is node identity, as in Planetiler's OSM reader: the way's
+    // source endpoints are one node, both survived resolution, and their
+    // coordinates agree (inline location arrays carry one location per
+    // occurrence, so a repeated id is not proof of one location). Distinct
+    // endpoint nodes that merely share a location are an open way: no fill,
+    // no `area` tag reading, and a line simplified with both ends kept.
+    // `line_closed` is that identity test; a way is a ring, matched and
+    // measured as `ClosedWay`, when it also has the four points a ring needs.
+    // A shorter identity-closed way stays an open match whose line still
+    // simplifies as a cycle.
+    let line_closed = match (
+        plan.node_refs.first(),
+        plan.node_refs.last(),
+        resolved_node_refs.first(),
+        resolved_node_refs.last(),
+    ) {
+        (Some(first), Some(last), Some(resolved_first), Some(resolved_last)) => {
+            plan.node_refs.len() >= 2
+                && first == last
+                && resolved_first == first
+                && resolved_last == last
+                && coords_e7.len() >= 2
+                && coords_e7.first() == coords_e7.last()
+        }
+        _ => false,
+    };
+    let is_closed = line_closed && coords_e7.len() >= 4;
     let geom_type = if is_closed {
         OsmGeomType::ClosedWay
     } else {
@@ -686,7 +712,7 @@ fn process_planned_way_into(
     let mut crosses_seam = lift.crosses;
     let unrolled_points;
     let unrolled_pins;
-    let (merc, pins, matches) = if let Some(winding) = lift.winding {
+    let (merc, pins, matches, closed) = if let Some(winding) = lift.winding {
         // A ring winding the world bounds no planar region, so its area,
         // fill and interior labels are undefined: those matches are refused
         // and counted, and the way draws as the open line it travels.
@@ -714,6 +740,7 @@ fn process_planned_way_into(
             unrolled_points.as_slice(),
             unrolled_pins.as_slice(),
             matches,
+            false,
         )
     } else {
         let merc = acc.merc.as_slice();
@@ -722,7 +749,10 @@ fn process_planned_way_into(
         } else {
             hits.finish_without_area()
         };
-        (merc, preserve_vertex_mask.as_slice(), matches)
+        // A short identity-closed way is lifted open, so a seam crossing can
+        // leave its lifted endpoints a world apart; it is then not a cycle.
+        let closed = line_closed && crate::emit::line_is_closed(merc);
+        (merc, preserve_vertex_mask.as_slice(), matches, closed)
     };
 
     {
@@ -740,6 +770,7 @@ fn process_planned_way_into(
                     coords: merc,
                     pins,
                     line_start_required,
+                    closed,
                     line: &mut acc.line_emit,
                     polygon: &mut acc.polygon_emit,
                     fanout: &mut acc.fanout,

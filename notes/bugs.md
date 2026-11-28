@@ -46,16 +46,18 @@ spec-exact baseline with named opt-in extensions, or the current list
 declared as the profile. The spec harness pins parking as the one example
 that exercises it.
 
-## BUG-072 - The area tag rule reads closure from coordinates, not node ids
+## BUG-076 - area=yes still draws the line of an identity-closed way too short to be a ring
 
-A closed way's `area=yes` / `area=no` now picks its line or area reading
-(`Hits::apply_closed_way_area_tag`), but `pipeline/phase12/ways.rs` calls a
-way closed when its resolved endpoint coordinates coincide, with at least
-four resolved points. Planetiler decides by endpoint node id. An open way
-whose distinct endpoint nodes share a location, or whose missing refs leave
-coinciding endpoints, is read as closed: it already got fills, and with
-`area=yes` it now also loses its line. Fix by deciding the tag policy on
-source node ids and keeping resolved closure for lifting and pins.
+`pipeline/phase12/ways.rs` reads a way as `ClosedWay` only when its source
+endpoints are one node, both resolve, and at least four points remain. An
+identity-closed way with fewer points (a 2 or 3 ref out-and-back, or a
+longer ring shortened below four by missing refs) is matched as `OpenWay`,
+so `Hits::apply_closed_way_area_tag` never runs and `area=yes` keeps its own
+line. Planetiler separates source closure from polygon eligibility:
+`canBeLine` is false there for any id-closed way with `area=yes`. Fixing it
+needs a source-closure input beside `OsmGeomType`, threaded to both the
+area-tag rule in `match_element` and the boundaries matcher's `own_line`
+check (which must keep a boundary relation's line on such a member).
 
 ## BUG-073 - Four sample-schema zoom overrides are pinned as divergences with no recorded decision
 

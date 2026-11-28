@@ -705,7 +705,8 @@ independent of tag order, and an unrecognized higher-priority value lets a
 later candidate win; street geometry and street labels have different
 precedence tables; present-empty, unknown and absent are distinct; outputs
 are a sequence (a closed way can emit a polygon and a cliff line in `Land`);
-closure stays decided on resolved coordinates. The backlog lists
+closure stays decided by node identity with both source endpoints resolved
+(`process_planned_way_into`), never by coinciding coordinates. The backlog lists
 micro-tuning `match_element` as a non-target; this proposal is a structural
 replacement.
 

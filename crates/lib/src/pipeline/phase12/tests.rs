@@ -250,6 +250,67 @@ fn injected_pins_end_to_end_pins_vertex_through_dp() {
     );
 }
 
+/// Layers of the records one raw-input way emits: nodes 1 to 5 trace a
+/// square whose node 5 sits on node 1's location, and way 10 is a
+/// pedestrian area=yes over `refs`.
+fn area_yes_plaza_layers(refs: &[i64]) -> Vec<crate::shortbread::Layer> {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let pbf_path = dir.path().join("plaza.osm.pbf");
+    let mut nodes = BlockBuilder::new();
+    let corners = [
+        (550_000_000, 100_000_000),
+        (550_000_000, 100_010_000),
+        (550_010_000, 100_010_000),
+        (550_010_000, 100_000_000),
+        (550_000_000, 100_000_000),
+    ];
+    for (id, (lat, lon)) in (1..).zip(corners) {
+        nodes.add_node(id, lat, lon, [], None);
+    }
+    let mut ways = BlockBuilder::new();
+    ways.add_way(10, [("highway", "pedestrian"), ("area", "yes")], refs, None);
+    write_synthetic_pbf(
+        &pbf_path,
+        PbfCompression::None,
+        HeaderBuilder::new(),
+        [nodes, ways],
+    );
+    let config = TilegenConfig {
+        pbf_path,
+        tmp_dir: dir.path().join("tmp"),
+        force_sorted: true,
+        ..TilegenConfig::for_test()
+    };
+    let (writer, _, _) = process_fixture(&config).expect("plaza fixture runs");
+    let mut reader = writer.finish().expect("finish plaza sort");
+    let mut layers = Vec::new();
+    for partition in reader.take_partitions() {
+        let mut reader = sort::SortPartitionReader::<FeatureOrder>::open(
+            &partition,
+            sort::ChunkCompression::None,
+        )
+        .expect("open sort partition");
+        while let Some(rec) = reader.next().expect("read sort record") {
+            layers.push(rec.key.layer().expect("profile layer"));
+        }
+    }
+    layers
+}
+
+#[test]
+fn closure_is_node_identity_not_coinciding_coordinates() {
+    use crate::shortbread::Layer;
+    // Endpoints are one node: a ring, and area=yes keeps only the area.
+    let ring = area_yes_plaza_layers(&[1, 2, 3, 4, 1]);
+    assert!(ring.contains(&Layer::StreetPolygons), "{ring:?}");
+    assert!(!ring.contains(&Layer::Streets), "{ring:?}");
+    // Distinct endpoint nodes at one location: an open way, so no fill and
+    // the area tag does not remove its line.
+    let open = area_yes_plaza_layers(&[1, 2, 3, 4, 5]);
+    assert!(open.contains(&Layer::Streets), "{open:?}");
+    assert!(!open.contains(&Layer::StreetPolygons), "{open:?}");
+}
+
 #[test]
 fn injected_pins_wrong_length_bitmap_fails_run() {
     // A 3-ref way needs ceil(3/8) = 1 bitmap byte; a 2-byte field 20 is corrupt
