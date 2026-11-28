@@ -1,4 +1,5 @@
-//! Sweep-line scan structures, collapsed and monomorphized from i_tree 0.19.0.
+//! Sweep-line scan structures, originally collapsed and monomorphized from
+//! i_tree 0.19.0.
 //!
 //! Upstream is a multi-file generic crate (key trees over any `ExpiredKey` /
 //! `Expiration`, plus a segment tree). The overlay engine instantiates the key
@@ -7,9 +8,11 @@
 //! red-black `KeyExpTree`, both keyed by VSegment with i32 expiration and
 //! generic over the stored value - into one module, fixing those two axes and
 //! dropping the unused segment tree (the tree-split keeps its own inlined
-//! layout in `solver_tree`). The list search and the red-black balancing are
-//! byte-for-byte the upstream algorithm; the pristine reference stays under
-//! `research/i_tree`.
+//! layout in `split.rs`). The list search and the red-black balancing follow
+//! the upstream algorithm; later capacity fixes changed list reservation and
+//! tree slot initialization. The upstream source to compare against is the
+//! i_tree release `Cargo.lock` resolves for the `i_overlay` dev-dependency,
+//! readable in the Cargo registry once that dependency is fetched.
 
 use crate::geometry::overlay::port::segment::VSegment;
 use alloc::vec::Vec;

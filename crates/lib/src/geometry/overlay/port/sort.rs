@@ -6,10 +6,11 @@
 //! two-keys, two-keys-plus-comparator, and one-key-plus-comparator entry
 //! points, all buffer-reusing - into one module, with a `SortKey` trait
 //! carrying only the i32 and usize impls and the parallel paths dropped. The
-//! bin layout, spread, and per-chunk recursion are byte-for-byte the upstream
-//! serial algorithm (`< 64` elements fall back to `sort_unstable_by` exactly as
-//! upstream), so the sort order is identical; the pristine reference stays under
-//! `research/i_key_sort`.
+//! bin layout, spread, and per-chunk recursion follow the upstream serial
+//! algorithm of that release (`< 64` elements fall back to `sort_unstable_by`
+//! as upstream does). The `i_overlay` dev-dependency now resolves a later
+//! i_key_sort; `Cargo.lock` names it and the Cargo registry holds its source
+//! once fetched.
 
 use alloc::vec::Vec;
 use core::cmp::Ordering;

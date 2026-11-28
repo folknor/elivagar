@@ -1,10 +1,14 @@
-//! Concrete i32 shape helpers, monomorphized from i_shape 3.0.0.
+//! Concrete i32 shape helpers, originally ported from i_shape 3.0.0.
 //!
 //! Upstream is generic over the `IntNumber` coordinate; the overlay engine only
 //! uses i32, so the contour/shape aliases, the `ContourExtension` predicates,
-//! the `Simplify` collinear-cleanup path, and the `Reserve` helper are all
-//! fixed at i32 here. Behaviour is byte-for-byte the generic code at
-//! `I = i32`; the reference lives in `research/i_shape`.
+//! and the `Simplify` collinear-cleanup path are fixed at i32 here, alongside
+//! the generic `Reserve` helper, which sizes its request from the vector's
+//! length. Extraction runs collinear cleanup after hole binding. The upstream
+//! source to compare against is the i_shape release `Cargo.lock` resolves for
+//! the `i_overlay` dev-dependency, readable in the Cargo registry once that
+//! dependency is fetched. The `*_match_i_shape` tests below run against that
+//! release.
 
 use crate::geometry::overlay::port::ContourDirection;
 use crate::geometry::overlay::port::graph::OverlayGraph;

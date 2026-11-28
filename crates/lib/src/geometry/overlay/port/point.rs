@@ -1,12 +1,13 @@
-//! Concrete i32 geometric primitives, monomorphized from i_float 3.0.0.
+//! Concrete i32 geometric primitives, originally ported from i_float 3.0.0.
 //!
 //! The upstream crate is generic over an `IntNumber` coordinate trait
 //! (i16/i32/i64). The overlay engine only ever instantiates it at i32, so this
 //! module fixes the coordinate type to i32, its wide product to i64, and the
 //! unsigned wide to u64 - deleting the trait machinery, the float adapters, and
-//! the vector/mesh surfaces entirely. Arithmetic is byte-for-byte the same as
-//! the generic code at `I = i32`; the pristine reference lives in
-//! `research/i_float`.
+//! the vector/mesh surfaces entirely. The product of two u64 operands is native
+//! u128 arithmetic. The upstream source to compare against is the i_float
+//! release `Cargo.lock` resolves for the `i_overlay` dev-dependency, readable
+//! in the Cargo registry once that dependency is fetched.
 
 use core::cmp::Ordering;
 use core::{fmt, ops};
@@ -222,9 +223,8 @@ impl IntRect {
 /// Rounded 128-bit multiply-then-divide, monomorphized from i_float's
 /// `UIntProduct::multiply(a, b).divide_with_rounding(divisor)` at the
 /// engine's only instantiation (`WideUInt = u64`). The composite 64x64->128
-/// product upstream computes bit-for-bit the same value as native u128
-/// arithmetic (proven by i_float's own `test_composite_divide_matches_u128`),
-/// so the cross solver's snap rounding is preserved exactly.
+/// product upstream yields the same rounded quotients as native u128
+/// arithmetic, which i_float's own u128-reference divide tests check.
 ///
 /// Preconditions (upstream `debug_assert`s): `0 < divisor < 2^63`, and the
 /// rounded quotient fits in u64.
@@ -238,7 +238,8 @@ pub(crate) fn mul_div_round(a: u64, b: u64, divisor: u64) -> u64 {
 
 /// The 128-bit product of two u64 operands, `UIntProduct<u64>` upstream. For
 /// `WideUInt = u64` the composite 64x64->128 product is exactly native u128
-/// multiplication (i_float `test_composite_divide_matches_u128`).
+/// multiplication (i_float's u128-reference divide tests compare the rounded
+/// quotients).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Product(u128);
 
