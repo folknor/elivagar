@@ -47,12 +47,6 @@ Reported by every hunt.
   safely reduce a copy that still exceeds the overlay interval. Slicing per
   world was refused: it changes simplification and line identity for every
   crossing way.
-- The node emit context passes `fanout_caps: &[]` (phase12/nodes.rs),
-  while `emit_match` indexes the slice by layer for every polygon match.
-  It holds only because node rules never match polygons; a polygon match
-  on the node path would panic rather than emit uncapped. Give every
-  context a full cap slot table, or make the node context unable to reach
-  the polygon arm.
 - The three `antimeridian_wrapped_*_emits_both_seam_tiles_without_duplicates`
   tests (emit/tests.rs) hand-write the world-copy loop around
   `way_world_shifts` instead of driving `emit_match`, so they do not run

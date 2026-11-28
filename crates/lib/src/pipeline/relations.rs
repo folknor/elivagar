@@ -315,7 +315,7 @@ pub(super) fn process_relation_blocks(
     sort_writer: &mut SortWriter<FeatureOrder>,
     spill: &sort::SpillCoalescer<FeatureOrder>,
     fanout_stats: &mut FanoutStats,
-    fanout_caps: &[Option<std::num::NonZeroU32>],
+    fanout_caps: &[Option<std::num::NonZeroU32>; shortbread::Layer::count()],
     polygon_simplify_factor: f64,
 ) -> Result<RelationTail, PipelineError> {
     use rayon::prelude::*;
@@ -468,7 +468,7 @@ pub(super) fn process_prepared_relation_into(
     sink: &mut impl FeatureRecordSink,
     point_emit: &mut PointEmitScratch,
     multipolygon_emit: &mut MultipolygonEmitScratch,
-    fanout_caps: &[Option<std::num::NonZeroU32>],
+    fanout_caps: &[Option<std::num::NonZeroU32>; shortbread::Layer::count()],
     polygon_simplify_factor: f64,
     fanout: &mut FanoutStats,
 ) -> Result<(), RingCapError> {
@@ -602,7 +602,7 @@ mod source_error_tests {
             &mut writer,
             &spill,
             &mut FanoutStats::new(),
-            &[],
+            &[None; shortbread::Layer::count()],
             1.0,
         );
         let error = match result {

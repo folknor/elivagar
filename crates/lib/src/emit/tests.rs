@@ -2107,7 +2107,7 @@ fn dispatch_clamps_node_zooms_and_preserves_world_edge() {
     };
     let ctx = EmitCtx {
         window: ZoomRange::new(12, 12).expect("z12 window"),
-        fanout_caps: &[],
+        fanout_caps: &[None; Layer::count()],
         polygon_simplify_factor: 1.0,
     };
     let p = pt(1.0, 0.500_1);
@@ -2212,7 +2212,7 @@ fn area_plain_point_and_line_are_explicit_skips() {
     let mut records = Vec::new();
     let ctx = EmitCtx {
         window: ZoomRange::new(12, 12).expect("z12 window"),
-        fanout_caps: &[],
+        fanout_caps: &[None; Layer::count()],
         polygon_simplify_factor: 1.0,
     };
     for geom_expect in [GeomExpect::Point, GeomExpect::Line] {

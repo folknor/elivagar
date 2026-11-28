@@ -543,7 +543,7 @@ fn clear_attrs_cache(cache: &mut [Option<Vec<u8>>; ZOOM_COUNT]) {
 pub(crate) struct EmitCtx<'a> {
     /// The run's zoom window: only zooms inside it are emitted.
     pub(crate) window: ZoomRange,
-    pub(crate) fanout_caps: &'a [Option<NonZeroU32>],
+    pub(crate) fanout_caps: &'a [Option<NonZeroU32>; Layer::count()],
     pub(crate) polygon_simplify_factor: f64,
 }
 
@@ -1217,7 +1217,7 @@ mod antimeridian_tests {
         };
         let ctx = EmitCtx {
             window: ZoomRange::new(2, 2).expect("valid zoom range"),
-            fanout_caps: &[],
+            fanout_caps: &[None; Layer::count()],
             polygon_simplify_factor: 1.0,
         };
         let emit = |start, reverse| {
@@ -1331,7 +1331,7 @@ mod antimeridian_tests {
         };
         let ctx = EmitCtx {
             window: ZoomRange::new(2, 2).expect("valid zoom range"),
-            fanout_caps: &[],
+            fanout_caps: &[None; Layer::count()],
             polygon_simplify_factor: 1.0,
         };
         let emit = |start: usize| {

@@ -305,7 +305,8 @@ pub(super) fn process_node(
     let p = geometry::projection::project_e7(lat_e7, lon_e7);
     let ctx = EmitCtx {
         window,
-        fanout_caps: &[],
+        // Node rules emit points, so every fanout slot is uncapped.
+        fanout_caps: &[None; shortbread::Layer::count()],
         polygon_simplify_factor: 1.0,
     };
     let mut point = PointEmitScratch::new();

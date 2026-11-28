@@ -503,7 +503,7 @@ pub(super) struct WayCtx<'a> {
     pub(super) node_reader: Option<&'a NodeStoreReader>,
     pub(super) window: ZoomRange,
     pub(super) missing_ref_stats: &'a MissingRefStatsAtomic,
-    pub(super) fanout_caps: &'a [Option<std::num::NonZeroU32>],
+    pub(super) fanout_caps: &'a [Option<std::num::NonZeroU32>; shortbread::Layer::count()],
     pub(super) polygon_simplify_factor: f64,
     pub(super) pins: PinSource,
     pub(super) boundary_way_meta: &'a BoundaryWayMeta,
