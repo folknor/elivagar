@@ -16,6 +16,12 @@ pub enum PaintOrderError {
         rank: u8,
         previous: u8,
     },
+    MissingAttribute(String),
+    IncreasingValue {
+        attribute: String,
+        value: String,
+        previous: String,
+    },
 }
 impl fmt::Display for PaintOrderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -31,6 +37,12 @@ impl fmt::Display for PaintOrderError {
             Self::DecreasingRank { rank, previous } => {
                 write!(f, "paint rank {rank} follows {previous}")
             }
+            Self::MissingAttribute(a) => write!(f, "missing {a} attribute"),
+            Self::IncreasingValue {
+                attribute,
+                value,
+                previous,
+            } => write!(f, "{attribute} {value} follows {previous}, not descending"),
         }
     }
 }

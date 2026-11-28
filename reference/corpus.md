@@ -195,7 +195,10 @@ shared between the gate and regress so both hold one
 definition of "the same tile") covers tile addressing, layer names,
 versions and extents, feature ids, attributes bit-exactly, and geometry;
 it absorbs gzip bytes, layer/feature/attribute ordering, key/value-table
-permutation, and multi-geometry component ordering. Unknown fields error
+permutation, and multi-geometry component ordering. Shortbread gives
+within-layer feature order meaning in some layers (paint ranks, the
+descending label orders), so the corpus cannot see an order regression
+there: `elivagar verify` checks those orders. Unknown fields error
 at all four MVT message levels, and repeated packed tag/geometry fields
 concatenate - each direction pinned by mutation tests in the corpus crate's suite
 that assert the streaming hash and the detail decode path remain one

@@ -96,6 +96,55 @@ impl<'r> AttrGroups<'r> {
         let range = &self.tuples[group as usize];
         &self.attrs[range.start as usize..range.end as usize]
     }
+
+    fn value_of(&self, group: GroupId, key: AttrKey) -> Option<ModelValue<'r>> {
+        self.tags(group)
+            .iter()
+            .find(|&&(k, _)| k == key)
+            .map(|&(_, index)| self.values[index as usize])
+    }
+}
+
+/// A number to order by, or `None` for a feature without one.
+#[allow(clippy::cast_precision_loss)]
+fn order_number(value: Option<ModelValue<'_>>) -> Option<OrderNumber> {
+    match value? {
+        ModelValue::Int(v) => Some(OrderNumber::Int(v)),
+        // Adding zero folds -0.0 into +0.0, so the two zeros tie under
+        // `total_cmp`; a NaN has no place in a descending order and sorts
+        // with the features that carry no value.
+        ModelValue::FloatBits(bits) => {
+            let v = f64::from_bits(bits);
+            (!v.is_nan()).then_some(OrderNumber::Float(v + 0.0))
+        }
+        ModelValue::Str(_) | ModelValue::Bool(_) => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OrderNumber {
+    Int(i64),
+    Float(f64),
+}
+
+/// Largest first; features without a number go last. Integers compare
+/// exactly; a mixed pair, which no producer emits, compares as floats.
+#[allow(clippy::cast_precision_loss)]
+fn descending(a: Option<ModelValue<'_>>, b: Option<ModelValue<'_>>) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (order_number(a), order_number(b)) {
+        (None, None) => Ordering::Equal,
+        (None, Some(_)) => Ordering::Greater,
+        (Some(_), None) => Ordering::Less,
+        (Some(OrderNumber::Int(a)), Some(OrderNumber::Int(b))) => b.cmp(&a),
+        (Some(a), Some(b)) => {
+            let float = |n| match n {
+                OrderNumber::Int(v) => v as f64,
+                OrderNumber::Float(v) => v,
+            };
+            float(b).total_cmp(&float(a))
+        }
+    }
 }
 
 fn model_index(len: usize) -> u32 {
@@ -240,6 +289,18 @@ pub(crate) fn compile_layer<'r>(
 
     let owned = compile_lines(&mut features, &sources, zoom, line_merge);
 
+    // The schema's within-layer order for the label layers that declare one.
+    // It runs on the finished features: each carries its own attribute group
+    // and geometry range or owned index, so moving a feature moves all of it,
+    // whereas permuting before the source assignment above would attach
+    // geometry to the wrong feature. The sort is stable, so equal values keep
+    // the total record order and the output stays deterministic.
+    if let Some(key) = layer.descending_by() {
+        features.sort_by(|a, b| {
+            descending(groups.value_of(a.group, key), groups.value_of(b.group, key))
+        });
+    }
+
     Ok(LayerModel {
         layer,
         features,
@@ -363,6 +424,68 @@ mod tests {
         assert_eq!(first_x(&layer, first), [127]);
         assert_eq!(first_x(&layer, second), [384]);
         assert_eq!(layer.equal_id_cross_group_ties, 1);
+    }
+
+    fn labels<'r>(layer: Layer, records: &[&'r [u8]]) -> LayerModel<'r> {
+        compile_layer(
+            layer,
+            records.iter().map(|record| FeatureRecord::read(record)),
+            MAX_ZOOM,
+            &mut LineMergeBuffers::default(),
+        )
+        .expect("valid labels")
+    }
+
+    fn point_with(id: u64, x: i32, key: &str, value: crate::shortbread::AttrValue) -> Box<[u8]> {
+        use crate::shortbread::Attr;
+        use crate::wire_format::encode_attrs_bytes;
+        let mut attrs = Vec::new();
+        encode_attrs_bytes(&mut attrs, &[Attr::for_test(key, value, 0)], 14);
+        let mut geometry = TileGeomBuf::default();
+        geometry.point((x, 0));
+        encode_feature(id, geometry.view(), &attrs)
+    }
+
+    #[test]
+    fn label_layers_order_features_by_descending_value() {
+        use crate::shortbread::AttrValue;
+        let area = |id, x, v| point_with(id, x, "way_area", AttrValue::Float(v));
+        // Record order is ascending by area, with a signed-zero pair and an
+        // equal pair that must keep record order.
+        let records = [
+            area(1, 1, -0.0),
+            area(2, 2, 0.0),
+            area(3, 3, 5.0),
+            area(4, 4, 5.0),
+            area(5, 5, 1e9),
+        ];
+        let refs: Vec<&[u8]> = records.iter().map(|r| &r[..]).collect();
+        for layer in [Layer::WaterPolygonsLabels, Layer::BoundaryLabels] {
+            let model = labels(layer, &refs);
+            let ids: Vec<_> = model.features().iter().map(|f| f.id).collect();
+            assert_eq!(ids, [5, 3, 4, 1, 2].map(Some), "{layer:?}");
+            let xs: Vec<_> = model
+                .features()
+                .iter()
+                .flat_map(|f| first_x(&model, f))
+                .collect();
+            assert_eq!(
+                xs,
+                [5, 3, 4, 1, 2],
+                "{layer:?} geometry moved with its feature"
+            );
+        }
+        // A layer without a declared order keeps record order.
+        let model = labels(Layer::Pois, &refs);
+        let ids: Vec<_> = model.features().iter().map(|f| f.id).collect();
+        assert_eq!(ids, [1, 2, 3, 4, 5].map(Some));
+
+        let pop = |id, v| point_with(id, 0, "population", AttrValue::Int(v));
+        let records = [pop(1, 10), pop(2, i64::MAX), pop(3, i64::MAX - 1)];
+        let refs: Vec<&[u8]> = records.iter().map(|r| &r[..]).collect();
+        let model = labels(Layer::PlaceLabels, &refs);
+        let ids: Vec<_> = model.features().iter().map(|f| f.id).collect();
+        assert_eq!(ids, [2, 3, 1].map(Some), "integers compare exactly");
     }
 
     #[test]

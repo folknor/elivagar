@@ -521,6 +521,7 @@ fn validate_tile_layers(tile: &[CheckedLayer<'_>], class: ValidationClass) -> Re
     for layer in tile {
         geometry::check_layer(layer, class)?;
         paint_order::check_layer(layer)?;
+        paint_order::check_descending(layer)?;
         check_layer_fields(layer)?;
     }
     Ok(())
@@ -1280,6 +1281,83 @@ mod tests {
                 cause: PaintOrderError::DecreasingRank { rank: 0, previous: 5 },
             } if layer == "land"
         ));
+    }
+
+    fn labels_tile(layer: &str, key: &str, values: &[Option<Value>]) -> Vec<u8> {
+        let mut fixture = FixtureLayer::new(layer);
+        let key = fixture.intern_key(key);
+        for (id, value) in values.iter().enumerate() {
+            let tags = value
+                .clone()
+                .map(|v| (key, fixture.intern_value(v)))
+                .into_iter()
+                .collect();
+            fixture.add_feature(Feature {
+                id: Some(id as u64),
+                geom_type: GeomType::Point,
+                geometry: vec![9, 0, 0],
+                tags,
+            });
+        }
+        encode_tile(&[&fixture])
+    }
+
+    #[test]
+    fn descending_check_fires_on_an_inversion_and_clears_ties() {
+        let class = ValidationClass::for_tile(14, 1);
+        let good = labels_tile(
+            "water_polygons_labels",
+            "way_area",
+            &[
+                Some(Value::Double(9.0)),
+                Some(Value::Double(9.0)),
+                Some(Value::Double(0.0)),
+            ],
+        );
+        validate_mvt_geometry(&good, class).expect("descending with a tie passes");
+        let zeros = labels_tile(
+            "boundary_labels",
+            "way_area",
+            &[Some(Value::Double(0.0)), Some(Value::Double(-0.0))],
+        );
+        validate_mvt_geometry(&zeros, class).expect("the two zeros tie");
+
+        let bad = labels_tile(
+            "place_labels",
+            "population",
+            &[Some(Value::Int(5)), Some(Value::Int(6))],
+        );
+        let err = validate_mvt_geometry(&bad, class).expect_err("an increase fails");
+        assert!(matches!(
+            err,
+            Finding::PaintOrder {
+                layer,
+                feature: 1,
+                cause: PaintOrderError::IncreasingValue { .. },
+            } if layer == "place_labels"
+        ));
+
+        let missing = labels_tile(
+            "water_polygons_labels",
+            "way_area",
+            &[Some(Value::Double(1.0)), None],
+        );
+        let err = validate_mvt_geometry(&missing, class).expect_err("a missing value fails");
+        assert!(matches!(
+            err,
+            Finding::PaintOrder {
+                feature: 1,
+                cause: PaintOrderError::MissingAttribute(_),
+                ..
+            }
+        ));
+
+        let unordered = labels_tile(
+            "water_polygons",
+            "way_area",
+            &[Some(Value::Double(1.0)), Some(Value::Double(2.0))],
+        );
+        validate_mvt_geometry(&unordered, class).expect("water polygons are unordered");
     }
 
     #[test]

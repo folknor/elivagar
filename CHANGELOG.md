@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- `water_polygons_labels` and `boundary_labels` features are now ordered
+  by `way_area`, largest first, and `place_labels` by `population`, as
+  Shortbread 1.0 specifies. Equal values keep the previous order. Only
+  feature order within those layers changes. `verify` now checks the
+  order and reports a feature missing its sort attribute, so it rejects
+  archives built before this change.
+
 - `water_polygons` and `water_polygons_labels` now carry `way_area`, as
   Shortbread 1.0 lists, in square metres. It is the true area of the
   source polygon, the measure `boundary_labels` already uses, rather than

@@ -49,6 +49,10 @@ pub(crate) fn encode_tile(layers: &[&LayerModel<'_>]) -> Result<Vec<u8>, mlt_cor
             }
             feature_builder.finish()?;
         }
+        // Feature order is part of the output: the label layers carry the
+        // schema's descending order from `compile_layer`, so an encoder
+        // profile that reorders features (a spatial or id sort trial) would
+        // break it and must not be enabled for those layers.
         out.extend_from_slice(
             &builder
                 .finish()

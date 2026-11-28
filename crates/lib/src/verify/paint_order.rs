@@ -54,6 +54,97 @@ pub(super) fn check_layer(layer: &CheckedLayer<'_>) -> Result<(), Finding> {
     Ok(())
 }
 
+/// A layer the profile sorts by a numeric attribute (`Layer::descending_by`)
+/// carries that attribute exactly once on every feature, as a number, and
+/// never increasing in wire order; the first violation.
+pub(super) fn check_descending(layer: &CheckedLayer<'_>) -> Result<(), Finding> {
+    let Some(key) = Layer::from_name(layer.message.name).and_then(Layer::descending_by) else {
+        return Ok(());
+    };
+    let name = key.name();
+    let mut previous: Option<WireNumber> = None;
+    for (feature_idx, feature) in layer.features.iter().enumerate() {
+        let finding = |cause| Finding::PaintOrder {
+            layer: layer.message.name.to_string(),
+            feature: feature_idx,
+            cause,
+        };
+        let mut found = None;
+        for &(key_idx, value_idx) in &feature.tags {
+            if layer.message.keys[key_idx] != name {
+                continue;
+            }
+            let number = WireNumber::read(layer.values[value_idx]).ok_or_else(|| {
+                finding(PaintOrderError::WrongAttributeType {
+                    attribute: name.to_string(),
+                    expected: "number",
+                })
+            })?;
+            if found.replace(number).is_some() {
+                return Err(finding(PaintOrderError::DuplicateAttribute(
+                    name.to_string(),
+                )));
+            }
+        }
+        let value =
+            found.ok_or_else(|| finding(PaintOrderError::MissingAttribute(name.to_string())))?;
+        if let Some(previous) = previous
+            && value.exceeds(previous)
+        {
+            return Err(finding(PaintOrderError::IncreasingValue {
+                attribute: name.to_string(),
+                value: value.to_string(),
+                previous: previous.to_string(),
+            }));
+        }
+        previous = Some(value);
+    }
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum WireNumber {
+    Int(i128),
+    Float(f64),
+}
+
+impl WireNumber {
+    #[allow(clippy::cast_possible_wrap)]
+    fn read(value: ValueMessage<'_>) -> Option<Self> {
+        Some(match value {
+            ValueMessage::Int(v) => Self::Int(i128::from(v as i64)),
+            ValueMessage::UInt(v) => Self::Int(i128::from(v)),
+            ValueMessage::SInt(v) => Self::Int(i128::from((v >> 1) as i64 ^ -((v & 1) as i64))),
+            ValueMessage::Float(bits) => Self::Float(f64::from(f32::from_bits(bits))),
+            ValueMessage::Double(bits) => Self::Float(f64::from_bits(bits)),
+            ValueMessage::String(_) | ValueMessage::Bool(_) => return None,
+        })
+    }
+
+    /// Strictly greater, the two zeros equal; a NaN exceeds nothing and is
+    /// exceeded by nothing.
+    #[allow(clippy::cast_precision_loss)]
+    fn exceeds(self, other: Self) -> bool {
+        let float = |n| match n {
+            Self::Int(v) => v as f64,
+            Self::Float(v) => v,
+        };
+        match (self, other) {
+            (Self::Int(a), Self::Int(b)) => a > b,
+            (a, b) => float(a) > float(b),
+        }
+    }
+}
+
+impl std::fmt::Display for WireNumber {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Int(v) => v.fmt(f),
+            Self::Float(v) => v.fmt(f),
+        }
+    }
+}
+
 #[derive(Default)]
 struct PaintAttrs<'a> {
     kind: Option<&'a str>,

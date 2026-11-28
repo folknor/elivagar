@@ -46,13 +46,6 @@ spec-exact baseline with named opt-in extensions, or the current list
 declared as the profile. The spec harness pins parking as the one example
 that exercises it.
 
-## BUG-071 - Water labels are not ordered by descending way_area
-
-Shortbread 1.0 says `water_polygons_labels` features are sorted by
-`way_area`, largest first. The layer now carries `way_area` but has no paint
-order (`paint_rank = None` in `shortbread/mod.rs`), and the 8-bit paint rank
-cannot express an area order, so this needs a sort-key change.
-
 ## BUG-072 - The area tag rule reads closure from coordinates, not node ids
 
 A closed way's `area=yes` / `area=no` now picks its line or area reading
@@ -63,6 +56,37 @@ whose distinct endpoint nodes share a location, or whose missing refs leave
 coinciding endpoints, is read as closed: it already got fills, and with
 `area=yes` it now also loses its line. Fix by deciding the tag policy on
 source node ids and keeping resolved closure for lifting and pins.
+
+## BUG-073 - Four sample-schema zoom overrides are pinned as divergences with no recorded decision
+
+`shortbread/fixture_tests.rs` `expected_zoom` replaces the sample schema's
+override zoom with the profile's for `water_polygons_labels` (always 14),
+`streets` `motorway_link` and `trunk_link` (9), `land` natural `beach` and
+`sand` (11), and `place_labels` with `capital=4` (town 7, city the fixture
+zoom, otherwise 10). The strict-harness settlement adjudicated the
+divergences the spec examples exposed against the Shortbread 1.0 text,
+but not these: each needs the same check (text wins over the sample),
+then either a profile fix or a comment at the pin saying why it stays.
+
+## BUG-074 - The railway table in the spec-divergence note misstates narrow_gauge with service
+
+`notes/website-spec-divergences.md` gives elivagar z10 for `narrow_gauge`
+with `service=*`, but `streets.rs` `street_match` moves both rail and
+narrow_gauge with a non-empty `service` to z8, so that cell should read z8.
+The note also predates the ruling that the Shortbread 1.0 text wins over
+the sample schema; its "match Planetiler" decision for the inverted rail
+zooms has not been re-read against that ruling.
+
+## BUG-075 - water_lines is not ordered by the OSM layer tag
+
+Shortbread 1.0 says `water_lines` features are sorted by their OSM `layer`
+tag, ascending (default 0). The layer has no order today. Unlike the
+label orders, which `tile_model::compile_layer` applies to the finished
+features, this cannot be a final sort: `layer` is not an output attribute,
+and the line merger can join lines from different strata into one feature
+before any sort sees them. The order has to reach the sort key or the
+merge grouping, for example as a paint rank derived from the clamped
+`layer` value.
 ---
 
 # Emission and lines

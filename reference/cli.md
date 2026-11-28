@@ -604,6 +604,11 @@ Observed attribute keys must be allowed for their Shortbread layer, and
 values must match the schema, including integer versus floating-point types.
 Each metadata `vector_layers` entry must carry the complete canonical
 `fields` map. TileJSON advertises both numeric types as `Number`.
+Within-layer order is checked where the profile defines one: `land`,
+`streets` and `street_polygons` paint ranks never decrease, and
+`water_polygons_labels` and `boundary_labels` (`way_area`) and
+`place_labels` (`population`) never increase in wire order, with every
+feature carrying its sort attribute exactly once as a number.
 
 | flag | meaning |
 |---|---|
