@@ -69,27 +69,17 @@ profile choices; nothing records which.
 
 # Polygon engine
 
-## Fast rect clip snaps outer and hole crossings independently
+## Neighbours on different rect-clip routes may round a shared edge differently
 
-Arithmetic traces, not reproduced in a build. `clip_shape_rect_fast` in
-`geometry/poly/clip_rect.rs` rounds each ring's cut crossings on its own,
-which moves the edges leaving the cut. Two residues remain after the
-multi-outer-with-holes case was sent to the exact boolean:
-
-- Single outer: an uncut hole vertex strictly inside the original shell can
-  end up outside the snapped shell. Trace: outer (-15,11) (20,-18) (20,20)
-  (-15,20), hole (7,-7) (8,-4) (8,-6), cut at x >= 0; the edge from the
-  snapped crossing (0,-1) passes above (7,-7). The hole attaches unchanged,
-  and NonZero fills the protruding wedge (outer 0, hole -1). Descendants
-  inherit the unnormalized fragment, and a later boolean fallback keeps the
-  wedge as part of its subject.
-- No holes: two snapped outers of one shape can overlap in their interiors
-  with disjoint bridges. Trace: outer (-25,-40) (53,-40) (53,25) (-19,19)
-  (-15,22) (28,23) (30,24) (30,40) (-25,40) at x >= 0; the arms overlap
-  near x = 27. Each fragment is emitted on its own, so the overlap is not
-  dissolved, and the exterior gap the snap closed is lost either way.
-
-Sending every hole-bearing cut to the boolean fixes the first; the second
-needs a cut that keeps all rings in one noded topology.
+Not reproduced. `intersect_shapes_with_rect` picks the fast clipper or the
+exact boolean per shape, and reference/coordinates.md documents different
+rounding rules for the two (fast: displacement from the endpoint with the
+smaller clipped coordinate, ties away from zero; overlay: from the target
+segment's first endpoint, ties toward zero). Two shapes sharing an edge
+that crosses a cut can therefore get different crossing points when one
+takes the fast path and the other falls back, leaving a one-unit sliver or
+overlap along the shared edge. Predates the snap certificate, which only
+moves which shapes fall back. Measure whether it occurs (e.g. seam-probe
+on ocean or landuse neighbours) before designing a shared rule.
 
 ---

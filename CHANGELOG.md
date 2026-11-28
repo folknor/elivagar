@@ -13,7 +13,14 @@
   has holes is now clipped by the exact boolean, which decides which piece
   owns each hole. The fast clipper used to attach a hole to the first
   piece containing its first vertex, and rounding can make two pieces
-  overlap there. Ocean policy is v12; older ocean artifacts must be
+  overlap there.
+
+- The fast tile-cut clipper now checks every cut that rounds a crossing.
+  Rounding moves an edge, and when the moved edge could reach a hole, a
+  sibling piece, another rounded edge or its own polygon, the polygon is
+  clipped by the exact boolean. Before, a hole could poke a sliver out of
+  its shell, a cut piece could cross itself, and two pieces of one cut
+  could overlap. Ocean policy is v13; older ocean artifacts must be
   rebuilt.
 
 - A closed way that winds the world no longer emits a fill, an interior

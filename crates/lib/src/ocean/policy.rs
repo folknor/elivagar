@@ -77,7 +77,11 @@ use crate::geometry::polygon::{Area2x, MIN_POLY_AREA_AREA, RENDER_PX};
 /// v12: a fast rectangle cut that splits the outer into several components
 /// while any hole survives defers to the exact boolean, because snapped
 /// outers can overlap and no point probe certifies which one owns a hole.
-pub const OCEAN_POLICY_VERSION: u32 = 12;
+/// v13: every fast rectangle pass that rounds a crossing is certified
+/// against all rings of the shape; a rounded edge whose sweep could reach
+/// another ring, another rounded edge or its own ring sends the shape to the
+/// exact boolean.
+pub const OCEAN_POLICY_VERSION: u32 = 13;
 
 // This remains 256 in doubled-area units, which is true Area(128). The
 // independent min-area drop is Area(256). The existing code and golden fix

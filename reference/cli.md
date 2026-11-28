@@ -426,7 +426,12 @@ records by logical fields. Ocean features with the same key and feature ID
 may be written in a different order within a tile. Policy v12 sends a
 rect-clip cut that splits the outer into several components while a hole
 survives to the exact boolean, which decides hole ownership; the fast path
-no longer assigns such holes by point probe.
+no longer assigns such holes by point probe. Policy v13 certifies every
+fast rect-clip pass that rounds a crossing: rounding moves the edge from the
+crossing to its kept vertex, and when that sweep could reach any other ring of
+the shape, another rounded edge, or the edge's own ring, the shape goes to the
+exact boolean. A hole can no longer protrude from a snapped shell and two
+pieces of one cut no longer overlap.
 Artifact builds hash the opened shapefile and index buffers
 used by each pass, so replacing an input path during the build cannot attach
 another file's hash to the geometry.

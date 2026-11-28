@@ -1,7 +1,8 @@
 //! Rectangle clipping for pyramid descent. The integer fast path reconnects
 //! multiple crossings along each cut and attaches clipped holes to the sole
-//! surviving outer. Ambiguous cuts, and splits that leave several outers
-//! with holes, fall back to the general overlay.
+//! surviving outer. Ambiguous cuts, passes whose rounded crossings the snap
+//! certificate cannot clear, and splits that leave several outers with
+//! holes fall back to the general overlay.
 
 use super::boolean::intersect_rect_into;
 use super::frame::SpaceTag;
@@ -63,12 +64,21 @@ pub(super) fn intersect_shapes_with_rect<Sp: SpaceTag>(
 /// Fast rect clip of one shape via four half-plane passes with full
 /// multi-crossing reconnection. Returns true when handled (result
 /// components, possibly none, appended to `out`); false means the caller
-/// must run the exact boolean instead. Holes are clipped independently
-/// and attach to the sole surviving outer; when the outer splits into
-/// several components and any hole survives, the exact boolean decides
-/// ownership. Hole runs coincident with the outer along a cut line are
-/// legal here - emission-time normalization resolves tangencies, exactly
-/// as it does for the boolean's output.
+/// must run the exact boolean instead. Holes are clipped ring by ring and
+/// attach to the sole surviving outer; when the outer splits into several
+/// components and any hole survives, the exact boolean decides ownership.
+/// Hole runs coincident with the outer along a cut line are legal here -
+/// emission-time normalization resolves tangencies, exactly as it does for
+/// the boolean's output.
+///
+/// Rounding a crossing moves the edge from the crossing to its kept
+/// neighbour, and each ring rounds on its own, so a moved edge can cross a
+/// vertex of its own ring (a notch tip), leave a hole outside the snapped
+/// shell, or make two split outers overlap. Every pass is therefore
+/// certified by [`snap_is_certified`]; an uncertified pass sends the whole
+/// shape to the boolean. A certified pass keeps the input invariant (rings
+/// weakly simple, holes weakly inside their outer, outers interior-disjoint),
+/// so fragments handed to descendants carry it too.
 fn clip_shape_rect_fast<Sp: SpaceTag>(
     shape: &Polygon<Sp, Fragment>,
     rect: Rect<Sp>,
@@ -81,21 +91,42 @@ fn clip_shape_rect_fast<Sp: SpaceTag>(
         (Axis::Y, rect.max_y(), true),
     ];
 
+    // Outers and holes go through each pass together, so the snap
+    // certificate sees every ring of the shape as an obstacle. Ring order is
+    // unchanged by this: each pass maps the outer list and the hole list in
+    // order.
     let mut outers: Vec<Contour> = vec![shape.outer().clone()];
+    let mut holes: Vec<Contour> = shape.holes().to_vec();
+    let mut rings: Vec<Contour> = Vec::new();
+    let mut moved: Vec<MovedCrossing> = Vec::new();
     for &(axis, bound, keep_le) in &passes {
-        let mut next = Vec::with_capacity(outers.len());
+        rings.clear();
+        moved.clear();
         for ring in &outers {
-            let Some(parts) = clip_ring_half_plane_multi(ring, axis, bound, keep_le) else {
+            if clip_ring_half_plane_multi(ring, axis, bound, keep_le, &mut rings, &mut moved)
+                .is_none()
+            {
                 return false;
-            };
-            next.extend(parts);
+            }
         }
-        outers = next;
-        if outers.is_empty() {
+        if rings.is_empty() {
             // Outer vanished: holes are subsets of it, the whole shape's
             // intersection is empty. Handled.
             return true;
         }
+        let outer_count = rings.len();
+        for ring in &holes {
+            if clip_ring_half_plane_multi(ring, axis, bound, keep_le, &mut rings, &mut moved)
+                .is_none()
+            {
+                return false;
+            }
+        }
+        if !moved.is_empty() && !snap_is_certified(&rings, &moved, axis) {
+            return false;
+        }
+        holes = rings.split_off(outer_count);
+        outers = std::mem::take(&mut rings);
     }
     // Match the exact clip's zero area floor while still rejecting degenerate
     // rings. Use doubled area so half-unit contours reach the zoom's filter.
@@ -104,25 +135,7 @@ fn clip_shape_rect_fast<Sp: SpaceTag>(
     if outers.is_empty() {
         return true;
     }
-
-    let mut holes: Vec<Contour> = Vec::new();
-    for hole in shape.holes() {
-        let mut parts = vec![hole.clone()];
-        for &(axis, bound, keep_le) in &passes {
-            let mut next = Vec::with_capacity(parts.len());
-            for ring in &parts {
-                let Some(sub) = clip_ring_half_plane_multi(ring, axis, bound, keep_le) else {
-                    return false;
-                };
-                next.extend(sub);
-            }
-            parts = next;
-            if parts.is_empty() {
-                break;
-            }
-        }
-        holes.extend(parts.into_iter().filter(has_area));
-    }
+    holes.retain(has_area);
 
     // Enforce role winding (reconnection preserves geometry, not
     // necessarily traversal direction).
@@ -173,16 +186,22 @@ fn clip_shape_rect_fast<Sp: SpaceTag>(
 /// safely: an odd crossing count, two crossings whose snap-rounded line
 /// positions collide (pairing ambiguity), or a bridge that fails to join
 /// an exit to an entry (non-simple input).
+///
+/// Output rings are appended to `out`; every crossing that `crossing_point`
+/// had to round is recorded in `moved`, indexed into `out`, for the pass
+/// certificate.
 #[allow(clippy::too_many_lines)]
 fn clip_ring_half_plane_multi(
     ring: &Contour,
     axis: Axis,
     bound: i32,
     keep_le: bool,
-) -> Option<Vec<Contour>> {
+    out: &mut Vec<Contour>,
+    moved: &mut Vec<MovedCrossing>,
+) -> Option<()> {
     let n = ring.len();
     if n < 3 {
-        return Some(Vec::new());
+        return Some(());
     }
     let coord = |p: IntPoint| match axis {
         Axis::X => p.x,
@@ -209,38 +228,43 @@ fn clip_ring_half_plane_multi(
         }
     }
     if !any_out {
-        return Some(vec![ring.clone()]);
+        out.push(ring.clone());
+        return Some(());
     }
     if !any_in {
-        return Some(Vec::new());
+        return Some(());
     }
     let start = first_out?;
 
     // Walk edges from an OUTSIDE vertex so every kept chain is contiguous:
-    // entry crossing, kept vertices, exit crossing.
+    // entry crossing, kept vertices, exit crossing. `rounded` records, per
+    // chain, whether its entry and its exit crossing were rounded.
     let mut chains: Vec<Contour> = Vec::new();
-    let mut current: Option<Contour> = None;
+    let mut rounded: Vec<(bool, bool)> = Vec::new();
+    let mut current: Option<(Contour, bool)> = None;
     for k in 0..n {
         let a = ring[(start + k) % n];
         let b = ring[(start + k + 1) % n];
         let a_in = inside(coord(a));
         let b_in = inside(coord(b));
         if a_in
-            && let Some(chain) = current.as_mut()
+            && let Some((chain, _)) = current.as_mut()
             && chain.last().copied() != Some(a)
         {
             chain.push(a);
         }
         if a_in != b_in {
             let c = crossing_point(a, b, axis, bound);
+            let inexact = !on_segment_line(a, b, c);
             if a_in {
-                let mut chain = current.take()?;
+                let (mut chain, entry_rounded) = current.take()?;
                 if chain.last().copied() != Some(c) {
                     chain.push(c);
                 }
                 chains.push(chain);
+                rounded.push((entry_rounded, inexact));
             } else {
-                current = Some(vec![c]);
+                current = Some((vec![c], inexact));
             }
         }
     }
@@ -248,7 +272,7 @@ fn clip_ring_half_plane_multi(
         return None;
     }
     if chains.is_empty() {
-        return Some(Vec::new());
+        return Some(());
     }
     // Degenerate chains (entry == exit after rounding) poison pairing.
     if chains.iter().any(|ch| ch.len() < 2) {
@@ -285,18 +309,28 @@ fn clip_ring_half_plane_multi(
     }
 
     let mut visited = vec![false; chains.len()];
-    let mut rings_out = Vec::new();
+    // (index in ring_out, crossing is the chain entry) per rounded crossing.
+    let mut ring_moves: Vec<(usize, bool)> = Vec::new();
     for start_chain in 0..chains.len() {
         if visited[start_chain] {
             continue;
         }
         let mut ring_out: Contour = Vec::new();
+        ring_moves.clear();
         let mut c = start_chain;
         loop {
             visited[c] = true;
-            for &p in &chains[c] {
+            let chain = &chains[c];
+            for (k, &p) in chain.iter().enumerate() {
                 if ring_out.last().copied() != Some(p) {
                     ring_out.push(p);
+                }
+                let at = ring_out.len() - 1;
+                if k == 0 && rounded[c].0 {
+                    ring_moves.push((at, true));
+                }
+                if k == chain.len() - 1 && rounded[c].1 {
+                    ring_moves.push((at, false));
                 }
             }
             c = exit_to_entry[c];
@@ -307,14 +341,262 @@ fn clip_ring_half_plane_multi(
                 return None;
             }
         }
-        if ring_out.len() >= 2 && ring_out.first() == ring_out.last() {
-            ring_out.pop();
-        }
-        if ring_out.len() >= 3 {
-            rings_out.push(ring_out);
+        push_reconnected(ring_out, &mut ring_moves, out, moved);
+    }
+    Some(())
+}
+
+/// Close one reconnected ring and append it, with its rounded crossings,
+/// to the pass output.
+fn push_reconnected(
+    mut ring_out: Contour,
+    ring_moves: &mut [(usize, bool)],
+    out: &mut Vec<Contour>,
+    moved: &mut Vec<MovedCrossing>,
+) {
+    if ring_out.len() >= 2 && ring_out.first() == ring_out.last() {
+        let last = ring_out.len() - 1;
+        ring_out.pop();
+        for (at, _) in ring_moves.iter_mut() {
+            if *at == last {
+                *at = 0;
+            }
         }
     }
-    Some(rings_out)
+    if ring_out.len() < 3 {
+        return;
+    }
+    let ring = out.len();
+    let len = ring_out.len();
+    moved.extend(ring_moves.iter().map(|&(at, entry)| {
+        // An entry is followed by its kept vertex and preceded by the
+        // bridge; an exit is the reverse.
+        let prev = (at + len - 1) % len;
+        let next = (at + 1) % len;
+        if entry {
+            MovedCrossing {
+                ring,
+                at,
+                apex: next,
+                edge: at,
+                bridge: prev,
+            }
+        } else {
+            MovedCrossing {
+                ring,
+                at,
+                apex: prev,
+                edge: prev,
+                bridge: at,
+            }
+        }
+    }));
+    out.push(ring_out);
+}
+
+/// A crossing that `crossing_point` rounded, inside one pass's output. The
+/// ring is an index into that output; `at` and `apex` are vertex indices
+/// (the rounded point and its kept neighbour); `edge` and `bridge` are
+/// segment indices, segment `j` running from vertex `j` to `j + 1`.
+#[derive(Clone, Copy, Debug)]
+struct MovedCrossing {
+    ring: usize,
+    at: usize,
+    apex: usize,
+    edge: usize,
+    bridge: usize,
+}
+
+/// True when `c` lies exactly on the line through `a` and `b`, i.e. the
+/// crossing was not rounded.
+fn on_segment_line(a: IntPoint, b: IntPoint, c: IntPoint) -> bool {
+    orient(pt(a), pt(b), pt(c)) == 0
+}
+
+type P = (i64, i64);
+
+fn pt(p: IntPoint) -> P {
+    (i64::from(p.x), i64::from(p.y))
+}
+
+fn orient(a: P, b: P, c: P) -> i128 {
+    i128::from(b.0 - a.0) * i128::from(c.1 - a.1) - i128::from(b.1 - a.1) * i128::from(c.0 - a.0)
+}
+
+/// Certificate for one pass of independently rounded crossings.
+///
+/// Rounding a crossing `c` to `c'` (at most half a unit along the cut
+/// line) moves the edge `(c, v)` to its kept neighbour `v` onto `(c', v)`
+/// and slides the incident bridge endpoint along the line. That sweep stays
+/// inside the triangle `(c, c', v)`, which lies inside the integer triangle
+/// `T = hull(c' - 1, c' + 1, v)` (offsets along the line). The pass output
+/// is the exact half-plane clip deformed locally inside these triangles, so
+/// it keeps the exact clip's topology - no new crossing, no hole moved
+/// through its shell, no overlap between outers - when:
+///
+/// - every two triangles are disjoint as closed sets, except that two
+///   sharing the apex `v` with disjoint base intervals are accepted (rays
+///   from `v` to disjoint intervals of the line meet only at `v`);
+/// - no segment of any output ring meets a triangle, other than the moved
+///   edge and its own bridge (by occurrence, not by position), and segments
+///   ending at `v` whose other end lies strictly outside the triangle's
+///   closed cone at `v`.
+///
+/// Every test is closed, so touching refuses. Rounding is the only thing
+/// certified here: the on-line-vertex rule can still emit weakly simple
+/// rings that retrace a passed cut line, and a later perpendicular cut
+/// through such a run hits the crossing tie guard.
+fn snap_is_certified(rings: &[Contour], moved: &[MovedCrossing], axis: Axis) -> bool {
+    let along_offset = |p: P, d: i64| match axis {
+        Axis::X => (p.0, p.1 + d),
+        Axis::Y => (p.0 + d, p.1),
+    };
+    let tris: Vec<[P; 3]> = moved
+        .iter()
+        .map(|m| {
+            let c = pt(rings[m.ring][m.at]);
+            [
+                along_offset(c, -1),
+                along_offset(c, 1),
+                pt(rings[m.ring][m.apex]),
+            ]
+        })
+        .collect();
+    for i in 0..tris.len() {
+        for j in i + 1..tris.len() {
+            let (a, b) = (tris[i], tris[j]);
+            if a[2] == b[2] {
+                let (a_lo, a_hi) = base_interval(a, axis);
+                let (b_lo, b_hi) = base_interval(b, axis);
+                if a_hi < b_lo || b_hi < a_lo {
+                    continue;
+                }
+                return false;
+            }
+            if triangles_meet(a, b) {
+                return false;
+            }
+        }
+    }
+    let ring_boxes: Vec<(P, P)> = rings.iter().map(ring_box).collect();
+    for (m, tri) in moved.iter().zip(&tris) {
+        let tri_box = points_box(tri);
+        let apex = tri[2];
+        for (r, ring) in rings.iter().enumerate() {
+            if !boxes_meet(ring_boxes[r], tri_box) {
+                continue;
+            }
+            let len = ring.len();
+            for j in 0..len {
+                if r == m.ring && (j == m.edge || j == m.bridge) {
+                    continue;
+                }
+                let s0 = pt(ring[j]);
+                let s1 = pt(ring[(j + 1) % len]);
+                if !boxes_meet(points_box(&[s0, s1]), tri_box) {
+                    continue;
+                }
+                let far = if s0 == apex {
+                    Some(s1)
+                } else if s1 == apex {
+                    Some(s0)
+                } else {
+                    None
+                };
+                let hit = match far {
+                    Some(w) => w != apex && in_closed_cone(apex, tri[0], tri[1], w),
+                    None => segment_meets_triangle(s0, s1, *tri),
+                };
+                if hit {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+fn base_interval(t: [P; 3], axis: Axis) -> (i64, i64) {
+    match axis {
+        Axis::X => (t[0].1, t[1].1),
+        Axis::Y => (t[0].0, t[1].0),
+    }
+}
+
+fn points_box(ps: &[P]) -> (P, P) {
+    let mut lo = ps[0];
+    let mut hi = ps[0];
+    for &p in &ps[1..] {
+        lo = (lo.0.min(p.0), lo.1.min(p.1));
+        hi = (hi.0.max(p.0), hi.1.max(p.1));
+    }
+    (lo, hi)
+}
+
+fn ring_box(ring: &Contour) -> (P, P) {
+    let points: Vec<P> = ring.iter().map(|&p| pt(p)).collect();
+    points_box(&points)
+}
+
+fn boxes_meet(a: (P, P), b: (P, P)) -> bool {
+    a.0.0 <= b.1.0 && b.0.0 <= a.1.0 && a.0.1 <= b.1.1 && b.0.1 <= a.1.1
+}
+
+/// `w` lies in the closed cone at `v` spanned by the rays to `p1` and `p2`
+/// (`v` off the line through them, so the cone is narrower than a half
+/// plane).
+fn in_closed_cone(v: P, p1: P, p2: P, w: P) -> bool {
+    let s = orient(v, p1, p2).signum();
+    orient(v, p1, w).signum() * s >= 0 && orient(v, w, p2).signum() * s >= 0
+}
+
+fn point_in_closed_triangle(p: P, t: [P; 3]) -> bool {
+    let d0 = orient(t[0], t[1], p).signum();
+    let d1 = orient(t[1], t[2], p).signum();
+    let d2 = orient(t[2], t[0], p).signum();
+    let has_neg = d0 < 0 || d1 < 0 || d2 < 0;
+    let has_pos = d0 > 0 || d1 > 0 || d2 > 0;
+    !(has_neg && has_pos)
+}
+
+fn on_closed_segment(a: P, b: P, p: P) -> bool {
+    orient(a, b, p) == 0
+        && p.0 >= a.0.min(b.0)
+        && p.0 <= a.0.max(b.0)
+        && p.1 >= a.1.min(b.1)
+        && p.1 <= a.1.max(b.1)
+}
+
+fn segments_meet(a: P, b: P, c: P, d: P) -> bool {
+    let o1 = orient(a, b, c).signum();
+    let o2 = orient(a, b, d).signum();
+    let o3 = orient(c, d, a).signum();
+    let o4 = orient(c, d, b).signum();
+    if o1 * o2 < 0 && o3 * o4 < 0 {
+        return true;
+    }
+    on_closed_segment(a, b, c)
+        || on_closed_segment(a, b, d)
+        || on_closed_segment(c, d, a)
+        || on_closed_segment(c, d, b)
+}
+
+fn segment_meets_triangle(a: P, b: P, t: [P; 3]) -> bool {
+    point_in_closed_triangle(a, t)
+        || point_in_closed_triangle(b, t)
+        || (0..3).any(|k| segments_meet(a, b, t[k], t[(k + 1) % 3]))
+}
+
+/// Closed intersection of two triangles by separating axes on their edges.
+fn triangles_meet(a: [P; 3], b: [P; 3]) -> bool {
+    let separated = |s: [P; 3], o: [P; 3]| {
+        (0..3).any(|k| {
+            let (p, q, r) = (s[k], s[(k + 1) % 3], s[(k + 2) % 3]);
+            let side = orient(p, q, r).signum();
+            side != 0 && o.iter().all(|&x| orient(p, q, x).signum() * side < 0)
+        })
+    };
+    !(separated(a, b) || separated(b, a))
 }
 
 #[cfg(test)]
@@ -435,14 +717,136 @@ mod tests {
             &mut fragments
         ));
         assert!(fragments.is_empty());
-        // Without the hole the same cut stays fast and splits in two, so the
-        // refusal above is the hole guard and not a crossing guard.
+        // Without the hole the two snapped arms still overlap, so the snap
+        // certificate refuses the hole-free cut as well.
+        assert!(!super::clip_shape_rect_fast(
+            &fragment(&raw[..1].to_vec()),
+            rect,
+            &mut fragments
+        ));
+        assert!(fragments.is_empty());
+    }
+
+    /// Every crossing here is integral, so only the ownership guard can
+    /// refuse: the U splits into two arms and a hole survives in one.
+    #[test]
+    fn fast_clip_ownership_guard_refuses_exact_split_with_hole() {
+        let raw = vec![
+            vec![
+                IntPoint::new(-10, 0),
+                IntPoint::new(30, 0),
+                IntPoint::new(30, 30),
+                IntPoint::new(20, 30),
+                IntPoint::new(20, 10),
+                IntPoint::new(-10, 10),
+                IntPoint::new(-10, 20),
+                IntPoint::new(10, 20),
+                IntPoint::new(10, 30),
+                IntPoint::new(-20, 30),
+                IntPoint::new(-20, 0),
+            ],
+            vec![
+                IntPoint::new(22, 20),
+                IntPoint::new(22, 25),
+                IntPoint::new(28, 25),
+                IntPoint::new(28, 20),
+            ],
+        ];
+        let rect = Rect::new(GRID.space(), 0, -100, 100, 100);
+        let mut fragments = Vec::new();
+        assert!(!super::clip_shape_rect_fast(
+            &fragment(&raw),
+            rect,
+            &mut fragments
+        ));
         assert!(super::clip_shape_rect_fast(
             &fragment(&raw[..1].to_vec()),
             rect,
             &mut fragments
         ));
         assert_eq!(fragments.len(), 2);
+    }
+
+    /// The lower edge's crossing at y = -10/7 rounds to -1, and the moved
+    /// edge to (20, -18) passes above the uncut hole vertex (7, -7), which
+    /// would leave a wedge of the hole outside the snapped shell.
+    #[test]
+    fn fast_clip_refuses_snap_that_moves_shell_past_hole() {
+        let raw = vec![
+            vec![
+                IntPoint::new(-15, 11),
+                IntPoint::new(20, -18),
+                IntPoint::new(20, 20),
+                IntPoint::new(-15, 20),
+            ],
+            vec![
+                IntPoint::new(7, -7),
+                IntPoint::new(8, -4),
+                IntPoint::new(8, -6),
+            ],
+        ];
+        let rect = Rect::new(GRID.space(), 0, -100, 100, 100);
+        let mut fragments = Vec::new();
+        assert!(!super::clip_shape_rect_fast(
+            &fragment(&raw),
+            rect,
+            &mut fragments
+        ));
+        assert!(fragments.is_empty());
+    }
+
+    /// The upper crossing at y = 4/11 rounds to 0, and the moved edge to
+    /// (10, 4) passes under the notch tip (2, 1): one ring self-crosses.
+    #[test]
+    fn fast_clip_refuses_snap_that_crosses_own_ring() {
+        let raw = vec![vec![
+            IntPoint::new(-1, -4),
+            IntPoint::new(1, -4),
+            IntPoint::new(2, 1),
+            IntPoint::new(3, -4),
+            IntPoint::new(10, -4),
+            IntPoint::new(10, 4),
+            IntPoint::new(-1, 0),
+        ]];
+        let rect = Rect::new(GRID.space(), 0, -5, 11, 5);
+        let mut fragments = Vec::new();
+        assert!(!super::clip_shape_rect_fast(
+            &fragment(&raw),
+            rect,
+            &mut fragments
+        ));
+        assert!(fragments.is_empty());
+    }
+
+    /// A rounded crossing far from every other ring passes the certificate
+    /// and keeps the fast path.
+    #[test]
+    fn fast_clip_keeps_certified_rounding() {
+        let raw = vec![
+            vec![
+                IntPoint::new(-10, 0),
+                IntPoint::new(40, 0),
+                IntPoint::new(40, 40),
+                IntPoint::new(-10, 33),
+            ],
+            vec![
+                IntPoint::new(20, 10),
+                IntPoint::new(20, 20),
+                IntPoint::new(30, 20),
+                IntPoint::new(30, 10),
+            ],
+        ];
+        let rect = Rect::new(GRID.space(), 0, -100, 100, 100);
+        let mut fragments = Vec::new();
+        assert!(super::clip_shape_rect_fast(
+            &fragment(&raw),
+            rect,
+            &mut fragments
+        ));
+        let [cut] = fragments.as_slice() else {
+            panic!("single surviving outer")
+        };
+        assert_eq!(cut.holes().len(), 1);
     }
 
     fn fragment(input: &Shape) -> Polygon<Base<0>, Fragment> {
