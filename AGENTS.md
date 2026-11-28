@@ -85,10 +85,13 @@ workspace and brokkr only builds and launches it via `brokkr run`:
 ```
 # In-tree tools (plain runs, nothing measured or stored in results.db)
 brokkr run --with elivagar elivagar-devkit -- [--dry-run] tilegen
-           [--dataset D] [--variant V] [--skip-to ocean|sort|assemble]
+           [--dataset D] [--variant V] [--tilegen BLOCK]
+           [--skip-to ocean|sort|assemble]
 brokkr run --with elivagar elivagar-devkit -- [--dry-run] ocean-build
 brokkr run elivagar-devkit -- archive [--dataset D] [--variant V]
            [--commit H | --file P]       # prints the resolved archive path
+brokkr run elivagar-devkit -- list [--dataset D] [--variant V]
+                                         # the store, marking evict-next
 brokkr run elivagar-devkit -- [--dry-run] clean [--archives [--keep N]]
 # Corpus, regress, stats, compare (corpus dir defaults to corpus/<dataset>;
 # resolver --variant defaults to raw)

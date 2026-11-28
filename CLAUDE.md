@@ -9,6 +9,14 @@ depending on the host. The claude code harness refuses to traverse
 symlinks, so on a host where `data/` is a symlink, `ls data/...` returns
 a permission denial - use `print` as the workaround there.
 
+### Archive retention
+
+Devkit `tilegen` prunes `data/tilegen/` to the newest
+`TILEGEN_RETENTION` (5) archives per dataset and variant, by mtime. Before a
+build, check that it won't evict an archive you still need: `brokkr run
+elivagar-devkit -- list` marks the next to go, and a tilegen `--dry-run`
+names what it would evict.
+
 ### Communication rules
 
 - Never use the `AskUserQuestion` tool - the harness runs in don't-ask mode and it will be denied. When you need a decision from the user, just ask in chat with the options laid out in prose.

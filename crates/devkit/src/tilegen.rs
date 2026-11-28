@@ -3,9 +3,10 @@
 //! input paths start at the host's `data` directory.
 //!
 //! `[<host>.tilegen.<block>]` holds the pipeline options in [`TilegenConfig`].
-//! `brokkr bench tilegen` defaults to `default` and accepts
-//! `--tilegen <block>` to choose another block. `elivagar-devkit tilegen`
-//! always uses `default`. The block supplies pipeline options explicitly,
+//! `brokkr bench tilegen` and `elivagar-devkit tilegen` both default to
+//! `default` and accept `--tilegen <block>` to choose another block. The
+//! admitted archive's name carries no block; its provenance records the
+//! contract it was built under. The block supplies pipeline options explicitly,
 //! with no command-line overrides or filesystem inference. An omitted
 //! option leaves its elivagar flag unset.
 //!
@@ -35,7 +36,7 @@ use serde::Deserialize;
 use crate::config::Paths;
 use crate::error::DevError;
 
-/// The tilegen block `tilegen` runs under. There is no selector flag yet.
+/// The tilegen block `tilegen` runs under unless `--tilegen` names another.
 pub const DEFAULT_TILEGEN: &str = "default";
 
 /// Read buffer for dataset digests.

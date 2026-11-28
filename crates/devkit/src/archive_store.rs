@@ -60,6 +60,18 @@ pub struct Admitted {
     pub path: PathBuf,
     /// Whether an archive already at the key was replaced.
     pub replaced: bool,
+    /// Archives retention removed from the group after admission.
+    pub evicted: Vec<PathBuf>,
+}
+
+/// One archive of a `(dataset, variant)` group, as the store sees it.
+#[derive(Clone, Debug)]
+pub struct StoredArchive {
+    pub path: PathBuf,
+    /// The revision token the archive is named by.
+    pub commit: String,
+    pub modified: SystemTime,
+    pub size: u64,
 }
 
 /// Owner of the durable PMTiles archive directory and its naming/retention
@@ -186,20 +198,40 @@ impl ArchiveStore {
 
         // Retention is best-effort after admission, as a pruning failure must
         // not turn a successfully stored archive into a failed tilegen run.
-        drop(self.prune_group(&key.dataset, &key.variant, TILEGEN_RETENTION));
+        let evicted = self
+            .prune_group(&key.dataset, &key.variant, TILEGEN_RETENTION)
+            .unwrap_or_default();
         Ok(Admitted {
             path: destination,
             replaced,
+            evicted,
         })
     }
 
+    /// What admitting `key` now would evict: the archives retention removes
+    /// once the key's slot holds the newest archive of its group. Empty when
+    /// the key replaces an existing archive and the group is within the window.
+    pub fn would_evict(&self, key: &ArchiveKey) -> io::Result<Vec<PathBuf>> {
+        let target = self.path_for(key);
+        let others: Vec<PathBuf> = self
+            .group(&key.dataset, &key.variant)?
+            .into_iter()
+            .map(|archive| archive.path)
+            .filter(|path| *path != target)
+            .collect();
+        Ok(others
+            .into_iter()
+            .skip(TILEGEN_RETENTION.saturating_sub(1))
+            .collect())
+    }
+
     /// Remove archives of one `(dataset, variant)` beyond the newest `keep`
-    /// by modification time, returning how many were removed.
-    fn prune_group(&self, dataset: &str, variant: &str, keep: usize) -> io::Result<usize> {
-        let mut removed = 0;
+    /// by modification time, returning the paths removed.
+    fn prune_group(&self, dataset: &str, variant: &str, keep: usize) -> io::Result<Vec<PathBuf>> {
+        let mut removed = Vec::new();
         for path in self.prune_candidates(dataset, variant, keep)? {
-            if std::fs::remove_file(path).is_ok() {
-                removed += 1;
+            if std::fs::remove_file(&path).is_ok() {
+                removed.push(path);
             }
         }
         Ok(removed)
@@ -207,22 +239,34 @@ impl ArchiveStore {
 
     /// The archives of one `(dataset, variant)` beyond the newest `keep` by
     /// modification time: what retention, and `clean --archives --keep N`,
-    /// remove. Only names [`Self::path_for`] constructs for the group are
-    /// candidates, so hand-named files, the ocean artifact and pre-rename
-    /// archives are never among them. Filenames are never parsed back into
-    /// keys, since dataset names carry hyphens.
+    /// remove.
     pub fn prune_candidates(
         &self,
         dataset: &str,
         variant: &str,
         keep: usize,
     ) -> io::Result<Vec<PathBuf>> {
+        Ok(self
+            .group(dataset, variant)?
+            .into_iter()
+            .skip(keep)
+            .map(|archive| archive.path)
+            .collect())
+    }
+
+    /// Every archive of one `(dataset, variant)`, newest first by
+    /// modification time - the order retention ranks by. Only names
+    /// [`Self::path_for`] constructs for the group are members, so hand-named
+    /// files, the ocean artifact and pre-rename archives never are. Filenames
+    /// are never parsed back into keys, since dataset names carry hyphens.
+    pub fn group(&self, dataset: &str, variant: &str) -> io::Result<Vec<StoredArchive>> {
         let entries = match std::fs::read_dir(&self.dir) {
             Ok(entries) => entries,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(error) => return Err(error),
         };
-        let mut archives: Vec<(SystemTime, PathBuf)> = Vec::new();
+        let prefix = archive_prefix(dataset, variant);
+        let mut archives = Vec::new();
         for entry in entries {
             let entry = entry?;
             let path = entry.path();
@@ -236,14 +280,20 @@ impl ArchiveStore {
             if !metadata.is_file() {
                 continue;
             }
-            archives.push((metadata.modified()?, path));
+            let commit = name
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.strip_suffix(".pmtiles"))
+                .unwrap_or_default()
+                .to_owned();
+            archives.push(StoredArchive {
+                commit,
+                modified: metadata.modified()?,
+                size: metadata.len(),
+                path,
+            });
         }
-        archives.sort_by_key(|(modified, _)| std::cmp::Reverse(*modified));
-        Ok(archives
-            .into_iter()
-            .skip(keep)
-            .map(|(_, path)| path)
-            .collect())
+        archives.sort_by_key(|archive| std::cmp::Reverse(archive.modified));
+        Ok(archives)
     }
 
     fn matches_name(file_name: &str, dataset: &str, variant: &str) -> bool {

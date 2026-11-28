@@ -158,12 +158,40 @@ fn retention_keeps_newest_per_dataset_variant_only() {
         write(&path, "x");
         set_mtime(&path, 100 + i as u64);
     }
+    // The forecast names the oldest member, and replacing a member that is
+    // already stored evicts nothing.
+    let oldest = dir.join("dk-raw-c0.pmtiles");
+    assert_eq!(
+        store
+            .would_evict(&key("dk", "raw", "new"))
+            .expect("forecast"),
+        vec![oldest.clone()]
+    );
+    assert!(
+        store
+            .would_evict(&key("dk", "raw", "c2"))
+            .expect("forecast")
+            .is_empty()
+    );
+    let listed: Vec<String> = store
+        .group("dk", "raw")
+        .expect("group")
+        .into_iter()
+        .map(|a| a.commit)
+        .collect();
+    let newest_first: Vec<String> = (0..TILEGEN_RETENTION)
+        .rev()
+        .map(|i| format!("c{i}"))
+        .collect();
+    assert_eq!(listed, newest_first);
+
     let scratch_file = root.join("scratch/out.pmtiles");
     write(&scratch_file, "x");
     let admitted = store
         .admit(&scratch_file, &key("dk", "raw", "new"), &[])
         .expect("admit");
     assert!(admitted.path.exists());
+    assert_eq!(admitted.evicted, vec![oldest]);
     let mut expected: Vec<String> = vec![
         "dk-old.pmtiles".into(),
         "dk-raw-c1.pmtiles".into(),

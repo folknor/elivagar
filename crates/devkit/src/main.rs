@@ -2,17 +2,24 @@
 //! artifact build, in-tree.
 //!
 //! Ported from brokkr's `brokkr tilegen` (run mode) and `brokkr ocean-build`.
-//! brokkr builds the product and hands its path in `BROKKR_WITH_EXE`:
+//! brokkr builds the product and hands a launcher for it in
+//! `BROKKR_WITH_EXE`, which starts elivagar with cargo's environment for it
+//! and passes arguments through. devkit only executes that path: the
+//! archive is named from its own provenance, so nothing here needs the raw
+//! binary (`BROKKR_WITH_ARTIFACT`):
 //!
 //! ```text
 //! brokkr run --with elivagar elivagar-devkit -- tilegen --dataset denmark --variant locations
 //! brokkr run --with elivagar elivagar-devkit -- ocean-build
 //! brokkr run elivagar-devkit -- archive --dataset denmark --variant locations
+//! brokkr run elivagar-devkit -- list [--dataset D] [--variant V]
 //! brokkr run elivagar-devkit -- clean [--dry-run] [--archives --keep N]
 //! ```
 //!
 //! tilegen names the admitted archive by the commit its provenance says
-//! built it, so `--with-commit X` files X's output under X.
+//! built it, so `--with-commit X` files X's output under X. Admission prunes
+//! the group to `TILEGEN_RETENTION` and names every archive it evicts; a dry
+//! run names them beforehand, and `list` marks the next to go.
 //!
 //! Measured modes stay in brokkr: brokkr benches only measure.
 
@@ -39,7 +46,7 @@ struct Cli {
     #[arg(long, global = true)]
     host: Option<String>,
 
-    /// elivagar executable (otherwise BROKKR_WITH_EXE, set by `brokkr run
+    /// elivagar executable or launcher (otherwise BROKKR_WITH_EXE, set by `brokkr run
     /// --with elivagar`). Never builds one.
     #[arg(long, global = true)]
     elivagar: Option<PathBuf>,
@@ -55,7 +62,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Run the full pipeline under [<host>.tilegen.default] and admit the
+    /// Run the full pipeline under a [<host>.tilegen.<block>] and admit the
     /// archive into the store as <dataset>-<variant>-<commit>.pmtiles
     Tilegen {
         /// Dataset name from brokkr.toml
@@ -64,6 +71,9 @@ enum Command {
         /// PBF variant (e.g. raw, indexed, locations)
         #[arg(long, default_value = "raw")]
         variant: String,
+        /// Tilegen block of the host to run under
+        #[arg(long, default_value = DEFAULT_TILEGEN)]
+        tilegen: String,
         /// Resume from a checkpoint of a previous run
         #[arg(long, value_parser = ["ocean", "sort", "assemble"])]
         skip_to: Option<String>,
@@ -86,6 +96,17 @@ enum Command {
         #[arg(long)]
         file: Option<String>,
     },
+    /// List stored archives per configured (dataset, variant), newest first,
+    /// marking the one the next tilegen of a full group evicts and those
+    /// whose commit is not in HEAD's history
+    List {
+        /// Only this dataset
+        #[arg(long)]
+        dataset: Option<String>,
+        /// Only this variant
+        #[arg(long)]
+        variant: Option<String>,
+    },
     /// Remove tilegen_tmp, corpus calibrands and stale corpus-sort spill
     /// dirs; with --archives, prune the archive store. Host scratch is left
     /// to `brokkr clean`.
@@ -107,8 +128,9 @@ fn main() -> ExitCode {
         Command::Tilegen {
             dataset,
             variant,
+            tilegen,
             skip_to,
-        } => run_tilegen(&cli, dataset, variant, skip_to.as_deref()),
+        } => run_tilegen(&cli, dataset, variant, tilegen, skip_to.as_deref()),
         Command::OceanBuild => run_ocean_build(&cli),
         Command::Archive {
             dataset,
@@ -116,6 +138,9 @@ fn main() -> ExitCode {
             commit,
             file,
         } => run_archive(&cli, dataset, variant, commit.as_deref(), file.as_deref()),
+        Command::List { dataset, variant } => {
+            run_list(&cli, dataset.as_deref(), variant.as_deref())
+        }
         Command::Clean { archives, keep } => run_clean(&cli, *archives, *keep),
     };
     match result {
@@ -165,11 +190,12 @@ fn run_tilegen(
     cli: &Cli,
     dataset: &str,
     variant: &str,
+    block: &str,
     skip_to: Option<&str>,
 ) -> Result<(), DevError> {
     let paths = config::load(cli.host.as_deref())?;
     // Block first, as brokkr resolved it before the input.
-    let tg = tilegen::resolve_tilegen(&paths, DEFAULT_TILEGEN)?;
+    let tg = tilegen::resolve_tilegen(&paths, block)?;
     let pbf = tilegen::resolve_pbf(&paths, dataset, variant)?;
     let args = tilegen::run_args(&paths, &tg, &pbf, skip_to)?;
     // Refused before the run, not after it: a key brokkr could not name would
@@ -190,6 +216,17 @@ fn run_tilegen(
             "COMMIT is the commit the elivagar binary was built from, read from the \
              archive's provenance",
         );
+        // COMMIT never names a stored archive, so this is the eviction a new
+        // slot causes; replacing an existing revision's archive evicts less.
+        let doomed = ArchiveStore::new(&paths.output_dir)
+            .would_evict(&ArchiveKey::new(dataset, variant, "COMMIT")?)?;
+        for path in &doomed {
+            dry_run_msg(&format!(
+                "would evict {} (retention keeps {})",
+                path.display(),
+                archive_store::TILEGEN_RETENTION
+            ));
+        }
         dry_run_msg("ok");
         return Ok(());
     }
@@ -283,7 +320,84 @@ fn admit(paths: &Paths, dataset: &str, variant: &str) -> Result<(), DevError> {
             key.commit()
         ));
     }
+    for path in &admitted.evicted {
+        run_msg(&format!(
+            "evicted {} (retention keeps {})",
+            path.display(),
+            archive_store::TILEGEN_RETENTION
+        ));
+    }
     Ok(())
+}
+
+/// `list`: every stored archive of each configured group, newest first.
+/// `evict-next` marks the archive the next new-revision tilegen of a full
+/// group removes; `not-in-head` marks a commit HEAD's history does not
+/// contain, such as one a rebase rewrote.
+fn run_list(cli: &Cli, dataset: Option<&str>, variant: Option<&str>) -> Result<(), DevError> {
+    let paths = config::load(cli.host.as_deref())?;
+    let store = ArchiveStore::new(&paths.output_dir);
+    let mut any = false;
+    for (d, v) in clean::configured_groups(&paths) {
+        if dataset.is_some_and(|want| want != d) || variant.is_some_and(|want| want != v) {
+            continue;
+        }
+        let group = store.group(&d, &v)?;
+        if group.is_empty() {
+            continue;
+        }
+        any = true;
+        println!(
+            "{d} {v} ({} of {} kept)",
+            group.len(),
+            archive_store::TILEGEN_RETENTION
+        );
+        let full = group.len() >= archive_store::TILEGEN_RETENTION;
+        for (i, archive) in group.iter().enumerate() {
+            let mut marks = Vec::new();
+            if full && i + 1 == group.len() {
+                marks.push("evict-next");
+            }
+            if !git::is_ancestor_of_head(&paths.root, &archive.commit) {
+                marks.push("not-in-head");
+            }
+            let when = humantime(archive.modified);
+            #[allow(clippy::cast_precision_loss)]
+            let mb = archive.size as f64 / 1e6;
+            let subject = git::subject(&paths.root, &archive.commit).unwrap_or_default();
+            let marks = if marks.is_empty() {
+                String::new()
+            } else {
+                format!(" [{}]", marks.join(", "))
+            };
+            println!(
+                "  {}  {when}  {mb:>8.1} MB  {subject}{marks}",
+                archive.commit
+            );
+        }
+    }
+    if !any {
+        println!("no stored archives in {}", paths.output_dir.display());
+    }
+    Ok(())
+}
+
+/// A modification time as local `YYYY-MM-DD HH:MM`, via `date`, so the kit
+/// needs no time-zone dependency.
+fn humantime(t: std::time::SystemTime) -> String {
+    let secs = t
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or_default();
+    std::process::Command::new("date")
+        .args(["-d", &format!("@{secs}"), "+%Y-%m-%d %H:%M"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map_or_else(
+            || format!("@{secs}"),
+            |o| String::from_utf8_lossy(&o.stdout).trim().to_owned(),
+        )
 }
 
 /// `archive`: the resolved path alone on stdout, untagged, so it can be

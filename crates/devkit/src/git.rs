@@ -68,6 +68,31 @@ pub fn resolve_commit(repo: &Path, rev: &str) -> Result<Commit, DevError> {
     })
 }
 
+/// The subject line of `rev`, or `None` when git does not know it (an
+/// archive whose commit was garbage-collected, or a token that is no hash).
+pub fn subject(repo: &Path, rev: &str) -> Option<String> {
+    let spec = format!("{rev}^{{commit}}");
+    let output = Command::new("git")
+        .args(["show", "-s", "--format=%s", &spec, "--"])
+        .current_dir(repo)
+        .output()
+        .ok()?;
+    output
+        .status
+        .success()
+        .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+}
+
+/// Whether `rev` is an ancestor of `HEAD`. A commit a rebase left behind
+/// answers false: its archive describes a revision no longer in the history.
+pub fn is_ancestor_of_head(repo: &Path, rev: &str) -> bool {
+    Command::new("git")
+        .args(["merge-base", "--is-ancestor", rev, "HEAD"])
+        .current_dir(repo)
+        .output()
+        .is_ok_and(|output| output.status.success())
+}
+
 /// The commit `HEAD` names. A dirty tree does not change the answer: an
 /// archive built from uncommitted edits is named by its HEAD, as brokkr named
 /// it.

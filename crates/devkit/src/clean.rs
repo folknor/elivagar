@@ -108,9 +108,12 @@ pub fn clean(paths: &Paths, opts: CleanOpts) -> Result<CleanReport, DevError> {
 
     if let Some(keep) = opts.archives {
         let removed = prune_archives(paths, keep, &mut c)?;
-        if removed > 0 {
+        if !removed.is_empty() {
             let what = c.count_verb();
-            c.say(format!("{what} {}", count(removed, "archive")));
+            c.say(format!("{what} {}:", count(removed.len(), "archive")));
+            for path in &removed {
+                c.say(format!("  {}", path.display()));
+            }
         }
     }
     Ok(c.report)
@@ -140,7 +143,7 @@ pub fn stale_spill_dirs(dir: &Path) -> Result<Vec<PathBuf>, DevError> {
 /// Prune each configured `(dataset, variant)` group to `keep`. Groups come
 /// from `[<host>.datasets.<D>.pbf.<V>]`, as brokkr took them, so an archive
 /// of a dataset no longer configured stays.
-fn prune_archives(paths: &Paths, keep: usize, c: &mut Cleaner) -> Result<usize, DevError> {
+fn prune_archives(paths: &Paths, keep: usize, c: &mut Cleaner) -> Result<Vec<PathBuf>, DevError> {
     if paths.output_dir == paths.scratch_dir {
         return Err(DevError::Config(format!(
             "output dir {} coincides with the scratch dir; refusing to prune it",
@@ -155,14 +158,18 @@ fn prune_archives(paths: &Paths, keep: usize, c: &mut Cleaner) -> Result<usize, 
             .map_err(|e| io_error("cannot prune archives in", &paths.output_dir, &e))?;
         doomed.extend(found);
     }
-    let mut removed = 0usize;
-    for path in &doomed {
-        removed += usize::from(c.file(path)?);
+    let mut removed = Vec::new();
+    for path in doomed {
+        if c.file(&path)? {
+            removed.push(path);
+        }
     }
     Ok(removed)
 }
 
-fn configured_groups(paths: &Paths) -> Vec<(String, String)> {
+/// The `(dataset, variant)` groups `[<host>.datasets.<D>.pbf.<V>]`
+/// configures, in table order.
+pub fn configured_groups(paths: &Paths) -> Vec<(String, String)> {
     let Some(datasets) = paths.host.get("datasets").and_then(toml::Value::as_table) else {
         return Vec::new();
     };

@@ -601,11 +601,17 @@ driver, `elivagar-devkit` in `crates/devkit`, which reads brokkr.toml and its
 `brokkr run --with elivagar elivagar-devkit -- [--dry-run] tilegen|ocean-build ...`.
 tilegen names the archive from the commit recorded in the archive's
 provenance, so a `--with-commit` build lands under its own commit; the dry
-run shows that slot as COMMIT. `archive [--dataset D] [--variant V]
+run shows that slot as COMMIT. `tilegen --tilegen BLOCK` picks a host
+tilegen block other than `default`, as the bench does. Admission prunes each
+dataset and variant to the newest `TILEGEN_RETENTION` archives by mtime and
+names every archive it evicts; the dry run names them beforehand. `list
+[--dataset D] [--variant V]` prints the store newest first, marking the
+archive the next tilegen would evict (`evict-next`) and archives whose commit
+HEAD's history lacks (`not-in-head`). `archive [--dataset D] [--variant V]
 [--commit H | --file P]` prints a resolved archive path, and `clean
 [--archives [--keep N]]` removes `data/tilegen_tmp`, `data/corpus-calibrands`
 and corpus-sort spill dirs whose owner pid is gone, optionally pruning the
-store (global `--dry-run` lists only).
+store and naming each archive removed (global `--dry-run` lists only).
 
 SIGTERM and SIGINT make `elivagar` write its hotpath or alloc report on a
 signal thread and exit `128 + signo`, so a run stopped early still yields
