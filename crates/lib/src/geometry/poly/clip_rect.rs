@@ -68,11 +68,13 @@ pub(super) fn intersect_shapes_with_rect<Sp: SpaceTag>(
             FastClip::Refused(FastRefusal::SplitHoles) => tally.refused_split_holes += 1,
         }
         // The route is chosen from this shape alone, so a neighbour sharing
-        // an edge may take the other one. Both agree on an edge crossing one
-        // rect line; at a corner cut the fast path's second crossing comes
-        // from its first rounded one, about a unit across the edge, and later
-        // cuts in descent re-round from the diverged endpoints, so the gap
-        // can grow (reference/coordinates.md, "Tile coordinates").
+        // an edge may take the other one. The routes round half-unit ties
+        // on one rect line differently, and at a corner cut the fast path's
+        // later pass works from its first rounded crossing, so later cuts in
+        // descent re-round from diverged endpoints and the gap can grow.
+        // Exact clip state through descent is the fix, not a shared tie rule:
+        // the engine's tie rule depends on its segment order
+        // (reference/coordinates.md, "Tile coordinates").
         intersect_rect_into(scratch, shape, rect, Area::ZERO, &mut clipped);
         let mut converted = into_fragments(clipped);
         out.append(&mut converted);
@@ -336,7 +338,9 @@ fn clip_ring_half_plane_multi(
         }
         if a_in != b_in {
             // `a` or `b` may be a crossing an earlier pass rounded: the
-            // crossing is of this pass's segment, not the source edge.
+            // crossing is of this pass's segment, not the source edge, and a
+            // rounded point is classified as it stands, so a corner cut can
+            // lose a crossing the source edge has.
             let c = crossing_point(a, b, axis, bound);
             let inexact = rounding_side(a, b, c, axis, bound);
             if a_in {

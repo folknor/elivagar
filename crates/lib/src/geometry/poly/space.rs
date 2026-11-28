@@ -98,6 +98,12 @@ pub(super) fn rescale_shape(
 /// Canonical endpoint order makes shared edges bit-identical even when two
 /// rings traverse them oppositely. It is independent of the kept half-plane,
 /// so both halves of a partition also retain the same cut coordinate.
+///
+/// The topology engine rounds ties differently, and no rule here can match
+/// it: its rule depends on which segment its sort order makes the target, so
+/// anchoring at the rect side's first endpoint agrees for one rect and
+/// disagrees once the side starts past the subject edge. The line clipper
+/// shares this rule, which depends only on the segment and the cut.
 pub(in crate::geometry) fn crossing_point(
     a: IntPoint,
     b: IntPoint,

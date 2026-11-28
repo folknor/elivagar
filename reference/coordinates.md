@@ -192,21 +192,33 @@ original segment endpoints, using exact crossing parameters. The polygon
 fast clipper cuts in four sequential passes, so on an edge cut by two lines
 of one rect the second crossing is computed from the segment the first pass
 left, whose endpoint is already rounded. Pyramid descent likewise clips the
-rounded fragments of the parent cell. For an axis-aligned crossing, the
-topology engine rounds the displacement from its target segment's first
-endpoint to nearest, with ties toward zero, and it crosses the fragment
-edges it is given, subject to its own snapping.
+rounded fragments of the parent cell. The topology engine crosses the
+fragment edges it is given, subject to its own snapping and re-noding, and
+its rounding depends on which segment it takes as the target: an
+axis-aligned target rounds the displacement from its first endpoint with
+ties toward zero, a diagonal target rounds the displacement magnitude up
+at a tie. Which segment is the target follows the engine's segment order,
+so the same subject edge crossing the same rect side can take either rule.
 
 The fast clipper and the boolean fallback are chosen per shape, so two
-neighbours sharing an edge can take different routes at the same cut. An
-edge crossing one line of the rect gets the same crossing on both routes.
-At a corner cut the second crossing can differ by tens of units along the
-cut line for a shallow edge, roughly one unit across the shared edge. Later
-cuts re-round from the diverged endpoints, adding at most one unit along
-the cut per cut, so the gap between the two neighbours can grow with
-descent: a constructed edge reaches about three units across the edge
-inside the visible z14 tile from a one-unit corner difference at z11.
-Neither route carries the source segment through descent.
+neighbours sharing an edge can take different routes at the same cut, and
+the routes can disagree in three ways. On an edge crossing one line of the
+rect they agree except at exact half-unit ties: the triangle (10,10),
+(51,30), (80,30) cut at y >= 20 crosses at x = 30.5, which the fast clipper
+rounds to 31 and the engine, with the rect side as target, to 30. At a
+corner cut the fast clipper's later pass computes the crossing from the
+first pass's rounded point, or classifies that rounded point as inside and
+emits no crossing at all, so the crossing can differ by tens of units along
+the cut line for a shallow edge. And every route clips rounded parent
+fragments, so even one route drifts from a direct clip of the same
+geometry to the child rect, and later cuts re-round from diverged
+endpoints: a constructed edge reaches about three units across the edge
+inside the visible z14 tile from a one-unit corner difference at z11. No
+general bound on the growth is known. Neither route carries the source
+segment through descent; making two neighbours agree needs exact clip
+state through descent with rounding only at emission, and a rounding
+repair shared by both neighbours where independent rounding cannot keep
+their boundary.
 
 The polygon pyramid selects root cells from the unbuffered shape bounds.
 As it descends, it intersects parent fragments with each child's buffered
