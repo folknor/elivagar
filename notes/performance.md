@@ -608,7 +608,7 @@ them; an extract should keep directory state for its relevant ranges only (if
 whole-directory validation stays part of admission, stream it while retaining
 only relevant runs).
 
-## PERF-017 - Brotli builds a fresh encoder per tile; gzip reuse is unmeasured
+## PERF-017 - Brotli builds a fresh encoder per tile
 
 Local changes, low conviction. Residue of the encode-write hunter's gzip
 finding after the gzip half landed.
@@ -616,9 +616,12 @@ finding after the gzip half landed.
 Gzip now reuses one raw-DEFLATE context per level per thread
 (`archive/gzip.rs`, byte-identical to `GzEncoder`) and flate2's
 `runtime_detection` is on, so zlib-rs dispatches PCLMULQDQ CRC and AVX2
-match comparison. Neither was benchmarked: a clean-tree `brokkr bench
-tilegen` A/B against the commit before it is owed, and the same feature may
-also speed pbfhogg's PBF inflate. What remains: `compress_brotli` in
+match comparison. Measured on denmark locations, default block, as a
+clean-tree `brokkr bench tilegen`: 7.9 s before (818a6a2, run 61a62f18)
+against 7.8 s after (cbf60a5, run 8e5c2ab6), which is within noise. Assemble
+went from 1512 to 1472 ms and its CPU from 1881 to 1763 jiffies (about
+-6 percent), the only phase that moved. Whether the feature, unified across
+the build, speeds pbfhogg's PBF inflate is unmeasured. What remains: `compress_brotli` in
 `assemble/encode.rs` builds and destroys a `BrotliEncoderStateStruct` per
 tile, and brotli's state API has no simple reset. Compressing into
 caller-owned slab capacity was not done: `EncodedTile` owns its payload and

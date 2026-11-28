@@ -205,9 +205,21 @@ impl NodeWorker {
                 continue;
             }
             let _busy = wait_span(&BUSY.phase12_node_blocks);
-            block.for_each_element(|element| {
+            // Metadata-skipping traversal: the worker reads ids, coordinates
+            // and tags only, so the per-node DenseInfo decode is wasted work.
+            // pbfhogg's `elements*` iterators visit a group's dense nodes
+            // before its plain nodes, while `for_each_element` visits plain
+            // first. Only a group holding both representations sees the
+            // difference, and no known writer emits one. For such a group
+            // the order decides whether the sorted store's strictly
+            // increasing check accepts or refuses it (loud either way), and
+            // under the unsafe flat index which of two same-id nodes wins
+            // (input outside the distinct-id contract). Distinct-id input
+            // gets the same stored coordinates, extent and features in
+            // either order.
+            for element in block.elements_skip_metadata() {
                 if self.failure.is_some() {
-                    return;
+                    break;
                 }
                 let handled = match element {
                     Element::DenseNode(node) => self.handle(
@@ -229,7 +241,7 @@ impl NodeWorker {
                 if let Err(err) = handled {
                     self.failure = Some(err);
                 }
-            });
+            }
             if self.sink.bytes() >= NODE_SINK_FLUSH_BYTES {
                 spill.append(&self.sink.records, &self.sink.payload);
                 self.sink.clear_payload();

@@ -22,15 +22,6 @@ that added this file. Performance findings are in `notes/performance.md`.
 
 # Ingest
 
-## BUG-005 - pbfhogg's two element iterators visit plain and dense nodes in different orders
-
-Reported by the shortbread-matching hunter. `for_each_element` visits plain
-nodes before dense nodes within a group; `elements()` visits dense first
-(`research/pbfhogg/src/read/block.rs`). Elivagar's node worker uses the former
-and the sorted node store requires strictly increasing ids, so a group mixing
-both representations behaves differently between the APIs. Blocks switching
-to metadata-skipping iteration.
-
 ## BUG-006 - pbfhogg's geocode scanner misses duplicate string-table entries
 
 Reported by the shortbread-matching hunter; in pbfhogg, not elivagar.
