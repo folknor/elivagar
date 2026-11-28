@@ -34,22 +34,15 @@ with that decision in the consolidations file, now drained and deleted.
 
 Reported by every hunt.
 
-## reference/coordinates.md says the topology engine truncates axis-aligned crossings
+## Blank-role depth lost its member-order and nesting breadth test
 
-The rect-clip section of `reference/coordinates.md` ends "The topology
-engine uses its own snap arithmetic, including truncation for axis-aligned
-segments." Since the i_overlay 9.2.0 snapping port (13615e9) axis-aligned
-crossings round to nearest, ties toward zero (`port/cross.rs`, and the
-CHANGELOG entry for that port). Reword the sentence to the current rule or
-drop the specific.
-
-## OCEAN_POLICY_VERSION is cited at a pre-workspace path
-
-`crates/lib/src/geometry/overlay/mod.rs` (module doc) and the failure
-message in `crates/lib/tests/ocean_policy_golden.rs` name
-`src/ocean/policy.rs`; the file is `crates/lib/src/ocean/policy.rs`. The
-golden test's message is what a developer reads when the digest moves, so
-the path should resolve from the repository root.
+Before the integer relation assembly landing, a test permuted member order
+and role masks over four nested rings with missing roles (16 masks), pinning
+that containment depth assigns alternating roles independent of order. The
+multipolygon tests at HEAD exercise Blank depth only through single-hole or
+two-level fixtures (touching hole, all-vertices-on-shell, seam hole,
+conflicting duplicate members). Restore a nested-depth fixture with Blank
+roles over several nesting levels and member orders.
 
 ---
 

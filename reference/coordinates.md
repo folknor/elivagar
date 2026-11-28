@@ -149,8 +149,9 @@ the original segment endpoints. They order the endpoints by the clipped
 axis, then round the displacement from the endpoint with smaller clipped
 coordinate to nearest, with ties away from zero. Subtractions and rational
 products use i128. Opposite traversals of the same edge give the same
-crossing. The topology engine uses its own snap arithmetic, including
-truncation for axis-aligned segments.
+crossing. For an axis-aligned crossing, the topology engine rounds the
+displacement from its target segment's first endpoint to nearest, with ties
+toward zero.
 
 The polygon pyramid selects root cells from the unbuffered shape bounds.
 As it descends, it intersects parent fragments with each child's buffered

@@ -69,4 +69,17 @@ profile choices; nothing records which.
 
 # Polygon engine
 
+## Rect clip attaches a hole to the first outer its first vertex touches
+
+Source reading, not reproduced. When a rectangle clip leaves several outers,
+`geometry/poly/clip_rect.rs` assigns each hole to the first component whose
+outer contains `hole[0]` under `point_in_contour`, which counts the boundary
+as inside. A hole whose first vertex lies on a different outer's boundary
+(rings meeting at a shared point, or rounding onto a neighbour's edge) is
+attached to that outer without a second probe; the "not inside any outer"
+fallback to the boolean covers only the case where every probe misses. A
+probe that is strictly inside, or a fallback when the probe is on any
+boundary, would remove the ambiguity. The earcut oracle's misattached count
+is the check that would see it.
+
 ---

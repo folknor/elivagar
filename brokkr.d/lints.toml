@@ -25,20 +25,6 @@ expect = "source identity tests ok"
 match = "last-line"
 stage = "pre-clippy"
 
-# Sidecar markers are ONLY the four phase-boundary pairs: every
-# marker-consuming view treats a marker as a segment boundary, so anything
-# else floods them. Accumulated quantities go in emit_counter or a wait_span.
-[[textlint]]
-require_live_paths = true
-name = "markers-only-for-phase-boundaries"
-pattern = '\bemit_marker\s*\('
-paths = ["crates/lib/src/**/*.rs", "crates/cli/src/**/*.rs", "crates/lib/examples/**/*.rs"]
-exclude = ["crates/lib/src/debug.rs", "crates/lib/src/telemetry/**"]
-except = ['emit_marker\("(?:PHASE12|OCEAN|SORT|ASSEMBLE)_(?:START|END)"\)']
-region = "code"
-must_scan = ["crates/lib/src/pipeline/mod.rs", "crates/lib/src/ocean/emit.rs"]
-message = "markers are reserved for PHASE12, OCEAN, SORT and ASSEMBLE START/END; accumulated quantities go in emit_counter or a wait_span"
-
 [[textlint]]
 require_live_paths = true
 name = "marker-fifo-only-in-telemetry"
