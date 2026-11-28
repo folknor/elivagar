@@ -242,6 +242,7 @@ history, known limitations.
 - `earcut-oracle.mjs <file.pmtiles> [layer|all] [threshold] [--unique]` - GATE for MapLibre tessellation. Run with `all`: pass is 0 over threshold and 0 misattached on every polygon layer, and the script exits 1 otherwise. Run on any change touching geometry or MVT encoding.
 - `ring-cap-census.mjs <file.pmtiles> [layer|all] [--unique]` - GATE for the MapLibre 500-ring clamp. Pass is 0 polygons over the cap. Run on changes that consolidate features.
 - `boundary-line-oracle.mjs <file.pmtiles> [--only categories] [--census] [--min-extent N] [--strict]` - GATE for boundary lines: only the intra-feature and cross-feature duplicate categories gate (exit 1). Palindromes and spurs are ADVISORY.
+- `line-edge-diff.mjs <a.pmtiles> <b.pmtiles>` - GATE for line-merging changes. Compares undirected edge sets below z14 and edge counts at z14, grouped by tile, line layer and decoded attribute tuple. Both archives must have run the line merger below z14. Pass is 0 changed groups.
 - `feature-probe.mjs <file.pmtiles> <z> <x> <y> <layer> <featIdx>` - ADVISORY. One polygon feature as MapLibre sees it, for drilling into an earcut offender.
 - `winding-probe.mjs <file.pmtiles> <z> <x> <y> [layer]` - ADVISORY. Per-ring winding in one tile.
 - `layer-census.mjs <file.pmtiles> <z> <x> <y> [layer]` - ADVISORY. Layers, geometry types and attribute values in one tile.

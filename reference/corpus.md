@@ -303,10 +303,9 @@ it: the workspace's default members leave the corpus crate out.
   That is the stale-artifact incident's lesson and it applies to the
   corpus exactly as it did to blessed archives. The corpus's
   contribution to that class is making the baseline humanly reviewable
-  at bless time and diffable forever after. Baseline-free detectors -
-  the earcut oracle, the boundary-line oracle, the recorded seam-gap
-  candidate - remain the only guard against inherited wrongness and
-  stay authoritative for correctness-in-itself.
+  at bless time and diffable forever after. Baseline-free gates such as
+  the earcut and boundary-line oracles can catch inherited defects in
+  the geometry they validate.
 - The digest attributes to tiles (leaves) or buckets, not to causes;
   attribution needs a comparand archive via tier 3.
 - Bucket-mode rotations are not exhaustively human-reviewable; the

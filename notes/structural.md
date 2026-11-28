@@ -43,16 +43,6 @@ history in any branch, so the instrument behind that reading cannot be
 rerun. Either recover and commit it or reword the paragraph to say the
 probe was a throwaway.
 
-## Validator and detector references in AGENTS.md and reference/corpus.md
-
-- AGENTS.md "Scripts" omits `scripts/validate/line-edge-diff.mjs`, whose
-  header declares it a GATE for line-merging changes.
-- reference/corpus.md "Limitations" names "the recorded seam-gap
-  candidate" as a baseline-free detector without saying what or where it
-  is; the only record is the needle-detector candidate in
-  notes/planet-30gb-roadmap.md, which nothing durable may cite. State the
-  candidate inline or drop it.
-
 ---
 
 # Follow-ups from relation assembly
