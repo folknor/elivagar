@@ -741,7 +741,7 @@ hunter's local step: keep capacities, track validity). Record bytes can stay
 the same if attribute order, types, visibility and string treatment are kept;
 a wire-format change needs a semantic tie-break. Area measurement in
 `Hits::finish` is already lazy and only boundary labels trigger it; replacing
-`area_sq_meters` (cosh per edge) changes `way_area`.
+`area_sq_meters` changes `way_area`.
 
 ## PERF-022 - Line clipping scans the whole line for every tile in its bbox
 

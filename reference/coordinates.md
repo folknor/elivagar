@@ -232,9 +232,12 @@ Visvalingam threshold is in doubled triangle-area units. Do not compare these
 integer quantities directly with normalized Mercator area or physical square
 metres.
 
-The `area_sq_meters` helper converts normalized Mercator ring area to
-approximate square metres using a latitude correction along each edge. This
-physical area is separate from the integer grid area used by polygon filters.
+The `area_sq_meters` helper converts a normalized Mercator ring to square
+metres by integrating the Mercator area element exactly along each straight
+edge, which equals the spherical area of the rhumb-line polygon. The integral
+multiplies only each edge's x delta, so a ring lifted by whole worlds measures
+the same as its unlifted copy. This physical area is separate from the integer
+grid area used by polygon filters.
 
 Way pin masks stay index-parallel through quantization. Relation pins
 recognize exact E7 positions visited by at least two member occurrences,

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Boundary label `way_area` and its area-based minimum zoom integrate each
+  ring edge exactly instead of with a midpoint rule. A ring lifted across
+  the antimeridian measures the same as its unlifted copy, and thin rings
+  with long near-vertical edges no longer report inflated areas. Seven
+  Denmark boundary labels change `way_area`; no label changes zoom.
+
 - Sidecar marker and counter stamps are boot-clock microseconds since
   process start, as brokkr's sidecar contract requires, instead of
   monotonic time since the first FIFO open. Each line goes out in one

@@ -244,8 +244,8 @@ fn test_area_sq_meters_wide_latitude_span() {
     //   A = R² × Δλ × ∫cos(φ)dφ = (C/2π)² × (10°×π/180) × [sin(80°)-sin(55°)]
     //   ≈ 1,175,000 km²
     //
-    // With dense vertices, each edge spans ~1° of latitude, so the per-edge
-    // midpoint cos² correction is accurate.
+    // Each edge is integrated exactly, so vertex density does not matter;
+    // the exact check lives in test_area_sq_meters_matches_spherical_band.
     let mut ring = Vec::new();
     // Bottom edge: 55°N, west to east
     ring.push(project(55.0, 20.0));
@@ -266,6 +266,71 @@ fn test_area_sq_meters_wide_latitude_span() {
     assert!(
         area_km2 > 1_115_000.0 && area_km2 < 1_235_000.0,
         "10°×25° at 55-80°N ≈ 1,175,000 km², got {area_km2:.0} km²",
+    );
+}
+
+/// Spherical area of a lat/lon rectangle: R^2 * dlambda * (sin phi2 - sin phi1).
+fn spherical_band_m2(lat1: f64, lat2: f64, dlon: f64) -> f64 {
+    let r = super::projection::EARTH_CIRCUMFERENCE / (2.0 * std::f64::consts::PI);
+    r * r * dlon.to_radians() * (lat2.to_radians().sin() - lat1.to_radians().sin())
+}
+
+#[test]
+fn test_area_sq_meters_matches_spherical_band() {
+    // Unsplit four-vertex rectangle: the long vertical edges are the ones the
+    // old midpoint rule got wrong.
+    let ring = vec![
+        project(55.0, 20.0),
+        project(55.0, 30.0),
+        project(80.0, 30.0),
+        project(80.0, 20.0),
+    ];
+    let want = spherical_band_m2(55.0, 80.0, 10.0);
+    let got = area_sq_meters(&ring);
+    assert!((got - want).abs() / want < 1e-9, "got {got}, want {want}");
+}
+
+#[test]
+fn test_area_sq_meters_invariant_under_world_shift() {
+    // Nondegenerate ring with sloped edges spanning a wide latitude range.
+    let ring = vec![
+        project(-40.0, 170.0),
+        project(10.0, 175.0),
+        project(65.0, 160.0),
+        project(30.0, 150.0),
+    ];
+    let base = area_sq_meters(&ring);
+    for shift in [-1.0, 1.0, 2.0] {
+        let shifted: Vec<Point> = ring.iter().map(|p| Point::new(p.x + shift, p.y)).collect();
+        let got = area_sq_meters(&shifted);
+        assert!(
+            (got - base).abs() / base < 1e-9,
+            "shift {shift}: {got} vs {base}"
+        );
+    }
+}
+
+#[test]
+fn test_area_sq_meters_thin_triangle_tends_to_zero() {
+    // A long, nearly vertical edge from 60S to 70N; the apex sits at the
+    // Mercator midpoint of that edge, offset in x by eps. The true area is
+    // proportional to eps and zero in the collinear limit.
+    let a = project(-60.0, 10.0);
+    let b = project(70.0, 10.001);
+    let mid = Point::new((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+    let area = |eps: f64| area_sq_meters(&[a, b, Point::new(mid.x + eps, mid.y)]);
+    assert!(
+        area(0.0) < 100.0,
+        "collinear limit should be ~0 m^2, got {}",
+        area(0.0)
+    );
+    let big = area(1e-4);
+    let small = area(1e-6);
+    assert!(big > 0.0);
+    let ratio = big / small;
+    assert!(
+        (ratio - 100.0).abs() < 1e-3,
+        "area should scale with eps, ratio {ratio}"
     );
 }
 

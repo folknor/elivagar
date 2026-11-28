@@ -265,34 +265,58 @@ pub fn signed_area(ring: &[Point]) -> f64 {
     sum * 0.5
 }
 
-/// Area of a ring in square meters using per-edge latitude correction.
+/// Area of a ring in square meters, exact for edges straight in Mercator.
 ///
-/// The ring is in Mercator [0,1] space. Mercator is conformal, so local scale
-/// at latitude φ is C·cos(φ) in both x and y. The real-world area element is
-/// `C² · cos²(φ(y)) · dx dy`. Via Green's theorem this becomes the line
-/// integral `∮ x · cos²(φ(y)) dy`, discretized per edge with midpoint rule.
+/// The ring is in normalized Mercator space, x possibly lifted by whole
+/// worlds, open or closed (the last-to-first edge is implicit, so a repeated
+/// closing vertex adds nothing). Winding is ignored: the magnitude is
+/// returned.
 ///
-/// cos²(φ) is computed directly from Mercator y: cos²(lat(y)) = sech²(π(1-2y)).
-/// One cosh() call per edge, O(n). Not on the hotpath.
+/// The area element is `C^2 * sech^2(u) dx dy` with `u = pi * (1 - 2y)`.
+/// Green's theorem in the form `-closed integral of G(y) dx`, with
+/// `G = -tanh(u) / (2 pi)` the y-antiderivative of `sech^2(u)`, gives
+/// `C^2 / (2 pi) * sum(dx * mean tanh(u) along the edge)`. The mean of tanh
+/// over an edge from `u_a` to `u_b` is `(ln cosh u_b - ln cosh u_a) / (u_b - u_a)`,
+/// evaluated stably as `atanh(tanh(m) * tanh(d)) / d` with `m` the midpoint
+/// and `d` half the span, and `tanh(m)` when `d` is zero. Each edge is
+/// integrated exactly, so the result equals the spherical area of the
+/// rhumb-line polygon on the sphere of circumference C.
+///
+/// This form only multiplies `dx`, which a whole-world shift leaves
+/// unchanged, so lifted rings measure the same as their unlifted copies, and
+/// a long near-vertical edge contributes in proportion to its small `dx`.
+/// The midpoint rule on `x * sech^2 dy` it replaced had neither property: a
+/// shifted ring changed area, and a thin triangle with a long near-vertical
+/// edge could report about 1.7e14 m^2 as its true area went to zero.
+/// Subtracting the first vertex's tanh from every edge mean leaves the sum
+/// unchanged (the `dx` telescope to zero) and removes the common-mode term
+/// that would otherwise cancel.
 pub fn area_sq_meters(ring: &[Point]) -> f64 {
     if ring.len() < 3 {
         return 0.0;
     }
     let n = ring.len();
     let c_sq = super::projection::EARTH_CIRCUMFERENCE * super::projection::EARTH_CIRCUMFERENCE;
+    let u = |y: f64| PI * (1.0 - 2.0 * y);
+    let reference = u(ring[0].y).tanh();
     let mut sum = 0.0;
     for i in 0..n {
         let j = (i + 1) % n;
-        let dy = ring[j].y - ring[i].y;
-        let x_sum = ring[i].x + ring[j].x;
-        let y_mid = (ring[i].y + ring[j].y) * 0.5;
-        // cos²(lat(y)) = sech²(π(1 - 2y)) = 1/cosh²(π(1 - 2y))
-        let arg = PI * (1.0 - 2.0 * y_mid);
-        let cosh_val = arg.cosh();
-        let cos_sq_lat = 1.0 / (cosh_val * cosh_val);
-        sum += x_sum * dy * cos_sq_lat;
+        let dx = ring[j].x - ring[i].x;
+        if dx == 0.0 {
+            continue;
+        }
+        let m = u((ring[i].y + ring[j].y) * 0.5);
+        // Half the u span: u_j - u_i = -2 pi (y_j - y_i).
+        let d = -PI * (ring[j].y - ring[i].y);
+        let mean_tanh = if d == 0.0 {
+            m.tanh()
+        } else {
+            (m.tanh() * d.tanh()).atanh() / d
+        };
+        sum += dx * (mean_tanh - reference);
     }
-    (sum.abs() * 0.5) * c_sq
+    sum.abs() * c_sq / (2.0 * PI)
 }
 
 /// Ray-casting point-in-polygon test. Returns true if `p` is inside `ring`.

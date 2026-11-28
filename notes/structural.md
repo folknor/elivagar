@@ -55,9 +55,12 @@ the path should resolve from the repository root.
 
 # Follow-ups from relation assembly
 
-- `area_sq_meters` uses a midpoint latitude correction. It is not
-  translation invariant and can give a thin triangle a large area even
-  as its true area tends to zero. Use a translation-invariant edge integral.
+- A closed way that winds the world (`lift.winds`) still gets
+  `area_sq_meters` in phase12 ways. `lift_way` closes it in the lifted plane
+  by an artificial edge back to the first lifted vertex, so its boundary
+  label area is that planar ring's, not the spherical cap it may bound (a
+  constant-latitude loop measures zero). The caller needs an interior
+  convention or should skip area for winding ways.
 - The pre-quantization role inference sample can accept a crossing inner
   when its first off-boundary sample lies inside the shell.
 - Record the refused-world-winding relation census on a planet build
