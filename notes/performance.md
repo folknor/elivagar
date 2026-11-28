@@ -608,26 +608,22 @@ them; an extract should keep directory state for its relevant ranges only (if
 whole-directory validation stays part of admission, stream it while retaining
 only relevant runs).
 
-## PERF-017 - Gzip builds a fresh compressor per tile, and zlib-rs runs without CPU dispatch
+## PERF-017 - Brotli builds a fresh encoder per tile; gzip reuse is unmeasured
 
-Local changes, high conviction. Reported by the encode-write hunter.
+Local changes, low conviction. Residue of the encode-write hunter's gzip
+finding after the gzip half landed.
 
-The gzip path builds a `GzEncoder<Vec<u8>>` per tile: a fresh DEFLATE context,
-a header allocation, and a 32 KiB intermediate buffer in the installed
-flate2, then copies output into the destination. flate2's low-level
-`Compress::reset`, `compress_vec` and `new_gzip` support persistent
-per-worker contexts per effective level compressing into caller-owned slab
-capacity; pbfhogg's PBF framing already retains a reset compressor. Keep the
-z0-z8 level 9, z9-z12 level 6, z13-z14 level 3 mapping. `crates/lib/Cargo.toml`
-disables flate2 defaults and enables only `zlib-rs`; without flate2's
-`runtime_detection`, zlib-rs's `std` is not enabled on this path and its
-hardware CRC detection returns false, and generic builds also lose AVX2 match
-comparison (compile-time AVX2/BMI features recover the latter). The
-dependency fix may also help PBF decompression; its effect is unmeasured.
-Lower-level framing can change compressed bytes but not uncompressed tiles;
-builds must stay repeatable. Brotli's state API has no simple reset; treat it
-separately. Also: release builders and merge scratch before compression
-(`assemble/encode.rs` keeps them in scope); flatten the dedup index.
+Gzip now reuses one raw-DEFLATE context per level per thread
+(`archive/gzip.rs`, byte-identical to `GzEncoder`) and flate2's
+`runtime_detection` is on, so zlib-rs dispatches PCLMULQDQ CRC and AVX2
+match comparison. Neither was benchmarked: a clean-tree `brokkr bench
+tilegen` A/B against the commit before it is owed, and the same feature may
+also speed pbfhogg's PBF inflate. What remains: `compress_brotli` in
+`assemble/encode.rs` builds and destroys a `BrotliEncoderStateStruct` per
+tile, and brotli's state API has no simple reset. Compressing into
+caller-owned slab capacity was not done: `EncodedTile` owns its payload and
+the assemble queue charges `compressed.capacity()`, so a slab belongs with
+the dedup rework (flattening the dedup index included), not here.
 
 ## PERF-018 - MLT converts through an owned object model instead of `LayerWriter`
 

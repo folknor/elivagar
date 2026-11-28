@@ -64,8 +64,6 @@ use super::header::{
     MapCenter, Section, TileType,
 };
 use crate::tiling::TileId;
-use flate2::Compression;
-use flate2::write::GzEncoder;
 
 // ---------------------------------------------------------------------------
 // Configuration
@@ -1396,11 +1394,12 @@ fn build_leaf_directories(
 // Gzip compression helper
 // ---------------------------------------------------------------------------
 
+/// Directories and metadata gzip at flate2's default level 6.
 fn gzip_compress(data: &[u8]) -> io::Result<Vec<u8>> {
-    let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(data)?;
-    encoder.finish()
+    super::gzip_compress(data, DIRECTORY_GZIP_LEVEL)
 }
+
+const DIRECTORY_GZIP_LEVEL: u32 = 6;
 
 // ---------------------------------------------------------------------------
 // Metadata JSON

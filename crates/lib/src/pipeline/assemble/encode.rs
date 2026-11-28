@@ -122,6 +122,11 @@ fn encode_tile_mvt(
     }
     let mut mvt_buf = Vec::new();
     mvt::encode_tile_into(&mut mvt_buf, &non_empty, &mut mvt::EncodeScratch::default());
+    // Release the layer models (and their owned merged geometry) before
+    // compression; only the computed-ocean fact outlives them.
+    let has_computed_ocean = layers[Layer::Ocean as usize].is_some();
+    drop(non_empty);
+    drop(layers);
 
     if let Some(artifact) = artifact
         && let Some(run) = artifact.splice_run(tile.tile_id)
@@ -130,7 +135,7 @@ fn encode_tile_mvt(
         // means producer and consumer disagree on ownership, and appending
         // would draw the ocean twice. The encoder emits exactly the
         // non-empty layers, so this is the layer the tile would carry.
-        if layers[Layer::Ocean as usize].is_some() {
+        if has_computed_ocean {
             let (z, x, y) = tile.tile_id.coord();
             // The layers come from sort records read back from disk, so
             // this is not proof of a program fault.
@@ -146,12 +151,7 @@ fn encode_tile_mvt(
     // Per-zoom compression: boost low zooms, speed up high zooms.
     let level = compression_level_for_zoom(z, compression_level);
     let compressed = match tile_compression {
-        TileCompression::Gzip => {
-            let mut encoder =
-                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::new(level));
-            std::io::Write::write_all(&mut encoder, &mvt_buf)?;
-            encoder.finish()?
-        }
+        TileCompression::Gzip => crate::archive::gzip_compress(&mvt_buf, level)?,
         TileCompression::Brotli => compress_brotli(&mvt_buf, level)?,
     };
     Ok(Some(EncodedTile {
@@ -239,7 +239,8 @@ pub(super) static EQUAL_ID_CROSS_GROUP_TIES: std::sync::atomic::AtomicU64 =
 /// plateau on NA locations assemble under every allocator tried; building
 /// per tile measured RSS 7.2 -> 1.8 GB on germany assemble-only with wall
 /// unchanged. Reuse across the layers of one tile is the only reuse that
-/// ever paid.
+/// ever paid. The gzip contexts in `archive::gzip` are per thread, but they
+/// are fixed size per level and cannot grow with tile size.
 fn compile_tile<'r>(
     tile: &PendingTile<'r>,
 ) -> Result<[Option<LayerModel<'r>>; LAYER_COUNT], PipelineError> {

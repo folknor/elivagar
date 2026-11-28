@@ -9,6 +9,7 @@
 //! - [`writer`] - [`PmtilesWriter`].
 
 pub mod directory;
+mod gzip;
 pub mod header;
 pub mod reader;
 pub mod writer;
@@ -24,4 +25,5 @@ pub use writer::{
     TileDataFormat, Tileset, VectorLayer,
 };
 
+pub(crate) use gzip::gzip_compress;
 pub(crate) use reader::gzip_decompress;

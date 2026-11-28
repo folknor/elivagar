@@ -21,7 +21,12 @@ pbfhogg = "0.6.0"
 protohoggr = "0.5.0"
 rayon = "1.5"
 memmap2 = "0.9.11"
-flate2 = { version = "1.0", default-features = false, features = ["zlib-rs"] }
+# runtime_detection turns on zlib-rs's std. Without it, zlib-rs's runtime
+# CPU checks (PCLMULQDQ CRC32, AVX2+BMI match comparison) report the feature
+# absent, so a build without those target features compiled in runs the
+# scalar paths. In the locked zlib-rs the SIMD paths compute the same match
+# lengths and CRC as the scalar ones, so gzip bytes do not depend on it.
+flate2 = { version = "1.0", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 brotli = "9.0.0"
 lz4_flex = "0.14.1"
 snap = "1"

@@ -30,7 +30,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # The library's backend, so the workspace links one zlib.
-flate2 = { version = "1.0", default-features = false, features = ["zlib-rs"] }
+flate2 = { version = "1.0", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 rayon = "1.5"
 rustc-hash = "2"
 libc = "0.2"

@@ -49,9 +49,9 @@ git clone https://github.com/folknor/pbfhogg.git
 
 ### System libraries
 
-The build uses `zlib-ng` (via the `flate2` crate with the `zlib-ng` feature) for
-gzip compression. On most Linux distributions this builds from source via the
-`cmake` crate, so you need a C compiler and CMake:
+Gzip is pure Rust (`flate2` over `zlib-rs`), so it needs no system library.
+The `zstd` dependency compiles its C source, so you need a C compiler (CMake
+was needed only by the old `zlib-ng` backend; verify before publishing):
 
 ```sh
 # Debian/Ubuntu
