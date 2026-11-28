@@ -19,7 +19,7 @@ struct OceanGolden {
 // overlay snapping, so the v9 snapping port left the digest unchanged too:
 // a passing digest does not prove a polygon-engine change is ocean-neutral.
 const OCEAN_GOLDEN: OceanGolden = OceanGolden {
-    policy_version: 11,
+    policy_version: 12,
     archive_xxh3_128: "8170f01181cbd2b70241c8a7cb41cb90",
 };
 

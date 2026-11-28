@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A polygon whose tile cut splits it into several pieces while it still
+  has holes is now clipped by the exact boolean, which decides which piece
+  owns each hole. The fast clipper used to attach a hole to the first
+  piece containing its first vertex, and rounding can make two pieces
+  overlap there. Ocean policy is v12; older ocean artifacts must be
+  rebuilt.
+
 - A closed way that winds the world no longer emits a fill, an interior
   label or a `way_area` measured from the chord its lift closed it with;
   those matches are refused and counted as

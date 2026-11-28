@@ -1,12 +1,13 @@
 //! Rectangle clipping for pyramid descent. The integer fast path reconnects
-//! multiple crossings along each cut and assigns clipped holes to their
-//! containing outer. Ambiguous cuts fall back to the general overlay.
+//! multiple crossings along each cut and attaches clipped holes to the sole
+//! surviving outer. Ambiguous cuts, and splits that leave several outers
+//! with holes, fall back to the general overlay.
 
 use super::boolean::intersect_rect_into;
 use super::frame::SpaceTag;
 use super::polygon::Rect;
 use super::polygon::{Fragment, Polygon, RingRole, into_fragments};
-use super::ring::{orient_ring, point_in_contour, signed_area_2x};
+use super::ring::{orient_ring, signed_area_2x};
 use super::space::{Axis, crossing_point};
 use super::{Contour, IntEmitScratch, IntPoint};
 use crate::geometry::polygon::{Area, Area2x};
@@ -63,8 +64,9 @@ pub(super) fn intersect_shapes_with_rect<Sp: SpaceTag>(
 /// multi-crossing reconnection. Returns true when handled (result
 /// components, possibly none, appended to `out`); false means the caller
 /// must run the exact boolean instead. Holes are clipped independently
-/// and re-nested by point-in-contour when the outer splits into multiple
-/// components. Hole runs coincident with the outer along a cut line are
+/// and attach to the sole surviving outer; when the outer splits into
+/// several components and any hole survives, the exact boolean decides
+/// ownership. Hole runs coincident with the outer along a cut line are
 /// legal here - emission-time normalization resolves tangencies, exactly
 /// as it does for the boolean's output.
 fn clip_shape_rect_fast<Sp: SpaceTag>(
@@ -141,23 +143,21 @@ fn clip_shape_rect_fast<Sp: SpaceTag>(
         return true;
     }
 
-    let mut components: Vec<_> = outers
-        .into_iter()
-        .map(|outer| Polygon::from_clipped_outer(shape.space(), outer, 0))
-        .collect();
-    'holes: for hole in holes {
-        let probe = hole[0];
-        for component in &mut components {
-            if point_in_contour(probe.x, probe.y, component.outer()) {
-                component.push_clipped_hole(hole);
-                continue 'holes;
-            }
-        }
-        // A hole not inside any outer: rounding put its probe vertex on
-        // or outside every boundary - ambiguous, let the boolean decide.
+    // Several outers and at least one hole: ownership is undecidable here.
+    // Outers and holes snap their crossings independently, so two snapped
+    // outers can overlap in their interiors even though their bridges are
+    // disjoint and every crossing guard passed. A hole vertex can then lie
+    // strictly inside both, and a point probe (first vertex, any vertex, or
+    // a unique strict hit) attaches it to whichever outer it tries first.
+    // The exact boolean nodes outers and holes jointly and binds by sweep.
+    if !holes.is_empty() {
         return false;
     }
-    out.extend(components);
+    out.extend(
+        outers
+            .into_iter()
+            .map(|outer| Polygon::from_clipped_outer(shape.space(), outer, 0)),
+    );
     true
 }
 
@@ -402,6 +402,47 @@ mod tests {
             panic!("hole must attach without probing")
         };
         assert_eq!(hole[0].x, 4);
+    }
+
+    /// Snapping the two inner edges at x = 0 makes the two surviving arms
+    /// overlap near x = 27, where the hole's first vertex is strictly inside
+    /// both. The fast path must not pick an owner; the boolean does.
+    #[test]
+    fn fast_clip_defers_hole_ownership_when_outer_splits() {
+        let raw = vec![
+            vec![
+                IntPoint::new(-25, -40),
+                IntPoint::new(53, -40),
+                IntPoint::new(53, 25),
+                IntPoint::new(-19, 19),
+                IntPoint::new(-15, 22),
+                IntPoint::new(28, 23),
+                IntPoint::new(30, 24),
+                IntPoint::new(30, 40),
+                IntPoint::new(-25, 40),
+            ],
+            vec![
+                IntPoint::new(27, 23),
+                IntPoint::new(28, 27),
+                IntPoint::new(28, 24),
+            ],
+        ];
+        let rect = Rect::new(GRID.space(), 0, -100, 100, 100);
+        let mut fragments = Vec::new();
+        assert!(!super::clip_shape_rect_fast(
+            &fragment(&raw),
+            rect,
+            &mut fragments
+        ));
+        assert!(fragments.is_empty());
+        // Without the hole the same cut stays fast and splits in two, so the
+        // refusal above is the hole guard and not a crossing guard.
+        assert!(super::clip_shape_rect_fast(
+            &fragment(&raw[..1].to_vec()),
+            rect,
+            &mut fragments
+        ));
+        assert_eq!(fragments.len(), 2);
     }
 
     fn fragment(input: &Shape) -> Polygon<Base<0>, Fragment> {

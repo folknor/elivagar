@@ -5,9 +5,9 @@
     ],
     "cargo_lock_xxh3_128": "2890822c73d1baf38a2f71fbc5b6ca9f",
     "elivagar": {
-      "commit": "e652254e16d0c2b5b33a4f1db9d7de88d0b0ac02",
+      "commit": "3ecb48d16ce5450fd49ba92f27ed8118bff8a4e8",
       "dirty": false,
-      "source_xxh3_128": "6da3038b76dd22896861b6e27a14f7d6"
+      "source_xxh3_128": "af866edeeba3ca518e63af0445d2223e"
     },
     "pbfhogg_reader": {
       "version": "0.6.0"
@@ -24,7 +24,7 @@
         "full_shx_xxh128": "c65e7ee5a2027b4e488f741119218a71",
         "max_zoom": 14,
         "min_zoom": 0,
-        "policy_version": 11,
+        "policy_version": 12,
         "simplified_shp_xxh128": "b3417e31c2873dcfd106aa2e7d5e3b2a",
         "simplified_shx_xxh128": "55c4a5d3476116d7b800122a074ba70b"
       },

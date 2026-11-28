@@ -423,7 +423,10 @@ preserving identical full-fill payloads for deduplication. Rebuild the artifact
 and adjudicate the new output before rotating the artifact-active corpus.
 Policy v11 stores typed geometry in sort records and compares equal-key
 records by logical fields. Ocean features with the same key and feature ID
-may be written in a different order within a tile.
+may be written in a different order within a tile. Policy v12 sends a
+rect-clip cut that splits the outer into several components while a hole
+survives to the exact boolean, which decides hole ownership; the fast path
+no longer assigns such holes by point probe.
 Artifact builds hash the opened shapefile and index buffers
 used by each pass, so replacing an input path during the build cannot attach
 another file's hash to the geometry.

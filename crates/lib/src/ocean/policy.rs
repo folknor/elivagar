@@ -74,7 +74,10 @@ use crate::geometry::polygon::{Area2x, MIN_POLY_AREA_AREA, RENDER_PX};
 /// gained one unique z13 and six unique z14 tiles over v9.
 /// v11: typed payload and logical tie order. Ocean features with equal
 /// key and id may reorder inside a tile.
-pub const OCEAN_POLICY_VERSION: u32 = 11;
+/// v12: a fast rectangle cut that splits the outer into several components
+/// while any hole survives defers to the exact boolean, because snapped
+/// outers can overlap and no point probe certifies which one owns a hole.
+pub const OCEAN_POLICY_VERSION: u32 = 12;
 
 // This remains 256 in doubled-area units, which is true Area(128). The
 // independent min-area drop is Area(256). The existing code and golden fix
