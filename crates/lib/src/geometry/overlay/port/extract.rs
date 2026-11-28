@@ -729,6 +729,17 @@ impl JoinHoles for Vec<Polygon<Unplaced, Extracted>> {
         clockwise: bool,
         scratch: &mut BinderScratch,
     ) {
+        // Every shape reaching the scan holds its outer ring only: extraction
+        // builds each shape with `from_extracted_outer` into a recycled `out`
+        // and keeps holes pending in `holes`, whose edges enter below as
+        // `new_hole`. Upstream i_overlay 9.2.1 (issue 104) made its scan enter
+        // every ring of a shape as `new_shape(i)` because its OGC extraction
+        // stores self-touch holes in a shape before binding. This port has no
+        // OGC extraction, so that loop would emit exactly the segments this
+        // one does; it was examined and not ported. Revisit it if any caller
+        // starts handing the binder shapes that already carry hole rings.
+        debug_assert!(self.iter().all(|shape| shape.ring_count() == 1));
+
         let x_min = hole_segments[0].v_segment.a.x;
         let x_max = hole_segments[hole_segments.len() - 1].v_segment.a.x;
 
