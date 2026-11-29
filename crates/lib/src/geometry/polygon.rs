@@ -1,7 +1,7 @@
 //! Shared polygon measurements, coordinate units and ring helpers.
 //!
 //! [`group_rings`] is the ring grouping implementation used by the MVT
-//! detail decoder and the MLT encoder.
+//! detail decoder.
 
 use std::f64::consts::PI;
 
@@ -184,7 +184,7 @@ pub(crate) struct RingGroup<R> {
 /// This is MapLibre `classifyRings`, lone-ring shortcut included, minus its
 /// 500-ring clamp: that is a rendering limit, and structural detail keeps
 /// every contour. The shortcut is kept so the corpus hash (through
-/// `tile_detail`), MLT, the ring-grouping oracle in scripts/validate and the
+/// `tile_detail`), the ring-grouping oracle in scripts/validate and the
 /// renderer all see the same polygon for a lone degenerate ring; skipping it
 /// would make the hash blind to an encoder that started emitting such rings.
 /// Zero signed area is not proof of invisibility (a bow-tie's lobes cancel),

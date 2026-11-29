@@ -1,7 +1,8 @@
 Fixture set for MLT adapter roundtrip coverage.
 
-These fixtures are geometry-command inputs (MVT command streams) that our MLT
-adapter consumes, then encodes via upstream `mlt-core`.
+These fixtures spell geometry as MVT command streams for convenience. The
+tests convert them to typed tile geometry, compile them into the tile model
+the MLT encoder reads, then encode via upstream `mlt-core`.
 
 Scope:
 - Single point, line, polygon

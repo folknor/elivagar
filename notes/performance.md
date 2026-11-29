@@ -533,7 +533,9 @@ Mechanism. The writer thread receives batches, maintains two levels of
 `DefaultHasher` (SipHash) passes over each compressed payload in
 `dedup_hashes` (`archive/writer.rs`) even after the dedup insertion cap is
 reached, does dedup lookup and insert (a separate `Vec` per hash bucket,
-normally holding one entry), copies accepted bytes through its buffered file
+normally holding one entry; a hash and fingerprint match is then
+byte-verified through `TileBlob::matches`, which in streaming mode can read
+earlier output back from the file), copies accepted bytes through its buffered file
 writer and records directory entries. That is a serial ceiling proportional to
 output bytes. Every computed tile is fully compressed before dedup sees it, so
 compression is spent on payloads that are then discarded.
@@ -612,25 +614,6 @@ tile, and brotli's state API has no simple reset. Compressing into
 caller-owned slab capacity was not done: `EncodedTile` owns its payload and
 the assemble queue charges `compressed.capacity()`, so a slab belongs with
 the dedup rework (flattening the dedup index included), not here.
-
-## PERF-018 - MLT converts through an owned object model instead of `LayerWriter`
-
-Focused backend replacement, high for MLT workloads. Reported by the
-encode-write hunter.
-
-`mlt.rs` starts from the borrowed `LayerModel`, validates properties into another
-tile model, builds nested owned `geo_types` from typed geometry, builds an owned
-`TileLayer`, and for every feature loops over every column scanning the
-feature's tags for that column's value; mlt-core then stages it back into
-columns. mlt-core's `LayerWriter` (checked at 0.24) already takes borrowed
-strings, typed property columns, flat coordinate and part storage, feature ids,
-exterior-ring and hole writers and buffer reset, and is documented and tested
-to encode exactly as the same features in a `TileLayer` would, so the switch
-should be byte-neutral under the same `EncoderConfig`. Map schema key ids to property handles once, write each
-feature's properties once, decode geometry straight to the flat form. Keep
-column order, feature order, id handling, polygon grouping and encoder profile.
-Polygon structure now arrives from typed geometry, so no winding
-reclassification remains in generation.
 
 ---
 

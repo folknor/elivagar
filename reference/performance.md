@@ -373,8 +373,7 @@ brought it to 12.3s stored (`ba1db6a8`), +2.5%, within bound. A/B chain
 for the record (forced, unstored): fused 12.9/13.0, two-pass unprefixed
 12.6/12.7, by-key-only control 11.9, final 12.3/12.3. The residual
 +0.3s is the intrinsic price of the determinism guarantee. Guarantee
-scope: MVT + gzip (the MLT encoder re-sorts for size and is out of
-scope by spec).
+scope: MVT + gzip (MLT was out of scope by that spec).
 
 "reader" is the `assemble_reader_ns` counter: serial k-way merge reader time
 inside the assemble phase. The Denmark reader value is from the instrumented

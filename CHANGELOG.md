@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- The experimental MLT encoder writes features straight into mlt-core's
+  columnar `LayerWriter`, reusing its buffers across a tile's layers,
+  instead of building owned `geo_types` geometry and a `TileLayer` per
+  layer. Tests hold the output byte-identical to the old path. The `mlt`
+  feature no longer depends on `geo-types` directly.
 - A run with the ocean artifact now reads only the artifact directory
   leaves that route ids the extract takes from it, plus the leaves whose
   routing reaches past z14, and retains only the runs meeting those

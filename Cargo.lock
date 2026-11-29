@@ -417,7 +417,6 @@ version = "0.2.0"
 dependencies = [
  "brotli",
  "flate2",
- "geo-types",
  "hotpath 0.33.1",
  "i_overlay 9.2.1",
  "libc",

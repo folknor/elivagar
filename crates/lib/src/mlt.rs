@@ -1,19 +1,30 @@
 //! MapLibre Tile encoding from the shared borrowed tile model.
+//!
+//! Features go straight into mlt-core's columnar `LayerWriter`: strings stay
+//! borrowed from the batch records, coordinates are copied once into the
+//! writer's flat storage, and one writer's buffers serve every layer of the
+//! tile. mlt-core documents the writer as encoding exactly as the same
+//! features in a `TileLayer` would; the tests hold that against the owned
+//! `geo_types` path this module used before, byte for byte.
 
 use crate::geometry::tile_geom::{GeomKind, GeomView, PointsView};
 use crate::shortbread::{AttrKey, ValueType};
 use crate::tile_model::{LayerModel, ModelValue};
-use geo_types::{Coord, Geometry, LineString, MultiLineString, MultiPolygon, Point, Polygon};
 use mlt_core::encoder::{EncoderConfig, Profile};
-use mlt_core::{PropKind, PropValue as MltPropValue};
+use mlt_core::geo_types::Coord;
+#[cfg(test)]
+use mlt_core::geo_types::{Geometry, MultiLineString, MultiPolygon, Point, Polygon};
+use mlt_core::{GeometryType, LayerWriter, PropKind, PropValueRef};
 
 pub(crate) fn encode_tile(layers: &[&LayerModel<'_>]) -> Result<Vec<u8>, mlt_core::MltError> {
+    let extent = crate::geometry::tiles::grid::EXTENT.unsigned_abs();
     let mut out = Vec::new();
+    let Some(first) = layers.first() else {
+        return Ok(out);
+    };
+    let mut writer = LayerWriter::new(first.name(), extent)?;
     for layer in layers {
-        let mut builder = mlt_core::TileLayer::builder(
-            layer.name(),
-            crate::geometry::tiles::grid::EXTENT.unsigned_abs(),
-        )?;
+        writer.reset(layer.name(), extent)?;
         let mut keys = [None; AttrKey::ALL.len()];
         for key in AttrKey::ALPHABETICAL
             .into_iter()
@@ -25,47 +36,111 @@ pub(crate) fn encode_tile(layers: &[&LayerModel<'_>]) -> Result<Vec<u8>, mlt_cor
                 ValueType::Int => PropKind::I64,
                 ValueType::Bool => PropKind::Bool,
             };
-            keys[key as usize] = Some(builder.add_property(key.name(), kind)?);
+            keys[key as usize] = Some(writer.add_property(key.name(), kind)?);
         }
 
+        let values = layer.values();
         for feature in layer.features() {
-            let geometry = feature_geometry(feature.kind, layer.geometry(feature));
-            let mut feature_builder = builder.feature(geometry);
-            feature_builder.id(feature.id);
-            // The first value wins when a record repeats a key.
+            let views = || layer.geometry(feature);
+            let mut feature_writer = writer.feature(geometry_type(feature.kind, views()));
+            feature_writer.id(feature.id);
+            write_geometry(&mut feature_writer, feature.kind, views())?;
+            // The first value wins when a record repeats a key; the writer
+            // itself keeps the last, so the repeats never reach it.
             let mut seen = [false; AttrKey::ALL.len()];
             for &(key, index) in layer.tags(feature) {
                 let key = key as usize;
                 if std::mem::replace(&mut seen[key], true) {
                     continue;
                 }
-                let value = match layer.values()[index as usize] {
-                    ModelValue::Str(value) => MltPropValue::Str(Some(value.into())),
-                    ModelValue::FloatBits(bits) => MltPropValue::F64(Some(f64::from_bits(bits))),
-                    ModelValue::Int(value) => MltPropValue::I64(Some(value)),
-                    ModelValue::Bool(value) => MltPropValue::Bool(Some(value)),
+                let value = match values[index as usize] {
+                    ModelValue::Str(value) => PropValueRef::Str(value),
+                    ModelValue::FloatBits(bits) => PropValueRef::F64(f64::from_bits(bits)),
+                    ModelValue::Int(value) => PropValueRef::I64(value),
+                    ModelValue::Bool(value) => PropValueRef::Bool(value),
                 };
-                feature_builder.property(keys[key].expect("present key has a column"), value)?;
+                feature_writer.property(keys[key].expect("present key has a column"), value)?;
             }
-            feature_builder.finish()?;
+            feature_writer.finish()?;
         }
         // Feature order is part of the output: the label layers carry the
         // schema's descending order from `compile_layer`, so an encoder
         // profile that reorders features (a spatial or id sort trial) would
         // break it and must not be enabled for those layers.
-        out.extend_from_slice(
-            &builder
-                .finish()
-                .encode(EncoderConfig::from_profile(Profile::default()))?,
-        );
+        out.extend_from_slice(&writer.encode(EncoderConfig::from_profile(Profile::default()))?);
     }
     Ok(out)
 }
 
-fn line_string(points: PointsView<'_>) -> LineString<i32> {
-    LineString(points.iter().map(|(x, y)| Coord { x, y }).collect())
+/// The single type for one part or polygon, the multi type for more, as
+/// the owned geometry used to choose.
+fn geometry_type<'r>(kind: GeomKind, views: impl Iterator<Item = GeomView<'r>>) -> GeometryType {
+    let more_than_one = |count: usize| count > 1;
+    match kind {
+        GeomKind::Point => GeometryType::Point,
+        GeomKind::Line => {
+            if more_than_one(views.map(|view| view.parts().count()).sum()) {
+                GeometryType::MultiLineString
+            } else {
+                GeometryType::LineString
+            }
+        }
+        GeomKind::Polygon => {
+            if more_than_one(views.map(|view| view.components().count()).sum()) {
+                GeometryType::MultiPolygon
+            } else {
+                GeometryType::Polygon
+            }
+        }
+    }
 }
 
+fn coords(points: PointsView<'_>) -> impl Iterator<Item = Coord<i32>> + '_ {
+    points.iter().map(|(x, y)| Coord { x, y })
+}
+
+fn write_geometry<'r>(
+    writer: &mut mlt_core::FeatureWriter<'_, '_>,
+    kind: GeomKind,
+    mut views: impl Iterator<Item = GeomView<'r>>,
+) -> Result<(), mlt_core::MltError> {
+    match kind {
+        GeomKind::Point => {
+            let (x, y) = views
+                .next()
+                .expect("point feature has geometry")
+                .first_point();
+            writer.points([Coord { x, y }])?;
+        }
+        GeomKind::Line => {
+            for (_, points) in views.flat_map(GeomView::parts) {
+                writer.line(coords(points))?;
+            }
+        }
+        GeomKind::Polygon => {
+            // Typed rings are stored open. The encoder stores a ring
+            // without its closing vertex either way, and the old path's
+            // closed `geo_types` rings encode to the same bytes (the tests
+            // compare them).
+            for component in views.flat_map(GeomView::components) {
+                writer.exterior_ring(coords(component.outer))?;
+                for hole in component.holes() {
+                    writer.hole(coords(hole))?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The owned geometry the encoder was fed before it moved to `LayerWriter`,
+/// kept as the tests' byte and geometry oracle.
+#[cfg(test)]
+fn line_string(points: PointsView<'_>) -> mlt_core::geo_types::LineString<i32> {
+    mlt_core::geo_types::LineString(coords(points).collect())
+}
+
+#[cfg(test)]
 fn feature_geometry<'r>(
     kind: GeomKind,
     mut views: impl Iterator<Item = GeomView<'r>>,
@@ -205,8 +280,12 @@ mod tests {
     }
 
     fn compile_fixture(records: &[Box<[u8]>]) -> LayerModel<'_> {
+        compile_fixture_as(Layer::Ocean, records)
+    }
+
+    fn compile_fixture_as(layer: Layer, records: &[Box<[u8]>]) -> LayerModel<'_> {
         crate::tile_model::compile_layer(
-            Layer::Ocean,
+            layer,
             records.iter().map(|data| (0, FeatureRecord::read(data))),
             14,
             &mut LineMergeBuffers::default(),
@@ -221,10 +300,131 @@ mod tests {
 
     fn encode_fixture(layer: &FixtureLayer) -> Result<Vec<u8>, mlt_core::MltError> {
         let records = fixture_records(layer);
-        super::encode_tile(&[&compile_fixture(&records)])
+        encode_checked(&[&compile_fixture(&records)])
     }
 
-    use geo_types::Geometry;
+    /// The encoder as it was before `LayerWriter`: owned `geo_types`
+    /// geometry and `PropValue`s through a `TileLayer`.
+    fn encode_via_tile_layer(layers: &[&LayerModel<'_>]) -> Result<Vec<u8>, mlt_core::MltError> {
+        use mlt_core::PropValue;
+        let mut out = Vec::new();
+        for layer in layers {
+            let mut builder = mlt_core::TileLayer::builder(
+                layer.name(),
+                crate::geometry::tiles::grid::EXTENT.unsigned_abs(),
+            )?;
+            let mut keys = [None; AttrKey::ALL.len()];
+            for key in AttrKey::ALPHABETICAL
+                .into_iter()
+                .filter(|&key| layer.has_key(key))
+            {
+                let kind = match key.value_type() {
+                    ValueType::Str => PropKind::Str,
+                    ValueType::Float => PropKind::F64,
+                    ValueType::Int => PropKind::I64,
+                    ValueType::Bool => PropKind::Bool,
+                };
+                keys[key as usize] = Some(builder.add_property(key.name(), kind)?);
+            }
+            for feature in layer.features() {
+                let geometry = feature_geometry(feature.kind, layer.geometry(feature));
+                let mut feature_builder = builder.feature(geometry);
+                feature_builder.id(feature.id);
+                let mut seen = [false; AttrKey::ALL.len()];
+                for &(key, index) in layer.tags(feature) {
+                    let key = key as usize;
+                    if std::mem::replace(&mut seen[key], true) {
+                        continue;
+                    }
+                    let value = match layer.values()[index as usize] {
+                        ModelValue::Str(value) => PropValue::Str(Some(value.into())),
+                        ModelValue::FloatBits(bits) => PropValue::F64(Some(f64::from_bits(bits))),
+                        ModelValue::Int(value) => PropValue::I64(Some(value)),
+                        ModelValue::Bool(value) => PropValue::Bool(Some(value)),
+                    };
+                    feature_builder.property(keys[key].expect("column"), value)?;
+                }
+                feature_builder.finish()?;
+            }
+            out.extend_from_slice(
+                &builder
+                    .finish()
+                    .encode(EncoderConfig::from_profile(Profile::default()))?,
+            );
+        }
+        Ok(out)
+    }
+
+    /// `encode_tile`, asserted byte-identical to the `TileLayer` path.
+    fn encode_checked(layers: &[&LayerModel<'_>]) -> Result<Vec<u8>, mlt_core::MltError> {
+        let bytes = super::encode_tile(layers)?;
+        assert_eq!(
+            bytes,
+            encode_via_tile_layer(layers)?,
+            "LayerWriter output differs from TileLayer output"
+        );
+        Ok(bytes)
+    }
+
+    #[test]
+    fn writer_reused_across_layers_matches_tile_layer() {
+        // Streets consolidates equal-attribute lines into one feature with
+        // several source views; the differing one stays a singleton.
+        let mut lines = FixtureLayer::new("streets");
+        let kind = lines.intern_key("kind");
+        let residential = lines.intern_value(Value::String("residential".to_string()));
+        let primary = lines.intern_value(Value::String("primary".to_string()));
+        for (id, geometry, value) in [
+            (1, vec![9, 0, 0, 10, 2, 0], residential),
+            (2, vec![9, 40, 40, 10, 6, 6], residential),
+            (3, vec![9, 80, 0, 10, 0, 8], primary),
+        ] {
+            lines.add_feature(FixtureFeature {
+                id: Some(id),
+                geom_type: GeomType::LineString,
+                geometry,
+                tags: vec![(kind, value)],
+            });
+        }
+        let mut polygons = FixtureLayer::new("polygons");
+        let flag = polygons.intern_key("bridge");
+        let yes = polygons.intern_value(Value::Bool(true));
+        polygons.add_feature(FixtureFeature {
+            id: Some(2),
+            geom_type: GeomType::Polygon,
+            geometry: vec![9, 0, 0, 26, 20, 0, 0, 20, 19, 0, 15],
+            tags: vec![(flag, yes)],
+        });
+        let line_records = fixture_records(&lines);
+        let polygon_records = fixture_records(&polygons);
+        let line_model = compile_fixture_as(Layer::Streets, &line_records);
+        let polygon_model = compile_fixture(&polygon_records);
+        assert!(
+            line_model.features().len() < 3,
+            "the streets fixture consolidates"
+        );
+        let bytes = encode_checked(&[&line_model, &polygon_model, &line_model]).expect("encode");
+        let names: Vec<_> = parse_decoded_layers(&bytes)
+            .expect("parse")
+            .iter()
+            .map(|layer| {
+                let mlt_core::Layer::Tag01(layer) = layer else {
+                    panic!("expected tag01 layer");
+                };
+                layer.name().to_string()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                Layer::Streets.name(),
+                Layer::Ocean.name(),
+                Layer::Streets.name()
+            ]
+        );
+        assert!(super::encode_tile(&[]).expect("empty").is_empty());
+    }
+
     use mlt_core::LendingIterator as _;
     use serde::Deserialize;
     use serde_json::{Number, Value as JsonValue};
@@ -245,7 +445,7 @@ mod tests {
         }
         let records = [encode_feature(7, geometry.view(), &[0])];
         let model = compile_fixture(&records);
-        let bytes = super::encode_tile(&[&model]).expect("encode typed multipolygon");
+        let bytes = encode_checked(&[&model]).expect("encode typed multipolygon");
         let decoded = to_features(&bytes).expect("to features");
         let Geometry::MultiPolygon(polygons) = &decoded.features[0].geometry else {
             panic!("expected multipolygon");

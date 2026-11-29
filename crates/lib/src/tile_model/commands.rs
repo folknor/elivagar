@@ -2,7 +2,7 @@
 //!
 //! Every reader of an MVT command stream in the crate decodes through
 //! [`decode`], including the [`crate::tile_detail`] surface the corpus gate
-//! hashes, verify, svg, diag, the line merger, the MLT encoder and the tests.
+//! hashes, verify, svg, diag, the line merger and the tests.
 //! The decoder owns two parts of the format:
 //!
 //! - **Wire mechanics.** Command header split, unknown command ids, parameter
@@ -19,7 +19,7 @@
 //!
 //! Consumers stay separate where their contracts differ: each builds its own
 //! output from the [`CommandSink`] events (tolerant `tile_detail` keeps its
-//! lenient quirks, MLT closes rings only when needed, svg draws unvalidated
+//! lenient quirks, svg draws unvalidated
 //! sequences). The cursor is accumulated in i64 so verify's extent-scaled
 //! limits keep their full domain; consumers that store i32 check it.
 

@@ -223,7 +223,8 @@ winding as the exterior orientation and skips zero-area rings, except that
 a feature's only ring is kept as an outer whatever its area - MapLibre's
 classifyRings shortcut, which the ring-grouping oracle and the render core
 also take, so the hash sees a lone degenerate ring the renderer receives.
-MLT conversion groups by the same rule. Ring area wraps from the last vertex
+MLT encoding reads ring roles from typed tile geometry and does not group
+by winding. Ring area wraps from the last vertex
 to the first, so an unclosed ring in tolerant decoding is measured as
 MapLibre measures it. It preserves every other ring for hashing, without the
 renderer's 500-ring clamp. This supports comparison with producers whose
