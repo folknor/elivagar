@@ -15,7 +15,7 @@ use super::artifact::{
     ArtifactCursor, ArtifactPartitionCtx, artifact_run_copy_items, plan_artifact_items,
 };
 use super::encode::encode_partition_batch;
-use super::report::WriteTally;
+use super::report::{RunCopy, RunCopyCoalescer, WriteTally};
 use super::{EncodedTile, PartitionItem, RawBatch};
 
 /// Partition scheduling is the union of ordinary sort sources and durable
@@ -284,6 +284,23 @@ fn batch_storage_bytes(batch: &PartitionBatch) -> usize {
         + payload_capacity
 }
 
+/// Write one maximal artifact run, reading its payload from the artifact.
+fn write_run(
+    tally: &mut WriteTally,
+    pmtiles: &mut PmtilesWriter,
+    ocean: Option<&crate::ocean::OceanTiles>,
+    run: RunCopy,
+) -> Result<(), PipelineError> {
+    let ocean = ocean
+        .ok_or_else(|| PipelineError::internal("artifact run copy without an ocean artifact"))?;
+    tally.write_run_copy(
+        pmtiles,
+        run.tile_id,
+        run.run_length,
+        &ocean.raw_blob(run.blob)?,
+    )
+}
+
 #[allow(clippy::too_many_lines)]
 pub(super) fn phase_assemble_partitions(
     partitions: &[sort::SortPartition<FeatureOrder>],
@@ -459,6 +476,8 @@ pub(super) fn phase_assemble_partitions(
         let mut next_write = 0usize;
         let mut next_batch = 0usize;
         let mut current_partition_reader_ns = 0u64;
+        // Spans batch, piece and partition edges: see `RunCopyCoalescer`.
+        let mut runs = RunCopyCoalescer::default();
         // Writer body in an inner closure so every exit path (including `?`
         // errors) falls through to the stop+notify below - workers parked on
         // the claim condvar must always be woken before scope join.
@@ -507,6 +526,9 @@ pub(super) fn phase_assemble_partitions(
                     for item in batch.items {
                         match item {
                             PartitionItem::Encoded(tile) => {
+                                if let Some(run) = runs.take() {
+                                    write_run(&mut tally, &mut pmtiles, ocean, run)?;
+                                }
                                 current_partition_encoded +=
                                     std::mem::size_of::<EncodedTile>() + tile.compressed.len();
                                 tally.write_encoded(&mut pmtiles, &tile)?;
@@ -516,17 +538,13 @@ pub(super) fn phase_assemble_partitions(
                                 run_length,
                                 blob,
                             } => {
-                                let ocean = ocean.ok_or_else(|| {
-                                    PipelineError::internal(
-                                        "artifact run copy without an ocean artifact",
-                                    )
-                                })?;
-                                tally.write_run_copy(
-                                    &mut pmtiles,
+                                if let Some(run) = runs.push(RunCopy {
                                     tile_id,
                                     run_length,
-                                    &ocean.raw_blob(blob)?,
-                                )?;
+                                    blob,
+                                }) {
+                                    write_run(&mut tally, &mut pmtiles, ocean, run)?;
+                                }
                             }
                         }
                     }
@@ -564,6 +582,9 @@ pub(super) fn phase_assemble_partitions(
                 return Err(PipelineError::internal(format!(
                     "assemble partition worker stopped after {next_write} of {partition_count} partitions"
                 )));
+            }
+            if let Some(run) = runs.take() {
+                write_run(&mut tally, &mut pmtiles, ocean, run)?;
             }
             Ok(())
         })();

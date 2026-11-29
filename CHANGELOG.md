@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- Artifact ocean run copies reach the archive writer as maximal
+  contiguous same-payload runs within a zoom, whatever partition, hot
+  partition piece or batch edges cut them. Past the dedup cap a cut
+  used to store the payload once more, so a split archive could differ
+  from the unsplit one; it is now byte-identical, and past-cap archives
+  with the ocean artifact can shrink. Below the cap archive bytes are
+  unchanged. The oversize top-tile diagnostic now ranks every address of
+  a copied run, not only its first.
 - Sort chunk files change format: every file, single-partition or
   multi, is sectioned, each section carries a bucket directory, and
   compressed sections are runs of independently framed blocks. Hot

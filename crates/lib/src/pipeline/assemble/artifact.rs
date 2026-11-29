@@ -227,6 +227,7 @@ mod tests {
     use super::super::super::{TileCompression, TileContract};
     use super::super::RawBatch;
     use super::super::encode::encode_partition_batch;
+    use super::super::report::{RunCopy, RunCopyCoalescer};
     use super::super::schedule::{PartitionBatchMeta, encode_and_send_partition_batch};
     use super::*;
     use crate::archive::{self, LonLatBbox, MapCenter};
@@ -330,30 +331,68 @@ mod tests {
 
     /// The encoder takes the splice decision from the same `splice_run` the
     /// planner's copy ranges complement, so it is read here per encoded tile.
-    fn expand(
-        ctx: &ArtifactPartitionCtx<'_>,
-        items: Vec<PartitionItem>,
-        out: &mut Vec<(u64, Served)>,
-    ) {
+    fn expand(ctx: &ArtifactPartitionCtx<'_>, items: Vec<PartitionItem>, out: &mut Plan) {
         for item in items {
             match item {
                 PartitionItem::RunCopy {
                     tile_id,
                     run_length,
-                    ..
+                    blob,
                 } => {
                     let start = tile_id.raw();
                     for id in start..start + u64::from(run_length) {
-                        out.push((id, Served::Copied));
+                        out.served.push((id, Served::Copied));
+                    }
+                    let copy = RunCopy {
+                        tile_id,
+                        run_length,
+                        blob,
+                    };
+                    out.fragments += 1;
+                    if let Some(run) = out.runs.push(copy) {
+                        out.writes.push(WriterCall::Copy(run));
                     }
                 }
-                PartitionItem::Encoded(tile) => out.push((
-                    tile.tile_id.raw(),
-                    Served::Encoded {
-                        spliced: ctx.splice_run(tile.tile_id).is_some(),
-                    },
-                )),
+                PartitionItem::Encoded(tile) => {
+                    out.served.push((
+                        tile.tile_id.raw(),
+                        Served::Encoded {
+                            spliced: ctx.splice_run(tile.tile_id).is_some(),
+                        },
+                    ));
+                    if let Some(run) = out.runs.take() {
+                        out.writes.push(WriterCall::Copy(run));
+                    }
+                    out.writes.push(WriterCall::Encoded(tile.tile_id.raw()));
+                }
             }
+        }
+    }
+
+    /// One call the ordered writer makes after coalescing.
+    #[derive(Debug, PartialEq, Eq)]
+    enum WriterCall {
+        Copy(RunCopy),
+        Encoded(u64),
+    }
+
+    /// A planned stream, per address and as the writer's calls. The
+    /// coalescer is carried across readers as the writer carries it across
+    /// partitions and pieces.
+    #[derive(Default)]
+    struct Plan {
+        served: Vec<(u64, Served)>,
+        runs: RunCopyCoalescer,
+        writes: Vec<WriterCall>,
+        fragments: usize,
+    }
+
+    impl Plan {
+        fn finish(mut self) -> Self {
+            if let Some(run) = self.runs.take() {
+                self.writes.push(WriterCall::Copy(run));
+            }
+            self
         }
     }
 
@@ -365,7 +404,7 @@ mod tests {
         end: u64,
         encoded: &[u64],
         batch: usize,
-        out: &mut Vec<(u64, Served)>,
+        out: &mut Plan,
     ) {
         let mut cursor = ArtifactCursor { next: start, end };
         let tiles: Vec<u64> = encoded
@@ -398,6 +437,21 @@ mod tests {
         );
     }
 
+    /// Plan adjacent readers over the ranges between `cuts`, as the ordered
+    /// writer drains them one after another.
+    fn plan_pieces(
+        ctx: &ArtifactPartitionCtx<'_>,
+        cuts: &[u64],
+        encoded: &[u64],
+        batch: usize,
+    ) -> Plan {
+        let mut plan = Plan::default();
+        for pair in cuts.windows(2) {
+            plan_reader(ctx, pair[0], pair[1], encoded, batch, &mut plan);
+        }
+        plan.finish()
+    }
+
     /// The consumer half of ocean ownership: the per-zoom Hilbert copy
     /// ranges, run copies and splice decisions, driven from one band over a
     /// sparse artifact, against an independent model of what each address
@@ -420,6 +474,7 @@ mod tests {
         // Surviving encoded tiles, with gaps standing for addresses with no
         // OSM input and for pending tiles that encoded to nothing.
         let encoded: Vec<u64> = (0..end).filter(|id| id % 7 == 3 || id % 113 == 0).collect();
+        let mut fragmented = false;
 
         for bounds in [
             MercBbox {
@@ -453,17 +508,26 @@ mod tests {
                 .expect("admit sparse artifact");
             let ctx = ArtifactPartitionCtx::new(&tiles).expect("artifact partition ctx");
 
-            let mut whole = Vec::new();
-            plan_reader(&ctx, 0, end, &encoded, usize::MAX, &mut whole);
-            let mut batched = Vec::new();
-            plan_reader(&ctx, 0, end, &encoded, 97, &mut batched);
-            // Adjacent pieces, one cut inside the z4-z6 run and one inside a
-            // z8 block, each with its own cursor.
-            let cuts = [0, zoom_ids(5).0 + 3, zoom_ids(8).0 + 250, end];
-            let mut pieces = Vec::new();
-            for pair in cuts.windows(2) {
-                plan_reader(&ctx, pair[0], pair[1], &encoded, 41, &mut pieces);
-            }
+            let whole = plan_pieces(&ctx, &[0, end], &encoded, usize::MAX);
+            let batched = plan_pieces(&ctx, &[0, end], &encoded, 97);
+            // Adjacent pieces, one cut inside the z4-z6 run, one inside a
+            // z8 block, and one inside a copied z8 run, each with its own
+            // cursor.
+            let (z5, z8) = (zoom_ids(5).0, zoom_ids(8).0);
+            let pieces = plan_pieces(&ctx, &[0, z5 + 3, z8 + 250, z8 + 1_029, end], &encoded, 41);
+            // Past the dedup cap every writer call of an unindexed payload
+            // stores it again, so the calls, not only the addresses, must
+            // match whole, batched and split.
+            assert_eq!(
+                whole.writes, batched.writes,
+                "batching must not change the writer's calls in {bounds:?}"
+            );
+            assert_eq!(
+                whole.writes, pieces.writes,
+                "piece cuts must not change the writer's calls in {bounds:?}"
+            );
+            fragmented |= pieces.fragments > whole.fragments;
+            let (whole, batched, pieces) = (whole.served, batched.served, pieces.served);
             assert_eq!(
                 whole, batched,
                 "batching must not change output in {bounds:?}"
@@ -500,6 +564,10 @@ mod tests {
                 "no output past the range in {bounds:?}"
             );
         }
+        assert!(
+            fragmented,
+            "a piece cut must split some copied run, or the call comparison proves nothing"
+        );
     }
 
     /// The production encode path drops a pending tile whose layers all come

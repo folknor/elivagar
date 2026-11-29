@@ -427,7 +427,13 @@ sources drop reader and buffers at once; the writer patches its tables
 without asking the `BufWriter` for its position. Piece readers validate
 every directory entry they are routed by, and frame termination (the LZ4
 EndMark included) is checked by whichever reader consumes a frame's last
-record (`sort/format.rs` module doc).
+record (`sort/format.rs` module doc). Measured at 3309e69 against
+0922382, denmark locations tilegen bench, uncompressed chunks, best of 3:
+assemble 1259 to 827 ms (-34%), run end 6.89 to 6.79 s (`fc15542d` parent,
+`9e2b6a92` landing); phase12, which now also writes the directories, read
+3465 to 3797 ms in this one pair and is unconfirmed as cost or noise.
+`--raw-exact` tile blobs identical against the parent, unsplit and with
+the split target forced to 10^6 (1482 order slots).
 
 Refused from the original redesign: blocks cut at arbitrary record
 boundaries with first/last tile bounds. Sources then share no seek points,

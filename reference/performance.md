@@ -1108,9 +1108,14 @@ gate runs on `69e829b`):
   (splits impossible, counters read 0/0) vs `=10^6` (37 partitions split
   into 624 pieces) produced byte-identical archives - `git hash-object`
   `b56b45bb535f5c21e8806e6d61679856e7429b8e` on both. Pieces are extra
-  order slots draining in the same global Hilbert order, so dedup and
-  directory bytes cannot move by construction; the hash pair is the
-  demonstration.
+  order slots draining in the same global Hilbert order, so encoded
+  tiles reach the writer unchanged. Artifact ocean run copies did not:
+  each reader clips them to its own tile range, so a piece cut inside a
+  copied run turned one `add_run` into two, which past the dedup cap
+  stores the payload twice. The ordered writer now folds the copy stream
+  into maximal same-payload same-zoom runs before `add_run`
+  (`RunCopyCoalescer` in `pipeline/assemble/report.rs`), which makes the
+  writer's calls independent of every partition, piece and batch edge.
 - Unit gates: piece streams concatenate to the whole-partition stream
   (keys AND payloads) for uncompressed and lz4 chunks, across
   multi-section and single-partition chunk files, with a hot tile band

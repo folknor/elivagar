@@ -5,10 +5,63 @@ use crate::tiling::{TileId, ZOOM_COUNT};
 
 use super::super::PipelineError;
 use super::super::stats::{
-    TILE_OVERSIZE_SEVERE_BYTES, TILE_OVERSIZE_WARN_BYTES, TileSizeDiagnostics,
-    record_tile_size_diagnostics,
+    OversizeTile, TILE_OVERSIZE_SEVERE_BYTES, TILE_OVERSIZE_TOP_N, TILE_OVERSIZE_WARN_BYTES,
+    TileSizeDiagnostics, insert_top_oversized, record_tile_size_diagnostics,
 };
 use super::EncodedTile;
+use crate::archive::BlobRef;
+
+/// One artifact run copy as the ordered writer issues it: `run_length`
+/// addresses from `tile_id`, all holding the artifact payload `blob`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct RunCopy {
+    pub(super) tile_id: TileId,
+    pub(super) run_length: u32,
+    pub(super) blob: BlobRef,
+}
+
+impl RunCopy {
+    fn end(self) -> u64 {
+        self.tile_id.raw() + u64::from(self.run_length)
+    }
+}
+
+/// Folds the ordered copy stream into maximal runs: contiguous, one
+/// artifact payload, one zoom. Every reader clips artifact runs to its own
+/// tile range, so a source run reaches the writer cut at each partition,
+/// hot-partition piece and batch edge. Past the dedup cap each `add_run`
+/// of a payload the index lacks stores the blob again, so those cuts would
+/// leave the archive bytes depending on where the split target put piece
+/// edges. The maximal form is unique for a given address-to-blob mapping,
+/// which is what keeps a split archive byte-identical to the unsplit one.
+/// Zoom edges stay because the per-zoom tally attributes a run to its
+/// first tile's zoom; a whole zoom fits `u32` addresses, so a merged run
+/// cannot overflow its length.
+#[derive(Default)]
+pub(super) struct RunCopyCoalescer {
+    pending: Option<RunCopy>,
+}
+
+impl RunCopyCoalescer {
+    /// Absorb `next`, returning the maximal run it closes, if any.
+    pub(super) fn push(&mut self, next: RunCopy) -> Option<RunCopy> {
+        if let Some(run) = self.pending.as_mut()
+            && run.blob == next.blob
+            && run.end() == next.tile_id.raw()
+            && run.tile_id.zoom() == next.tile_id.zoom()
+            && let Some(length) = run.run_length.checked_add(next.run_length)
+        {
+            run.run_length = length;
+            return None;
+        }
+        self.pending.replace(next)
+    }
+
+    /// The open run, which an encoded tile or the end of the stream closes.
+    pub(super) fn take(&mut self) -> Option<RunCopy> {
+        self.pending.take()
+    }
+}
 
 /// Two accounting rules, kept apart: addressed tiles grow by a run's length,
 /// while unique payload counts and bytes grow only when the writer's dedup
@@ -36,7 +89,10 @@ impl WriteTally {
     }
 
     /// Copied runs never cross a zoom boundary (the artifact planner splits
-    /// them there), so one zoom's counters take the whole run.
+    /// them there and `RunCopyCoalescer` keeps them split), so one zoom's
+    /// counters take the whole run. Every address of a run has the same
+    /// size, so the first `TILE_OVERSIZE_TOP_N` of them are offered to the
+    /// top-N ranking; later ones lose to those earlier ties.
     pub(super) fn write_run_copy(
         &mut self,
         pmtiles: &mut PmtilesWriter,
@@ -58,6 +114,15 @@ impl WriteTally {
             }
             if bytes > TILE_OVERSIZE_SEVERE_BYTES {
                 self.size_diag.oversize_severe_count += rest;
+            }
+            let ranked = u64::from(run_length).min(TILE_OVERSIZE_TOP_N as u64);
+            for offset in 1..ranked {
+                let id = TileId::new(tile_id.raw() + offset)
+                    .ok_or_else(|| PipelineError::internal("run copy overflows tile ids"))?;
+                insert_top_oversized(
+                    &mut self.size_diag.top_oversized,
+                    OversizeTile { tile_id: id, bytes },
+                );
             }
         }
         Ok(())
@@ -82,5 +147,53 @@ impl WriteTally {
                 eprintln!("    z{z:2}: {total:>8} / {unique:>8} / {mb:>7.1} MB");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tiling::zoom_ids;
+
+    fn copy(start: u64, run_length: u32, offset: u64) -> RunCopy {
+        RunCopy {
+            tile_id: TileId::new(start).expect("test tile id"),
+            run_length,
+            blob: BlobRef { offset, length: 9 },
+        }
+    }
+
+    fn fold(stream: &[RunCopy]) -> Vec<RunCopy> {
+        let mut runs = RunCopyCoalescer::default();
+        let mut out: Vec<RunCopy> = stream.iter().filter_map(|&c| runs.push(c)).collect();
+        out.extend(runs.take());
+        out
+    }
+
+    #[test]
+    fn any_cut_of_a_copy_stream_folds_to_the_same_runs() {
+        let z8 = zoom_ids(8).0;
+        let z9 = zoom_ids(9).0;
+        // Unsplit: one run to the z8 edge, the next zoom, a payload change,
+        // and a gap, each of which must stay a separate call.
+        let unsplit = [
+            copy(z9 - 40, 40, 0),
+            copy(z9, 30, 0),
+            copy(z9 + 30, 10, 1),
+            copy(z9 + 41, 5, 1),
+        ];
+        assert_eq!(fold(&unsplit), unsplit);
+        let cut = [
+            copy(z9 - 40, 3, 0),
+            copy(z9 - 37, 36, 0),
+            copy(z9 - 1, 1, 0),
+            copy(z9, 1, 0),
+            copy(z9 + 1, 29, 0),
+            copy(z9 + 30, 4, 1),
+            copy(z9 + 34, 6, 1),
+            copy(z9 + 41, 5, 1),
+        ];
+        assert_eq!(fold(&cut), unsplit);
+        assert!(z8 < z9 - 40, "the fixture stays inside z8");
     }
 }

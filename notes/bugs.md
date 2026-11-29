@@ -70,29 +70,19 @@ amended), which also once overwrote a parent's archive (23da8f9, since
 rebuilt). Whether the devkit should refuse or mark a dirty build's slot is
 part of the same decision.
 
----
+## BUG-082 - The performance guide still expects lz4 sort chunks to win at planet scale
 
-# Assemble
-
-## BUG-081 - A piece cut inside an artifact ocean run can break split-unsplit byte identity
-
-Source reading during the sort chunk directory landing, raised by the spar
-partner and not reproduced. `reference/cli.md` promises output
-byte-identical split or unsplit (`ELIVAGAR_ASSEMBLE_SPLIT_TARGET` row). Hot
-partition pieces plan artifact gaps per piece (`plan_artifact_items` in
-`pipeline/assemble/artifact.rs`), so an artifact run spanning a piece cut
-reaches `PmtilesWriter::add_run` as two calls where the unsplit reader makes
-one. Past the dedup cap, `add_run` on a payload the index lacks writes the
-blob again instead of referencing it, so the split archive stores it twice;
-whether the directory run entries also differ below the cap (two adjacent
-runs at one offset) was not checked. Every address still decodes the same
-tile. Exposure widened with the landing: the split trigger now counts
-decoded bytes under `--compress-sort-chunks`, so compressed runs split
-partitions they used to leave whole. To check: a fixture with a cut through
-an artifact run and a full dedup index, comparing archives with
-`regress --raw-exact` plus `inspect` section layout. Fix shape: coalesce
-contiguous fragments of one artifact run on the ordered writer side before
-`add_run`, preserving the boundaries the unsplit path produces.
+`docs/guide/performance.md` ("`--compress-sort-chunks lz4`" paragraph) says
+lz4 costs about 2% of wall and that at planet scale "the trade is expected
+to invert". The planet A/B on a fast NVMe host (bygg, 2026-08-07,
+uncompressed `ac2cf674` against lz4 `bf2fdfe2`) measured lz4 12.7% slower,
+assemble 224.5 to 284.1 s, and assemble peak RSS 24.5 GB against 6.7 GB.
+The 2% figure is the North America pricing. `docs/guide/install.md` and
+`reference/cli.md` were already reworded to say lz4 is for when scratch
+disk, not time, is the constraint; this guide page now contradicts them.
+The fix is a rewording to match. The sort chunk directory landing changed
+the compressed read path (bounded readers, sub-frame piece replay), so the
+planet number may have moved too, but it has not been re-measured.
 
 ---
 
