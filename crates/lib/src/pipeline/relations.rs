@@ -52,6 +52,11 @@ fn estimate_prepared_rel_bytes(r: &PreparedRelation) -> usize {
             .sum::<usize>()
 }
 
+/// A relation's tags, all resolved before any matching. Up to 16 pairs stay
+/// inline on the stack, so unlike the way path this takes no caller-held
+/// scratch; only a relation with more tags allocates, in both the prepass
+/// and preparation. Thread a reused buffer through here only if a profile
+/// shows those spills.
 pub(super) fn relation_tags<'a>(
     rel: &pbfhogg::Relation<'a>,
 ) -> Result<SmallVec<[(&'a str, &'a str); 16]>, PipelineError> {

@@ -353,6 +353,9 @@ fn run_way_task(
     let mut acc = WayAcc::new(&cfg.spill, acc_flush_bytes);
     acc.location_extent = location_extent;
     let mut plans = plans.into_iter();
+    // Tag pairs borrow the block, so the scratch is block-scoped: it lives
+    // for this task's ways and dies before the block drops.
+    let mut tag_buf = Vec::new();
     for element in way_block.block.elements() {
         // The block was routed by its group labels, which name only each
         // group's first element (see `routed_kind`). Plans and an injected
@@ -371,7 +374,8 @@ fn run_way_task(
             way.id(),
             "way plan misaligned with block ways"
         );
-        let pins_marked = match process_planned_way_into(&way, &plan, &ctx, &mut acc) {
+        let pins_marked = match process_planned_way_into(&way, &plan, &ctx, &mut acc, &mut tag_buf)
+        {
             Ok(pins_marked) => pins_marked,
             Err(err) => {
                 cfg.counters.record_failure(err);
@@ -397,6 +401,7 @@ fn run_way_task(
     // sort_writer pushes - measured on germany locations: 12.3 GB of records
     // through one thread, 141s of tasks blocked on way_result_send behind it.
     drop(plans);
+    drop(tag_buf);
     drop(way_block);
     let result = acc.finish();
     let _wait = wait_span(&WAIT.way_result_send);
@@ -511,28 +516,36 @@ pub(super) struct WayCtx<'a> {
 
 /// Process one planned way into a task-local accumulator. Returns the number
 /// of vertices pinned for DP.
+///
+/// `tag_buf` is the caller's per-block scratch: its pairs borrow the block,
+/// so it cannot outlive it, but it spares each tagged way its own
+/// allocation whenever its tags fit the capacity an earlier way left.
 #[hotpath::measure]
 // cognitive_complexity is visible only without the hotpath feature, whose
 // measure macro re-wraps the body.
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-fn process_planned_way_into(
-    way: &Way<'_>,
+fn process_planned_way_into<'block>(
+    way: &Way<'block>,
     plan: &WayPlan,
     ctx: &WayCtx<'_>,
     acc: &mut WayAcc<'_>,
+    tag_buf: &mut Vec<(&'block str, &'block str)>,
 ) -> Result<u64, PipelineError> {
     let way_id = plan.way_id.as_i64();
     let boundary_way_meta = ctx.boundary_way_meta;
-    let tags_ref: Vec<_> = way
-        .tags_checked()
-        .collect::<pbfhogg::Result<_>>()
-        .map_err(|e| {
+    // Resolve every tag before matching anything: a bad tag after a valid
+    // one fails the way with nothing emitted. A valid prefix may stay in the
+    // scratch on error; the next way clears it first.
+    tag_buf.clear();
+    for tag in way.tags_checked() {
+        tag_buf.push(tag.map_err(|e| {
             PipelineError::input(format!("invalid tags on PBF way {way_id}")).with_cause(e)
-        })?;
-    if tags_ref.is_empty() && !plan.is_member && !boundary_way_meta.contains_key(&way_id) {
+        })?);
+    }
+    if tag_buf.is_empty() && !plan.is_member && !boundary_way_meta.contains_key(&way_id) {
         return Ok(0);
     }
-    let tag_helper = Tags(&tags_ref);
+    let tag_helper = Tags(tag_buf.as_slice());
     let boundary = boundary_way_meta.get(&way_id).copied();
     // Members are always resolved (a relation reads their geometry back), so the
     // both-geom pre-filter is only worth computing for non-members, where it
@@ -1054,7 +1067,7 @@ mod spill_tests {
             is_member: true,
         };
 
-        process_planned_way_into(&way, &plan, &ctx, &mut acc).expect("emit way");
+        process_planned_way_into(&way, &plan, &ctx, &mut acc, &mut Vec::new()).expect("emit way");
         assert_eq!(
             writer.chunk_count(),
             2,

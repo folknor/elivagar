@@ -1126,14 +1126,24 @@ depends on how much of the relation tail labels occupy.
 
 # Small local changes
 
-## PERF-044 - Way and relation paths allocate a tag vector per element
+## PERF-044 - Relations with over 16 tags allocate a tag vector
 
-Local, unmeasured. `phase12/ways.rs` (`tags_ref`, before
-`process_planned_way_into`) and `pipeline/relations.rs` collect each
-element's tags into a fresh `Vec<(&str, &str)>` before matching. The node
-worker now reuses a per-block scratch passed into its handler (the pairs
-borrow the block, so a block-scoped `Vec` needs no lifetime erasure); the
-same shape applies here if the per-element allocation shows in a profile.
+Local, unmeasured. The way path now reuses a block-scoped scratch like the
+node worker. `relation_tags` (`pipeline/relations.rs`) collects into a
+`SmallVec` with 16 inline slots, so only relations with more tags allocate,
+once in the prepass and again in `prepare_relation`. How often that happens
+is unmeasured; thread a reused buffer through only if a profile shows it.
+
+## PERF-045 - Block-local pin planning dedups shared refs with a linear scan
+
+Local, unmeasured. `preserve_refs_for_way` (`phase12/plans.rs`) builds each
+way's shared-node list for `PinSource::BlockLocal` and dedups it with
+`Vec::contains`, so a way with k shared nodes costs O(k^2) comparisons. k is
+bounded by the way's length, so typical ways are cheap; long ways with many
+junctions (coastlines, boundaries, long roads) pay the most. A per-way
+`FxHashSet`, or sorting and deduping the list once, removes it if it shows
+in a profile. Found by the PERF-038 scout; check how `ways.rs` consumes
+`preserve_node_refs` before changing its order.
 
 ## PERF-037 - Node cache swaps 2 KiB entries by value
 
