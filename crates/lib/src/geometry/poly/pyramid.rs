@@ -377,6 +377,12 @@ pub(crate) fn split_for_parallel<const G: u8>(
             };
         }
         for child in cell.children().expect("descent stays within the base grid") {
+            // An unowned cell emits nothing and prunes its subtree, so its
+            // fragment is never clipped. Skipping one sibling leaves the
+            // others' clip inputs, routes and result order unchanged.
+            if !cell_is_owned(child, params) {
+                continue;
+            }
             let mut child_frag = scratch.take_batch();
             intersect_shapes_with_rect(
                 &mut scratch.int,
@@ -433,7 +439,11 @@ fn place_roots<const G: u8>(
     // MapLibre clips unshifted fills at tile edges, so a neighboring root
     // that meets the polygon only in its buffer adds no visible fill.
     let range = grid.cover(bbox, top, 0);
-    if range.singleton().is_some() {
+    if let Some(cell) = range.singleton() {
+        if !cell_is_owned(cell, params) {
+            scratch.return_batch(normalized);
+            return Vec::new();
+        }
         // Bisection will emit this root without a cut. World-clamped tile
         // indices can hide coordinates beyond the root's buffered bounds.
         let rect = grid.buffered_range_rect(range);
@@ -482,6 +492,12 @@ fn root_bisect<const G: u8>(
         return;
     }
     for half in range.bisect() {
+        if half
+            .singleton()
+            .is_some_and(|cell| !cell_is_owned(cell, params))
+        {
+            continue;
+        }
         let mut half_frag = scratch.take_batch();
         intersect_shapes_with_rect(
             &mut scratch.int,
@@ -523,6 +539,11 @@ fn descend<const G: u8>(
     let mut result = emit_cell(cell, &frag, params, scratch, sink, stats);
     if result.is_ok() && cell.z() < params.zooms.bottom() {
         for child in cell.children().expect("descent stays within the base grid") {
+            // Ownership is tested before the cut: an unowned child would
+            // only be clipped to be discarded on entry.
+            if !cell_is_owned(child, params) {
+                continue;
+            }
             let mut child_frag = scratch.take_batch();
             intersect_shapes_with_rect(
                 &mut scratch.int,
@@ -1369,6 +1390,42 @@ mod tests {
             combined += worker.stats;
         }
         assert_eq!(combined, whole.stats);
+    }
+
+    #[test]
+    fn unowned_children_are_pruned_before_their_cut() {
+        let source = shape(&[(128, 128), (3968, 128), (3968, 3968), (128, 3968)], &[]);
+        let owned = |cell: Cell<2>| cell.z() < 2 || cell.tx() == 0;
+        let open = params::<0, 2>(0, 2);
+        let filtered = PyramidParams {
+            tile_filter: Some(&owned),
+            ..params::<0, 2>(0, 2)
+        };
+        let typed = fixture(open.grid.space(), source.clone()).expect("outer");
+        let run = |params: &PyramidParams<'_, 2>| {
+            let mut scratch = PyramidScratch::new();
+            let mut out = BTreeMap::new();
+            let emission = emit_shape_pyramid(
+                &typed.source_view(),
+                params,
+                &mut scratch,
+                &mut |TileAddr { z, tx, ty }, geom, _kind| {
+                    out.entry((z, tx, ty))
+                        .or_insert_with(Vec::new)
+                        .extend_from_slice(&crate::test_support::view_words(geom));
+                },
+            );
+            emission.result.expect("emission succeeds");
+            (out, emission.stats.rect_clip.visits())
+        };
+        let (all, all_cuts) = run(&open);
+        let (some, some_cuts) = run(&filtered);
+        let expected: BTreeMap<_, _> = all
+            .into_iter()
+            .filter(|&((z, tx, _), _)| z < 2 || tx == 0)
+            .collect();
+        assert_eq!(some, expected, "pruning changes no owned tile");
+        assert!(some_cuts < all_cuts, "unowned children take no cut");
     }
 
     #[test]

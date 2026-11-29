@@ -226,7 +226,11 @@ node-way-resolution and line-kernels hunters.
 Residue after the in-elivagar fusion (way tasks now make one walk: refs into
 a per-block scratch, inline locations decoded once with extent folded in,
 skipped ways read for extent alone; decode-time validation is one way-only
-scan that no longer steps through dense node blocks). What remains needs
+scan that no longer steps through dense node blocks; 755ad26, output
+byte-identical by raw-exact regress against 589959c, denmark locations
+interleaved best-of-3 walls 7377 and 7224 ms parent `e85b4a07` `4461f8d4`
+against 7022 and 7087 ms `d7605231` `c1217db6`, about 3 percent, sign
+consistent, at the noise edge). What remains needs
 pbfhogg's boundary: its block construction already scans every way's ref and
 location arrays, and `decode_blob`'s pin check counts refs a second time;
 processing still builds an E7 vector and a pin mask per way before
@@ -650,55 +654,36 @@ both within noise, so line DP is not a denmark cost.
 
 ## PERF-025 - Pyramid descent copies whole fragments at every level
 
-Rewrite; the pyramid hunter's first priority, and the overlay hunter's second
-(batched rectangle clipping) is the same design from the engine side.
+Residue after the ownership-before-cut landing (descent, parallel split, root
+bisection and the singleton root now test band ownership before clipping).
+Measured at 3eaf72d against 755ad26, denmark locations default block, best
+of 3: 6646 ms `600feff2` vs 6774 ms `4212c859`; ocean phase 1659 vs 1784 ms,
+404 vs 455 cpu jiffies. Corpus check passed on the 3eaf72d build.
 
-Mechanism. Each child scans the parent's shapes and computes their bboxes
-independently; a contained child still copies every coordinate into a new
-owned shape; a crossing child goes to `clip_shape_rect_fast`, which clones the
-outer, runs four successive half-plane passes materializing chains, endpoint
-lists, partner and visited arrays and rebuilt rings, repeats for each hole and
-reassigns holes, and may abandon all of it for the boolean fallback;
-emission copies the fragment into zoom coordinates, simplifies, normalizes
-and encodes, then discards the simplified result while descendants continue
-from the unsimplified base fragment. Every cut yields another batch of
-`Polygon<Fragment>` components. The topology interface clears and uploads the
-subject per call (`intersect_rect_into`, `overlay_into_nested`); its retained
-buffers reuse storage, not a prepared subject. Pooling cuts allocation, not
-these scans and copies.
+Mechanism, still true. Each child scans the parent's shapes and computes
+bboxes independently; a contained child copies every coordinate into a new
+owned shape (`copy_verbatim`); a crossing child goes to `clip_shape_rect_fast`,
+which clones the outer and materializes chains, endpoint lists and rebuilt
+rings over four half-plane passes, and may fall back to `intersect_rect_into`,
+which clears and uploads the subject per call. No hotpath cell attributes time
+to `descend`, `emit_cell` or the clipper at HEAD, so the payoff is unpriced.
 
-Redesign. An immutable normalized source boundary: shared coordinate chains
-with explicit generated intersection vertices, ring and component identity,
-junction info, cached bounds, and explicit empty, full and boundary-bearing
-coverage. Cell fragments are chain references, cut endpoints and clip-boundary
-connections; a contained child is another reference; only affected chains
-get new storage; hole ownership follows the representation. Batched clip of a
-prepared parent against its four buffered child rectangles in one operation,
-classifying parent edges against all cut lines, sharing untouched runs,
-returning separate (overlapping) outputs per label, never a union of the four.
+Ruling (sparred): the shared-chain redesign the hunters proposed, held
+byte-identical to today's path-dependent four-pass rounding, pins the new
+representation to the rounding sequence the bugs.md rect-clip route entry
+names as the defect. The structural rewrite belongs to that entry's fix shape
+(exact clip state through descent, rounding only at emission), an output
+change with its own rotation, not to a byte-preserving rewrite here.
 
-Payoff. Fewer coordinate copies per level, shared sibling preparation, less
-reconstruction of unaffected holes, earlier full/empty classification, lower
-live memory.
-
-Risks. Clipping is path-dependent: generated integer intersections take part
-in later cuts, so ancestry must be kept as a cut recipe where it affects
-output; do not clip every descendant directly from source. `crossing_point`
-rounds differently from the overlay solver and the overlay snaps and repairs
-iteratively, so swapping the fast clipper for an exact rectangle overlay is
-not byte-preserving; the batch must reproduce today's half-plane sequence,
-rounding, fallback decisions and result order per child. A cell with no local
-boundary still needs a reliable fill classification (a hole can sit wholly
-inside it). Normalization cannot be skipped just because the source was
-normalized once (PERF-026).
-
-Local steps (pyramid and ocean hunters): test the child ownership filter
-before clipping it (descent, parallel split and root bisection all build
-geometry that is then rejected); cache bounds and vertex counts; encode from
-global-coordinate ring views plus origin instead of `tile_points`; run the
-ring-cap bisection's two rectangle intersections as one shared cut (keep the
-longer-axis split, midpoint, traversal order and zero area threshold; only
-matters above 500 contours).
+Open byte-preserving candidates, each to be priced by an isolating hotpath
+run first: siblings in one column share the exact rounded X-pass prefix of the
+fast clip (both X passes precede either Y pass), so a batch can run that
+prefix once with its snap certification and each Y suffix per child, refusals
+still taking the per-child boolean with the original subject; contained rings
+sharing storage with their exact vertex order; cached bounds and vertex
+counts; the ring-cap bisection's two rectangle intersections as one shared cut
+(keep the longer-axis split, midpoint, traversal order and zero area
+threshold; only matters above 500 contours).
 
 ## PERF-026 - Normalization rebuilds topology that is already known
 

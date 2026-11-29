@@ -34,6 +34,17 @@ with that decision in the consolidations file, now drained and deleted.
 
 Reported by every hunt.
 
+## AGENTS.md names i_overlay 9.2.0 as the reference, but the lock resolves 9.2.1
+
+`cargo update` on 2026-11-28 moved `i_overlay` from 9.2.0 to 9.2.1 in
+`Cargo.lock` (crates/lib/Cargo.toml still asks for "9.2.0", a floor). AGENTS.md
+"General rules" calls "the Cargo registry copy of `i_overlay` 9.2.0" the
+reference source for the in-tree engine and the differential oracle, while
+also saying the helper crates are read "at the versions `Cargo.lock`
+resolves". Decide which governs: pin the oracle to 9.2.0 with `=`, or reword
+AGENTS.md so the locked version is the reference (and check what 9.2.1
+changed against the ported snapping).
+
 ---
 
 # Follow-ups from relation assembly
