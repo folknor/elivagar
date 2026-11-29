@@ -90,7 +90,12 @@ const COMPLETION_FILE: &str = "chunks_complete.json";
 /// all move), and `streets` and `street_polygons` rank by the elevation-major
 /// z-order over the OSM `layer` tag. Older chunks carry the 8-bit layout,
 /// which their chunk magic also refuses.
-pub(super) const CHECKPOINT_VERSION: u32 = 20;
+///
+/// v21: every chunk file uses the sectioned layout with per-section bucket
+/// directories, and compressed sections are runs of framed blocks. Older
+/// chunks (whole-file and unindexed multi-file layouts) are refused by
+/// their chunk magic as well.
+pub(super) const CHECKPOINT_VERSION: u32 = 21;
 
 /// What produced the PBF chunks, and what phase12 derived from the input.
 ///

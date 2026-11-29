@@ -2,7 +2,6 @@
 //! ranges, hot-partition pieces, the claim budget, each partition's reader
 //! and encoder pair, and the ordered writer that drains them.
 
-use std::sync::atomic::Ordering;
 use std::sync::{Condvar, Mutex, PoisonError, mpsc};
 
 use crate::archive::PmtilesWriter;
@@ -52,55 +51,6 @@ fn record_layer(key: sort::SortKey) -> Result<Layer, PipelineError> {
 }
 
 const MAX_PIECES: u64 = 32;
-const MAX_BUCKETS: u64 = 4096;
-const MAX_SOURCE_SCAN_THREADS: usize = 8;
-
-struct SourceScan {
-    positions: Vec<sort::SourcePosition>,
-}
-
-fn scan_source_buckets(
-    source: &sort::SourceSeek,
-    range_start: u64,
-    shift: u32,
-    bucket_count: usize,
-) -> std::io::Result<SourceScan> {
-    let mut positions = vec![sort::SourcePosition::default(); bucket_count + 1];
-    let mut cursor = source.cursor()?;
-    let mut filled = 0usize;
-    loop {
-        let record_position = cursor.position();
-        let Some((key, _data_len)) = cursor.next_header_discard_payload()? else {
-            break;
-        };
-        // The source cursor checked the exact partition range, including
-        // the upper bound when the final bucket is only partly occupied.
-        let tile_id = key.tile().raw();
-        let bucket = usize::try_from((tile_id - range_start) >> shift)
-            .map_err(|_| std::io::Error::other("piece scan bucket does not fit usize"))?;
-        if bucket >= bucket_count {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!(
-                    "piece scan found tile id {tile_id} outside its partition range in {}",
-                    source.path().display()
-                ),
-            ));
-        }
-        // Records are key-sorted, so buckets are non-decreasing; fill each
-        // bucket start with the source position before its first record.
-        while filled <= bucket {
-            positions[filled] = record_position;
-            filled += 1;
-        }
-    }
-    let end_position = cursor.position();
-    while filled <= bucket_count {
-        positions[filled] = end_position;
-        filled += 1;
-    }
-    Ok(SourceScan { positions })
-}
 
 /// Choose piece cut points as bucket indices: byte quantiles snapped to
 /// bucket edges. A bucket is never split, so the fattest achievable piece is
@@ -135,63 +85,24 @@ fn choose_bucket_cuts(
     if cuts.len() < 3 { None } else { Some(cuts) }
 }
 
-#[allow(clippy::too_many_lines)]
+/// Plan a hot partition's pieces from its sources' bucket directories alone:
+/// exact decoded bytes per bucket, cuts at bucket edges. No record is read
+/// before the workers start; each piece reader validates the directory
+/// entries it is routed by.
 fn plan_pieces<O: sort::RecordOrder>(
     partition: &sort::SortPartition<O>,
     compression: sort::ChunkCompression,
     target_bytes: u64,
-) -> std::io::Result<Option<Vec<SortPiece>>> {
-    let (range_start, range_end) = sort::partition_tile_range(partition.index);
-    let width = range_end - range_start;
-    if width < 2 || target_bytes == 0 {
+) -> Result<Option<Vec<SortPiece>>, sort::ChunkStoreError> {
+    let geometry = sort::BucketGeometry::of(partition.index);
+    if geometry.end - geometry.start < 2 || target_bytes == 0 {
         return Ok(None);
     }
-    let mut shift = 0u32;
-    while (width >> shift) > MAX_BUCKETS {
-        shift += 1;
-    }
-    let bucket_count = usize::try_from((width + (1 << shift) - 1) >> shift)
-        .map_err(|_| std::io::Error::other("piece bucket count does not fit usize"))?;
-    let sources = partition.source_seeks(compression);
-    let next_source = std::sync::atomic::AtomicUsize::new(0);
-    let scans = std::thread::scope(|scope| -> std::io::Result<Vec<SourceScan>> {
-        let worker_count = sources.len().min(MAX_SOURCE_SCAN_THREADS);
-        let handles: Vec<_> = (0..worker_count)
-            .map(|_| {
-                scope.spawn(|| {
-                    let mut scans = Vec::new();
-                    loop {
-                        let source_index = next_source.fetch_add(1, Ordering::Relaxed);
-                        let Some(source) = sources.get(source_index) else {
-                            break;
-                        };
-                        scans.push((
-                            source_index,
-                            scan_source_buckets(source, range_start, shift, bucket_count),
-                        ));
-                    }
-                    scans
-                })
-            })
-            .collect();
-
-        let mut scans: Vec<Option<std::io::Result<SourceScan>>> =
-            (0..sources.len()).map(|_| None).collect();
-        for handle in handles {
-            for (source_index, scan) in handle.join().expect("piece scan thread panicked") {
-                scans[source_index] = Some(scan);
-            }
-        }
-        scans
-            .into_iter()
-            .map(|scan| scan.expect("every piece source was scanned"))
-            .collect()
-    })?;
-
-    let mut bucket_bytes = vec![0u64; bucket_count];
-    for scan in &scans {
-        for (bucket, bytes) in bucket_bytes.iter_mut().enumerate() {
-            *bytes += scan.positions[bucket + 1].bytes - scan.positions[bucket].bytes;
+    let directories = partition.directories(compression)?;
+    let mut bucket_bytes = vec![0u64; geometry.count];
+    for directory in &directories {
+        for (bucket, bytes) in directory.bucket_bytes() {
+            bucket_bytes[bucket] += bytes;
         }
     }
     let Some(cuts) = choose_bucket_cuts(&bucket_bytes, target_bytes, MAX_PIECES) else {
@@ -201,20 +112,18 @@ fn plan_pieces<O: sort::RecordOrder>(
     let mut pieces = Vec::with_capacity(cuts.len() - 1);
     for pair in cuts.windows(2) {
         let (cut_start, cut_end) = (pair[0], pair[1]);
-        let start_tile = range_start + ((cut_start as u64) << shift);
-        let end_tile = range_end.min(range_start + ((cut_end as u64) << shift));
-        let mut piece_sources = Vec::new();
-        for (source, scan) in sources.iter().zip(&scans) {
-            let start = scan.positions[cut_start];
-            let end = scan.positions[cut_end];
-            if let Some(source_slice) = source.slice(start, end)? {
-                piece_sources.push(source_slice);
-            }
-        }
+        let end_tile = if cut_end == geometry.count {
+            geometry.end
+        } else {
+            geometry.tiles(cut_end).0
+        };
         pieces.push(SortPiece {
-            start_tile,
+            start_tile: geometry.tiles(cut_start).0,
             end_tile,
-            sources: piece_sources,
+            sources: directories
+                .iter()
+                .filter_map(|directory| directory.slice(cut_start, cut_end))
+                .collect(),
         });
     }
     Ok(Some(pieces))
@@ -1212,7 +1121,11 @@ mod tests {
 
     #[test]
     fn partition_pieces_concatenate_to_whole_partition() {
-        for compression in [sort::ChunkCompression::None, sort::ChunkCompression::Lz4] {
+        for compression in [
+            sort::ChunkCompression::None,
+            sort::ChunkCompression::Lz4,
+            sort::ChunkCompression::Snappy,
+        ] {
             let dir = tempfile::tempdir().unwrap();
             let mut writer =
                 sort::SortWriter::<sort::ByteOrder>::new(dir.path(), 16 * 1024, compression)
@@ -1236,13 +1149,11 @@ mod tests {
                 whole_bytes += 12 + record.data.len() as u64;
                 whole.push((record.key, record.data));
             }
-            if compression == sort::ChunkCompression::None {
-                assert_eq!(
-                    target.record_bytes(),
-                    whole_bytes,
-                    "uncompressed extents are exact record bytes"
-                );
-            }
+            assert_eq!(
+                target.record_bytes(),
+                whole_bytes,
+                "record bytes are decoded bytes under every codec"
+            );
 
             let pieces = plan_pieces(target, compression, 8 * 1024)
                 .unwrap()

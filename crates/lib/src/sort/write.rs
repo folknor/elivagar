@@ -249,14 +249,10 @@ impl<O: RecordOrder> SortWriter<O> {
 
 /// Write records as a sorted chunk file in the standard format.
 ///
-/// Records are sorted in-place by key and payload, then written as:
-/// ```text
-/// u32 record_count
-/// For each record:
-///   u64 key
-///   u32 data_len
-///   [u8; data_len] data
-/// ```
+/// Records are sorted in-place by key and payload, then written in the
+/// sectioned chunk layout (one section per partition the keys touch, each
+/// with its bucket directory). A file named for one partition must hold
+/// exactly that partition's records to be admitted by a `SortReader`.
 ///
 /// Writes to an explicit path. Store-managed producers should use `ChunkSink`
 /// so chunk ids come from the owning sort writer.
@@ -623,7 +619,7 @@ mod resume_tests {
             .expect("test directory");
         let retained = multi_chunk_path(dir.path(), 0);
         let leftover = multi_chunk_path(dir.path(), 1);
-        fs::write(&retained, b"ELVGKRL1").expect("write retained magic");
+        fs::write(&retained, b"ELVGKBL1").expect("write retained magic");
         fs::write(&leftover, b"leftover").expect("write leftover");
         let error = SortWriter::<ByteOrder>::resume(dir.path(), 1024, 1, ChunkCompression::None)
             .err()

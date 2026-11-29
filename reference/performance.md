@@ -1135,13 +1135,18 @@ pre-landing: the contended host (half the RAM taken by cross-project
 load) could not hold the 14.7 GB of sort chunks in page cache, so the
 phase-duration comparison (14.6s -> 16.0s) is void alongside wall.
 
-The wall verdict (the measured win this landing exists for) is PENDING a
-quiet host. Compare against `3f042746` (54.1s wall, assemble 14.6s,
-writer batch-wait 12.0s, `assemble_partition_encoded_max` 296.6 MB) with
-the same spelling: `brokkr tilegen --bench 1 --dataset germany --variant
-locations`, then sidecar `--stalls` and the split counters. Check the
-results row's memory field first - the 07-26 rows carry ~10 GB against
-the baseline's 21.4 GB, which is the tell.
+Wall verdict, priced on a quiet host (bygg, 2026-08-07, commit `4ab14f2`,
+germany locations, one iteration each): splitter active `6518faea` and
+suppressed with `ELIVAGAR_ASSEMBLE_SPLIT_TARGET=999999999999` `43aa1f09`
+both ran 26.8 s. At that scale the splitter is wall-neutral; its payoff is
+the bounded straggler and parked-bytes reading above.
+
+Piece planning since 2026-11-29 reads no records: every sort chunk section
+carries a bucket directory (exact decoded bytes per bucket of the
+partition's fixed 4096-bucket grid, and seek points), the planner cuts on
+that, and a compressed piece replays less than one 256 KiB frame instead
+of its section prefix. The layout is documented in
+`crates/lib/src/sort/format.rs`.
 
 ## Planet phase12 way-index faults (2026-11-16, bygg, script bench)
 

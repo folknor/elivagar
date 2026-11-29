@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- Sort chunk files change format: every file, single-partition or
+  multi, is sectioned, each section carries a bucket directory, and
+  compressed sections are runs of independently framed blocks. Hot
+  partition splitting now plans from those directories without reading
+  any record, and a compressed piece no longer decompresses its whole
+  section prefix. `sort::SortPartition::record_bytes` reports decoded
+  record bytes under every codec, so `ELIVAGAR_ASSEMBLE_SPLIT_TARGET`
+  means the same under `--compress-sort-chunks` as without it.
+  `sort::write_sorted_chunk` and `write_sorted_payload_chunk` write the
+  sectioned layout, and a chunk named for one partition must hold
+  exactly that partition. A `--skip-to` resume refuses checkpoints and
+  chunks from earlier builds. Archive bytes are unchanged.
 - New sidecar counters `full_fill_osm_*` and `full_fill_ocean_*` count
   fully covered pyramid subtrees and the full-tile emissions they expand
   into, per producer. Output is unchanged.

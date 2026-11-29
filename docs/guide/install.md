@@ -117,9 +117,10 @@ Runtime has no external dependencies - no `protoc`, no C protobuf library. All
 protobuf encoding and decoding is hand-rolled wire format.
 
 Plan for disk: temporary sort chunks land beside the output and are roughly
-proportional to feature volume. `--compress-sort-chunks lz4` cuts that by
-about 2.6x at the cost of a few percent of wall time, which is the
-planet-scale configuration.
+proportional to feature volume. `--compress-sort-chunks lz4` cuts that
+several-fold at a CPU cost; on a fast NVMe host a planet build ran slower
+with it than without, so reach for it when scratch disk, not time, is the
+constraint.
 
 ## Verifying the installation
 

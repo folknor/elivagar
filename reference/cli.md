@@ -237,7 +237,7 @@ Example, the production shape:
 | `--compression-level <0-11>` | MVT base compression level. Default 6. The library validates the selected codec's range (gzip 0-9, Brotli 0-11). Ignored for MLT. |
 | `--tile-format <mvt\|mlt>` | payload format. Default `mvt` |
 | `--tile-compression <gzip\|brotli>` | MVT only. Default `gzip`; MLT ignores this default and stores uncompressed payloads. MLT with brotli is rejected by the library. |
-| `--compress-sort-chunks <lz4\|snappy>` | compress sort chunks: less disk I/O, more CPU. Wanted at planet scale, where scratch exceeds RAM |
+| `--compress-sort-chunks <lz4\|snappy>` | compress sort chunks: less disk I/O and scratch space, more CPU. For when scratch disk is the constraint: a planet build on a fast NVMe host ran slower with lz4 than uncompressed |
 | `-j`, `--threads <N>` | worker sizing input for Rayon, decode, phase12 and assembly; not a process-wide cap. Default: logical CPUs. Zero is rejected |
 
 Library callers use `TilegenConfig::ocean: Option<OceanInputs>`: `full` is

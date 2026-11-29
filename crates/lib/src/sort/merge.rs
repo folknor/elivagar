@@ -7,7 +7,9 @@ use super::*;
 /// One merge input: its chunk reader and its current record, held in a
 /// buffer the source reuses for every record it reads.
 struct MergeSource<O: RecordOrder> {
-    reader: ChunkReader,
+    /// `None` once the source is exhausted: its reader and payload buffer
+    /// are released then, not when the partition reader drops.
+    reader: Option<ChunkReader>,
     order: PhantomData<O>,
     key: SortKey,
     buf: Vec<u8>,
@@ -19,15 +21,24 @@ impl<O: RecordOrder> MergeSource<O> {
         &self.buf[..self.len]
     }
 
-    /// Read the next record into this source's buffer; false at its end.
+    /// Read the next record into this source's buffer; false at its end,
+    /// where the reader and buffer are released.
     fn advance(&mut self) -> Result<bool, ChunkStoreError> {
-        match self.reader.read_record_into::<O>(&mut self.buf)? {
+        let Some(reader) = &mut self.reader else {
+            return Ok(false);
+        };
+        match reader.read_record_into::<O>(&mut self.buf)? {
             Some((key, len)) => {
                 self.key = key;
                 self.len = len;
                 Ok(true)
             }
-            None => Ok(false),
+            None => {
+                self.reader = None;
+                self.buf = Vec::new();
+                self.len = 0;
+                Ok(false)
+            }
         }
     }
 }
@@ -66,7 +77,7 @@ impl<O: RecordOrder> PartitionMergeReader<O> {
         let mut heap = Vec::with_capacity(chunk_readers.len());
         for reader in chunk_readers {
             let mut source = MergeSource {
-                reader,
+                reader: Some(reader),
                 order: PhantomData,
                 key: SortKey::from_raw(0),
                 buf: Vec::new(),
@@ -137,13 +148,13 @@ impl<O: RecordOrder> PartitionMergeReader<O> {
     }
 
     fn new(
-        sources: &[SortPartitionSource],
+        sources: &[SectionSource],
         compression: ChunkCompression,
         tile_range: (u64, u64),
     ) -> Result<Self, ChunkStoreError> {
         let mut chunk_readers = Vec::with_capacity(sources.len());
         for source in sources {
-            chunk_readers.push(ChunkReader::open_source(
+            chunk_readers.push(ChunkReader::open_section(
                 source,
                 compression,
                 tile_range,
@@ -167,22 +178,28 @@ impl<O: RecordOrder> PartitionMergeReader<O> {
 pub struct SortPartition<O: RecordOrder = ByteOrder> {
     pub index: usize,
     order: PhantomData<O>,
-    sources: Vec<SortPartitionSource>,
+    sources: Vec<SectionSource>,
 }
 
 impl<O: RecordOrder> SortPartition<O> {
-    /// Total on-disk source bytes behind this partition: exact record bytes
-    /// for uncompressed chunks, compressed frame bytes otherwise. The
-    /// assemble split threshold uses this as a size signal.
+    /// Decoded record bytes behind this partition (`12 + payload len` per
+    /// record), whatever the chunk codec. The assemble split threshold and
+    /// piece sizes are both in these units.
     pub fn record_bytes(&self) -> u64 {
-        self.sources.iter().map(|source| source.byte_extent).sum()
-    }
-
-    pub(crate) fn source_seeks(&self, compression: ChunkCompression) -> Vec<SourceSeek> {
         self.sources
             .iter()
-            .cloned()
-            .map(|source| SourceSeek::new(source, compression, self.index, O::TAG))
+            .map(|source| source.section.raw_bytes)
+            .sum()
+    }
+
+    /// Every source's validated bucket directory, for hot-partition planning.
+    pub(crate) fn directories(
+        &self,
+        compression: ChunkCompression,
+    ) -> Result<Vec<SectionDirectory>, ChunkStoreError> {
+        self.sources
+            .iter()
+            .map(|source| read_directory(source, compression, O::TAG))
             .collect()
     }
 }
@@ -213,17 +230,12 @@ impl<O: RecordOrder> SortPartitionReader<O> {
     ) -> Result<Self, ChunkStoreError> {
         let mut chunk_readers = Vec::with_capacity(slices.len());
         for slice in slices {
-            let mut reader =
-                ChunkReader::open_source(&slice.source, compression, slice.tile_range, O::TAG)?;
-            if slice.skip_records > 0 {
-                reader.skip_records(slice.skip_records)?;
-            }
-            // Compressed sources start at the frame boundary and discard
-            // records before the piece; uncompressed slices seek to the first
-            // record and carry a narrowed section count.
-            reader.tile_range = tile_range;
-            reader.remaining = slice.take_records;
-            chunk_readers.push(reader);
+            chunk_readers.push(ChunkReader::open_slice(
+                slice,
+                compression,
+                tile_range,
+                O::TAG,
+            )?);
         }
         Ok(Self {
             inner: PartitionMergeReader::from_chunk_readers(chunk_readers)?,
@@ -260,7 +272,7 @@ impl<O: RecordOrder> SortPartitionReader<O> {
 /// persisted outside the files indexes them.
 /// Unpartitioned names and incompatible split zooms are rejected.
 pub struct SortReader<O: RecordOrder = ByteOrder> {
-    partitions: Vec<Vec<SortPartitionSource>>,
+    partitions: Vec<Vec<SectionSource>>,
     order: PhantomData<O>,
 }
 
@@ -315,35 +327,35 @@ impl<O: RecordOrder> SortReader<O> {
     ) -> Result<Self, ChunkStoreError> {
         let mut partitions = vec![Vec::new(); SORT_PARTITIONS];
         for path in chunk_paths {
-            match parse_chunk_filename(path)?.map(|(_, kind)| kind) {
-                Some(ChunkFileKind::Partition(partition)) => {
-                    // Preserve eager validation of the whole-file count prefix.
-                    let _ = ChunkReader::open(path, compression, O::TAG)?;
-                    let byte_extent = fs::metadata(path)
-                        .map_err(ChunkStoreError::open)?
-                        .len()
-                        .saturating_sub(if compression == ChunkCompression::None {
-                            WHOLE_CHUNK_HEADER_LEN
-                        } else {
-                            MAGIC_LEN
-                        });
-                    partitions[partition]
-                        .push(SortPartitionSource::whole(path.clone(), byte_extent));
-                }
-                Some(ChunkFileKind::Multi) => {
-                    for section in read_multi_chunk_sections(path, compression, O::TAG)? {
-                        if section.count > 0 {
-                            partitions[section.partition]
-                                .push(SortPartitionSource::section(path.clone(), section));
-                        }
-                    }
-                }
-                None => {
-                    return Err(ChunkStoreError::new(
-                        ChunkStoreErrorKind::Stale,
-                        format!("sort chunk requires a partition suffix: {}", path.display()),
-                    ));
-                }
+            let kind = parse_chunk_filename(path)?.map(|(_, kind)| kind);
+            let Some(kind) = kind else {
+                return Err(ChunkStoreError::new(
+                    ChunkStoreErrorKind::Stale,
+                    format!("sort chunk requires a partition suffix: {}", path.display()),
+                ));
+            };
+            let sections = read_sections(path, compression, O::TAG)?;
+            if let ChunkFileKind::Partition(partition) = kind
+                && !matches!(sections.as_slice(), [only] if only.partition == partition)
+            {
+                return Err(ChunkStoreError::new(
+                    ChunkStoreErrorKind::Corrupt,
+                    format!(
+                        "sort chunk {} is named for partition {partition} but holds {} sections{}",
+                        path.display(),
+                        sections.len(),
+                        sections
+                            .first()
+                            .map(|first| format!(", the first of partition {}", first.partition))
+                            .unwrap_or_default()
+                    ),
+                ));
+            }
+            for section in sections {
+                partitions[section.partition].push(SectionSource {
+                    path: path.clone(),
+                    section,
+                });
             }
         }
         Ok(Self {
@@ -783,15 +795,18 @@ mod tests {
             .1
             .clone();
         let good = fs::read(&path).expect("sort test operation");
-        // Table: magic (8), section count (4), then per section partition
-        // (4), record count (4), offset (8).
-        // Each corruption overwrites bytes at an offset.
+        // Table: magic (8), section count (4), then 48-byte entries:
+        // partition (4), records (4), record bytes (8), data offset (8),
+        // data end (8), directory offset (8), directory entries (4),
+        // reserved (4). Each corruption overwrites bytes at an offset.
         let corruptions = [
             ("sections exceed", 8, u32::MAX.to_le_bytes().to_vec()),
-            ("follows partition", 28, good[12..16].to_vec()),
-            ("does not follow offset", 36, good[20..28].to_vec()),
-            ("header ends", 20, 0u64.to_le_bytes().to_vec()),
+            ("follows partition", 60, good[12..16].to_vec()),
+            ("data at", 76, good[28..36].to_vec()),
+            ("data at 0, expected", 28, 0u64.to_le_bytes().to_vec()),
             ("zero records", 16, 0u32.to_le_bytes().to_vec()),
+            ("directory at", 44, 0u64.to_le_bytes().to_vec()),
+            ("directory has", 52, 0u32.to_le_bytes().to_vec()),
         ];
         assert!(
             SortReader::<ByteOrder>::from_dir(dir.path(), Some(1), ChunkCompression::None).is_ok()
@@ -849,8 +864,8 @@ mod tests {
         assert_eq!(partitions.len(), 2);
         assert_eq!(partitions[0].index, p0);
         assert_eq!(partitions[1].index, p1);
-        assert!(partitions[0].sources[0].section.is_some());
-        assert!(partitions[1].sources[0].section.is_some());
+        assert_eq!(partitions[0].sources[0].section.partition, p0);
+        assert_eq!(partitions[1].sources[0].section.partition, p1);
 
         let mut part0 =
             SortPartitionReader::<ByteOrder>::open(&partitions[0], ChunkCompression::None)

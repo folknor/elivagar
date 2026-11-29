@@ -72,6 +72,30 @@ part of the same decision.
 
 ---
 
+# Assemble
+
+## BUG-081 - A piece cut inside an artifact ocean run can break split-unsplit byte identity
+
+Source reading during the sort chunk directory landing, raised by the spar
+partner and not reproduced. `reference/cli.md` promises output
+byte-identical split or unsplit (`ELIVAGAR_ASSEMBLE_SPLIT_TARGET` row). Hot
+partition pieces plan artifact gaps per piece (`plan_artifact_items` in
+`pipeline/assemble/artifact.rs`), so an artifact run spanning a piece cut
+reaches `PmtilesWriter::add_run` as two calls where the unsplit reader makes
+one. Past the dedup cap, `add_run` on a payload the index lacks writes the
+blob again instead of referencing it, so the split archive stores it twice;
+whether the directory run entries also differ below the cap (two adjacent
+runs at one offset) was not checked. Every address still decodes the same
+tile. Exposure widened with the landing: the split trigger now counts
+decoded bytes under `--compress-sort-chunks`, so compressed runs split
+partitions they used to leave whole. To check: a fixture with a cut through
+an artifact run and a full dedup index, comparing archives with
+`regress --raw-exact` plus `inspect` section layout. Fix shape: coalesce
+contiguous fragments of one artifact run on the ordered writer side before
+`add_run`, preserving the boundaries the unsplit path produces.
+
+---
+
 # Emission and lines
 
 ---

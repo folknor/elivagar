@@ -412,46 +412,35 @@ clipping, fanout caps, ring-cap partitioning, antimeridian handling). The
 backlog parks items 20, 21 and 24 (tile-owned polygon output, OSM polygon
 feature planner, delaying multi-zoom fanout), which overlap this.
 
-## PERF-012 - Partition-sized streams force an assemble prescan and compressed prefix replay
+## PERF-012 - The partition merge itself, after the chunk directory landing
 
-Storage rewrite; independent of PERF-010 if sorted runs stay. Reported by
-the sort and assemble-schedule hunters.
+Narrowed. Reported by the sort and assemble-schedule hunters. The storage
+half landed: every chunk file has one sectioned layout whose sections carry
+a directory over the partition's fixed 4096-bucket grid (exact decoded
+bytes, records and seek points per populated bucket), and compressed
+sections are inline-headed frames closing at a bucket edge past 256 KiB.
+Hot-partition planning reads directories only, with no record scan; a
+compressed piece replays less than one frame instead of its section prefix;
+the split trigger and piece sizes are both decoded bytes under every codec;
+readers are bounded to their extent beneath the buffer; exhausted merge
+sources drop reader and buffers at once; the writer patches its tables
+without asking the `BufWriter` for its position. Piece readers validate
+every directory entry they are routed by, and frame termination (the LZ4
+EndMark included) is checked by whichever reader consumes a frame's last
+record (`sort/format.rs` module doc).
 
-`plan_pieces` (`assemble/schedule.rs`) scans every source of a hot partition
-for bucket boundaries before any assembly worker starts, and discarded
-payloads still go through `io::copy` into a sink
-(`next_header_discard_payload`), so plain chunks are read in full rather than
-seeked past. Compressed pieces keep the frame start and a record count to
-skip (`SourceSeek::slice`, `open_slices`); each piece restarts the decoder and
-decompresses its whole prefix again, roughly (q+1)/2 section volumes for q
-equal pieces plus the planning scan. The merge-byte counter excludes scanned
-and skipped records. Compressed multi-partition writing calls
-`stream_position()` before every section, forcing the `BufWriter` through, and
-builds a fresh frame encoder per section, so the 1 MiB buffer does not
-coalesce small sections. Each source has a 256 KiB `BufReader` whose reads are
-not bounded by the section extent, so small sections read neighbours' bytes,
-and reader memory grows with fan-in. Exhausted sources keep their readers and
-high-water payload buffers until the partition reader drops.
+Refused from the original redesign: blocks cut at arbitrary record
+boundaries with first/last tile bounds. Sources then share no seek points,
+so a cut needs a mid-block stop by decoded key, which leaves no single
+validation owner for a block's records; shared bucket edges are the cut
+points instead, and the 32-piece ceiling stays.
 
-Redesign. Write a block directory while serializing: compressed and
-uncompressed lengths, record counts, first/last keys and tile bounds,
-independent restart points, tile-respecting boundaries with explicit handling
-for tiles larger than a block, plus uncompressed work estimates. Assembly picks
-task boundaries from metadata and starts merging at once, balancing by record
-count and uncompressed volume (compressed size and fixed Hilbert buckets with
-a 32-piece ceiling are weak proxies). Exact block-range reads through shared
-handles; compression and decode as block tasks. The assemble hunter notes
-there is no materialized final merged stream to delete; the merge already
-happens in assemble, so the useful fusion is merge consumption with tile
-construction (PERF-014). Codec choice is secondary to framing and indexing.
-Risks: smaller blocks compress worse; index overhead; too-fine tasks
-reinitialize heaps and cursors; excessive I/O concurrency.
-
-Local steps if runs stay (sort hunter): loser tree, cached comparison
-prefixes, winner-run draining, a direct single-source path; seek past plain
-payloads; bound section reads; release exhausted sources; 16-byte arena
-descriptors (page-local u32 offset and length together); radix sort for large
-batches.
+Residue, unmeasured: the merge loop (loser tree, cached comparison
+prefixes, winner-run draining, a direct single-source path), 16-byte arena
+descriptors (page-local u32 offset and length together), radix sort for
+large spill batches, and block-level decode tasks through shared handles,
+which belong with merge-into-tile fusion (PERF-014). No host tilegen block
+sets `compress_sort_chunks`, so the compressed path has no bench cell.
 
 ## PERF-047 - MLT runs compute the whole ocean because the artifact is MVT-only
 

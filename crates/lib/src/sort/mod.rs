@@ -5,7 +5,9 @@
 //! `PARTITION_SPLIT_Z` (z7), each partition covers one z7 Hilbert prefix
 //! within its zoom. Below z7, each tile is its own partition. Chunk
 //! sections are uncompressed by default. `--compress-sort-chunks` selects
-//! LZ4 or Snappy.
+//! LZ4 or Snappy. Each section carries a bucket directory, so assembly
+//! splits a hot partition into pieces from metadata alone; the file layout
+//! is documented in `format.rs`.
 //!
 //! [`SortReader`] prepares the partition source table from the chunk headers.
 //! Assembly opens [`SortPartitionReader`]s lazily and does a k-way merge per
@@ -255,7 +257,7 @@ mod write;
 
 use crate::tiling::{MAX_ZOOM, ZOOM_COUNT};
 pub use format::ChunkCompression;
-pub(crate) use format::{SortSourceSlice, SourcePosition, SourceSeek};
+pub(crate) use format::{BucketGeometry, SectionDirectory, SortSourceSlice};
 use key::{
     PARTITION_SPLIT_Z, partition_next_key, record_cmp, sort_payload_records_total,
     sort_records_total,
