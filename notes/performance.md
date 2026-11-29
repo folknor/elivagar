@@ -1115,14 +1115,3 @@ node worker. `relation_tags` (`pipeline/relations.rs`) collects into a
 `SmallVec` with 16 inline slots, so only relations with more tags allocate,
 once in the prepass and again in `prepare_relation`. How often that happens
 is unmeasured; thread a reused buffer through only if a profile shows it.
-
-## PERF-037 - Node cache swaps 2 KiB entries by value
-
-Local, potentially substantial on the raw path. Reported by the
-node-way-resolution hunter. `CacheEntry` holds an inline 2,048-byte coordinate
-array and promotion and replacement swap whole entries (`node_index.rs`),
-despite comments describing pointer swaps; the swap-to-front policy also is
-not true LRU (replacement moves the previous front into the next eviction
-slot). Keep recency in small slot indices. Separately,
-`count_bits_before` sums bytes; word-wise rank with small prefixes is
-cheaper.

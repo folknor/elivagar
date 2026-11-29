@@ -374,16 +374,22 @@ fn test_bit(mask: &[u8; BITMASK_BYTES], pos: u8) -> bool {
 
 /// Count set bits before position `pos` in a 256-bit mask.
 /// This gives the index into the packed array for the element at `pos`.
+///
+/// Word-wise: bit `p` lives at byte `p / 8`, bit `p % 8`, which is bit
+/// `p % 64` of the little-endian u64 at word `p / 64` on any host, so the
+/// rank is the popcount of the whole words below plus the masked partial
+/// word - at most four popcounts instead of up to 32.
 #[inline]
+#[allow(clippy::unwrap_used)]
 fn count_bits_before(mask: &[u8; BITMASK_BYTES], pos: u8) -> usize {
-    let byte_idx = pos as usize / 8;
-    let bit_idx = pos % 8;
-    let full: usize = mask[..byte_idx]
-        .iter()
-        .map(|b| b.count_ones() as usize)
-        .sum();
-    let partial = (mask[byte_idx] & ((1u8 << bit_idx) - 1)).count_ones() as usize;
-    full + partial
+    let word = |w: usize| u64::from_le_bytes(mask[w * 8..w * 8 + 8].try_into().unwrap());
+    let word_idx = pos as usize / 64;
+    let mut total = 0u32;
+    for w in 0..word_idx {
+        total += word(w).count_ones();
+    }
+    total += (word(word_idx) & ((1u64 << (pos % 64)) - 1)).count_ones();
+    total as usize
 }
 
 /// Count total set bits in a 256-bit mask.
@@ -537,7 +543,7 @@ mod codec {
     /// For raw: sequential (i32, i32) pairs.
     ///
     /// This is the dominant cost in the PBF read phase. On Denmark (dm6):
-    ///   ~24M calls, 820ns avg, ~20s cumulative (with 4-entry LRU cache).
+    ///   ~24M calls, 820ns avg, ~20s cumulative (measured with a 4-entry cache).
     ///   The 270 MB blob doesn't fit in L2 cache, so each miss fetches from DRAM.
     ///   Synthetic benchmarks show 25ns/call (L1-hot) - NOT representative.
     ///   Compute optimizations (accumulator unpacking, etc.) don't help because
@@ -632,7 +638,8 @@ struct ChunkRef<'a> {
 ///
 /// Linear scan through variable-length chunks. Tried adding an offset table
 /// (pre-computed byte offsets per chunk) to make this O(1) - reverted because
-/// cache hit rate is ~76%, so this function only runs on ~24% of lookups,
+/// the cache hit rate measured then was ~76% (under the old swap policy,
+/// which effectively held two chunks), so this ran on ~24% of lookups,
 /// and Denmark averages ~7 chunks/group so the scan is short anyway.
 #[hotpath::measure]
 #[allow(clippy::unwrap_used)]
@@ -666,67 +673,63 @@ fn find_chunk_in_blob(data: &[u8], chunk_idx: usize) -> ChunkRef<'_> {
 // Lookup functions
 // ---------------------------------------------------------------------------
 
-/// Single cache entry: one decompressed chunk.
-struct CacheEntry {
+/// Identity of one cached chunk. `reader_id` keeps readers apart because the
+/// cache is thread-local and outlives any one reader; `chunk_id` is the raw
+/// chunk number within the group (finalized groups are immutable), so a hit
+/// never needs the group-level rank.
+#[derive(Clone, Copy)]
+struct CacheKey {
     reader_id: u64,
     group_id: usize,
-    chunk_idx: usize,
-    node_mask: [u8; BITMASK_BYTES],
-    coords: [LatLonE7; NODES_PER_CHUNK],
-    count: u16, // 0 = empty
+    chunk_id: u8,
+    valid: bool,
 }
 
-impl CacheEntry {
-    fn new() -> Self {
-        CacheEntry {
-            reader_id: 0,
-            group_id: usize::MAX,
-            chunk_idx: usize::MAX,
-            node_mask: [0u8; BITMASK_BYTES],
-            coords: [LatLonE7::new(0, 0); NODES_PER_CHUNK],
-            count: 0,
-        }
-    }
-}
-
-/// Thread-local decompression cache with LRU eviction.
-///
-/// Started with 1 entry - ways that span 2 nearby chunks caused constant
-/// eviction (ping-ponging). 4 entries cut decompress_chunk calls by 17%
-/// (28.7M→23.8M on Denmark) and avg latency by 42% (1.41µs→820ns).
-/// Total decompress_chunk time: 40.4s→19.5s (-52%). PBF phase -800ms.
-///
-/// 8 entries improves hit rate for larger ways (20+ nodes spanning 5+ chunks)
-/// and inter-way cross-pollination within PBF blocks. Memory cost: ~17 KB/thread.
-///
-/// LRU policy: on hit, swap entry to front; on miss, evict last entry.
-/// `entries.swap()` avoids memcpy of the large coords arrays.
 const CACHE_ENTRIES: usize = 8;
 
+/// Thread-local decompression cache, true LRU over successful lookups.
+///
+/// Decompressed coordinates live in fixed slots and never move; recency is
+/// kept in `order`, a list of slot indices from most to least recently used.
+/// A hit rotates its index to the front, a miss decodes into the slot named
+/// last and rotates it to the front. Keys and masks sit apart from the 2 KiB
+/// coordinate arrays so the hit scan touches only them.
+///
+/// Before this layout the entries were swapped by value (each swap moved two
+/// whole coordinate arrays), and because a miss swapped slot 0 with the last
+/// slot and refilled slot 0, only those two slots were ever populated: the
+/// eight-entry cache behaved as a two-entry one.
+///
+/// Sizing history: 1 entry ping-ponged on ways spanning two nearby chunks;
+/// 4 entries cut decompress_chunk calls by 17% on Denmark.
 struct DecompressCache {
-    entries: [CacheEntry; CACHE_ENTRIES],
+    keys: [CacheKey; CACHE_ENTRIES],
+    masks: [[u8; BITMASK_BYTES]; CACHE_ENTRIES],
+    order: [u8; CACHE_ENTRIES],
+    coords: [[LatLonE7; NODES_PER_CHUNK]; CACHE_ENTRIES],
 }
 
 impl DecompressCache {
+    #[allow(clippy::cast_possible_truncation)]
     fn new() -> Self {
         DecompressCache {
-            entries: [
-                CacheEntry::new(),
-                CacheEntry::new(),
-                CacheEntry::new(),
-                CacheEntry::new(),
-                CacheEntry::new(),
-                CacheEntry::new(),
-                CacheEntry::new(),
-                CacheEntry::new(),
-            ],
+            keys: [CacheKey {
+                reader_id: 0,
+                group_id: usize::MAX,
+                chunk_id: 0,
+                valid: false,
+            }; CACHE_ENTRIES],
+            masks: [[0u8; BITMASK_BYTES]; CACHE_ENTRIES],
+            order: std::array::from_fn(|i| i as u8),
+            coords: [[LatLonE7::new(0, 0); NODES_PER_CHUNK]; CACHE_ENTRIES],
         }
     }
 }
 
 // UnsafeCell instead of RefCell: eliminates runtime borrow-check overhead on every
 // cache access (~48M calls on Denmark). Measured -3.1% on synthetic way-like lookups.
-// SAFETY: thread_local! guarantees single-threaded access - no concurrent borrows.
+// SAFETY: thread_local! rules out cross-thread access, and the one borrow site
+// (get_from_group_cached) never re-enters the cache while its borrow is live.
 thread_local! {
     static DECOMPRESS_CACHE: UnsafeCell<DecompressCache> = UnsafeCell::new(DecompressCache::new());
 }
@@ -747,56 +750,61 @@ fn get_from_group_cached(
     if !test_bit(&group.chunk_mask, chunk_id) {
         return None;
     }
-    let chunk_idx = count_bits_before(&group.chunk_mask, chunk_id);
 
-    // SAFETY: thread_local! guarantees single-threaded access - no concurrent borrows possible.
+    // SAFETY: thread-local, and nothing below re-enters DECOMPRESS_CACHE.
     DECOMPRESS_CACHE.with(|cell| {
         let cache = unsafe { &mut *cell.get() };
 
-        // Search cache entries for a hit
-        for i in 0..CACHE_ENTRIES {
-            let entry = &cache.entries[i];
-            if entry.reader_id == reader_id
-                && entry.group_id == group_id
-                && entry.chunk_idx == chunk_idx
-                && entry.count != 0
+        // Search in recency order: the hottest chunk is checked first.
+        for pos in 0..CACHE_ENTRIES {
+            let slot = cache.order[pos] as usize;
+            let key = &cache.keys[slot];
+            if key.valid
+                && key.reader_id == reader_id
+                && key.group_id == group_id
+                && key.chunk_id == chunk_id
             {
-                if !test_bit(&entry.node_mask, node_in_chunk) {
+                let mask = &cache.masks[slot];
+                // An absent node leaves recency untouched.
+                if !test_bit(mask, node_in_chunk) {
                     return None;
                 }
-                let node_idx = count_bits_before(&entry.node_mask, node_in_chunk);
-                let result = entry.coords[node_idx];
-                // LRU promote: swap hit entry to front (no memcpy of large coords arrays)
-                if i > 0 {
-                    cache.entries.swap(0, i);
+                let result = cache.coords[slot][count_bits_before(mask, node_in_chunk)];
+                if pos > 0 {
+                    cache.order[..=pos].rotate_right(1);
                 }
                 return Some(result);
             }
         }
 
-        // Cache miss - scan blob, decompress, evict LRU (last) entry
+        // Miss: locate the chunk; an absent node evicts nothing.
+        let chunk_idx = count_bits_before(&group.chunk_mask, chunk_id);
         let chunk = find_chunk_in_blob(&group.data, chunk_idx);
         if !test_bit(chunk.node_mask, node_in_chunk) {
             return None;
         }
         let node_idx = count_bits_before(chunk.node_mask, node_in_chunk);
 
-        // Evict last entry: swap it to front, then overwrite
-        cache.entries.swap(0, CACHE_ENTRIES - 1);
-        let entry = &mut cache.entries[0];
+        // Decode into the least recently used slot. Invalidate it first so a
+        // panic mid-decode cannot leave the old key over a half-written payload.
+        let slot = cache.order[CACHE_ENTRIES - 1] as usize;
+        cache.keys[slot].valid = false;
         let count = count_set_bits(chunk.node_mask);
         decompress_chunk(
             count as usize,
             chunk.compressed,
             chunk.packed,
-            &mut entry.coords,
+            &mut cache.coords[slot],
         );
-        entry.node_mask = *chunk.node_mask;
-        entry.reader_id = reader_id;
-        entry.group_id = group_id;
-        entry.chunk_idx = chunk_idx;
-        entry.count = count;
-        Some(entry.coords[node_idx])
+        cache.masks[slot] = *chunk.node_mask;
+        cache.keys[slot] = CacheKey {
+            reader_id,
+            group_id,
+            chunk_id,
+            valid: true,
+        };
+        cache.order.rotate_right(1);
+        Some(cache.coords[slot][node_idx])
     })
 }
 
@@ -1464,6 +1472,90 @@ mod tests {
         assert_eq!(count_bits_before(&mask, 0), 0);
         assert_eq!(count_bits_before(&mask, 128), 128);
         assert_eq!(count_bits_before(&mask, 255), 255);
+    }
+
+    #[test]
+    fn bitmask_count_before_matches_bytewise_rank() {
+        let mut state = 0x1234_5678_9ABC_DEF0_u64;
+        for _ in 0..64 {
+            let mut mask = [0u8; BITMASK_BYTES];
+            for b in &mut mask {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                *b = state.to_le_bytes()[7];
+            }
+            let mut expected = 0usize;
+            for pos in 0..=255u8 {
+                assert_eq!(count_bits_before(&mask, pos), expected, "pos {pos}");
+                if test_bit(&mask, pos) {
+                    expected += 1;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sorted_reader_cache_is_lru_over_all_slots() {
+        // Twelve sparse chunks across two groups; node 2k+1 is absent in each.
+        #[allow(clippy::cast_possible_wrap)]
+        let chunk_base = |c: u64| ((c / 6) * NODES_PER_GROUP + (c % 6) * 256) as i64;
+        let mut store = SortedNodeStore::new();
+        for c in 0..12u64 {
+            for k in 0..4i64 {
+                let id = chunk_base(c) + 2 * k;
+                #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+                store.put(id, id as i32, -(id as i32)).unwrap();
+            }
+        }
+        let reader = store.into_reader();
+        let present = |c: u64, k: i64| {
+            let id = chunk_base(c) + 2 * k;
+            #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
+            let want = Some((id as i32, -(id as i32)));
+            assert_eq!(reader.get(id), want, "chunk {c} node {k}");
+        };
+        let absent = |c: u64| assert_eq!(reader.get(chunk_base(c) + 1), None, "chunk {c}");
+        let check = |c: u64, k: i64| {
+            present(c, k);
+            absent(c);
+        };
+
+        for c in 0..CACHE_ENTRIES as u64 {
+            present(c, 0);
+        }
+        DECOMPRESS_CACHE.with(|cell| {
+            // SAFETY: test thread, no other borrow live.
+            let cache = unsafe { &*cell.get() };
+            assert!(cache.keys.iter().all(|k| k.valid), "all slots populated");
+        });
+        let cached = |c: u64| {
+            #[allow(clippy::cast_possible_truncation)]
+            let (group_id, chunk_id) = ((c / 6) as usize, (c % 6) as u8);
+            DECOMPRESS_CACHE.with(|cell| {
+                // SAFETY: test thread, no other borrow live.
+                let cache = unsafe { &*cell.get() };
+                cache
+                    .keys
+                    .iter()
+                    .any(|k| k.valid && k.group_id == group_id && k.chunk_id == chunk_id)
+            })
+        };
+        // Absent probes neither promote (LRU chunk 0) nor fill (uncached 9).
+        absent(0);
+        absent(9);
+        present(8, 0);
+        assert!(!cached(0) && !cached(9) && cached(1) && cached(8));
+        // Touch the now-oldest chunk 1; the next miss must evict chunk 2.
+        present(1, 1);
+        present(9, 0);
+        assert!(cached(1) && cached(9) && !cached(2));
+        for round in 0..3u64 {
+            for c in 0..12u64 {
+                #[allow(clippy::cast_possible_wrap)]
+                check((c * 5 + round) % 12, ((c + round) % 4) as i64);
+            }
+        }
     }
 
     // --- FOR codec property tests ---
