@@ -4,7 +4,6 @@
 //! all leave through the spill coalescer, and a drain thread owns the way
 //! index and the merged record tally for the duration.
 
-use rustc_hash::FxHashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
@@ -28,7 +27,7 @@ use super::super::stats::{FanoutStats, MissingRefStatsAtomic};
 use super::extent::CoordinateExtent;
 use super::input::{BlockKind, WayBlock, WayMembers, foreign_element_error};
 use super::plans::{
-    MembersForBlock, PinSource, WayPlan, build_way_plans, estimate_way_plans_bytes,
+    BlockPins, BlockWayPlans, MembersForBlock, PinSource, WayPlan, build_way_plans,
     fill_mask_from_pin_bitmap,
 };
 
@@ -326,7 +325,7 @@ fn run_way_task(
         WayMembers::Injected(members) => MembersForBlock::Bitmap(members.bitmap()),
         WayMembers::Plan(needed_ways) => MembersForBlock::Set(needed_ways),
     };
-    let (plans, marked, location_extent) = build_way_plans(
+    let built = build_way_plans(
         &way_block.block,
         &members,
         cfg.pin_source,
@@ -335,11 +334,17 @@ fn run_way_task(
     drop(plan_busy);
     cfg.counters
         .ways
-        .fetch_add(plans.len() as u64, Ordering::Relaxed);
+        .fetch_add(built.plans.len() as u64, Ordering::Relaxed);
     cfg.counters
         .members_marked
-        .fetch_add(marked, Ordering::Relaxed);
-    ticket.add(estimate_way_plans_bytes(&plans));
+        .fetch_add(built.marked, Ordering::Relaxed);
+    ticket.add(built.estimate_bytes());
+    let BlockWayPlans {
+        plans,
+        location_extent,
+        pins,
+        ..
+    } = built;
 
     let ctx = WayCtx {
         node_reader: cfg.node_reader.as_deref(),
@@ -347,7 +352,7 @@ fn run_way_task(
         missing_ref_stats: &cfg.missing_ref_stats,
         fanout_caps: &cfg.fanout_caps,
         polygon_simplify_factor: cfg.polygon_simplify_factor,
-        pins: cfg.pin_source,
+        pins: &pins,
         boundary_way_meta: &cfg.boundary_way_meta,
     };
     let mut acc = WayAcc::new(&cfg.spill, acc_flush_bytes);
@@ -401,6 +406,7 @@ fn run_way_task(
     // sort_writer pushes - measured on germany locations: 12.3 GB of records
     // through one thread, 141s of tasks blocked on way_result_send behind it.
     drop(plans);
+    drop(pins);
     drop(tag_buf);
     drop(way_block);
     let result = acc.finish();
@@ -510,7 +516,7 @@ pub(super) struct WayCtx<'a> {
     pub(super) missing_ref_stats: &'a MissingRefStatsAtomic,
     pub(super) fanout_caps: &'a [Option<std::num::NonZeroU32>; shortbread::Layer::count()],
     pub(super) polygon_simplify_factor: f64,
-    pub(super) pins: PinSource,
+    pub(super) pins: &'a BlockPins,
     pub(super) boundary_way_meta: &'a BoundaryWayMeta,
 }
 
@@ -705,7 +711,7 @@ fn process_planned_way_into<'block>(
     let osm_id = way_id as u64;
     let mut preserve_vertex_mask: Vec<bool> = vec![false; coords_e7.len()];
     match ctx.pins {
-        PinSource::Injected => {
+        BlockPins::Injected => {
             // Not input-reachable, so a release assert rather than a
             // refusal: injected pins require LocationsOnWays
             // (`detect_injected_features`), so there is no node reader and
@@ -728,25 +734,17 @@ fn process_planned_way_into<'block>(
                 fill_mask_from_pin_bitmap(bitmap, &mut preserve_vertex_mask);
             }
         }
-        PinSource::BlockLocal if !plan.preserve_node_refs.is_empty() => {
-            const PRESERVE_LINEAR_SCAN_MAX: usize = 8;
-            if plan.preserve_node_refs.len() <= PRESERVE_LINEAR_SCAN_MAX {
-                for (i, node_id) in resolved_node_refs.iter().enumerate() {
-                    if plan.preserve_node_refs.contains(node_id) {
-                        preserve_vertex_mask[i] = true;
-                    }
-                }
-            } else {
-                let preserve_nodes: FxHashSet<i64> =
-                    plan.preserve_node_refs.iter().copied().collect();
-                for (i, node_id) in resolved_node_refs.iter().enumerate() {
-                    if preserve_nodes.contains(node_id) {
-                        preserve_vertex_mask[i] = true;
-                    }
-                }
+        // Membership by id in the block's shared set is the per-way rule;
+        // see `BlockPins::BlockLocal`.
+        BlockPins::BlockLocal(shared) if !shared.is_empty() => {
+            for (pinned, node_id) in preserve_vertex_mask
+                .iter_mut()
+                .zip(resolved_node_refs.iter())
+            {
+                *pinned = shared.contains(node_id);
             }
         }
-        PinSource::BlockLocal => {}
+        BlockPins::BlockLocal(_) => {}
     }
     #[allow(clippy::cast_possible_truncation)]
     let pins_marked = preserve_vertex_mask
@@ -765,7 +763,7 @@ fn process_planned_way_into<'block>(
     // Injected pins are global: a closed way start shared by another way
     // occurs twice outside closure positions and is pinned. Block-local
     // detection cannot vouch for it.
-    let mut line_start_required = is_closed && matches!(ctx.pins, PinSource::BlockLocal);
+    let mut line_start_required = is_closed && matches!(ctx.pins, BlockPins::BlockLocal(_));
     let mut crosses_seam = lift.crosses;
     let unrolled_points;
     let unrolled_pins;
@@ -1057,13 +1055,12 @@ mod spill_tests {
             missing_ref_stats: &MissingRefStatsAtomic::default(),
             fanout_caps: &[None; Layer::count()],
             polygon_simplify_factor: 1.0,
-            pins: PinSource::BlockLocal,
+            pins: &BlockPins::BlockLocal(rustc_hash::FxHashSet::default()),
             boundary_way_meta: &BoundaryWayMeta::default(),
         };
         let plan = WayPlan {
             way_id: WayId::new(7),
             node_refs: vec![1, 2],
-            preserve_node_refs: Vec::new(),
             is_member: true,
         };
 

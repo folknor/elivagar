@@ -1134,17 +1134,6 @@ node worker. `relation_tags` (`pipeline/relations.rs`) collects into a
 once in the prepass and again in `prepare_relation`. How often that happens
 is unmeasured; thread a reused buffer through only if a profile shows it.
 
-## PERF-045 - Block-local pin planning dedups shared refs with a linear scan
-
-Local, unmeasured. `preserve_refs_for_way` (`phase12/plans.rs`) builds each
-way's shared-node list for `PinSource::BlockLocal` and dedups it with
-`Vec::contains`, so a way with k shared nodes costs O(k^2) comparisons. k is
-bounded by the way's length, so typical ways are cheap; long ways with many
-junctions (coastlines, boundaries, long roads) pay the most. A per-way
-`FxHashSet`, or sorting and deduping the list once, removes it if it shows
-in a profile. Found by the PERF-038 scout; check how `ways.rs` consumes
-`preserve_node_refs` before changing its order.
-
 ## PERF-037 - Node cache swaps 2 KiB entries by value
 
 Local, potentially substantial on the raw path. Reported by the

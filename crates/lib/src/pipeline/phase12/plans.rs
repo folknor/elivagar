@@ -48,20 +48,56 @@ pub(super) fn fill_mask_from_pin_bitmap(bitmap: &[u8], mask: &mut [bool]) {
 pub(in crate::pipeline) struct WayPlan {
     pub(in crate::pipeline) way_id: WayId,
     pub(in crate::pipeline) node_refs: Vec<i64>,
-    pub(in crate::pipeline) preserve_node_refs: Vec<i64>,
     /// Whether this way is a member of a shortbread-matched multipolygon/
     /// boundary relation, resolved once at plan build from the bitmap or the
     /// relation plan's `needed_ways` set.
     pub(in crate::pipeline) is_member: bool,
 }
 
-pub(super) fn estimate_way_plans_bytes(plans: &[WayPlan]) -> usize {
-    plans
-        .iter()
-        .map(|p| {
-            std::mem::size_of::<WayPlan>() + p.node_refs.len() * 8 + p.preserve_node_refs.len() * 8
-        })
-        .sum()
+/// One block's DP pin input, built with its plans and held for the block.
+pub(in crate::pipeline) enum BlockPins {
+    /// Each way carries its own pin bitmap (Way field 20).
+    Injected,
+    /// The node ids occurring at least twice across the block's ways'
+    /// `shared_scan_slice`s. A vertex is pinned when its id is in the set.
+    ///
+    /// Membership by id over the whole block is exactly the per-way rule:
+    /// a way's resolved refs are a subsequence of its refs, and the id set
+    /// of its scan slice equals the id set of its refs (the slice drops only
+    /// a closed ring's closing ref, the same id as its first). So no per-way
+    /// list is built; an earlier per-way list deduped with a linear scan and
+    /// was then rebuilt into a hash set per long way, both only to answer
+    /// this membership.
+    BlockLocal(FxHashSet<i64>),
+}
+
+impl BlockPins {
+    /// Retained bytes, for the task's admission charge. Coarse on purpose:
+    /// 16 bytes per usable slot over-covers the table's i64 slots, control
+    /// bytes and spare buckets.
+    fn estimate_bytes(&self) -> usize {
+        match self {
+            Self::Injected => 0,
+            Self::BlockLocal(shared) => shared.capacity() * 16,
+        }
+    }
+}
+
+pub(in crate::pipeline) struct BlockWayPlans {
+    pub(in crate::pipeline) plans: Vec<WayPlan>,
+    pub(in crate::pipeline) marked: u64,
+    pub(in crate::pipeline) location_extent: CoordinateExtent,
+    pub(in crate::pipeline) pins: BlockPins,
+}
+
+impl BlockWayPlans {
+    pub(super) fn estimate_bytes(&self) -> usize {
+        self.plans
+            .iter()
+            .map(|p| std::mem::size_of::<WayPlan>() + p.node_refs.len() * 8)
+            .sum::<usize>()
+            + self.pins.estimate_bytes()
+    }
 }
 
 pub(in crate::pipeline) fn build_way_plans(
@@ -69,11 +105,11 @@ pub(in crate::pipeline) fn build_way_plans(
     members: &MembersForBlock<'_>,
     pins: PinSource,
     locations_on_ways: bool,
-) -> (Vec<WayPlan>, u64, CoordinateExtent) {
+) -> BlockWayPlans {
     let mut way_pos = 0usize;
     let mut marked = 0u64;
     let mut location_extent = CoordinateExtent::default();
-    let mut plans: Vec<WayPlan> = block
+    let plans: Vec<WayPlan> = block
         .elements()
         .filter_map(|element| {
             let Element::Way(way) = element else {
@@ -101,19 +137,25 @@ pub(in crate::pipeline) fn build_way_plans(
             Some(WayPlan {
                 way_id: WayId::new(way_id),
                 node_refs: way.refs().collect(),
-                preserve_node_refs: Vec::new(),
                 is_member,
             })
         })
         .collect();
 
-    if matches!(pins, PinSource::BlockLocal) {
-        let counts = shared_node_counts(plans.iter().map(|p| p.node_refs.as_slice()));
-        for plan in &mut plans {
-            plan.preserve_node_refs = preserve_refs_for_way(&plan.node_refs, &counts);
-        }
+    // Counted over every plan, before any tag, membership or coordinate
+    // filtering: a way the worker later skips still makes a junction.
+    let pins = match pins {
+        PinSource::Injected => BlockPins::Injected,
+        PinSource::BlockLocal => BlockPins::BlockLocal(shared_block_nodes(
+            plans.iter().map(|p| p.node_refs.as_slice()),
+        )),
+    };
+    BlockWayPlans {
+        plans,
+        marked,
+        location_extent,
+        pins,
     }
-    (plans, marked, location_extent)
 }
 
 /// The node refs of a way that participate in shared-junction detection.
@@ -135,8 +177,14 @@ fn shared_scan_slice(node_refs: &[i64]) -> &[i64] {
     }
 }
 
-/// Count block-local node-ref occurrences across every way's scan slice.
-fn shared_node_counts<'a>(ways: impl Iterator<Item = &'a [i64]>) -> FxHashMap<i64, u8> {
+/// The node ids occurring at least twice across the ways' scan slices.
+///
+/// This preserves common junction vertices during DP simplification without
+/// global topology indexing. Block-local detection catches most local road
+/// intersections because OSM PBF primitive blocks are spatially clustered.
+/// Limitation: cross-block shared nodes are intentionally not detected here.
+/// Occurrences count, so a non-closing ref repeated within one way pins too.
+fn shared_block_nodes<'a>(ways: impl Iterator<Item = &'a [i64]>) -> FxHashSet<i64> {
     let mut counts: FxHashMap<i64, u8> = FxHashMap::default();
     for refs in ways {
         for &node_id in shared_scan_slice(refs) {
@@ -146,57 +194,20 @@ fn shared_node_counts<'a>(ways: impl Iterator<Item = &'a [i64]>) -> FxHashMap<i6
                 .or_insert(1);
         }
     }
+    // A fresh set, not the count map retained: the map's table is sized for
+    // every distinct id of the block and would outlive this call.
     counts
-}
-
-/// Compute the preserve set for one way from block-local shared refs.
-fn preserve_refs_for_way(node_refs: &[i64], counts: &FxHashMap<i64, u8>) -> Vec<i64> {
-    let mut preserve: Vec<i64> = Vec::new();
-    for &node_id in shared_scan_slice(node_refs) {
-        let shared = counts.get(&node_id).is_some_and(|&c| c >= 2);
-        if shared && !preserve.contains(&node_id) {
-            preserve.push(node_id);
-        }
-    }
-    preserve
-}
-
-/// Legacy raw way fixture used by phase12 unit tests.
-#[cfg(test)]
-#[allow(dead_code)]
-pub(in crate::pipeline) struct RawWay {
-    pub(in crate::pipeline) way_id: i64,
-    pub(in crate::pipeline) node_refs: Vec<i64>,
-    pub(in crate::pipeline) preserve_node_refs: Vec<i64>,
-    pub(in crate::pipeline) coords_e7: Vec<(i32, i32)>,
-    pub(in crate::pipeline) tags: Vec<(String, String)>,
-}
-#[cfg(test)]
-const _: () = assert!(std::mem::size_of::<RawWay>() == 104);
-
-/// Mark node refs that occur at least twice across the ways of one block.
-///
-/// This preserves common junction vertices during DP simplification without global
-/// topology indexing. Block-local detection catches most local road intersections
-/// because OSM PBF primitive blocks are spatially clustered.
-/// Limitation: cross-block shared nodes are intentionally not detected here.
-///
-/// Delegates to the same `shared_node_counts` / `preserve_refs_for_way` helpers
-/// as the production `build_way_plans`, so this test wrapper cannot drift from
-/// the code path the pipeline actually runs.
-#[cfg(test)]
-pub(in crate::pipeline) fn annotate_block_shared_node_refs(raw_ways: &mut [RawWay]) {
-    let counts = shared_node_counts(raw_ways.iter().map(|w| w.node_refs.as_slice()));
-    for w in raw_ways.iter_mut() {
-        w.preserve_node_refs = preserve_refs_for_way(&w.node_refs, &counts);
-    }
+        .into_iter()
+        .filter(|&(_, c)| c >= 2)
+        .map(|(id, _)| id)
+        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        MembersForBlock, PinSource, RawWay, annotate_block_shared_node_refs, build_way_plans,
-        fill_mask_from_pin_bitmap, member_bit,
+        BlockPins, MembersForBlock, PinSource, build_way_plans, fill_mask_from_pin_bitmap,
+        member_bit, shared_block_nodes,
     };
     use crate::test_support::way_block_for_members;
 
@@ -229,32 +240,41 @@ mod tests {
     #[test]
     fn build_way_plans_bitmap_arm_marks_positionally() {
         let three = way_block_for_members(&[10, 11, 12]);
-        let (plans, marked, extent) = build_way_plans(
+        let built = build_way_plans(
             &three,
             &MembersForBlock::Bitmap(&[0x05]),
             PinSource::BlockLocal,
             true,
         );
-        assert_eq!(marked, 2);
+        assert_eq!(built.marked, 2);
+        let extent = built.location_extent;
         assert_eq!(extent.min_lat_e7, 590_000_000);
         assert_eq!(extent.max_lat_e7, 590_000_100);
         assert_eq!(extent.min_lon_e7, 100_000_000);
         assert_eq!(extent.max_lon_e7, 100_000_100);
         assert_eq!(
-            plans.iter().map(|plan| plan.is_member).collect::<Vec<_>>(),
+            built
+                .plans
+                .iter()
+                .map(|plan| plan.is_member)
+                .collect::<Vec<_>>(),
             [true, false, true]
         );
 
         let nine = way_block_for_members(&(1..=9).collect::<Vec<_>>());
-        let (plans, marked, _) = build_way_plans(
+        let built = build_way_plans(
             &nine,
             &MembersForBlock::Bitmap(&[0, 1]),
             PinSource::BlockLocal,
             true,
         );
-        assert_eq!(marked, 1);
+        assert_eq!(built.marked, 1);
         assert_eq!(
-            plans.iter().map(|plan| plan.is_member).collect::<Vec<_>>(),
+            built
+                .plans
+                .iter()
+                .map(|plan| plan.is_member)
+                .collect::<Vec<_>>(),
             [false, false, false, false, false, false, false, false, true]
         );
     }
@@ -263,128 +283,73 @@ mod tests {
     fn bitmap_and_set_arms_agree() {
         let block = way_block_for_members(&[10, 11, 12]);
         let expected: rustc_hash::FxHashSet<i64> = [11].into_iter().collect();
-        let (bitmap, _, _) = build_way_plans(
+        let bitmap = build_way_plans(
             &block,
             &MembersForBlock::Bitmap(&[0x02]),
             PinSource::BlockLocal,
             true,
         );
-        let (set, _, _) = build_way_plans(
+        let set = build_way_plans(
             &block,
             &MembersForBlock::Set(&expected),
             PinSource::BlockLocal,
             true,
         );
         assert_eq!(
-            bitmap.iter().map(|plan| plan.is_member).collect::<Vec<_>>(),
-            set.iter().map(|plan| plan.is_member).collect::<Vec<_>>()
-        );
-        assert_eq!(
             bitmap
+                .plans
                 .iter()
-                .map(|plan| &plan.preserve_node_refs)
+                .map(|plan| plan.is_member)
                 .collect::<Vec<_>>(),
-            set.iter()
-                .map(|plan| &plan.preserve_node_refs)
+            set.plans
+                .iter()
+                .map(|plan| plan.is_member)
                 .collect::<Vec<_>>()
         );
-    }
-
-    #[test]
-    fn block_shared_node_annotation_marks_only_shared_refs() {
-        let mut raw = vec![
-            RawWay {
-                way_id: 1,
-                node_refs: vec![10, 20, 30],
-                preserve_node_refs: Vec::new(),
-                coords_e7: Vec::new(),
-                tags: Vec::new(),
-            },
-            RawWay {
-                way_id: 2,
-                node_refs: vec![99, 20, 88],
-                preserve_node_refs: Vec::new(),
-                coords_e7: Vec::new(),
-                tags: Vec::new(),
-            },
-            RawWay {
-                way_id: 3,
-                // A two-ref connector counts: it pins the node it shares.
-                node_refs: vec![88, 777],
-                preserve_node_refs: Vec::new(),
-                coords_e7: Vec::new(),
-                tags: Vec::new(),
-            },
-        ];
-
-        annotate_block_shared_node_refs(&mut raw);
-
-        assert_eq!(raw[0].preserve_node_refs, vec![20]);
-        assert_eq!(raw[1].preserve_node_refs, vec![20, 88]);
-        assert_eq!(raw[2].preserve_node_refs, vec![88]);
-    }
-
-    #[test]
-    fn block_shared_node_annotation_marks_closed_ring_shared_vertices() {
-        let mut raw = vec![
-            RawWay {
-                way_id: 10,
-                node_refs: vec![1, 2, 3, 4, 1],
-                preserve_node_refs: Vec::new(),
-                coords_e7: Vec::new(),
-                tags: Vec::new(),
-            },
-            RawWay {
-                way_id: 11,
-                node_refs: vec![3, 4, 5, 6, 3],
-                preserve_node_refs: Vec::new(),
-                coords_e7: Vec::new(),
-                tags: Vec::new(),
-            },
-        ];
-
-        annotate_block_shared_node_refs(&mut raw);
-
-        assert_eq!(raw[0].preserve_node_refs, vec![3, 4]);
-        assert_eq!(raw[1].preserve_node_refs, vec![3, 4]);
-    }
-
-    #[test]
-    fn block_shared_node_annotation_does_not_detect_cross_block_junctions() {
-        let mut block_a = vec![RawWay {
-            way_id: 100,
-            node_refs: vec![1, 20, 2],
-            preserve_node_refs: Vec::new(),
-            coords_e7: Vec::new(),
-            tags: Vec::new(),
-        }];
-        let mut block_b = vec![RawWay {
-            way_id: 101,
-            node_refs: vec![3, 20, 4],
-            preserve_node_refs: Vec::new(),
-            coords_e7: Vec::new(),
-            tags: Vec::new(),
-        }];
-
-        annotate_block_shared_node_refs(&mut block_a);
-        annotate_block_shared_node_refs(&mut block_b);
-
-        assert!(
-            block_a[0].preserve_node_refs.is_empty(),
-            "cross-block shared interior junctions are intentionally not detected"
+        let (BlockPins::BlockLocal(a), BlockPins::BlockLocal(b)) = (&bitmap.pins, &set.pins) else {
+            panic!("block-local pin source must build a block-local set");
+        };
+        assert_eq!(a, b);
+        let injected = build_way_plans(
+            &block,
+            &MembersForBlock::Set(&expected),
+            PinSource::Injected,
+            true,
         );
-        assert!(
-            block_b[0].preserve_node_refs.is_empty(),
-            "cross-block shared interior junctions are intentionally not detected"
-        );
+        assert!(matches!(injected.pins, BlockPins::Injected));
+    }
 
-        let mut combined = vec![block_a.remove(0), block_b.remove(0)];
-        annotate_block_shared_node_refs(&mut combined);
+    fn shared(ways: &[&[i64]]) -> Vec<i64> {
+        let mut ids: Vec<i64> = shared_block_nodes(ways.iter().copied())
+            .into_iter()
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    #[test]
+    fn block_shared_nodes_are_the_refs_occurring_twice() {
+        // A two-ref connector counts: it pins the node it shares.
         assert_eq!(
-            combined[0].preserve_node_refs,
-            vec![20],
-            "same data in one block should detect the shared interior node"
+            shared(&[&[10, 20, 30], &[99, 20, 88], &[88, 777]]),
+            [20, 88]
         );
-        assert_eq!(combined[1].preserve_node_refs, vec![20]);
+        // A non-closing ref repeated within one way counts twice.
+        assert_eq!(shared(&[&[1, 2, 3, 2, 4]]), [2]);
+    }
+
+    #[test]
+    fn block_shared_nodes_skip_the_closing_ref_of_a_ring() {
+        assert!(shared(&[&[1, 2, 3, 4, 1]]).is_empty());
+        assert_eq!(shared(&[&[1, 2, 3, 4, 1], &[3, 4, 5, 6, 3]]), [3, 4]);
+        // Under four refs a first-equals-last way is no ring: both count.
+        assert_eq!(shared(&[&[1, 2, 1]]), [1]);
+    }
+
+    #[test]
+    fn block_shared_nodes_do_not_see_cross_block_junctions() {
+        assert!(shared(&[&[1, 20, 2]]).is_empty());
+        assert!(shared(&[&[3, 20, 4]]).is_empty());
+        assert_eq!(shared(&[&[1, 20, 2], &[3, 20, 4]]), [20]);
     }
 }
