@@ -247,15 +247,15 @@ fn compile_tile<'r>(
     let mut layers = [const { None }; LAYER_COUNT];
     let mut records = tile.features().peekable();
     let mut line_merge = LineMergeBuffers::default();
-    while let Some((layer, first)) = records.next() {
+    while let Some((layer, rank, first)) = records.next() {
         let same_layer = std::iter::from_fn(|| {
             records
-                .next_if(|&(next, _)| next == layer)
-                .map(|(_, data)| data)
+                .next_if(|&(next, _, _)| next == layer)
+                .map(|(_, rank, data)| (rank, data))
         });
-        let records = std::iter::once(first)
+        let records = std::iter::once((rank, first))
             .chain(same_layer)
-            .map(FeatureRecord::read_admitted);
+            .map(|(rank, data)| (rank, FeatureRecord::read_admitted(data)));
         let model =
             compile_layer(layer, records, tile.tile_id.zoom(), &mut line_merge).map_err(|err| {
                 let (z, x, y) = tile.tile_id.coord();
@@ -368,6 +368,7 @@ mod tests {
                 batch
                     .push_feature(
                         Layer::Boundaries,
+                        0,
                         &crate::wire_format::encode_feature_data_with_attrs(
                             1,
                             mvt::GeomType::LineString,
@@ -410,6 +411,7 @@ mod tests {
                 batch
                     .push_feature(
                         Layer::Boundaries,
+                        0,
                         &crate::wire_format::encode_feature_data_with_attrs(
                             1,
                             mvt::GeomType::LineString,
@@ -428,6 +430,7 @@ mod tests {
                 batch
                     .push_feature(
                         Layer::Ocean,
+                        0,
                         &crate::wire_format::encode_feature_data_with_attrs(
                             2,
                             mvt::GeomType::Polygon,
@@ -463,6 +466,57 @@ mod tests {
         }
     }
 
+    /// Touching, equal-attribute water lines on different OSM `layer` strata
+    /// stay separate features in ascending rank, while the lines sharing a
+    /// stratum still merge.
+    #[test]
+    fn water_lines_keep_layer_tag_strata_apart_and_in_order() {
+        let attrs = vec![(
+            "kind",
+            crate::shortbread::AttrValue::Str(std::borrow::Cow::Borrowed("river")),
+            0,
+        )];
+        let line = |id: u64, coords: &[(i32, i32)]| {
+            let mut geometry = Vec::new();
+            mvt::encode_linestring(&mut geometry, coords);
+            crate::wire_format::encode_feature_data(
+                id,
+                mvt::GeomType::LineString,
+                &geometry,
+                &attrs,
+                14,
+            )
+        };
+        let below = crate::shortbread::layer_tag_rank(Some("-1"));
+        let ground = crate::shortbread::layer_tag_rank(None);
+        let mut batch = RawBatch::default();
+        batch.begin_tile(TileId::at(13, 0, 0)).expect("open tile");
+        // Records arrive in sort-key order: the lower stratum first.
+        for (id, rank, coords) in [
+            (1, below, [(100, 100), (200, 100)]),
+            (2, ground, [(200, 100), (300, 100)]),
+            (3, ground, [(300, 100), (400, 100)]),
+        ] {
+            batch
+                .push_feature(Layer::WaterLines, rank, &line(id, &coords))
+                .expect("push water line");
+        }
+        let compiled = compile_tile(&batch.tile(0)).expect("compile tile");
+        let water = compiled[Layer::WaterLines as usize]
+            .as_ref()
+            .expect("water_lines layer");
+        let words: Vec<Vec<u32>> = water
+            .features()
+            .iter()
+            .map(|feature| mvt::model_words(water, feature))
+            .collect();
+        let mut first = Vec::new();
+        mvt::encode_linestring(&mut first, &[(100, 100), (200, 100)]);
+        let mut merged = Vec::new();
+        mvt::encode_linestring(&mut merged, &[(200, 100), (300, 100), (400, 100)]);
+        assert_eq!(words, [first, merged]);
+    }
+
     /// Fixture for the MLT/MVT layer-model parity test.
     #[cfg(feature = "mlt")]
     fn parity_pending_tile(tile_id: TileId) -> RawBatch {
@@ -474,6 +528,7 @@ mod tests {
         batch
             .push_feature(
                 Layer::Pois,
+                0,
                 &crate::wire_format::encode_feature_data(
                     11,
                     mvt::GeomType::Point,
@@ -486,6 +541,7 @@ mod tests {
         batch
             .push_feature(
                 Layer::Streets,
+                0,
                 &crate::wire_format::encode_feature_data(
                     21,
                     mvt::GeomType::LineString,

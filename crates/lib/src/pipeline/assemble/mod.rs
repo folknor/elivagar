@@ -56,10 +56,16 @@ struct TileSlot {
 #[derive(Clone, Copy)]
 pub(in crate::pipeline) struct FeatureRef {
     layer: Layer,
+    /// The sort key's paint rank. The payload does not carry it, and
+    /// `compile_layer` needs it to keep `layer`-tag strata out of each
+    /// other's features.
+    rank: u8,
     /// Slab range `start..start + len`.
     start: u32,
     len: u32,
 }
+// The rank rides in the padding after the layer byte.
+const _: () = assert!(std::mem::size_of::<FeatureRef>() == 12);
 
 fn batch_index(value: usize, what: &str) -> Result<u32, PipelineError> {
     u32::try_from(value).map_err(|_| {
@@ -111,12 +117,18 @@ impl RawBatch {
     pub(in crate::pipeline) fn push_feature_range(
         &mut self,
         layer: Layer,
+        rank: u8,
         range: std::ops::Range<usize>,
     ) -> Result<(), PipelineError> {
         let start = batch_index(range.start, "payload slab")?;
         let len = batch_index(range.len(), "payload slab")?;
         batch_index(range.end, "payload slab")?;
-        self.features.push(FeatureRef { layer, start, len });
+        self.features.push(FeatureRef {
+            layer,
+            rank,
+            start,
+            len,
+        });
         let end = batch_index(self.features.len(), "feature count")?;
         let tile = self
             .tiles
@@ -131,11 +143,12 @@ impl RawBatch {
     pub(in crate::pipeline) fn push_feature(
         &mut self,
         layer: Layer,
+        rank: u8,
         data: &[u8],
     ) -> Result<(), PipelineError> {
         let start = self.bytes.len();
         self.bytes.extend_from_slice(data);
-        self.push_feature_range(layer, start..self.bytes.len())
+        self.push_feature_range(layer, rank, start..self.bytes.len())
     }
 
     /// The `i`th tile.
@@ -158,12 +171,13 @@ pub(in crate::pipeline) struct PendingTile<'a> {
 }
 
 impl<'a> PendingTile<'a> {
-    /// The tile's features in sort order: layer and encoded payload.
-    pub(in crate::pipeline) fn features(&self) -> impl Iterator<Item = (Layer, &'a [u8])> + 'a {
+    /// The tile's features in sort order: layer, paint rank and encoded
+    /// payload.
+    pub(in crate::pipeline) fn features(&self) -> impl Iterator<Item = (Layer, u8, &'a [u8])> + 'a {
         let bytes = self.bytes;
         self.features.iter().map(move |f| {
             let start = f.start as usize;
-            (f.layer, &bytes[start..start + f.len as usize])
+            (f.layer, f.rank, &bytes[start..start + f.len as usize])
         })
     }
 }

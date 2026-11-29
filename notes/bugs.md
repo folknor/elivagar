@@ -59,16 +59,20 @@ needs a source-closure input beside `OsmGeomType`, threaded to both the
 area-tag rule in `match_element` and the boundaries matcher's `own_line`
 check (which must keep a boundary relation's line on such a member).
 
-## BUG-075 - water_lines is not ordered by the OSM layer tag
+## BUG-078 - Street z-order ignores the OSM layer tag
 
-Shortbread 1.0 says `water_lines` features are sorted by their OSM `layer`
-tag, ascending (default 0). The layer has no order today. Unlike the
-label orders, which `tile_model::compile_layer` applies to the finished
-features, this cannot be a final sort: `layer` is not an output attribute,
-and the line merger can join lines from different strata into one feature
-before any sort sees them. The order has to reach the sort key or the
-merge grouping, for example as a paint rank derived from the clamped
-`layer` value.
+Shortbread 1.0 orders `streets` and `street_polygons` by a z-order
+"computed from road class, OSM layer=*, bridge=* and tunnel=* tags".
+`streets::recover_paint_rank` uses class, link, tunnel and bridge only; no
+street matcher reads `layer`. The transport exists now: `water_lines`
+carries the clamped `layer` tag as its sort-key rank (`PaintOrder::LayerTag`
+in `shortbread/mod.rs`) and `compile_layer` keeps such strata out of each
+other's features. What remains open is the composite: how class, layer,
+bridge and tunnel fold into one 8-bit rank, whether street features on
+different layers must then stop merging (today streets consolidate by
+attributes alone, deliberately, since link, tunnel and bridge are hidden
+below their zoom floor), and what `verify` can still check once part of
+the rank is not an output attribute.
 
 ---
 

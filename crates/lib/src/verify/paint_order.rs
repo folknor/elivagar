@@ -1,8 +1,11 @@
 //! Within-layer paint order. The rule - which layers are ordered and each
-//! kind's rank - is the Shortbread profile's (`Layer::has_paint_order`,
-//! `Layer::paint_rank_for`); this module only reads the rank attributes off
-//! the wire, which is why the attribute extraction stays here rather than
-//! coupling `shortbread/` to MVT value messages.
+//! kind's rank - is the Shortbread profile's
+//! (`Layer::has_recoverable_paint_order`, `Layer::paint_rank_for`); this
+//! module only reads the rank attributes off the wire, which is why the
+//! attribute extraction stays here rather than coupling `shortbread/` to MVT
+//! value messages. `water_lines` is ordered by the OSM `layer` tag, which
+//! is not an output attribute, so its order is not checkable here and
+//! passes like an unordered layer.
 
 use super::finding::{Finding, PaintOrderError};
 use super::tile::{CheckedFeature, CheckedLayer};
@@ -12,7 +15,8 @@ use crate::shortbread::{Layer, RankAttributes, RankError};
 /// Ranks never decrease in wire order; the first violation, or the first
 /// feature whose rank cannot be recovered. Unordered layers pass.
 pub(super) fn check_layer(layer: &CheckedLayer<'_>) -> Result<(), Finding> {
-    let Some(rank_layer) = Layer::from_name(layer.message.name).filter(|l| l.has_paint_order())
+    let Some(rank_layer) =
+        Layer::from_name(layer.message.name).filter(|l| l.has_recoverable_paint_order())
     else {
         return Ok(());
     };

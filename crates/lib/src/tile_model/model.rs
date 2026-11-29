@@ -210,7 +210,7 @@ impl<'r> LayerModel<'r> {
 #[hotpath::measure]
 pub(crate) fn compile_layer<'r>(
     layer: Layer,
-    records: impl Iterator<Item = Result<FeatureRecord<'r>, RecordDecodeError>>,
+    records: impl Iterator<Item = (u8, Result<FeatureRecord<'r>, RecordDecodeError>)>,
     zoom: u8,
     line_merge: &mut LineMergeBuffers,
 ) -> Result<LayerModel<'r>, RecordDecodeError> {
@@ -220,18 +220,21 @@ pub(crate) fn compile_layer<'r>(
     let mut assignments = SmallVec::<[(usize, GeomView<'_>); 4]>::new();
     let mut previous = None;
     let mut equal_id_cross_group_ties = 0;
-    for record in records {
+    for (rank, record) in records {
         let record = record?;
         let kind = record.geom.kind();
         let group = groups.intern(record.attrs)?;
-        if let Some((id, previous_kind, previous_group)) = previous
+        // A rank change is ordered by the sort key itself, so only ties
+        // within one rank count.
+        if let Some((id, previous_kind, previous_rank, previous_group)) = previous
             && id == record.id
             && previous_kind == kind
+            && previous_rank == rank
             && previous_group != group
         {
             equal_id_cross_group_ties += 1;
         }
-        previous = Some((record.id, kind, group));
+        previous = Some((record.id, kind, rank, group));
 
         // Preserve the existing MVT ocean feature layout: it is also stored
         // in the durable world artifact. Removing this exclusion changes
@@ -239,11 +242,22 @@ pub(crate) fn compile_layer<'r>(
         // and an artifact rebuild. This is a compatibility constraint, not
         // a topology requirement: the merger concatenates complete polygons,
         // and MapLibre's 500-ring cap applies per polygon, not per feature.
+        //
+        // A layer ranked by the OSM `layer` tag (water_lines) puts the rank
+        // in the consolidation key: the strata are invisible in the
+        // attributes, so the rank is the only thing that keeps them apart.
+        // Records arrive in ascending rank, so first appearance orders the
+        // features by stratum and no feature, nor line merge, spans two.
+        // Attribute-ranked layers deliberately leave it out: streets rank by
+        // link, tunnel and bridge, which are hidden below their zoom floor,
+        // so equal emitted attributes there can carry different ranks, and
+        // splitting them would only fragment lines a style cannot tell apart.
         let next = features.len();
+        let stratum = if layer.ranks_by_layer_tag() { rank } else { 0 };
         let index = if layer == Layer::Ocean || kind == GeomKind::Point {
             next
         } else {
-            *by_shape.entry((kind, group)).or_insert(next)
+            *by_shape.entry((kind, stratum, group)).or_insert(next)
         };
         if index == next {
             features.push(ModelFeature {
@@ -380,7 +394,9 @@ mod tests {
     fn streets<'r>(records: &[&'r [u8]]) -> LayerModel<'r> {
         compile_layer(
             Layer::Streets,
-            records.iter().map(|record| FeatureRecord::read(record)),
+            records
+                .iter()
+                .map(|record| (0, FeatureRecord::read(record))),
             MAX_ZOOM,
             &mut LineMergeBuffers::default(),
         )
@@ -429,7 +445,9 @@ mod tests {
     fn labels<'r>(layer: Layer, records: &[&'r [u8]]) -> LayerModel<'r> {
         compile_layer(
             layer,
-            records.iter().map(|record| FeatureRecord::read(record)),
+            records
+                .iter()
+                .map(|record| (0, FeatureRecord::read(record))),
             MAX_ZOOM,
             &mut LineMergeBuffers::default(),
         )

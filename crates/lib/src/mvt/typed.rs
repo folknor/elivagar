@@ -290,7 +290,9 @@ mod tests {
 
         let layer = compile_layer(
             Layer::Pois,
-            records.iter().map(|record| FeatureRecord::read(record)),
+            records
+                .iter()
+                .map(|record| (0, FeatureRecord::read(record))),
             14,
             &mut LineMergeBuffers::default(),
         )
@@ -318,7 +320,7 @@ mod tests {
             Layer::Streets,
             [&first, &second]
                 .into_iter()
-                .map(|record| FeatureRecord::read(record)),
+                .map(|record| (0, FeatureRecord::read(record))),
             14,
             &mut LineMergeBuffers::default(),
         )

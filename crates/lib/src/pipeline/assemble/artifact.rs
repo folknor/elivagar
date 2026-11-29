@@ -741,7 +741,7 @@ mod tests {
             for &tile_id in &addresses {
                 batch.begin_tile(tile_id).unwrap();
                 batch
-                    .push_feature(Layer::Boundaries, &line_record())
+                    .push_feature(Layer::Boundaries, 0, &line_record())
                     .unwrap();
             }
             batch
@@ -780,7 +780,7 @@ mod tests {
         let mut pending = RawBatch::default();
         pending.begin_tile(address).unwrap();
         pending
-            .push_feature(Layer::Ocean, &polygon_record())
+            .push_feature(Layer::Ocean, 0, &polygon_record())
             .unwrap();
         let Err(error) = encode_partition_batch(&pending, MVT_GZIP_6, Some(&ctx)) else {
             panic!("computed ocean on an artifact-owned tile was accepted");

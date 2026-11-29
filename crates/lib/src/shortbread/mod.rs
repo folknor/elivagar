@@ -132,6 +132,56 @@ pub(crate) use types::{
 
 type PaintRank = fn(&RankAttributes<'_>) -> Result<u8, RankError>;
 
+/// A layer's within-layer paint order, carried by the sort key's rank byte:
+/// smaller ranks are emitted first and painted below. For `LayerTag` layers
+/// assembly also keeps ranks apart when it consolidates features
+/// (`tile_model::compile_layer`), so lines from different strata never merge.
+#[derive(Clone, Copy)]
+enum PaintOrder {
+    /// Every match carries rank 0.
+    Unordered,
+    /// The rank is a function of the match's output attributes, so `verify`
+    /// recovers it from a decoded tile and checks it in wire order.
+    Attributes(PaintRank),
+    /// The rank is the OSM `layer` tag (`layer_tag_rank`). The tag is not an
+    /// output attribute, so the order cannot be recovered from an archive
+    /// and `verify` does not check it; fixtures pin it source to wire.
+    LayerTag,
+}
+
+/// The rank of an OSM `layer` tag, for layers Shortbread sorts by it in
+/// ascending order with a default of 0 (`water_lines`).
+///
+/// The value is a signed integer after trimming (`+1` accepted). Missing,
+/// empty or non-integer values (`0.5`, `1;2`, words) take the default 0:
+/// the comma-stripping `osm_value::parse_int` is deliberately not used, as
+/// it would read `1,2` as 12. Values clamp to -128..=127, so every layer an
+/// OSM mapper plausibly uses keeps a stratum of its own, unlike tilemaker's
+/// +-7 clamp; integers beyond the clamp, including those past the i64
+/// range, collapse at the ends and share a rank there.
+pub(crate) fn layer_tag_rank(value: Option<&str>) -> u8 {
+    use std::num::IntErrorKind;
+    let layer = value.map_or(0, |raw| {
+        let raw = raw.trim();
+        // The parser reports overflow as soon as the digits it has read
+        // overflow, before seeing trailing junk, so the token shape is
+        // checked first: a long digit run followed by junk is invalid.
+        let digits = raw.strip_prefix(['+', '-']).unwrap_or(raw);
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return 0;
+        }
+        match raw.parse::<i64>() {
+            Ok(layer) => layer,
+            Err(err) => match err.kind() {
+                IntErrorKind::PosOverflow => i64::MAX,
+                IntErrorKind::NegOverflow => i64::MIN,
+                _ => 0,
+            },
+        }
+    });
+    u8::try_from(layer.clamp(-128, 127) + 128).expect("clamped layer fits a u8")
+}
+
 /// The per-zoom polygon area drop for a layer.
 ///
 /// The start-zoom rule (`polygon_z_start_base`: delay the first zoom while
@@ -169,7 +219,7 @@ struct LayerSpec {
     polygon_point: Option<PolygonPointStrategy>,
     fields: &'static [AttrKey],
     matcher: Matcher,
-    paint_rank: Option<PaintRank>,
+    paint_order: PaintOrder,
     descending_by: Option<AttrKey>,
 }
 
@@ -202,7 +252,7 @@ macro_rules! define_layers {
             polygon_point = $polygon_point:expr,
             fields = [$($field:ident),*],
             matcher = $matcher:expr,
-            paint_rank = $paint_rank:expr,
+            paint_order = $paint_order:expr,
             descending_by = $descending_by:expr;
         )*
     ) => {
@@ -221,7 +271,7 @@ macro_rules! define_layers {
                 polygon_point: $polygon_point,
                 fields: &[$(AttrKey::$field),*],
                 matcher: $matcher,
-                paint_rank: $paint_rank,
+                paint_order: $paint_order,
                 descending_by: $descending_by,
             },)*
         ];
@@ -339,7 +389,7 @@ define_layers! {
         matcher = Matcher::Rows(
             TagMatcher::new(water::WATER_POLYGONS, Shape::Polygon).way_area(),
         ),
-        paint_rank = None,
+        paint_order = PaintOrder::Unordered,
         descending_by = None;
     WaterPolygonsLabels, "water_polygons_labels",
         tile_order = 1, min_zoom = 14, fanout_cap = false,
@@ -351,7 +401,7 @@ define_layers! {
             TagMatcher::new(water::WATER_POLYGONS, Shape::Point)
                 .named().way_area(),
         ),
-        paint_rank = None,
+        paint_order = PaintOrder::Unordered,
         descending_by = Some(AttrKey::WayArea);
     WaterLines, "water_lines",
         tile_order = 2, min_zoom = 9, fanout_cap = false,
@@ -362,7 +412,7 @@ define_layers! {
         matcher = Matcher::Rows(
             TagMatcher::new(water::WATER_LINES, Shape::Line).with_attrs(water::append_flags),
         ),
-        paint_rank = None,
+        paint_order = PaintOrder::LayerTag,
         descending_by = None;
     WaterLinesLabels, "water_lines_labels",
         tile_order = 3, min_zoom = 12, fanout_cap = false,
@@ -374,7 +424,7 @@ define_layers! {
             TagMatcher::new(water::WATER_LINES, Shape::Line)
                 .named().with_attrs(water::append_flags),
         ),
-        paint_rank = None,
+        paint_order = PaintOrder::Unordered,
         descending_by = None;
     DamLines, "dam_lines",
         tile_order = 4, min_zoom = 12, fanout_cap = false,
@@ -383,7 +433,7 @@ define_layers! {
         accepts = [OpenWay, ClosedWay], polygon_point = None,
         fields = [Kind],
         matcher = Matcher::Rows(TagMatcher::new(water::DAMS, Shape::Line).any_value()),
-        paint_rank = None,
+        paint_order = PaintOrder::Unordered,
         descending_by = None;
     DamPolygons, "dam_polygons",
         tile_order = 5, min_zoom = 12, fanout_cap = true,
@@ -392,7 +442,7 @@ define_layers! {
         accepts = [ClosedWay, MultiPolygon], polygon_point = None,
         fields = [Kind],
         matcher = Matcher::Rows(TagMatcher::new(water::DAMS, Shape::Polygon).any_value()),
-        paint_rank = None,
+        paint_order = PaintOrder::Unordered,
         descending_by = None;
     PierLines, "pier_lines",
         tile_order = 6, min_zoom = 12, fanout_cap = false,
@@ -401,7 +451,7 @@ define_layers! {
         accepts = [OpenWay, ClosedWay], polygon_point = None,
         fields = [Kind],
         matcher = Matcher::Rows(TagMatcher::new(water::PIERS, Shape::Line)),
-        paint_rank = None,
+        paint_order = PaintOrder::Unordered,
         descending_by = None;
     PierPolygons, "pier_polygons",
         tile_order = 7, min_zoom = 12, fanout_cap = true,
@@ -410,7 +460,7 @@ define_layers! {
         accepts = [ClosedWay, MultiPolygon], polygon_point = None,
         fields = [Kind],
         matcher = Matcher::Rows(TagMatcher::new(water::PIERS, Shape::Polygon)),
-        paint_rank = None,
+        paint_order = PaintOrder::Unordered,
         descending_by = None;
     Boundaries, "boundaries",
         tile_order = 8, min_zoom = 0, fanout_cap = false,
@@ -423,7 +473,7 @@ define_layers! {
             let own_line = !(geom == OsmGeomType::ClosedWay && tags.get("area") == Some("yes"));
             boundaries::match_boundaries_line(tags, boundary, own_line, out);
         }),
-        paint_rank = None,
+        paint_order = PaintOrder::Unordered,
         descending_by = None;
     BoundaryLabels, "boundary_labels",
         tile_order = 9, min_zoom = 2, fanout_cap = false,
@@ -432,7 +482,7 @@ define_layers! {
         accepts = [ClosedWay, MultiPolygon], polygon_point = Some(PolygonPointStrategy::PointOnSurface),
         fields = [AdminLevel, WayArea, Name, NameEn, NameDe],
         matcher = Matcher::Tags(boundaries::match_boundary_labels),
-        paint_rank = None,
+        paint_order = PaintOrder::Unordered,
         descending_by = Some(AttrKey::WayArea);
     PlaceLabels, "place_labels",
         tile_order = 10, min_zoom = 4, fanout_cap = false,
@@ -441,7 +491,7 @@ define_layers! {
         accepts = [Node], polygon_point = None,
         fields = [Kind, Population, Name, NameEn, NameDe],
         matcher = Matcher::Tags(place_labels::match_place_labels),
-        paint_rank = None,
+        paint_order = PaintOrder::Unordered,
         descending_by = Some(AttrKey::Population);
     Land, "land",
         tile_order = 11, min_zoom = 7, fanout_cap = true,
@@ -450,7 +500,7 @@ define_layers! {
         accepts = [OpenWay, ClosedWay, MultiPolygon], polygon_point = None,
         fields = [Kind],
         matcher = Matcher::Element(|tags, geom, _, out| land::match_land(tags, geom, out)),
-        paint_rank = Some(land::recover_paint_rank),
+        paint_order = PaintOrder::Attributes(land::recover_paint_rank),
         descending_by = None;
     Sites, "sites",
         tile_order = 12, min_zoom = 14, fanout_cap = true,
@@ -459,7 +509,7 @@ define_layers! {
         accepts = [ClosedWay, MultiPolygon], polygon_point = None,
         fields = [Kind],
         matcher = Matcher::Rows(TagMatcher::new(land::SITES, Shape::Polygon).any_value()),
-        paint_rank = None,
+        paint_order = PaintOrder::Unordered,
         descending_by = None;
     Buildings, "buildings",
         tile_order = 13, min_zoom = 14, fanout_cap = true,
@@ -468,7 +518,7 @@ define_layers! {
         accepts = [ClosedWay, MultiPolygon], polygon_point = None,
         fields = [Height, MinHeight, BuildingLevels],
         matcher = Matcher::Tags(land::match_buildings),
-        paint_rank = None,
+        paint_order = PaintOrder::Unordered,
         descending_by = None;
     Addresses, "addresses",
         tile_order = 14, min_zoom = 14, fanout_cap = false,
@@ -477,7 +527,7 @@ define_layers! {
         accepts = [Node, ClosedWay, MultiPolygon], polygon_point = Some(PolygonPointStrategy::CentroidIfConvex),
         fields = [Housename, Housenumber],
         matcher = Matcher::Element(|tags, geom, _, out| land::match_addresses(tags, geom, out)),
-        paint_rank = None,
+        paint_order = PaintOrder::Unordered,
         descending_by = None;
     Streets, "streets",
         tile_order = 15, min_zoom = 5, fanout_cap = false,
@@ -486,7 +536,7 @@ define_layers! {
         accepts = [OpenWay, ClosedWay], polygon_point = None,
         fields = [Kind, Link, Rail, Tunnel, Bridge, Oneway, OnewayReverse, Tracktype, Surface, Service, Bicycle, Horse],
         matcher = Matcher::Tags(streets::match_streets_line),
-        paint_rank = Some(streets::recover_paint_rank),
+        paint_order = PaintOrder::Attributes(streets::recover_paint_rank),
         descending_by = None;
     StreetPolygons, "street_polygons",
         tile_order = 16, min_zoom = 11, fanout_cap = true,
@@ -495,7 +545,7 @@ define_layers! {
         accepts = [ClosedWay, MultiPolygon], polygon_point = None,
         fields = [Kind, Bridge, Tunnel, Service, Surface],
         matcher = Matcher::Tags(streets::match_street_polygons),
-        paint_rank = Some(streets::recover_paint_rank),
+        paint_order = PaintOrder::Attributes(streets::recover_paint_rank),
         descending_by = None;
     StreetLabels, "street_labels",
         tile_order = 17, min_zoom = 10, fanout_cap = false,
@@ -504,7 +554,7 @@ define_layers! {
         accepts = [OpenWay, ClosedWay], polygon_point = None,
         fields = [Kind, Ref, RefRows, RefCols, Tunnel, Name, NameEn, NameDe],
         matcher = Matcher::Tags(streets::match_street_labels_line),
-        paint_rank = None,
+        paint_order = PaintOrder::Unordered,
         descending_by = None;
     StreetLabelsPoints, "street_labels_points",
         tile_order = 18, min_zoom = 12, fanout_cap = false,
@@ -516,7 +566,7 @@ define_layers! {
             TagMatcher::new(streets::STREET_LABEL_POINTS, Shape::Point)
                 .any_value().with_attrs(streets::append_junction_attrs),
         ),
-        paint_rank = None,
+        paint_order = PaintOrder::Unordered,
         descending_by = None;
     StreetsPolygonsLabels, "streets_polygons_labels",
         tile_order = 19, min_zoom = 14, fanout_cap = false,
@@ -527,7 +577,7 @@ define_layers! {
         matcher = Matcher::Rows(
             TagMatcher::new(streets::STREET_POLYGON_LABELS, Shape::Point).any_value().named(),
         ),
-        paint_rank = None,
+        paint_order = PaintOrder::Unordered,
         descending_by = None;
     Bridges, "bridges",
         tile_order = 20, min_zoom = 12, fanout_cap = true,
@@ -536,7 +586,7 @@ define_layers! {
         accepts = [ClosedWay, MultiPolygon], polygon_point = None,
         fields = [Kind],
         matcher = Matcher::Rows(TagMatcher::new(streets::BRIDGES, Shape::Polygon).any_value()),
-        paint_rank = None,
+        paint_order = PaintOrder::Unordered,
         descending_by = None;
     Aerialways, "aerialways",
         tile_order = 21, min_zoom = 12, fanout_cap = false,
@@ -545,7 +595,7 @@ define_layers! {
         accepts = [OpenWay, ClosedWay], polygon_point = None,
         fields = [Kind],
         matcher = Matcher::Rows(TagMatcher::new(transport::AERIALWAYS, Shape::Line)),
-        paint_rank = None,
+        paint_order = PaintOrder::Unordered,
         descending_by = None;
     Ferries, "ferries",
         tile_order = 22, min_zoom = 10, fanout_cap = false,
@@ -554,7 +604,7 @@ define_layers! {
         accepts = [OpenWay, ClosedWay], polygon_point = None,
         fields = [Kind, Name, NameEn, NameDe],
         matcher = Matcher::Tags(transport::match_ferries),
-        paint_rank = None,
+        paint_order = PaintOrder::Unordered,
         descending_by = None;
     PublicTransport, "public_transport",
         tile_order = 23, min_zoom = 11, fanout_cap = false,
@@ -566,7 +616,7 @@ define_layers! {
             TagMatcher::new(transport::PUBLIC_TRANSPORT, Shape::Point)
                 .any_value().with_attrs(transport::append_public_transport_attrs),
         ),
-        paint_rank = None,
+        paint_order = PaintOrder::Unordered,
         descending_by = None;
     Pois, "pois",
         tile_order = 24, min_zoom = 14, fanout_cap = false,
@@ -575,7 +625,7 @@ define_layers! {
         accepts = [Node, ClosedWay, MultiPolygon], polygon_point = Some(PolygonPointStrategy::PointOnSurface),
         fields = [Name, NameEn, NameDe, Housename, Housenumber, Amenity, Highway, Office, Leisure, ManMade, Tourism, Cuisine, Vending, Religion, Denomination, Sport, TowerType, Information, Shop, Emergency, Historic, Natural, Ele, Atm, RecyclingGlassBottles, RecyclingPaper, RecyclingClothes, RecyclingScrapMetal],
         matcher = Matcher::Element(|tags, geom, _, out| pois::match_pois(tags, geom, out)),
-        paint_rank = None,
+        paint_order = PaintOrder::Unordered,
         descending_by = None;
     Ocean, "ocean",
         tile_order = 25, min_zoom = 0, fanout_cap = false,
@@ -584,7 +634,7 @@ define_layers! {
         accepts = [], polygon_point = None,
         fields = [],
         matcher = Matcher::External,
-        paint_rank = None,
+        paint_order = PaintOrder::Unordered,
         descending_by = None;
 }
 
@@ -701,22 +751,33 @@ pub use land::LandKind;
 pub use streets::{LinkClass, StreetClass, StreetKind};
 
 impl Layer {
-    /// Whether the layer has a deliberate within-layer paint order: smaller
-    /// `LayerMatch::paint_rank` values are emitted first and painted below.
-    pub(crate) const fn has_paint_order(self) -> bool {
-        self.spec().paint_rank.is_some()
+    /// Whether the layer's paint order is recoverable from its output
+    /// attributes, so `verify` can check it: smaller `LayerMatch::paint_rank`
+    /// values are emitted first and painted below. A layer ranked by the OSM
+    /// `layer` tag is ordered but not recoverable.
+    pub(crate) const fn has_recoverable_paint_order(self) -> bool {
+        matches!(self.spec().paint_order, PaintOrder::Attributes(_))
+    }
+
+    /// Whether matches take their rank from the OSM `layer` tag.
+    pub(crate) const fn ranks_by_layer_tag(self) -> bool {
+        matches!(self.spec().paint_order, PaintOrder::LayerTag)
     }
 
     /// Recover the producer's paint rank from decoded attributes, through the
-    /// same kind methods the matchers call. `Ok(None)` means the layer is
-    /// unordered; an ordered layer with an unknown kind is an error. Missing
+    /// same kind methods the matchers call. `Ok(None)` means the rank is not
+    /// a function of attributes (unordered, or ranked by the `layer` tag); a
+    /// recoverable layer with an unknown kind is an error. Missing
     /// boolean attributes are false: below their zoom floor they are absent
     /// for the whole layer, leaving class order unchanged.
     pub(crate) fn paint_rank_for(
         self,
         attrs: &RankAttributes<'_>,
     ) -> Result<Option<u8>, RankError> {
-        self.spec().paint_rank.map(|rank| rank(attrs)).transpose()
+        match self.spec().paint_order {
+            PaintOrder::Attributes(rank) => rank(attrs).map(Some),
+            PaintOrder::Unordered | PaintOrder::LayerTag => Ok(None),
+        }
     }
 
     /// The numeric attribute the Shortbread 1.0 text sorts this layer's

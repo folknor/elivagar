@@ -125,7 +125,11 @@ impl TagMatcher {
                 // that starts lower (water labels reuse the water rows).
                 min_zoom: zoom.unwrap_or(layer.min_zoom()).max(layer.min_zoom()),
                 geom_expect,
-                paint_rank: 0,
+                paint_rank: if layer.ranks_by_layer_tag() {
+                    super::layer_tag_rank(tags.get("layer"))
+                } else {
+                    0
+                },
                 attrs,
             };
             if self.way_area {

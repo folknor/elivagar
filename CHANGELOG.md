@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- `water_lines` features are now ordered by their OSM `layer` tag,
+  lowest first, as Shortbread 1.0 specifies. A missing or non-integer
+  value counts as 0, and values clamp to -128 through 127. Lines on
+  different layers no longer merge into one tile feature even where they
+  touch and share attributes. The tag is not an output attribute, so
+  `verify` cannot check this order. A `--skip-to` resume refuses
+  checkpoints from earlier builds.
+
 - The `vector_layers` metadata now advertises `water_polygons_labels`
   from z14 and `water_lines_labels` from z12, the zooms their features
   actually start at, rather than z4 and z9. An archive whose zoom range

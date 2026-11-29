@@ -67,12 +67,17 @@ fn tile_features_ordered_by_paint_rank() {
             assert_eq!(record.key.layer(), Some(Layer::Land));
             observed.push(record.key.rank());
             grouped
-                .push_feature(Layer::Land, &record.data)
+                .push_feature(Layer::Land, record.key.rank(), &record.data)
                 .expect("push feature");
         }
     }
     assert_eq!(observed, [0, 2, 3, 5]);
-    assert_eq!(grouped.tile(0).features().count(), observed.len());
+    let batched: Vec<u8> = grouped
+        .tile(0)
+        .features()
+        .map(|(_, rank, _)| rank)
+        .collect();
+    assert_eq!(batched, observed);
 }
 
 fn write_assembly_pbf(path: &std::path::Path) {

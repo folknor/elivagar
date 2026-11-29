@@ -866,7 +866,7 @@ fn read_encode_partition<'a>(
                     .next_into(batch.bytes_mut())?
                     .ok_or_else(|| PipelineError::internal("sort merge lost a peeked record"))?;
                 let data_len = range.len();
-                batch.push_feature_range(layer, range)?;
+                batch.push_feature_range(layer, key.rank(), range)?;
                 batch_features_read += 1;
                 current_tile_bytes += 32 + data_len;
             }

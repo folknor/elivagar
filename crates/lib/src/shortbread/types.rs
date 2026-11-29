@@ -95,7 +95,8 @@ pub(crate) struct LayerMatch {
     /// The sort key's low byte. A bare `u8` on purpose: the only invariant
     /// it carries, that it is the rank `Layer::paint_rank_for` recovers from
     /// the match's own attributes (0 for unordered layers), is relational,
-    /// and test builds assert it on every match instead.
+    /// and test builds assert it on every match instead. Layers ranked by
+    /// the OSM `layer` tag are exempt: the tag is not an attribute.
     pub(crate) paint_rank: u8,
     pub(crate) attrs: SmallVec<[Attr; 8]>,
 }
@@ -345,6 +346,11 @@ fn check_match(matched: &LayerMatch, geom_type: OsmGeomType) {
     }
     // The rank a match carries is the rank verify recovers from its
     // attributes: ordered layers through their kind methods, others 0.
+    // A layer ranked by the OSM `layer` tag has no attribute to recover it
+    // from; its rank is pinned by the matcher and the source-to-wire tests.
+    if matched.layer.ranks_by_layer_tag() {
+        return;
+    }
     let flag = |key: AttrKey| {
         matched
             .attrs

@@ -207,7 +207,7 @@ mod tests {
     fn compile_fixture(records: &[Box<[u8]>]) -> LayerModel<'_> {
         crate::tile_model::compile_layer(
             Layer::Ocean,
-            records.iter().map(|data| FeatureRecord::read(data)),
+            records.iter().map(|data| (0, FeatureRecord::read(data))),
             14,
             &mut LineMergeBuffers::default(),
         )

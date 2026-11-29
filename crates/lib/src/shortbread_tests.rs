@@ -9,6 +9,7 @@ struct TestMatch {
     layer: Layer,
     min_zoom: u8,
     geom_expect: GeomExpect,
+    paint_rank: u8,
     attrs: Vec<(&'static str, AttrValue, u8)>,
 }
 
@@ -22,6 +23,7 @@ fn match_element(tags: &Tags<'_>, geom_type: OsmGeomType) -> Vec<TestMatch> {
             layer: m.layer,
             min_zoom: m.min_zoom,
             geom_expect: m.geom_expect,
+            paint_rank: m.paint_rank,
             attrs: m
                 .attrs
                 .iter()
@@ -1683,6 +1685,48 @@ fn test_land_line_cliff_conflict_with_waterway_keeps_both_matches() {
         .find(|(k, _, _)| *k == "kind")
         .expect("water line should have kind");
     assert_eq!(water_kind.1, AttrValue::Str(Cow::Borrowed("stream")));
+}
+
+#[test]
+fn layer_tag_rank_orders_strata_and_defaults_malformed_values_to_zero() {
+    let rank = |value| layer_tag_rank(Some(value));
+    let ground = layer_tag_rank(None);
+    assert_eq!(ground, 128);
+    assert_eq!(rank("0"), ground);
+    assert_eq!(rank(" +1 "), 129);
+    assert_eq!(rank("-1"), 127);
+    assert_eq!(rank("127"), 255);
+    assert_eq!(rank("128"), 255);
+    assert_eq!(rank("-128"), 0);
+    assert_eq!(rank("-129"), 0);
+    assert_eq!(rank("99999999999999999999"), 255);
+    assert_eq!(rank("-99999999999999999999"), 0);
+    for malformed in [
+        "",
+        "0.5",
+        "1;2",
+        "1,2",
+        "high",
+        "+",
+        "99999999999999999999x",
+    ] {
+        assert_eq!(rank(malformed), ground, "{malformed:?}");
+    }
+}
+
+#[test]
+fn water_lines_rank_by_the_layer_tag_and_their_labels_do_not() {
+    let tags = Tags(&[("waterway", "river"), ("name", "A"), ("layer", "-2")]);
+    let matches = match_element(&tags, OsmGeomType::OpenWay);
+    let rank_of = |layer| {
+        matches
+            .iter()
+            .find(|m| m.layer == layer)
+            .map(|m| m.paint_rank)
+            .expect("layer matched")
+    };
+    assert_eq!(rank_of(Layer::WaterLines), layer_tag_rank(Some("-2")));
+    assert_eq!(rank_of(Layer::WaterLinesLabels), 0);
 }
 
 type PriorityCase<'a> = (&'a [(&'a str, &'a str)], OsmGeomType, Layer, &'a str, u8);

@@ -128,7 +128,7 @@ fn assert_matches_mvt_fixture(fixture_id: &str, geom_type: GeomType, geometry: &
     let record = encode_feature(1, geom.view(), &attrs);
     let layer = compile_layer(
         Layer::Streets,
-        std::iter::once(FeatureRecord::read(&record)),
+        std::iter::once((0, FeatureRecord::read(&record))),
         14,
         &mut LineMergeBuffers::default(),
     )

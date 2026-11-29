@@ -77,7 +77,11 @@ const COMPLETION_FILE: &str = "chunks_complete.json";
 ///
 /// The version moves whenever chunks built under unchanged recorded identity
 /// would differ. It is shared by both records.
-pub(super) const CHECKPOINT_VERSION: u32 = 17;
+///
+/// v18: `water_lines` records carry the OSM `layer` tag as their sort-key
+/// paint rank. Older chunks hold rank 0 for every waterway and would
+/// silently drop that order on resume.
+pub(super) const CHECKPOINT_VERSION: u32 = 18;
 
 /// What produced the PBF chunks, and what phase12 derived from the input.
 ///

@@ -609,6 +609,8 @@ Within-layer order is checked where the profile defines one: `land`,
 `water_polygons_labels` and `boundary_labels` (`way_area`) and
 `place_labels` (`population`) never increase in wire order, with every
 feature carrying its sort attribute exactly once as a number.
+`water_lines` is ordered by the OSM `layer` tag, which is not an output
+attribute, so its order is not checked.
 
 | flag | meaning |
 |---|---|
