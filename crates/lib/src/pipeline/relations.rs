@@ -519,7 +519,15 @@ pub(super) fn process_prepared_relation_into(
     polygon_simplify_factor: f64,
     fanout: &mut FanoutStats,
 ) -> Result<(), RingCapError> {
-    let components = multipolygon::assemble(&rel.member_ways, &mut multipolygon_emit.assembly);
+    // Pins keep shared vertices through polygon simplification; a relation
+    // feeding only label layers places points and never reads them.
+    let pins = if rel.matches.fills_polygon() {
+        multipolygon::Pins::Build
+    } else {
+        multipolygon::Pins::Skip
+    };
+    let components =
+        multipolygon::assemble(&rel.member_ways, &mut multipolygon_emit.assembly, pins);
     if components.is_empty() {
         return Ok(());
     }
@@ -562,6 +570,10 @@ pub(super) fn process_prepared_relation_into(
             }
             continue;
         }
+        debug_assert!(
+            m.geom_expect != shortbread::GeomExpect::Polygon || pins == multipolygon::Pins::Build,
+            "a polygon fill emitted from a relation assembled without pins"
+        );
         emit_match(
             rel.osm_id,
             FeatureGeometry::Area {

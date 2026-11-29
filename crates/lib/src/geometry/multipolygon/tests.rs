@@ -563,8 +563,11 @@ fn unrepresentable_relation_is_refused_and_counted() {
     // A valid E7 lift spans less than one world, so inject a projected value
     // outside the grid interval at the quantizer boundary.
     let ways = [rect(Outer, 1, 1000, 1000, 5000, 5000)];
-    let (components, stats) =
-        super::assemble_with_lift(&ways, &mut IntEmitScratch::new(), |cycles| {
+    let (components, stats) = super::assemble_with_lift(
+        &ways,
+        &mut IntEmitScratch::new(),
+        super::Pins::Build,
+        |cycles| {
             let mut lifted = super::lift::lift_cycles(cycles)?;
             let vertex: Position = (1000, -1000);
             lifted.insert(
@@ -575,7 +578,8 @@ fn unrepresentable_relation_is_refused_and_counted() {
                 },
             );
             Some(lifted)
-        });
+        },
+    );
     assert!(components.is_empty());
     assert_eq!(stats.unrepresentable_relations, 1);
 }
@@ -648,6 +652,22 @@ fn relation_pins_keep_seam_sides_distinct() {
     let (components, _) = assembled(&ways);
     assert_eq!(components.len(), 2);
     assert!(components.iter().all(|c| c.pins.is_empty()));
+}
+
+#[test]
+fn skipping_pins_changes_only_the_pins() {
+    // Two open members close one ring, so their junctions are pinned.
+    let ways = [
+        member(Outer, 1, 2, &[(1000, 1000), (5000, 1000), (5000, 5000)]),
+        member(Outer, 2, 1, &[(5000, 5000), (1000, 5000), (1000, 1000)]),
+        rect(Inner, 3, 2000, 2000, 3000, 3000),
+    ];
+    let mut scratch = IntEmitScratch::new();
+    let (built, _) = assemble_with_lift(&ways, &mut scratch, Pins::Build, lift::lift_cycles);
+    let (skipped, _) = assemble_with_lift(&ways, &mut scratch, Pins::Skip, lift::lift_cycles);
+    assert!(built.iter().any(|c| !c.pins.is_empty()));
+    assert!(skipped.iter().all(|c| c.pins.is_empty()));
+    assert_eq!(storage(&built), storage(&skipped));
 }
 
 #[test]

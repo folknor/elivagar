@@ -85,20 +85,20 @@ fn aggregate_centroid(polygons: &[RelationPolygon]) -> Option<Point> {
     (point.x.is_finite() && point.y.is_finite()).then_some(point)
 }
 
+/// The surface point of the largest component that has one, the earliest in
+/// component order among equal areas. Areas are finite and positive
+/// (`polygon_area_centroid` refuses anything else), so a stable descending
+/// sort visits components in exactly that preference order and the first
+/// surface point found is the answer; smaller components are never scanned.
 fn aggregate_point_on_surface(polygons: &[RelationPolygon]) -> Option<Point> {
-    let mut best: Option<(f64, Point)> = None;
-    for RelationPolygon { outer, holes } in polygons {
-        let Some(area) = planar_area(outer, holes) else {
-            continue;
-        };
-        let Some(point) = geometry::surface::point_on_surface_with_holes(outer, holes) else {
-            continue;
-        };
-        if best.is_none_or(|(best_area, _)| area > best_area) {
-            best = Some((area, point));
-        }
-    }
-    best.map(|(_, point)| point)
+    let mut by_area: Vec<(f64, &RelationPolygon)> = polygons
+        .iter()
+        .filter_map(|polygon| Some((planar_area(&polygon.outer, &polygon.holes)?, polygon)))
+        .collect();
+    by_area.sort_by(|a, b| b.0.total_cmp(&a.0));
+    by_area.into_iter().find_map(|(_, polygon)| {
+        geometry::surface::point_on_surface_with_holes(&polygon.outer, &polygon.holes)
+    })
 }
 
 fn planar_area(outer: &[Point], inners: &[Vec<Point>]) -> Option<f64> {

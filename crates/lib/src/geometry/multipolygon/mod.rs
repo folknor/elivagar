@@ -105,22 +105,37 @@ impl AssemblyStats {
     }
 }
 
-pub(crate) fn assemble(members: &[MemberWay], scratch: &mut IntEmitScratch) -> Vec<Component> {
-    let (components, stats) = assemble_with_stats(members, scratch);
+/// Whether assembly computes the shared-vertex pins. Only polygon fill reads
+/// them; a relation whose every consumer is a label point skips the pass
+/// and its components carry empty pin sets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Pins {
+    Build,
+    Skip,
+}
+
+pub(crate) fn assemble(
+    members: &[MemberWay],
+    scratch: &mut IntEmitScratch,
+    pins: Pins,
+) -> Vec<Component> {
+    let (components, stats) = assemble_with_lift(members, scratch, pins, lift::lift_cycles);
     stats.publish();
     components
 }
 
+#[cfg(test)]
 fn assemble_with_stats(
     members: &[MemberWay],
     scratch: &mut IntEmitScratch,
 ) -> (Vec<Component>, AssemblyStats) {
-    assemble_with_lift(members, scratch, lift::lift_cycles)
+    assemble_with_lift(members, scratch, Pins::Build, lift::lift_cycles)
 }
 
 fn assemble_with_lift(
     members: &[MemberWay],
     scratch: &mut IntEmitScratch,
+    pins: Pins,
     lift: impl FnOnce(&[graph::Cycle]) -> Option<lift::LiftedVertices>,
 ) -> (Vec<Component>, AssemblyStats) {
     let mut stats = AssemblyStats::default();
@@ -130,7 +145,7 @@ fn assemble_with_lift(
         return (Vec::new(), stats);
     };
     let orphans_before = stats.orphan_inners;
-    let components = match region::assemble(cycles, &lifted, members, scratch, &mut stats) {
+    let components = match region::assemble(cycles, &lifted, members, pins, scratch, &mut stats) {
         Ok(components) => components,
         Err(_) => {
             // A refused relation promotes nothing, so its partial orphan

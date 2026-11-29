@@ -1083,29 +1083,6 @@ adjudication.
 
 ---
 
-# Labels
-
-## PERF-034 - Boundary-label relations pay for polygon machinery they do not use
-
-Targeted algorithm changes. Reported by the relations hunter.
-
-Admin boundary relations often need assembled geometry only for
-`boundary_labels`; their lines emit from member ways. `process_prepared_relation_into`
-builds the shared-vertex pin map (scanning all member vertices into
-relation-wide hash tables, `emit.rs`) before checking that assembly produced
-anything and whether any polygon output needs pins; the relation plan should
-name its consumers. Surface-point aggregation (`geometry/multipolygon/label.rs`) computes a
-surface point for every component then picks the largest successful one;
-compute areas first, visit in descending area (original order on ties), stop
-at the first success. In `surface.rs`, every outer scanline interval rescans
-and sorts every hole's intersections and interval subtraction reallocates
-segment lists; compute each ring's intersections once per scanline, combine
-hole intervals once and subtract with an ordered sweep, keeping scanlines,
-candidate validation and ties so label coordinates do not change. Payoff
-depends on how much of the relation tail labels occupy.
-
----
-
 # Small local changes
 
 ## PERF-044 - Relations with over 16 tags allocate a tag vector

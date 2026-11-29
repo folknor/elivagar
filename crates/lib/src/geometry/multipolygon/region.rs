@@ -17,7 +17,7 @@ use crate::tiling::MAX_ZOOM;
 use super::graph::Cycle;
 use super::lift::{LiftedVertices, Position, WORLD, position};
 use super::{
-    AssemblyStats, BasePins, BasePolygon, Component, GRID, MemberRole, MemberWay, WORLD_BASE,
+    AssemblyStats, BasePins, BasePolygon, Component, GRID, MemberRole, MemberWay, Pins, WORLD_BASE,
 };
 
 type Bounds = Rect<Base<MAX_ZOOM>>;
@@ -596,6 +596,7 @@ pub(super) fn assemble(
     mut cycles: Vec<Cycle>,
     lifted: &LiftedVertices,
     members: &[MemberWay],
+    pins: Pins,
     scratch: &mut IntEmitScratch,
     stats: &mut AssemblyStats,
 ) -> Result<Vec<Component>, Unrepresentable> {
@@ -604,15 +605,17 @@ pub(super) fn assemble(
         .iter()
         .map(|(&position, point)| Ok((position, GRID.quantize_point(point.merc)?)))
         .collect::<Result<_, Unrepresentable>>()?;
-    let shared = shared_positions(members);
+    let shared = match pins {
+        Pins::Build => shared_positions(members),
+        Pins::Skip => FxHashSet::default(),
+    };
     let mut pins_by_network = Vec::new();
     let mut outers = Vec::new();
     let mut inners = Vec::new();
     let mut result = Vec::new();
 
-    for group in networks(&cycles).into_values() {
+    for (network, group) in networks(&cycles).into_values().enumerate() {
         let role = group[0].role;
-        let network = pins_by_network.len();
         let mut pins = BasePins::default();
         for p in group
             .iter()

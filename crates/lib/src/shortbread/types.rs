@@ -160,6 +160,16 @@ impl Hits {
         self.0.is_empty()
     }
 
+    /// Whether any match emits an assembled area as polygon fill, rather
+    /// than one label point placed over it. Decided before the area is
+    /// known: finishing a hit changes neither its layer nor its geometry.
+    pub(crate) fn fills_polygon(&self) -> bool {
+        self.0.iter().any(|hit| {
+            hit.matched.geom_expect == GeomExpect::Polygon
+                && hit.matched.layer.polygon_point_strategy().is_none()
+        })
+    }
+
     /// Bytes reserved by match-owned heap allocations.
     pub(crate) fn heap_bytes(&self) -> usize {
         let mut bytes = 0;

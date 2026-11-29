@@ -274,24 +274,66 @@ fn scan_for_longest_segment(
     }
 }
 
-fn subtract_interval_list(segments: &mut Vec<(f64, f64)>, cut_start: f64, cut_end: f64) {
-    if cut_end <= cut_start {
-        return;
-    }
-    let mut next = Vec::with_capacity(segments.len() + 1);
-    for (a, b) in segments.drain(..) {
-        if cut_end <= a || cut_start >= b {
-            next.push((a, b));
+/// The union of every hole's interior intervals on one scanline, sorted and
+/// merged, or `None` when a cut has a NaN endpoint. Each hole's crossings are
+/// collected, sorted and paired exactly as a per-hole subtraction would pair
+/// them, so the union removes the same spans: a pair with `end <= start` cuts
+/// nothing, merging touching cuts only erases a zero-width gap that
+/// subtraction never emits, and a NaN endpoint fails every comparison, which
+/// under subtraction deletes every segment on the line - hence `None`.
+fn hole_cuts(inners: &[Vec<Point>], scan_y: f64, cuts: &mut Vec<(f64, f64)>) -> Option<()> {
+    cuts.clear();
+    for inner in inners {
+        if inner.len() < 3 {
             continue;
         }
-        if cut_start > a {
-            next.push((a, cut_start));
-        }
-        if cut_end < b {
-            next.push((cut_end, b));
+        let mut hole_xs = collect_intersections(inner, scan_y);
+        hole_xs.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        for &[start, end] in hole_xs.as_chunks::<2>().0 {
+            if start.is_nan() || end.is_nan() {
+                return None;
+            }
+            if end > start {
+                cuts.push((start, end));
+            }
         }
     }
-    *segments = next;
+    cuts.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let mut merged = 0;
+    for i in 0..cuts.len() {
+        let cut = cuts[i];
+        if merged > 0 && cut.0 <= cuts[merged - 1].1 {
+            cuts[merged - 1].1 = cuts[merged - 1].1.max(cut.1);
+        } else {
+            cuts[merged] = cut;
+            merged += 1;
+        }
+    }
+    cuts.truncate(merged);
+    Some(())
+}
+
+/// Append `(x0, x1)` minus the merged, ordered `cuts`, left to right. Outer
+/// intervals are disjoint but one cut may span several of them, so each
+/// interval sweeps from the first cut that ends past its start.
+fn subtract_cuts(x0: f64, x1: f64, cuts: &[(f64, f64)], segments: &mut Vec<(f64, f64)>) {
+    let mut start = x0;
+    let first = cuts.partition_point(|&(_, end)| end <= x0);
+    for &(cut_start, cut_end) in &cuts[first..] {
+        if cut_start >= x1 {
+            break;
+        }
+        if cut_start > start {
+            segments.push((start, cut_start));
+        }
+        start = start.max(cut_end);
+        if start >= x1 {
+            break;
+        }
+    }
+    if start < x1 {
+        segments.push((start, x1));
+    }
 }
 
 fn scan_for_longest_segment_with_holes(
@@ -301,9 +343,14 @@ fn scan_for_longest_segment_with_holes(
     best_point: &mut Option<Point>,
     best_length: &mut f64,
 ) {
+    let mut cuts = Vec::new();
+    if hole_cuts(inners, scan_y, &mut cuts).is_none() {
+        return;
+    }
     let mut outer_xs = collect_intersections(outer, scan_y);
     outer_xs.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
 
+    let mut segments = Vec::new();
     let mut i = 0;
     while i + 1 < outer_xs.len() {
         let x0 = outer_xs[i];
@@ -313,27 +360,10 @@ fn scan_for_longest_segment_with_holes(
             continue;
         }
 
-        let mut segments = vec![(x0, x1)];
-        for inner in inners {
-            if inner.len() < 3 {
-                continue;
-            }
-            let mut hole_xs = collect_intersections(inner, scan_y);
-            hole_xs.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-            let mut j = 0;
-            while j + 1 < hole_xs.len() {
-                subtract_interval_list(&mut segments, hole_xs[j], hole_xs[j + 1]);
-                j += 2;
-                if segments.is_empty() {
-                    break;
-                }
-            }
-            if segments.is_empty() {
-                break;
-            }
-        }
+        segments.clear();
+        subtract_cuts(x0, x1, &cuts, &mut segments);
 
-        for (a, b) in segments {
+        for &(a, b) in &segments {
             let seg_len = b - a;
             if seg_len <= *best_length {
                 continue;
@@ -367,6 +397,123 @@ fn collect_intersections(ring: &[Point], scan_y: f64) -> Vec<f64> {
         }
     }
     xs
+}
+
+#[cfg(test)]
+mod hole_sweep_tests {
+    use super::*;
+
+    /// The per-interval, per-hole subtraction the union sweep replaced.
+    fn sequential(outer: &[Point], inners: &[Vec<Point>], scan_y: f64) -> Vec<(f64, f64)> {
+        let mut out = Vec::new();
+        let mut outer_xs = collect_intersections(outer, scan_y);
+        outer_xs.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        for &[x0, x1] in outer_xs.as_chunks::<2>().0 {
+            if x1 <= x0 {
+                continue;
+            }
+            let mut segments = vec![(x0, x1)];
+            for inner in inners.iter().filter(|inner| inner.len() >= 3) {
+                let mut hole_xs = collect_intersections(inner, scan_y);
+                hole_xs
+                    .sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                for &[s, e] in hole_xs.as_chunks::<2>().0 {
+                    if e <= s {
+                        continue;
+                    }
+                    let mut next = Vec::new();
+                    for (a, b) in segments.drain(..) {
+                        if e <= a || s >= b {
+                            next.push((a, b));
+                            continue;
+                        }
+                        if s > a {
+                            next.push((a, s));
+                        }
+                        if e < b {
+                            next.push((e, b));
+                        }
+                    }
+                    segments = next;
+                }
+            }
+            out.extend(segments);
+        }
+        out
+    }
+
+    fn swept(outer: &[Point], inners: &[Vec<Point>], scan_y: f64) -> Vec<(f64, f64)> {
+        let mut cuts = Vec::new();
+        if hole_cuts(inners, scan_y, &mut cuts).is_none() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        let mut outer_xs = collect_intersections(outer, scan_y);
+        outer_xs.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        for &[x0, x1] in outer_xs.as_chunks::<2>().0 {
+            if x1 > x0 {
+                subtract_cuts(x0, x1, &cuts, &mut out);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn union_sweep_matches_sequential_subtraction() {
+        // A comb outer, so one scanline has several outer intervals, and
+        // overlapping, touching and spanning holes from a fixed LCG.
+        let mut outer = vec![Point::new(0.0, 0.0), Point::new(40.0, 0.0)];
+        for tooth in (0..8).rev() {
+            let x = f64::from(tooth) * 5.0;
+            outer.push(Point::new(x + 4.0, 20.0));
+            outer.push(Point::new(x + 2.0, 20.0));
+            outer.push(Point::new(x + 2.0, 10.0));
+        }
+        outer.push(Point::new(0.0, 10.0));
+        let mut state = 0x2545_f491_u64;
+        let mut next = |range: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            #[allow(clippy::cast_precision_loss)]
+            let value = ((state >> 33) % range) as f64;
+            value
+        };
+        for _ in 0..500 {
+            let mut holes = Vec::new();
+            let mut remaining = 1.0 + next(6);
+            while remaining > 0.0 {
+                remaining -= 1.0;
+                let (x, y) = (next(40), next(20));
+                let (w, h) = (1.0 + next(12), 1.0 + next(8));
+                holes.push(vec![
+                    Point::new(x, y),
+                    Point::new(x + w, y),
+                    Point::new(x + w, y + h),
+                    Point::new(x, y + h),
+                ]);
+            }
+            for scan in 1..40 {
+                let y = f64::from(scan) * 0.5;
+                assert_eq!(sequential(&outer, &holes, y), swept(&outer, &holes, y));
+            }
+        }
+    }
+
+    #[test]
+    fn a_nan_cut_empties_the_scanline_as_subtraction_did() {
+        let outer = [
+            Point::new(0.0, 0.0),
+            Point::new(8.0, 0.0),
+            Point::new(8.0, 8.0),
+            Point::new(0.0, 8.0),
+        ];
+        let m = f64::MAX;
+        let hole = vec![Point::new(-m, -m), Point::new(m, m), Point::new(m / 2.0, m)];
+        let holes = [hole];
+        assert!(sequential(&outer, &holes, 1.0).is_empty());
+        assert!(swept(&outer, &holes, 1.0).is_empty());
+    }
 }
 
 #[cfg(test)]
