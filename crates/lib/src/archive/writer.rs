@@ -494,10 +494,10 @@ impl LeafWorker {
     /// Queue one leaf. A failed send means the thread has stopped, so the
     /// thread's own error is the one returned.
     fn send(&mut self, entries: Vec<WireEntry>) -> io::Result<()> {
-        let sent = self
-            .sender
-            .as_ref()
-            .is_some_and(|sender| sender.send(entries).is_ok());
+        let sent = self.sender.as_ref().is_some_and(|sender| {
+            let _wait = crate::telemetry::wait_span(&crate::telemetry::WAIT.pmtiles_leaf_send);
+            sender.send(entries).is_ok()
+        });
         if sent {
             return Ok(());
         }

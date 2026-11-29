@@ -473,6 +473,11 @@ artifact/band ownership contract; a whole-extract comparison against
 shapefile-only output conflates the format change with the cached-interior
 versus computed difference. Unmeasured wall-time gain.
 
+Needs an owner decision before anyone builds it: it adds a second artifact
+format to maintain for an output (MLT) that no client has consumed and no
+standing gate covers (`crates/lib/Cargo.toml` keeps `mlt` off by default for
+that reason).
+
 ---
 
 # Assembly and output
@@ -582,18 +587,6 @@ tile, and brotli's state API has no simple reset. Compressing into
 caller-owned slab capacity was not done: `EncodedTile` owns its payload and
 the assemble queue charges `compressed.capacity()`, so a slab belongs with
 the dedup rework (flattening the dedup index included), not here.
-
-## PERF-048 - The leaf-directory queue can stall the ordered writer unseen
-
-Measurement gap, found by the PERF-015 scout. `LeafWorker` in
-`archive/writer.rs` hands finished leaves to the compressor thread over a
-`sync_channel` bounded by `LEAF_QUEUE`, and a full queue blocks the ordered
-writer until a leaf drains. That send carries no `wait_span`, so the stall
-has no `*_wait_ns` counter; `pmtiles_write_wait_ns` covers only `write_to`.
-On denmark the writer is not leaf-bound, but on run-heavy archives (the
-world ocean artifact, about 14M directory entries) whether leaf compression
-ever holds back tile writing cannot be read from the sidecar. Add a wait
-counter on the send, then read it on an `ocean-build` bench.
 
 ---
 

@@ -74,6 +74,7 @@ counter_group!(
         assemble_reader_join,
         assemble_writer_join,
         pmtiles_write,
+        pmtiles_leaf_send,
         way_block_send,
         way_budget,
         way_result_send,

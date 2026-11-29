@@ -48,6 +48,30 @@ that exercises it.
 
 ---
 
+# Tooling
+
+## BUG-080 - Two archives in the store are named for a commit they were not built from
+
+Needs an owner decision on what to do with them (delete, or rebuild the slot
+from its named commit). Both came from builds whose tree did not match the
+commit the slot is named for:
+
+- `data/tilegen/denmark-locations-aedcdedc3.pmtiles` holds the output of
+  5980512 (rail zoom flip), not aedcded. It was built from an uncommitted
+  tree whose HEAD was aedcded.
+- `data/tilegen/denmark-locations-93a240def.pmtiles` holds the output of
+  618c709. It was built from 93a240d, which was then amended into 618c709,
+  so the slot names a commit that no longer exists on main.
+
+Anything resolving `--commit aedcded` opens the wrong output; nothing
+resolves 93a240d. The underlying hazard is devkit `tilegen` naming the
+archive from the recorded commit of a dirty tree (or of a commit later
+amended), which also once overwrote a parent's archive (23da8f9, since
+rebuilt). Whether the devkit should refuse or mark a dirty build's slot is
+part of the same decision.
+
+---
+
 # Emission and lines
 
 ---

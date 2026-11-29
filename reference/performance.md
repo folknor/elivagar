@@ -469,6 +469,10 @@ coastal-multipolygon cost is not proven on denmark alone.
 - `--stalls` divides cumulative blocked thread time in each category by
   run wall time. Concurrent waits can push the fraction above 100%. A
   reading of 430% means about 4.3 threads blocked on average in that category.
+- `pmtiles_leaf_send_wait_ns` measures cumulative time spent sending completed
+  directory leaves to the bounded compressor queue. It includes the cost of
+  sends that complete immediately. `pmtiles_write_wait_ns` covers archive
+  finalization in `write_to`, including any leaf sends made there.
 - With pbfhogg 0.5, its ordered reader could write `pipeline_decode_tasks`,
   `pipeline_reorder_high_water`, and `pipeline_*_wait_ns` into Elivagar's
   FIFO. Those decode waits appear alongside Elivagar's in `--stalls` on
