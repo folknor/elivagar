@@ -27,6 +27,16 @@ fn nearest_world(delta: i64, world: i64) -> i64 {
     (delta + world * delta.signum()) / (2 * world)
 }
 
+/// Blank cycles scan every cycle. A spatial index over candidate
+/// containers was weighed and refused on measurement: on a Norway
+/// locations build at 908af86 this whole function took 17 ms of
+/// instrumented thread time across 745k relations, against about 420 s
+/// for relation processing. The scan is quadratic only in cheap bbox
+/// rejects for relations with many disjoint blank rings, a shape that
+/// workload does not exercise. Containment results cannot be shared with
+/// host pairing either: this test samples lifted float cycles, while
+/// `assignments` decides exact containment between quantized, parity-filled
+/// regions that need not correspond one to one with cycles.
 fn assign_roles(cycles: &mut [Cycle], lifted: &LiftedVertices) {
     if cycles.iter().all(|cycle| cycle.role != MemberRole::Blank) {
         return;
@@ -503,6 +513,13 @@ fn assignments(
     remainder: &mut Vec<BasePolygon>,
 ) -> Result<HostAssignments, Unrepresentable> {
     let mut overlaps_inner = HostAssignments::new();
+    // A linear scan over the area-sorted outers. Indexing it does not pay:
+    // on a Norway locations build at 908af86 this function's 26.6 s of
+    // instrumented thread time was 23.9 s of Difference across its three
+    // call sites, 2.7 s of certificates, and about 0.07 s for the scan,
+    // bbox tests and bookkeeping together. Many disjoint holed islands in
+    // one relation make the scan quadratic in bbox rejects, which that
+    // workload does not exercise.
     for (index, outer) in outers.iter().enumerate() {
         let shift = aligned_shift(outer.bounds, inner.bounds);
         if contains(outer.bounds, inner.bounds, shift) {

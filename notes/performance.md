@@ -190,24 +190,29 @@ so the result needs explicit validity; pbfhogg's raw coordinate scanner uses
 checked scaling while the element accessors wrap and narrow, so reuse can
 change accepted coordinates on pathological input.
 
-## PERF-006 - Multipolygon role inference and host pairing are exhaustive
+## PERF-006 - Difference dominates multipolygon host assignment
 
-Reported by the relations hunter; narrowed after the graph and parity
-rewrite replaced the greedy chain joiner.
+Narrowed from "role inference and host pairing are exhaustive": the
+candidate-index redesign was measured and refused (reasons at
+`assign_roles` and the `assignments` loop in
+`geometry/multipolygon/region.rs`).
 
-Mechanism. Role inference for blank or conflicting cycles tests every such
-cycle against every other cycle with `ring_contains_ring` after a linear bbox and
-longitude-extent prefilter; each call rescans the outer for boundary
-membership and point-in-polygon with no spatial index. Host pairing is bbox-prefiltered but still tries
-candidates linearly.
+Mechanism. On Norway locations at 908af86 (hotpath runs 73424e10 and
+c2b929d0), `assignments` spent 23.9 s of 26.6 s instrumented thread time in
+37835 `boolean::difference_into` calls (630 us each), about 5.6% of relation
+processing. Those calls come from three sites: the containment fallback when
+neither `contained_box` nor `contained_short_shell` decides, the union
+Difference against all bbox-overlapping hosts, and the per-host re-difference
+for a partially covered inner. The split between them is unmeasured.
 
-Redesign. Cached ring bounds and area, a spatial index over candidate
-containers, the existing containment predicate run only on candidates, and
-containment results reused between depth and host pairing. Pruning must be
-conservative under the predicate, which uses a single off-boundary sample
-rather than proving full containment.
+Next step. Attribute calls and time per site before choosing a mechanism.
+The containment site needs only emptiness of the remainder yet materializes
+a normalized result; the partial-coverage sites need areas. Levers: wider
+certificate coverage, or a cheaper exact integer emptiness decision. Any
+replacement must keep the `isolated` flag sound independently of the
+containment verdict, since `compose_outer` relies on it.
 
-Payoff. Large only for relations with many separate rings.
+Payoff. Up to about 24 s CPU on Norway, a few percent of relation time.
 
 ## PERF-007 - Locations-on-ways blocks are walked and decoded several times
 
