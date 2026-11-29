@@ -192,6 +192,12 @@ plus the refusals. These are diagnostics of which route ran, not of its
 cost; ring-cap partitions and the ocean data-rect clip call the boolean
 directly and are not counted. A zero tally is absent from the sidecar.
 
+Full-fill subtrees are counted as `full_fill_osm_*` and `full_fill_ocean_*`:
+`subtrees` (owned cells whose fragment is exactly the buffered cell rect)
+and `tiles` (the owned full-tile emissions their expansion made, roots
+included; the ocean sink can still drop one before a piece's first emitted
+zoom, so it bounds the records from above).
+
 **The `.pmtiles` artifact is a cache over the shapefiles, not a substitute for
 them**, and is rejected on its own. Two things force this. An extract still
 computes its boundary band near the bbox edge from the shapefiles and takes

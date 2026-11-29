@@ -376,7 +376,8 @@ Redesign (emission hunter). Emission produces feature packets: source
 identity and layer presentations with paint rank, typed attributes with
 visibility thresholds, geometry stored once at the packet's spatial scope,
 polygon frontier fragments, line geometry, points, and symbolic full-fill
-subtrees (PERF-013). Packets collect into spatial pages covering bounded tile
+subtrees (for ocean only, see PERF-031; OSM full fills measured negligible).
+Packets collect into spatial pages covering bounded tile
 subtrees; a page worker generates its tile fragments, orders compact
 descriptors, merges and encodes. Large pages split recursively; low zooms get
 separate ownership so continent-wide features cannot force one huge working
@@ -452,41 +453,25 @@ payloads; bound section reads; release exhausted sources; 16-byte arena
 descriptors (page-local u32 offset and length together); radix sort for large
 batches.
 
-## PERF-013 - Full-fill subtrees are expanded into one record per descendant tile
+## PERF-047 - MLT runs compute the whole ocean because the artifact is MVT-only
 
-Rewrite across pyramid, sort and assembly. Reported by the pyramid, ocean and
-emission hunters.
+Medium-large; architecture. Found while measuring full fills.
 
-`emit_full_subtree` (`pyramid.rs`) recursively visits every descendant of a
-full buffered cell and calls `emit_full_tile` (`int_ocean.rs`), which rebuilds
-and encodes the same tile-local rectangle each time. Both OSM polygon sinks in
-`emit.rs` discard the `PyramidEmitKind` argument and serialize full geometry
-normally; `ocean_sink` does the same. A full cell with d remaining levels
-emits 1 + 4 + ... + 4^d records (5,461 for a z8 cell through z14), which are
-then coalesced, sorted, spilled, merged, decoded, encoded, compressed and
-deduplicated back into runs.
-
-Redesign. Keep the subtree symbolic: a descriptor with subtree, zoom span,
-feature identity, layer, paint rank, attributes and multiplicity
-(`FullFill(feature, spatial_cell, emitted_zoom_range, attributes)`).
-Descendants are one contiguous Hilbert interval per zoom (seven spans for the
-z8 example). Merge intervals with ordinary fragment events; where other
-content exists, inject the fill feature into the tile's deterministic stream;
-where whole tile contents are identical across an interval, encode and
-compress once and write a PMTiles run via `PmtilesWriter::add_run`. The
-artifact consumer's interval run copies and its Hilbert range traversal of
-fully covered quadtree blocks already show the machinery. The change has to
-land in the pyramid before descendant expansion; shortening each record leaves
-record count, key work, sort and merge intact. Caching the rectangle command
-buffer alone captures little (backlog item 11).
-
-Risks. Exact feature identity and multiplicity; overlapping fills cannot be
-collapsed; a full fill does not license discarding another piece's fragment in
-the same tile; attributes and compression level vary by zoom; mixed tiles still
-need normal assembly; order must follow the existing payload-byte order to
-preserve output. Artifact-served ocean interiors already get runs, so their
-savings are not counted again. Decoded tile contents can be preserved
-exactly.
+The ocean artifact admission requires MVT, gzip and z0-z14
+(`pipeline/mod.rs`, `reference/cli.md`), so every MLT block computes ocean
+from the shapefiles; on denmark that is 1.12M full-fill records of 1.42M
+ocean records and an 8.5 s ocean phase against 1.75 s artifact-active
+(`9044f94f` versus `b37f7f4b`, see PERF-031). Derive an uncompressed MLT ocean
+companion from the admitted MVT artifact: transcode each distinct payload
+once, keep its Hilbert run coverage, key it to the source artifact
+generation and the MLT encoding contract. MLT runs then reuse the existing
+ownership split: compute the band, copy native runs into ocean-only gaps and
+splice the cached ocean layer into mixed tiles (`mlt.rs` already concatenates
+independently encoded layers). Gate: decoded MLT parity with direct encoding
+of the same world ocean layer (ids, order, multiplicity, geometry), then the
+artifact/band ownership contract; a whole-extract comparison against
+shapefile-only output conflates the format change with the cached-interior
+versus computed difference. Unmeasured wall-time gain.
 
 ---
 
@@ -531,7 +516,10 @@ per key with a rare overflow map, and computed tiles reach the writer by
 Hilbert id without a coordinate round trip. Dedup decisions and placement
 are unchanged. Carrying the digest from the encode workers was refused:
 XXH3 makes the writer-side hash negligible, and carrying it would grow
-every queued batch item.
+every queued batch item. Measured at 1e05b8a against ebe9a32, denmark
+locations tilegen bench, best of 3: assemble 1394 to 1310 ms (-6.1%), run
+end 7.27 to 7.18 s (`eff9164d` parent, `3be29387` landing); archive layout
+and `--raw-exact` tile blobs identical.
 
 Residue, two designs, neither yet shown to pay. Both keep Hilbert placement
 and the direct-to-final-data-section layout.
@@ -823,8 +811,8 @@ the worker handling that way or relation. `split_for_parallel` and
 `emit_shape_pyramid_cell` exist and ocean uses them; relation emission does
 not. Use a bounded queue of polygon-region jobs over shared geometry
 (PERF-025): roots yield jobs incrementally, workers spill expensive
-descendants as jobs and keep small ones, full coverage yields PERF-013
-descriptors. Task-local output must avoid a shared mutable sink; jobs bounded
+descendants as jobs and keep small ones, full coverage yields the
+symbolic full-fill spans of PERF-031. Task-local output must avoid a shared mutable sink; jobs bounded
 by retained geometry and estimated work. Determinism holds through the sort's
 total order. Does not parallelize one enormous normalization. The relations
 hunter's emission handoff: an immutable prepared polygon per component and
@@ -914,9 +902,29 @@ be reproduced.
 ## PERF-031 - Ocean records go through the generic sort
 
 Rewrite; strongest for artifact-absent runs and `ocean-build`. Reported by
-the ocean hunter; overlaps PERF-013 and backlog item 19.
+the ocean hunter; overlaps backlog item 19.
 
-Beyond the full-fill expansion (PERF-013), each ocean polygon becomes a
+Full fills dominate the artifact-absent ocean volume. `emit_full_subtree`
+(`geometry/poly/pyramid.rs`) expands a full buffered cell into one
+full-tile record per owned descendant (1 + 4 + ... + 4^d). The
+`full_fill_{osm,ocean}_{subtrees,tiles}` counters (tiles = owned sink visits,
+before `ocean_sink`'s first-emitted zoom filter) measured on plantasjen at
+`1e05b8a`-dirty, 2026-11-29: world `ocean-build` `592067d1` 200,750,758
+full-fill tiles from 9,728,966 subtrees of about 223M ocean records, OCEAN
+56.6 s, ASSEMBLE 179.8 s, wall 3m57s; denmark `computed` block `9044f94f`
+1,122,602 of 1,420,522 ocean records, ocean phase 8.5 s; denmark default
+(artifact-active) `b37f7f4b` 0 ocean full fills and 2,407 OSM full-fill tiles
+from 2,259 subtrees out of 15,963,073 sort records. OSM full fills are
+negligible, so symbolic fills are an ocean-producer concern, not a shared
+pyramid/sort/assembly rewrite. Order is easy: `FeatureOrder` puts feature id
+first and `FULL_FILL_FEATURE_ID` is `u64::MAX`, so k fill copies follow the
+fragments of a tile. Hard parts: ownership and first-emitted zoom must match,
+overlap multiplicity, and `add_run` placement versus repeated `add_tile_id`
+past the dedup cap (storage layout, not decoded bytes). Payoff is the
+artifact rebuild per policy bump or shapefile refresh, and runs that compute
+ocean deliberately (dm6's default block, any MLT block - PERF-047).
+
+Beyond the full-fill expansion, each ocean polygon becomes a
 generic sort payload via `ocean_sink`. The high pass collects every parsed
 piece, then every prepared frontier, then another work vector before
 processing, keeping all source geometry alive (`ocean/emit.rs`). Replace with

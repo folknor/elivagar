@@ -125,6 +125,22 @@ counter_group!(RectClipOceanCounters, "rect_clip_ocean_" {
     refused_split_holes,
 });
 
+// Full-fill subtrees of the polygon pyramid (geometry/poly/pyramid.rs):
+// `subtrees` counts owned cells whose fragment is exactly the buffered cell
+// rect, `tiles` the owned full-tile sink calls their expansion made, roots
+// included. A sink may still drop a call (the ocean sink skips zooms before
+// a piece's first emitted zoom), so `tiles` bounds the records from above.
+// Counted per producer so the OSM and ocean shares stay apart.
+counter_group!(FullFillOsmCounters, "full_fill_osm_" {
+    subtrees,
+    tiles,
+});
+
+counter_group!(FullFillOceanCounters, "full_fill_ocean_" {
+    subtrees,
+    tiles,
+});
+
 macro_rules! add_rect_clip {
     ($group:expr, $tally:expr) => {{
         let t = $tally;
@@ -166,9 +182,21 @@ pub(crate) fn record_pyramid_stats(
             .pieces
             .fetch_add(stats.ring_cap_pieces, Ordering::Relaxed);
     }
-    match producer {
-        PyramidProducer::Osm => add_rect_clip!(RECT_CLIP_OSM, stats.rect_clip),
-        PyramidProducer::Ocean => add_rect_clip!(RECT_CLIP_OCEAN, stats.rect_clip),
+    let (subtrees, tiles) = match producer {
+        PyramidProducer::Osm => {
+            add_rect_clip!(RECT_CLIP_OSM, stats.rect_clip);
+            (&FULL_FILL_OSM.subtrees, &FULL_FILL_OSM.tiles)
+        }
+        PyramidProducer::Ocean => {
+            add_rect_clip!(RECT_CLIP_OCEAN, stats.rect_clip);
+            (&FULL_FILL_OCEAN.subtrees, &FULL_FILL_OCEAN.tiles)
+        }
+    };
+    if stats.full_fill_subtrees > 0 {
+        subtrees.fetch_add(stats.full_fill_subtrees, Ordering::Relaxed);
+    }
+    if stats.full_fill_tiles > 0 {
+        tiles.fetch_add(stats.full_fill_tiles, Ordering::Relaxed);
     }
 }
 
@@ -247,6 +275,12 @@ pub(crate) static RECT_CLIP_OSM: RectClipOsmCounters = RectClipOsmCounters::new(
 /// Process-global rect-cut route tallies of ocean polygons; drained with [`WAIT`].
 pub(crate) static RECT_CLIP_OCEAN: RectClipOceanCounters = RectClipOceanCounters::new();
 
+/// Process-global full-fill subtree tallies of OSM polygons; drained with [`WAIT`].
+pub(crate) static FULL_FILL_OSM: FullFillOsmCounters = FullFillOsmCounters::new();
+
+/// Process-global full-fill subtree tallies of ocean polygons; drained with [`WAIT`].
+pub(crate) static FULL_FILL_OCEAN: FullFillOceanCounters = FullFillOceanCounters::new();
+
 /// Process-global multipolygon salvage tallies; drained with [`WAIT`].
 pub(crate) static MULTIPOLYGON: MultipolygonCounters = MultipolygonCounters::new();
 
@@ -267,6 +301,8 @@ pub(crate) fn reset_run_counters() {
     RING_CAP.reset();
     RECT_CLIP_OSM.reset();
     RECT_CLIP_OCEAN.reset();
+    FULL_FILL_OSM.reset();
+    FULL_FILL_OCEAN.reset();
     MULTIPOLYGON.reset();
     OSM_POLYGON.reset();
     OSM_LINE.reset();
@@ -283,6 +319,8 @@ pub(crate) fn emit_run_counters() {
     RING_CAP.drain(emit_counter_u64);
     RECT_CLIP_OSM.drain(emit_counter_u64);
     RECT_CLIP_OCEAN.drain(emit_counter_u64);
+    FULL_FILL_OSM.drain(emit_counter_u64);
+    FULL_FILL_OCEAN.drain(emit_counter_u64);
     MULTIPOLYGON.drain(emit_counter_u64);
     OSM_POLYGON.drain(emit_counter_u64);
     OSM_LINE.drain(emit_counter_u64);

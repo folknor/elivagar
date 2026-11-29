@@ -116,6 +116,11 @@ pub(crate) struct PyramidStats {
     pub ring_cap_pieces: u64,
     /// Route of every rect cut, from root placement through descent.
     pub rect_clip: RectClipTally,
+    /// Owned cells found fully covered by their buffered rect, each the
+    /// root of an expanded full-fill subtree.
+    pub full_fill_subtrees: u64,
+    /// Full-fill tiles emitted by those subtrees, roots included.
+    pub full_fill_tiles: u64,
 }
 
 impl std::ops::AddAssign for PyramidStats {
@@ -123,6 +128,8 @@ impl std::ops::AddAssign for PyramidStats {
         self.ring_cap_partitions += other.ring_cap_partitions;
         self.ring_cap_pieces += other.ring_cap_pieces;
         self.rect_clip += other.rect_clip;
+        self.full_fill_subtrees += other.full_fill_subtrees;
+        self.full_fill_tiles += other.full_fill_tiles;
     }
 }
 
@@ -352,7 +359,8 @@ pub(crate) fn split_for_parallel<const G: u8>(
             continue;
         }
         if is_full_buffered_cell(&frag, params.grid, cell) {
-            emit_full_subtree(cell, params, scratch, sink);
+            stats.full_fill_subtrees += 1;
+            emit_full_subtree(cell, params, scratch, sink, &mut stats);
             scratch.return_batch(frag);
             continue;
         }
@@ -506,7 +514,8 @@ fn descend<const G: u8>(
     }
 
     if is_full_buffered_cell(&frag, params.grid, cell) {
-        emit_full_subtree(cell, params, scratch, sink);
+        stats.full_fill_subtrees += 1;
+        emit_full_subtree(cell, params, scratch, sink, stats);
         scratch.return_batch(frag);
         return Ok(());
     }
@@ -532,15 +541,25 @@ fn descend<const G: u8>(
     result
 }
 
+/// Expands a full buffered cell into one full-tile emission per owned
+/// descendant. Keeping the subtree symbolic through sort and assembly was
+/// weighed and refused as a shared rewrite: measured 2026-11-29, OSM full
+/// fills are 0.015 percent of denmark's sort records and almost all are z14
+/// leaves, and artifact-active runs emit no ocean full fills. The volume is
+/// ocean-only - about 90 percent of the world artifact build's records - so
+/// any symbolic form belongs in the ocean producer. The
+/// `full_fill_{osm,ocean}_*` counters keep the split visible.
 fn emit_full_subtree<const G: u8>(
     cell: Cell<G>,
     params: &PyramidParams<'_, G>,
     scratch: &mut PyramidScratch<G>,
     sink: PyramidSink<'_>,
+    stats: &mut PyramidStats,
 ) {
     if !cell_is_owned(cell, params) {
         return;
     }
+    stats.full_fill_tiles += 1;
     emit_full_tile(
         cell.tx(),
         cell.ty(),
@@ -559,7 +578,7 @@ fn emit_full_subtree<const G: u8>(
     );
     if cell.z() < params.zooms.bottom() {
         for child in cell.children().expect("descent stays within the base grid") {
-            emit_full_subtree(child, params, scratch, sink);
+            emit_full_subtree(child, params, scratch, sink, stats);
         }
     }
 }

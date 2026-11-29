@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- New sidecar counters `full_fill_osm_*` and `full_fill_ocean_*` count
+  fully covered pyramid subtrees and the full-tile emissions they expand
+  into, per producer. Output is unchanged.
 - `PmtilesWriter` deduplicates with one XXH3-128 digest per payload
   instead of two SipHash passes, over a flatter index, and gains
   `add_tile_id` for callers that already hold a `TileId`. Duplicates are
