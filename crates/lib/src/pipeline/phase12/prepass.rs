@@ -39,10 +39,12 @@ pub(super) struct Prepass {
 }
 
 impl Prepass {
-    pub(super) fn spawn(pbf: PbfInput, decode_threads: usize) -> Self {
+    /// `collect_members` is false under injected membership: only boundary
+    /// metadata is gathered and `needed_ways` stays empty.
+    pub(super) fn spawn(pbf: PbfInput, decode_threads: usize, collect_members: bool) -> Self {
         Self {
             handle: Some(std::thread::spawn(move || {
-                prepass_relation_plan(&pbf, decode_threads)
+                prepass_relation_plan(&pbf, decode_threads, collect_members)
             })),
         }
     }
@@ -79,6 +81,7 @@ impl Drop for Prepass {
 fn prepass_relation_plan(
     pbf: &PbfInput,
     decode_threads: usize,
+    collect_members: bool,
 ) -> Result<RelationPlan, PipelineError> {
     let start = std::time::Instant::now();
     let reader = pbf
@@ -115,7 +118,9 @@ fn prepass_relation_plan(
                 }),
                 &mut boundary_way_meta,
             );
-            if !shortbread::is_area_relation(&tag_helper) {
+            // Injected membership carries its own per-way bitmap, so the
+            // member sets would only be dropped at the way phase.
+            if !collect_members || !shortbread::is_area_relation(&tag_helper) {
                 continue;
             }
             let matched = shortbread::area_relation_matches(&tag_helper).is_some();
@@ -136,13 +141,20 @@ fn prepass_relation_plan(
     let superset_ways_count = superset_ways.len();
     drop(superset_ways);
 
-    eprintln!(
-        "  Relation prepass: {:.1}s ({} matching relations, {} member ways, {} superset ways)",
-        start.elapsed().as_secs_f64(),
-        matched_relations,
-        needed_ways.len(),
-        superset_ways_count,
-    );
+    if collect_members {
+        eprintln!(
+            "  Relation prepass: {:.1}s ({} matching relations, {} member ways, {} superset ways)",
+            start.elapsed().as_secs_f64(),
+            matched_relations,
+            needed_ways.len(),
+            superset_ways_count,
+        );
+    } else {
+        eprintln!(
+            "  Relation prepass: {:.1}s (boundary metadata only; membership injected)",
+            start.elapsed().as_secs_f64(),
+        );
+    }
     Ok(RelationPlan {
         needed_ways,
         boundary_way_meta,

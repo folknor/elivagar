@@ -328,8 +328,8 @@ impl Router<'_> {
             let _wait = wait_span(&WAIT.prepass_join);
             self.prepass.join()?
         };
-        // Under injected membership the set is dropped here rather than held
-        // for the phase: every way block carries its own bitmap.
+        // Under injected membership the prepass built no member set: every
+        // way block carries its own bitmap.
         self.plan_members = match self.ctx.member_source {
             MemberSource::Plan => {
                 self.relation_plan_needed_ways = relation_plan.needed_ways.len();
@@ -537,7 +537,11 @@ pub(super) fn phase_read_and_process(
         nodes,
         node_outcome: NodeOutcome::default(),
         node_store_stats: None,
-        prepass: Prepass::spawn(pbf.clone(), decode_threads),
+        prepass: Prepass::spawn(
+            pbf.clone(),
+            decode_threads,
+            matches!(member_source, MemberSource::Plan),
+        ),
         way_index: Some(way_index),
         sort_writer,
         ways: None,

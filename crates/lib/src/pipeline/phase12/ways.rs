@@ -560,23 +560,39 @@ fn process_planned_way_into(
         }
     }
 
-    let (coords_e7, resolved_node_refs): (Vec<LatLonE7>, Vec<i64>) =
+    // `resolved_node_refs` is positionally aligned with `coords_e7`: the
+    // refs whose coordinates survived resolution, duplicates included. When
+    // every ref resolved (the inline path always, the raw path nearly
+    // always) it is the plan's own slice; the raw path materialises an
+    // owned subsequence only from its first miss.
+    let (coords_e7, resolved_node_refs): (Vec<LatLonE7>, std::borrow::Cow<'_, [i64]>) =
         if let Some(nr) = ctx.node_reader {
-            let mut missing_refs: usize = 0;
             let mut resolved: Vec<LatLonE7> = Vec::with_capacity(plan.node_refs.len());
-            let mut resolved_refs: Vec<i64> = Vec::with_capacity(plan.node_refs.len());
-            for &id in &plan.node_refs {
+            let mut resolved_refs: Option<Vec<i64>> = None;
+            for (i, &id) in plan.node_refs.iter().enumerate() {
                 if let Some(coord) = nr.get_coord_id(NodeId::new(id)) {
                     resolved.push(coord);
-                    resolved_refs.push(id);
-                } else {
-                    missing_refs += 1;
+                    if let Some(refs) = resolved_refs.as_mut() {
+                        refs.push(id);
+                    }
+                } else if resolved_refs.is_none() {
+                    resolved_refs = Some(plan.node_refs[..i].to_vec());
                 }
             }
-            if missing_refs > 0 {
-                ctx.missing_ref_stats.record_way_missing_nodes(missing_refs);
+            match resolved_refs {
+                None => (
+                    resolved,
+                    std::borrow::Cow::Borrowed(plan.node_refs.as_slice()),
+                ),
+                Some(refs) => {
+                    ctx.missing_ref_stats
+                        .record_way_missing_nodes(plan.node_refs.len() - refs.len());
+                    // A member's coordinates are queued for the way index
+                    // until drained; do not hold capacity for the misses.
+                    resolved.shrink_to_fit();
+                    (resolved, std::borrow::Cow::Owned(refs))
+                }
             }
-            (resolved, resolved_refs)
         } else {
             let coords: Vec<LatLonE7> = way
                 .node_locations()
@@ -590,20 +606,31 @@ fn process_planned_way_into(
                 ctx.missing_ref_stats
                     .record_way_missing_nodes(plan.node_refs.len());
             }
-            (coords, plan.node_refs.clone())
+            (
+                coords,
+                std::borrow::Cow::Borrowed(plan.node_refs.as_slice()),
+            )
         };
 
     if coords_e7.is_empty() {
         return Ok(0);
     }
-    if plan.is_member {
+    // A member's coordinates move into its way-index put, whether or not
+    // the way emits anything itself, and are read back from there; a
+    // non-member keeps them locally.
+    let local_coords;
+    let coords_e7: &[LatLonE7] = if plan.is_member {
         acc.way_puts.push((
             plan.way_id,
             resolved_node_refs[0],
             resolved_node_refs[coords_e7.len() - 1],
-            coords_e7.clone(),
+            coords_e7,
         ));
-    }
+        &acc.way_puts.last().expect("way put just pushed").3
+    } else {
+        local_coords = coords_e7;
+        &local_coords
+    };
 
     // Closure is node identity, as in Planetiler's OSM reader: the way's
     // source endpoints are one node, both survived resolution, and their
@@ -720,7 +747,7 @@ fn process_planned_way_into(
             .iter()
             .map(|coord| geometry::projection::project_e7(coord.lat, coord.lon)),
     );
-    let lift = geometry::multipolygon::lift_way(&coords_e7, &mut acc.merc, is_closed);
+    let lift = geometry::multipolygon::lift_way(coords_e7, &mut acc.merc, is_closed);
 
     // Injected pins are global: a closed way start shared by another way
     // occurs twice outside closure positions and is pinned. Block-local

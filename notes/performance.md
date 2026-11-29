@@ -48,9 +48,8 @@ decodes relations again and buffers decompressed relation blocks; past the
 buffer cap it discards that prefix and recovers it through replay, which on
 raw unindexed input revisits every data blob. `prepare_relation` then matches
 tags again. The background provenance hash is another full input read. Under
-injected membership the exact `needed_ways` set is computed and then discarded
-for the broader injected bitmap (`start_way_phase`), and the prepass builds a
-full `superset_ways` hash set only for a count.
+relation-scan membership the prepass builds a full `superset_ways` hash set
+only for a count (under injected membership it builds no member sets).
 
 Redesign. Make the first relation visit produce the execution plan: compact
 owned jobs with relation id, matched attributes, pending area policy, member
@@ -1145,12 +1144,3 @@ not true LRU (replacement moves the previous front into the next eviction
 slot). Keep recency in small slot indices. Separately,
 `count_bits_before` sums bytes; word-wise rank with small prefixes is
 cheaper.
-
-## PERF-038 - Remaining copies in way processing
-
-Local. Reported by the node-way-resolution and phase12-actors hunters.
-Inline `resolved_node_refs` need not clone the plan's refs; raw resolution can
-build positional pins with the coordinates instead of another ref vector and a
-rescan; relation-only ways can move their coordinate storage instead of
-cloning before learning they emit nothing; skip building `needed_ways` when
-injected membership makes it unused.
