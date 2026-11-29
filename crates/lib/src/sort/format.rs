@@ -430,39 +430,7 @@ impl RecordSource for PayloadSource<'_> {
     }
 }
 
-/// A record whose payload lives at `offset..offset + len` of sealed page
-/// `page`. The offset stays page-local and wide: a producer checks its
-/// flush threshold only after a record or block, so one page can pass
-/// 4 GiB. `len` is narrowed because the chunk format caps a payload at
-/// `u32` anyway; 24 bytes, the size of `PayloadRef`.
-#[derive(Clone, Copy)]
-pub(super) struct PageRef {
-    pub(super) key: SortKey,
-    pub(super) offset: usize,
-    pub(super) page: u32,
-    pub(super) len: u32,
-}
-const _: () = assert!(std::mem::size_of::<PageRef>() == 24);
-
-impl PageRef {
-    #[inline]
-    pub(super) fn bytes(self, pages: &[Vec<u8>]) -> &[u8] {
-        &pages[self.page as usize][self.offset..self.offset + self.len as usize]
-    }
-}
-
-pub(super) struct PagedSource<'a>(pub(super) &'a [PageRef], pub(super) &'a [Vec<u8>]);
-impl RecordSource for PagedSource<'_> {
-    fn len(&self) -> usize {
-        self.0.len()
-    }
-    fn record(&self, index: usize) -> (SortKey, &[u8]) {
-        let record = self.0[index];
-        (record.key, record.bytes(self.1))
-    }
-}
-
-pub(super) fn chunk_u32(value: impl TryInto<u32>, field: &str) -> io::Result<u32> {
+fn chunk_u32(value: impl TryInto<u32>, field: &str) -> io::Result<u32> {
     value.try_into().map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,

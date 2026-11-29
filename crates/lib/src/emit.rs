@@ -302,6 +302,11 @@ impl RecordSink {
     pub(crate) fn bytes(&self) -> usize {
         self.payload.len() + self.records.len() * std::mem::size_of::<sort::PayloadRef>()
     }
+
+    pub(crate) fn clear_payload(&mut self) {
+        self.records.clear();
+        self.payload.clear();
+    }
 }
 
 impl Default for RecordSink {

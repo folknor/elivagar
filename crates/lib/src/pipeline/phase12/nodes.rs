@@ -247,13 +247,12 @@ impl NodeWorker {
                 }
             }
             if self.sink.bytes() >= NODE_SINK_FLUSH_BYTES {
-                spill.append(&mut self.sink.records, &mut self.sink.payload);
+                spill.append(&self.sink.records, &self.sink.payload);
+                self.sink.clear_payload();
             }
         }
-        spill.seal(
-            std::mem::take(&mut self.sink.records),
-            std::mem::take(&mut self.sink.payload),
-        );
+        spill.append(&self.sink.records, &self.sink.payload);
+        self.sink.clear_payload();
     }
 
     /// One node, dense or not: `Node` and `DenseNode` are distinct pbfhogg

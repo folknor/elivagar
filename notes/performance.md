@@ -293,12 +293,14 @@ and extra handoffs.
 
 ## PERF-009 - Producers double as spill workers
 
-Residue of the producer-page landing. `SpillCoalescer` (`sort/write.rs`)
-now takes producer pages by ownership and writes a run from its pages
-without a contiguous copy, but the producer whose append crosses the
-budget still sorts and writes the whole chunk before returning
-(the arena-era writer measured about 0.5 s per 1 GiB chunk on denmark;
-the paged writer is not yet isolated). A way task sends
+The serialized arena copy in `SpillCoalescer::append` (`sort/write.rs`)
+stays: page ownership transfer was built, measured slower on denmark
+(6999 ms, run 66e188db, against 6829 and 6866 ms for the copying parent,
+486a0e14 and b6b95219; phase12 3876 to 4003 ms; anon after phase12 1.16
+to 1.78 GB) and reverted; the numbers live at `append`. What remains is
+that the producer whose append crosses the budget still sorts and writes
+the whole chunk before returning (about 0.5 s per 1 GiB chunk on denmark,
+4 chunks, 2.13 s summed, hotpath 41e7b42a). A way task sends
 its result and admission ticket only after its last flush returns, so a
 spill can delay admission as well as occupy a Rayon lane. The candidate
 is a dedicated spill writer with an explicit cap on detached runs and a
@@ -324,8 +326,10 @@ across unrelated tiles, per-record heap maintenance, readback and
 decompression, and payload movement. The fixed z7 split defines 136,533
 possible partitions by geography while work follows record density.
 
-Redesign. Producers transfer owned pages (as they already do to the spill
-coalescer) to bucket owners;
+Redesign. Producers transfer owned pages to bucket owners (a paged spill
+coalescer alone measured slower, see the code comment at
+`SpillCoalescer::append`, so pages pay only if the bucket store also
+removes the sort and merge);
 records are distributed by zoom and tile-id prefix with radix or counting
 partitioning, no comparison sort before spill. Buckets stay resident while the
 shared budget allows; spill workers write substantial bucket blocks into a

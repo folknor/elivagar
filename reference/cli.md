@@ -340,23 +340,19 @@ missing node refs, like an unresolved ref on the raw path.
 | `--way-budget <SIZE>` | 128M, or 4G under `--locations-on-ways` | in-flight way processing, in raw bytes (decompressed block size plus measured plan bytes). Min 1M. The count ceiling (`threads.max(8)` blocks in flight) is the primary admission control; this budget is a safety net against individually huge blocks and never binds on normal input, whatever the blob packing. See the constant's comment in `crates/lib/src/resources.rs` |
 | `--dedup-cap <N>` | 1000000 when omitted; 0 is rejected | positive entry cap for the PMTiles payload dedup map. Tile content is identical under any cap; past it duplicate payloads are stored instead of referenced, costing archive bytes, and the map costs a few tens of bytes per entry of RAM (the `pmtiles_dedup_bytes_est` counter reports the estimate). Deliberately outside the provenance contract, like the budgets: it cannot change what a consumer decodes |
 
-With `--sort-budget` set to `B`, producers hand their record pages to the
-spill by ownership, without copying them. One run of pages fills while
-producers sort and write detached runs. If `N` producers can append
-concurrently and the largest append is `A` bytes (payload plus record sizes),
-accepted pages can hold up to `(N + 1) * B + N * A` bytes by length. Each
-spill can exceed `B` by the append that triggered it. Written pages are
-recycled to producers; idle recycled pages hold at most `B` bytes of
-allocated capacity on top. Way, relation and ocean producers share
+With `--sort-budget` set to `B`, one spill buffer fills while producers sort
+and write detached buffers. If `N` producers can append concurrently and the
+largest append is `A` bytes (payload plus record sizes), these buffers can
+hold up to `(N + 1) * B + N * A` bytes by length. Each spill can exceed `B`
+by the append that triggered it. Way, relation and ocean producers share
 the Rayon pool of `T` threads (`--threads`). With inline way locations, up
 to `(T / 4).clamp(2, 6)` node workers can also append while way producers
 are active. In raw mode the single node worker finishes before way
 producers start. The serial sort writer's record buffer stays empty on
 both paths.
 
-Actual memory also includes vector capacity beyond length, producers' own
-filling pages, a 24-byte-per-record index per write, equal-key sort scratch,
-and per-write partition metadata. Each writer
+Actual memory also includes vector capacity beyond length, producer-side
+buffers, equal-key sort scratch, and per-write partition metadata. Each writer
 uses a 1 MiB file buffer. `--compress-sort-chunks` adds up to 1 MiB of
 serialization staging plus codec buffers per write.
 
