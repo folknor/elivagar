@@ -234,23 +234,28 @@ pub(super) fn sort_payload_records_total<O: RecordOrder>(
     records: &mut [PayloadRef],
     payload: &[u8],
 ) {
-    records.sort_unstable_by_key(|r| r.key.raw());
-    let mut scratch: Vec<(u64, PayloadRef)> = Vec::new();
-    for_each_equal_key_run(
-        records,
-        |r| r.key,
-        |run| {
-            scratch.clear();
-            scratch.extend(run.iter().map(|&r| (O::prefix(r.bytes(payload)), r)));
-            scratch.sort_unstable_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| O::cmp(a.1.bytes(payload), b.1.bytes(payload)))
-            });
-            for (dst, &(_, r)) in run.iter_mut().zip(scratch.iter()) {
-                *dst = r;
-            }
-        },
-    );
+    sort_indirect_records_total::<O, _>(records, |r| r.key, |r| r.bytes(payload));
+}
+
+/// The two-pass total order over any copyable descriptor whose payload
+/// lives outside it: the contiguous arena above, or the sealed producer
+/// pages of the spill coalescer.
+pub(super) fn sort_indirect_records_total<'a, O: RecordOrder, R: Copy>(
+    records: &mut [R],
+    key_of: impl Fn(&R) -> SortKey,
+    bytes: impl Fn(&R) -> &'a [u8],
+) {
+    records.sort_unstable_by_key(|r| key_of(r).raw());
+    let mut scratch: Vec<(u64, R)> = Vec::new();
+    for_each_equal_key_run(records, &key_of, |run| {
+        scratch.clear();
+        scratch.extend(run.iter().map(|r| (O::prefix(bytes(r)), *r)));
+        scratch
+            .sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| O::cmp(bytes(&a.1), bytes(&b.1))));
+        for (dst, &(_, r)) in run.iter_mut().zip(scratch.iter()) {
+            *dst = r;
+        }
+    });
 }
 
 /// The first tile of a partition.

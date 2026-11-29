@@ -291,21 +291,21 @@ pbfhogg's admission permit now survives reorder and consumption, so the
 remaining ordered-reader costs are bounded retention, head-of-line blocking
 and extra handoffs.
 
-## PERF-009 - Every emitted byte is copied into one arena under one mutex
+## PERF-009 - Producers double as spill workers
 
-Rewrite (the producer half of PERF-010/011). Reported by the
-phase12-actors, relations, emission, line-kernels and sort hunters.
-
-`SpillCoalescer::append` (`sort/write.rs`) copies every producer payload into
-one shared arena while holding its mutex and rebases every descriptor; the
-producer that crosses the threshold then sorts and writes the whole chunk
-before returning, so producers double as spill workers. Sort and write run
-outside the lock, but all record bytes pass through the serialized copy.
-Replace with ownership transfer of sealed producer pages: logical runs made of
-multiple immutable slabs, descriptors addressing slab-local offsets, writers
-combining them into large partition sections without a contiguous copy.
-Writing many small independent chunks instead would fragment the merge. The
-relations hunter expects added relation parallelism to hit this next.
+Residue of the producer-page landing. `SpillCoalescer` (`sort/write.rs`)
+now takes producer pages by ownership and writes a run from its pages
+without a contiguous copy, but the producer whose append crosses the
+budget still sorts and writes the whole chunk before returning
+(the arena-era writer measured about 0.5 s per 1 GiB chunk on denmark;
+the paged writer is not yet isolated). A way task sends
+its result and admission ticket only after its last flush returns, so a
+spill can delay admission as well as occupy a Rayon lane. The candidate
+is a dedicated spill writer with an explicit cap on detached runs and a
+`finish` barrier that waits for queued and active writes; it trades the
+stall for writer CPU competing with the same cores and a different memory
+bound. Measure the stall it removes (phase12 wall, way admission waits)
+before landing it.
 
 ---
 
@@ -324,7 +324,8 @@ across unrelated tiles, per-record heap maintenance, readback and
 decompression, and payload movement. The fixed z7 split defines 136,533
 possible partitions by geography while work follows record density.
 
-Redesign. Producers transfer owned pages (PERF-009) to bucket owners;
+Redesign. Producers transfer owned pages (as they already do to the spill
+coalescer) to bucket owners;
 records are distributed by zoom and tile-id prefix with radix or counting
 partitioning, no comparison sort before spill. Buckets stay resident while the
 shared budget allows; spill workers write substantial bucket blocks into a

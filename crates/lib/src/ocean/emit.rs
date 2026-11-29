@@ -212,8 +212,8 @@ fn union_pieces<const G: u8>(pieces: Vec<OceanSource<G>>) -> Vec<OceanSource<G>>
 // Cap each parallel fold accumulator's in-flight payload well below the
 // global sort_budget: with (piece x zoom) fan-out across many rayon workers,
 // letting each balloon to the full budget before flushing would multiply peak
-// RSS by the worker count. A flush is a memcpy into the shared spill
-// coalescer (which owns chunk sizing), so small thresholds are cheap - the
+// RSS by the worker count. A flush hands the page to the shared spill
+// coalescer by ownership (it owns chunk sizing), so small thresholds are cheap - the
 // old direct-to-disk flushes at this size were the main source of the NA
 // chunk fragmentation (2754 chunks, fan-in 1076; see sort::SpillCoalescer).
 const OCEAN_CHUNK_SIZE_LIMIT: usize = 4 * 1024 * 1024;
@@ -260,11 +260,26 @@ impl OceanAcc {
         }
     }
 
+    /// Hand the page to the coalescer, taking a recycled one back.
     fn flush(&mut self, spill: &sort::SpillCoalescer<FeatureOrder>) {
         if self.records.is_empty() {
             return;
         }
-        spill.append(&self.records, &self.payload);
+        self.tally();
+        spill.append(&mut self.records, &mut self.payload);
+    }
+
+    /// The last flush of this accumulator: nothing is handed back.
+    fn seal(mut self, spill: &sort::SpillCoalescer<FeatureOrder>) -> u64 {
+        if !self.records.is_empty() {
+            self.tally();
+            spill.seal(self.records, self.payload);
+        }
+        self.count
+    }
+
+    /// Counters over the outgoing page, read before ownership moves.
+    fn tally(&mut self) {
         OCEAN_STATS
             .records
             .fetch_add(self.records.len() as u64, Ordering::Relaxed);
@@ -281,19 +296,15 @@ impl OceanAcc {
             }
         }
         self.count += self.records.len() as u64;
-        self.records.clear();
-        self.payload.clear();
     }
 
+    /// The page handed back is recycled under the coalescer's per-page cap,
+    /// or empty, so a single oversized record's capacity is not retained.
     fn flush_if_full(&mut self, spill: &sort::SpillCoalescer<FeatureOrder>, threshold: usize) {
         let bytes =
             self.payload.len() + self.records.len() * std::mem::size_of::<sort::PayloadRef>();
         if bytes >= threshold {
             self.flush(spill);
-            // Avoid retaining the capacity needed for a single oversized record.
-            if self.payload.capacity() > threshold.saturating_mul(4) {
-                self.payload.shrink_to(threshold);
-            }
         }
     }
 }
@@ -628,7 +639,7 @@ fn process_pass<const G: u8>(
                 record_pyramid_stats(PyramidProducer::Ocean, emission.stats);
                 emission.result?
             };
-            acc.flush(&spill);
+            let count = acc.seal(&spill);
             let items = cells
                 .into_iter()
                 .map(|item| OceanWorkItem {
@@ -636,7 +647,7 @@ fn process_pass<const G: u8>(
                     kind: OceanWorkKind::Cell(item),
                 })
                 .collect();
-            Ok((items, acc.count))
+            Ok((items, count))
         })
         .collect::<Result<Vec<_>, RingCapError>>()?;
 
@@ -664,12 +675,7 @@ fn process_pass<const G: u8>(
             )?;
             Ok::<_, RingCapError>(acc)
         })
-        .map(|result| {
-            result.map(|mut acc| {
-                acc.flush(&spill);
-                acc.count
-            })
-        })
+        .map(|result| result.map(|acc| acc.seal(&spill)))
         .try_reduce(|| 0, |a, b| Ok(a + b))?;
 
     // Every producer above has completed, so the verdict is final.

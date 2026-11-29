@@ -600,7 +600,7 @@ mod tests {
                         payload.extend_from_slice(data);
                         record
                     });
-                    spill.append(&records, &payload);
+                    spill.seal(records.to_vec(), payload);
                 }
                 let paths = spill.finish().expect("finish spill");
                 assert_eq!(paths.len(), expected_chunks);

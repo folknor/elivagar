@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Sort spill producers hand their record pages to the coalescer by
+  ownership instead of copying every payload into one arena under its
+  lock; the spill writer sorts and writes the pages in place and recycles
+  them to producers. Library break: `sort::SpillCoalescer::append` now
+  takes `&mut Vec<PayloadRef>` and `&mut Vec<u8>` and leaves them empty,
+  and `SpillCoalescer::seal` hands over a last page by value. Archive
+  bytes are unchanged.
 - Tile assembly runs one worker per thread, each reading and encoding
   its own partition or piece tile by tile and handing small chunks of
   finished tiles to the writer; the per-partition encoder threads, the

@@ -202,18 +202,22 @@ impl<'a> SpillRecordSink<'a> {
         }
     }
 
+    /// Hand the page to the coalescer by ownership. The page it hands back
+    /// is a recycled one under the coalescer's per-page cap, or empty, so an
+    /// unusually large record cannot pin its allocation here.
     fn flush(&mut self) {
-        self.spill.append(&self.sink.records, &self.sink.payload);
-        self.sink.clear_payload();
-        // A single unusually large record can still grow the payload arena.
-        if self.sink.payload.capacity() > self.threshold.saturating_mul(4) {
-            self.sink.payload.shrink_to(self.threshold);
-        }
+        self.spill
+            .append(&mut self.sink.records, &mut self.sink.payload);
     }
 
-    pub(super) fn finish(mut self) -> sort::RecordTally {
-        self.flush();
-        self.sink.tally
+    pub(super) fn finish(self) -> sort::RecordTally {
+        let RecordSink {
+            records,
+            payload,
+            tally,
+        } = self.sink;
+        self.spill.seal(records, payload);
+        tally
     }
 }
 

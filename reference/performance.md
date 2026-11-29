@@ -1238,6 +1238,35 @@ Same host and spelling as the section above; one iteration per row.
   that showed up as the jemalloc assemble gap was the better target, and
   `4c73021` took it.
 
+## Assemble workers read and encode their own slots (2026-11-29, plantasjen)
+
+`ff214f7` against its parent `8cecd46`, locations, best of 3, clean tree.
+Each assemble worker, one per thread, now merges and encodes its slot tile
+by tile; the eight serial merge readers with a spawned encoder thread each
+and the rayon encode of 32 MiB raw batches are gone.
+
+| dataset | run (parent / landing) | wall | assemble | assemble peak anon |
+|---|---|---|---|---|
+| denmark | `c713a59b` / `ad93f685` | 6.74 -> 6.68 s | 799 -> 777 ms | 1.73 -> 1.12 GB |
+| germany | `835ddc10` / `215d325c` | 49.1 -> 44.0 s | 15.19 -> 11.72 s | 1.53 -> 1.09 GB |
+
+- Germany was reader-bound before: at `8cecd46` the writer waited 11.6 s
+  of a 13.7 s assemble on batches while the readers waited 6 ms in total
+  on their encoders (`5714e379`). Raising the old shape's worker cap to 24
+  also helped (9.35 s, `bec8491e`) but tripped the park budget (2.5 GB
+  parked) and grew RSS by about 1 GB, because each worker kept three raw
+  slabs.
+- Germany assemble reads its 13 GB of chunks from the device and is
+  sensitive to page-cache state: one development build of the new shape
+  measured 11.3 and 8.1 s on single back-to-back runs (`cdce2757`,
+  `fd752341`). Both arms above read about 13 GB, so
+  the pair is comparable; single germany runs are not.
+- Denmark is CPU-saturated in assemble on either shape (about 21 of 24
+  cores), so its gain is small.
+- Output is byte-identical: corpus check passes and raw-exact regress
+  against the parent archive finds no differing tile, unsplit and with the
+  split target forced to 10^6 bytes.
+
 ## Ring role typing (2026-11-27, plantasjen, denmark locations)
 
 Three iterations per run. Timing and peak sampled RSS come from the fastest

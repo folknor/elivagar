@@ -313,22 +313,51 @@ pub fn write_partitioned_payload_chunks<O: RecordOrder>(
 // SpillCoalescer - merges many small producer flushes into big sorted chunks
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
-struct CoalesceBuf {
+/// A sealed producer page: descriptors with offsets local to `payload`.
+struct Page {
     records: Vec<PayloadRef>,
     payload: Vec<u8>,
 }
 
-impl CoalesceBuf {
+impl Page {
+    /// Logical bytes, the quantity the spill budget charges.
     fn bytes(&self) -> usize {
         self.payload.len() + self.records.len() * std::mem::size_of::<PayloadRef>()
     }
+
+    /// Allocated bytes, the quantity the recycling pool charges.
+    fn capacity(&self) -> usize {
+        self.payload.capacity() + self.records.capacity() * std::mem::size_of::<PayloadRef>()
+    }
+}
+
+/// A recycled page larger than this is freed instead of pooled, so one
+/// unusually large feature cannot pin its allocation for the rest of the
+/// phase. Producer flush thresholds sit well below it.
+const POOL_PAGE_MAX_BYTES: usize = 32 << 20;
+
+/// Everything admission and the terminal transition decide on, under one
+/// lock: an append can never be admitted after a write failure is recorded.
+#[derive(Default)]
+struct SpillState {
+    /// The filling run.
+    pages: Vec<Page>,
+    /// Logical bytes of `pages`.
+    bytes: usize,
+    /// Empty pages with warm capacity, handed back to producers.
+    pool: Vec<Page>,
+    /// Allocated bytes of `pool`, capped at the budget.
+    pooled: usize,
+    failure: SpillFailure,
 }
 
 /// Shared accumulator between parallel record producers (way tasks, relation
-/// workers, ocean folds) and the chunk directory. Producers bulk-append their
-/// small sinks (a memcpy under a mutex); the coalescer writes one big sorted
-/// multi-partition chunk per `budget` bytes, outside the lock.
+/// workers, ocean folds) and the chunk directory. Producers hand over their
+/// sinks by ownership: an append moves the two vectors onto the filling run
+/// (no payload copy, O(1) under the lock) and gives the producer an empty
+/// recycled page in return. The run that crosses `budget` is detached and
+/// written as one big sorted multi-partition chunk by the appending producer,
+/// outside the lock; its pages are then cleared and pooled.
 ///
 /// Why it exists: producers flushing their own sinks straight to
 /// `write_partitioned_payload_chunks` fragments the scratch. Measured on the
@@ -346,15 +375,13 @@ impl CoalesceBuf {
 /// discards every later append, and `finish` reports it. Once any write has
 /// failed, no `finish` ever returns paths again. The verdict at `finish` is
 /// only sound once every producer has stopped appending: a writer still in
-/// flight could fail after the check.
+/// flight could fail after the check. Admission reads the verdict under the
+/// same lock the failure is recorded under, so nothing is admitted after it.
 pub struct SpillCoalescer<O: RecordOrder = ByteOrder> {
-    buf: std::sync::Mutex<CoalesceBuf>,
+    state: std::sync::Mutex<SpillState>,
     budget: usize,
     sink: ChunkSink<O>,
     paths: std::sync::Mutex<Vec<PathBuf>>,
-    /// Fast discard hint for `append`; `failure` decides the verdict.
-    failed: std::sync::atomic::AtomicBool,
-    failure: std::sync::Mutex<SpillFailure>,
 }
 
 #[derive(Default)]
@@ -368,89 +395,187 @@ enum SpillFailure {
 }
 
 impl<O: RecordOrder> SpillCoalescer<O> {
-    /// `budget` is the per-buffer flush threshold in payload bytes plus
-    /// `size_of::<PayloadRef>()` per record. One buffer fills while each
-    /// concurrent spill can hold a detached buffer until its write returns.
-    /// With at most N concurrent appends and a largest append of A bytes,
-    /// those buffers account for at most `(N + 1) * budget + N * A` bytes by
-    /// length. Each spill can overshoot the threshold by its triggering
-    /// append, and an append still filling the buffer uses one of the N slots.
+    /// `budget` is the per-run flush threshold in payload bytes plus
+    /// `size_of::<PayloadRef>()` per record, charged on the lengths of the
+    /// accepted pages. One run fills while each concurrent spill can hold a
+    /// detached run until its write returns. With at most N concurrent
+    /// appends and a largest append of A bytes, accepted pages account for at
+    /// most `(N + 1) * budget + N * A` bytes by length. Each spill can
+    /// overshoot the threshold by its triggering append, and an append still
+    /// filling the run uses one of the N slots. Idle recycled pages add at
+    /// most `budget` bytes of allocated capacity on top.
     ///
-    /// Actual memory also includes spare vector capacity, the producer
-    /// buffers copied by `append`, and per-spill scratch. Sorting arena
-    /// records uses a `(u64, PayloadRef)` vector sized by the largest
-    /// equal-key run. Each write uses a 1 MiB file buffer and partition
-    /// metadata. Compression adds at most 1 MiB of serialization staging
-    /// plus the codec's block buffers per write.
+    /// Actual memory also includes spare capacity of live pages, the
+    /// producers' own filling pages, and per-spill scratch. A spill flattens
+    /// its descriptors into one 24-byte-per-record index while the pages'
+    /// descriptors stay allocated, and sorting uses a `(u64, index)` vector
+    /// sized by the largest equal-key run. Each write uses a 1 MiB file
+    /// buffer and partition metadata. Compression adds at most 1 MiB of
+    /// serialization staging plus the codec's block buffers per write.
     pub fn new(sink: ChunkSink<O>, budget: usize) -> Self {
         Self {
-            buf: std::sync::Mutex::new(CoalesceBuf::default()),
+            state: std::sync::Mutex::new(SpillState::default()),
             budget,
             sink,
             paths: std::sync::Mutex::new(Vec::new()),
-            failed: std::sync::atomic::AtomicBool::new(false),
-            failure: std::sync::Mutex::new(SpillFailure::None),
         }
     }
 
-    fn lock_failure(&self) -> std::sync::MutexGuard<'_, SpillFailure> {
-        // Only ever assigned under the lock; poisoning cannot lose a cause.
-        self.failure
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, SpillState> {
+        // Every critical section only moves vectors and adds counts, so a
+        // poisoned lock still guards consistent contents and keeps its cause.
+        self.state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn record_failure(&self, err: io::Error) {
-        // Cause first, then the hint, both under the lock: an observer of
-        // the hint always finds the cause.
-        let mut failure = self.lock_failure();
-        if matches!(*failure, SpillFailure::None) {
-            *failure = SpillFailure::Pending(err);
-        }
-        self.failed
-            .store(true, std::sync::atomic::Ordering::Release);
-    }
-
-    /// Bulk-append one producer sink. Record offsets are rebased onto the
-    /// shared payload. If the append trips the budget, the full buffer is
-    /// swapped out and written as a sorted chunk outside the lock. Each
-    /// producer that trips the threshold can write concurrently with the
-    /// others. The shared store-owned sink keeps the files distinct.
-    pub fn append(&self, records: &[PayloadRef], payload: &[u8]) {
-        if records.is_empty() || self.failed.load(std::sync::atomic::Ordering::Acquire) {
+    /// Hand one producer page over by ownership. `records` and `payload`
+    /// are left empty, holding a recycled page's capacity when the pool has
+    /// one. If the page trips the budget, the run is detached and written
+    /// as a sorted chunk outside the lock, on this thread. Each producer that
+    /// trips the threshold can write concurrently with the others; the shared
+    /// store-owned sink keeps the files distinct.
+    pub fn append(&self, records: &mut Vec<PayloadRef>, payload: &mut Vec<u8>) {
+        if records.is_empty() {
+            payload.clear();
             return;
         }
-        let full = {
-            let mut buf = self.buf.lock().expect("spill coalescer lock");
-            let base = buf.payload.len();
-            buf.payload.extend_from_slice(payload);
-            buf.records.extend(records.iter().map(|&r| PayloadRef {
-                offset: r.offset + base,
-                ..r
-            }));
-            if buf.bytes() >= self.budget {
-                Some(std::mem::take(&mut *buf))
+        let page = Page {
+            records: std::mem::take(records),
+            payload: std::mem::take(payload),
+        };
+        let refill = self.admit(page, true);
+        if let Some(fresh) = refill {
+            *records = fresh.records;
+            *payload = fresh.payload;
+        }
+    }
+
+    /// `append` for a producer's last page: nothing is handed back.
+    pub fn seal(&self, records: Vec<PayloadRef>, payload: Vec<u8>) {
+        if !records.is_empty() {
+            self.admit(Page { records, payload }, false);
+        }
+    }
+
+    fn admit(&self, page: Page, refill: bool) -> Option<Page> {
+        let (fresh, full, rejected) = {
+            let mut state = self.lock_state();
+            if !matches!(state.failure, SpillFailure::None) {
+                // Discarded; freed outside the lock.
+                (None, None, Some(page))
             } else {
-                None
+                state.bytes += page.bytes();
+                state.pages.push(page);
+                let fresh = if refill { state.pool.pop() } else { None };
+                if let Some(fresh) = &fresh {
+                    state.pooled -= fresh.capacity();
+                }
+                let full = (state.bytes >= self.budget).then(|| {
+                    state.bytes = 0;
+                    std::mem::take(&mut state.pages)
+                });
+                (fresh, full, None)
             }
         };
+        drop(rejected);
         if let Some(full) = full {
             self.write(full);
         }
+        fresh
     }
 
-    fn write(&self, mut buf: CoalesceBuf) {
-        if buf.records.is_empty() {
+    fn write(&self, mut pages: Vec<Page>) {
+        if pages.is_empty() {
             return;
         }
-        match write_partitioned_payload_chunks(&mut buf.records, &buf.payload, &self.sink) {
-            Ok(paths) => self
+        match self.write_pages(&mut pages) {
+            Ok(path) => self
                 .paths
                 .lock()
-                .expect("spill coalescer paths lock")
-                .extend(paths),
-            Err(err) => self.record_failure(err),
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(path),
+            Err(err) => {
+                let mut state = self.lock_state();
+                if matches!(state.failure, SpillFailure::None) {
+                    state.failure = SpillFailure::Pending(err);
+                }
+            }
         }
+        self.recycle(pages);
+    }
+
+    /// Flatten the run's descriptors onto page-local references, sort them
+    /// into the total record order and write one chunk. The record order is
+    /// total, so the chunk bytes depend on the run's records, not on how they
+    /// were split into pages.
+    #[hotpath::measure]
+    fn write_pages(&self, pages: &mut [Page]) -> io::Result<PathBuf> {
+        let count: usize = pages.iter().map(|page| page.records.len()).sum();
+        chunk_u32(count, "record count")?;
+        let mut refs = Vec::with_capacity(count);
+        for (index, page) in pages.iter().enumerate() {
+            let page_no = chunk_u32(index, "page index")?;
+            for record in &page.records {
+                if record
+                    .offset
+                    .checked_add(record.len)
+                    .is_none_or(|end| end > page.payload.len())
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "sort record range lies outside its page",
+                    ));
+                }
+                refs.push(PageRef {
+                    key: record.key,
+                    offset: record.offset,
+                    page: page_no,
+                    len: chunk_u32(record.len, "payload length")?,
+                });
+            }
+        }
+        let payloads: Vec<Vec<u8>> = pages
+            .iter_mut()
+            .map(|page| {
+                page.records.clear();
+                std::mem::take(&mut page.payload)
+            })
+            .collect();
+        sort_indirect_records_total::<O, _>(&mut refs, |r| r.key, |r| r.bytes(&payloads));
+        let id = self.sink.allocate_chunk_id();
+        let written = write_partitioned_records(
+            &PagedSource(&refs, &payloads),
+            &self.sink.tmp_dir,
+            id,
+            self.sink.compression,
+            O::TAG,
+        );
+        for (page, payload) in pages.iter_mut().zip(payloads) {
+            page.payload = payload;
+        }
+        written
+    }
+
+    /// Clear written pages and pool the ones that fit, freeing the rest
+    /// outside the lock.
+    fn recycle(&self, pages: Vec<Page>) {
+        let mut rejected = Vec::new();
+        {
+            let mut state = self.lock_state();
+            for mut page in pages {
+                page.records.clear();
+                page.payload.clear();
+                let capacity = page.capacity();
+                if capacity <= POOL_PAGE_MAX_BYTES && state.pooled + capacity <= self.budget {
+                    state.pooled += capacity;
+                    state.pool.push(page);
+                } else {
+                    rejected.push(page);
+                }
+            }
+        }
+        drop(rejected);
     }
 
     /// Write any residual buffered records and return every chunk path this
@@ -458,33 +583,45 @@ impl<O: RecordOrder> SpillCoalescer<O> {
     /// coalescer is drained but reusable (a later phase may keep appending;
     /// call `finish` again for the new paths) until a write fails.
     ///
-    /// Call only once every producer has stopped appending. Returns the first
+    /// Call only once every producer has stopped appending, and from one
+    /// thread at a time: a second concurrent `finish` could read the verdict
+    /// before the first one's residual write fails. Returns the first
     /// recorded write failure instead of paths; a later call on a failed
     /// coalescer reports that it already failed.
     pub fn finish(&self) -> io::Result<Vec<PathBuf>> {
-        // Both critical sections only move or extend vectors, so a poisoned
-        // lock still guards consistent contents.
-        let residual = std::mem::take(
-            &mut *self
-                .buf
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner),
-        );
+        let (residual, failed) = {
+            let mut state = self.lock_state();
+            state.bytes = 0;
+            (
+                std::mem::take(&mut state.pages),
+                !matches!(state.failure, SpillFailure::None),
+            )
+        };
         // The residual write is the most ordinary failure, so it runs before
-        // the verdict is read.
-        self.write(residual);
+        // the verdict is read; a run already failed writes nothing more.
+        if failed {
+            drop(residual);
+        } else {
+            self.write(residual);
+        }
         let paths = std::mem::take(
             &mut *self
                 .paths
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner),
         );
-        let mut failure = self.lock_failure();
-        match std::mem::replace(&mut *failure, SpillFailure::Reported) {
-            SpillFailure::None => {
-                *failure = SpillFailure::None;
-                Ok(paths)
-            }
+        let (verdict, pool) = {
+            let mut state = self.lock_state();
+            state.pooled = 0;
+            let verdict = match state.failure {
+                SpillFailure::None => SpillFailure::None,
+                _ => std::mem::replace(&mut state.failure, SpillFailure::Reported),
+            };
+            (verdict, std::mem::take(&mut state.pool))
+        };
+        drop(pool);
+        match verdict {
+            SpillFailure::None => Ok(paths),
             SpillFailure::Pending(err) => Err(err),
             SpillFailure::Reported => Err(io::Error::other(
                 "sort chunk writes already failed in an earlier phase",
@@ -648,18 +785,57 @@ mod spill_tests {
         let spill = SpillCoalescer::new(writer.chunk_sink(), 1);
         // The chunk directory is gone, so the budget-tripping write fails.
         fs::remove_dir_all(&chunks).expect("remove chunk dir");
-        let record = [PayloadRef {
+        let record = PayloadRef {
             key: SortKey::tile_start(1),
             offset: 0,
             len: 4,
-        }];
-        spill.append(&record, b"abcd");
+        };
+        let (mut records, mut payload) = (vec![record], b"abcd".to_vec());
+        spill.append(&mut records, &mut payload);
+        assert!(records.is_empty() && payload.is_empty());
         let err = spill.finish().expect_err("the write failure is reported");
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
         // Appends after the failure are discarded, and the coalescer never
         // reports success again, even once the directory is back.
         fs::create_dir_all(&chunks).expect("recreate chunk dir");
-        spill.append(&record, b"abcd");
+        spill.seal(vec![record], b"abcd".to_vec());
         assert!(spill.finish().is_err());
+    }
+
+    #[test]
+    fn page_split_does_not_change_chunk_bytes() {
+        // Same records, one page versus many pages: identical chunk files.
+        let records: Vec<(u64, Vec<u8>)> = (0u64..200)
+            .map(|i| {
+                (
+                    (i * 7919) % 13,
+                    (i % 5).to_le_bytes().repeat(1 + (i % 3) as usize),
+                )
+            })
+            .collect();
+        let mut files = Vec::new();
+        for pages in [1usize, 7] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let writer = SortWriter::<ByteOrder>::new(dir.path(), 1 << 20, ChunkCompression::None)
+                .expect("writer");
+            let spill = SpillCoalescer::new(writer.chunk_sink(), 1 << 30);
+            for page in records.chunks(records.len().div_ceil(pages)) {
+                let mut refs = Vec::new();
+                let mut payload = Vec::new();
+                for (key, data) in page {
+                    refs.push(PayloadRef {
+                        key: SortKey::tile_start(*key),
+                        offset: payload.len(),
+                        len: data.len(),
+                    });
+                    payload.extend_from_slice(data);
+                }
+                spill.append(&mut refs, &mut payload);
+            }
+            let paths = spill.finish().expect("finish");
+            assert_eq!(paths.len(), 1);
+            files.push(fs::read(&paths[0]).expect("read chunk"));
+        }
+        assert_eq!(files[0], files[1]);
     }
 }

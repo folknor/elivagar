@@ -259,8 +259,8 @@ use crate::tiling::{MAX_ZOOM, ZOOM_COUNT};
 pub use format::ChunkCompression;
 pub(crate) use format::{BucketGeometry, SectionDirectory, SortSourceSlice};
 use key::{
-    PARTITION_SPLIT_Z, partition_next_key, record_cmp, sort_payload_records_total,
-    sort_records_total,
+    PARTITION_SPLIT_Z, partition_next_key, record_cmp, sort_indirect_records_total,
+    sort_payload_records_total, sort_records_total,
 };
 pub use key::{SORT_PARTITIONS, SortKey, partition_start_tile_id, partition_tile_range};
 pub use merge::{SortPartition, SortPartitionReader, SortReader};
