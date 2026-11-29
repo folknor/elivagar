@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `PmtilesWriter` deduplicates with one XXH3-128 digest per payload
+  instead of two SipHash passes, over a flatter index, and gains
+  `add_tile_id` for callers that already hold a `TileId`. Duplicates are
+  still confirmed byte for byte, so archive bytes are unchanged.
 - The experimental MLT encoder writes features straight into mlt-core's
   columnar `LayerWriter`, reusing its buffers across a tile's layers,
   instead of building owned `geo_types` geometry and a `TileLayer` per

@@ -523,56 +523,36 @@ single enormous tile is indivisible at tile level; independent layer
 preparation is the escape hatch; geometry merging within a layer still needs
 its full input.
 
-## PERF-015 - The ordered writer thread hashes, deduplicates and writes every payload
+## PERF-015 - The ordered writer thread deduplicates and writes every payload
 
-Rewrite. Reported by the assemble-schedule and encode-write hunters, who
-propose two overlapping designs.
+Rewrite, unmeasured payoff. Narrowed: the two SipHash passes per payload are
+now one XXH3-128 inside the writer, the dedup index holds one inline entry
+per key with a rare overflow map, and computed tiles reach the writer by
+Hilbert id without a coordinate round trip. Dedup decisions and placement
+are unchanged. Carrying the digest from the encode workers was refused:
+XXH3 makes the writer-side hash negligible, and carrying it would grow
+every queued batch item.
 
-Mechanism. The writer thread receives batches, maintains two levels of
-`BTreeMap`, drains them in partition and batch order, runs two full
-`DefaultHasher` (SipHash) passes over each compressed payload in
-`dedup_hashes` (`archive/writer.rs`) even after the dedup insertion cap is
-reached, does dedup lookup and insert (a separate `Vec` per hash bucket,
-normally holding one entry; a hash and fingerprint match is then
-byte-verified through `TileBlob::matches`, which in streaming mode can read
-earlier output back from the file), copies accepted bytes through its buffered file
-writer and records directory entries. That is a serial ceiling proportional to
-output bytes. Every computed tile is fully compressed before dedup sees it, so
-compression is spent on payloads that are then discarded.
+Residue, two designs, neither yet shown to pay. Both keep Hilbert placement
+and the direct-to-final-data-section layout.
 
-Assemble-schedule hunter's design. Workers publish descriptors (tile id or
-run, length, precomputed fingerprints, owned compressed storage or an artifact
-payload identity, completion info proving the next ordered prefix). A small
-planner consumes the prefix, resolves dedup with today's first-seen policy,
-assigns deterministic offsets and emits directory descriptors; bounded I/O
-workers write at those offsets and may finish out of order. pbfhogg's parallel
-writer already assigns offsets in ordered delivery and dispatches positional
-writes and range copies (its round-robin queues may not suit uneven tiles).
-Moving the hashes to encode workers is a worthwhile local change on its own.
-Offset assignment still waits on preceding lengths; disk parallelism may add
-little if the buffered writer already saturates storage.
+- Planner plus positional I/O workers (pbfhogg `parallel_writer` style):
+  workers publish descriptors, a planner resolves first-seen dedup and
+  assigns offsets in order, I/O workers pwrite out of order. Byte
+  verification reads earlier output back from the file, so the planner
+  would have to retain candidate bytes or wait for write completion. Needs
+  a profile showing the write itself on the critical path; none does.
+- Bounded compression cache before compression: exact final uncompressed
+  bytes keyed with the effective compression settings, returning the bytes
+  independent encoding would, so it picks only which worker compresses and
+  never placement; the ordered writer still applies compressed-byte dedup
+  and its cap. Pays only if duplicate computed tiles cost real compression
+  CPU within the cache window; artifact runs already arrive compressed.
 
-Encode-write hunter's design. Encoding emits content candidates (tile
-ordinal, final uncompressed payload, effective compression contract); a
-bounded sharded index compares exact uncompressed bytes before compression and
-publishes an in-flight handle, so equal candidates under the same compression
-contract share one compression and late duplicates attach to it. Workers
-compress unique content into bounded slabs holding many payloads and return
-descriptors; the coordinator only resolves references, picks first storage,
-assigns offsets, extends runs and builds the directory, never scanning bytes.
-XXH3 (already a dependency) as the fingerprint, as a candidate selector rather
-than a proof. Admission must cover raw bytes, compression workspace, finished
-blocks and pending I/O. Artifact runs keep their source blob identity (see
-PERF-016). Duplicate-compression savings are workload-dependent:
-artifact-only ocean tiles already arrive compressed. Cache admission and
-eviction must follow logical tile order, not completion order, or dedup makes
-archive bytes nondeterministic; bound retained representatives; effective
-compression level is part of content identity.
-
-Both keep Hilbert placement and the direct-to-final-data-section layout.
-Changes to dedup retention or placement may change archive bytes while
-keeping decoded tiles and determinism. Backlog item 26 (writer sharding,
-faster fingerprint) is half landed and parks the rest.
+Measure first: hash calls and bytes scanned for computed tiles versus
+artifact runs, and time and file read-back in `TileBlob::matches`; no
+counter reports these. Artifact run rehashing is PERF-016. Backlog item 26
+parks writer sharding.
 
 ## PERF-016 - Artifact run copies are rehashed at `add_run`
 
@@ -710,7 +690,10 @@ pins, `line_start_required`, `closed` and `crosses_seam`, so a way-local
 cache keyed by world shift, built through the finest zoom any match needs,
 would be exact; copy reach, zoom windows and size filters only change which
 shifts and levels are consumed. Claim no speedup without an isolating
-hotpath run.
+hotpath run: the per-copy landing (ebe9a32) measured denmark locations wall
+7247.2 ms (a28da375, parent 7817154) against 7206.0 ms (2d546353), and
+`emit_line_feature` 3.03 s (e987363b) against 2.98 s (f0fd69eb) summed,
+both within noise, so line DP is not a denmark cost.
 
 ---
 

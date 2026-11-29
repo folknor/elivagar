@@ -58,7 +58,6 @@
 
 use rustc_hash::FxHashMap;
 use std::fs::File;
-use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{self, BufWriter, Cursor, Seek, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
@@ -187,10 +186,6 @@ impl TileDataCompression {
 /// early and remain cached).
 pub const DEFAULT_DEDUP_CAP: usize = 1_000_000;
 
-/// Fixed salt for the secondary fingerprint hasher. Domain-separates the two
-/// SipHash passes so they produce different outputs for the same input.
-const DEDUP_FP2_SALT: u64 = 0xA5A5_A5A5_A5A5_A5A5;
-
 /// Reserved prologue: header + root directory + zero padding. Tile data
 /// starts exactly here. 16,384 is the spec's root-directory window (the root
 /// must be contained in the first 16,384 bytes) and is 4 KiB-aligned, which
@@ -240,12 +235,21 @@ struct DedupKey {
     fingerprint: u64,
 }
 
+/// One retained payload: `(offset, length, fingerprint)`. Private to the
+/// index; the RAM-ledger counter in `write_to` sizes it.
+type DedupEntry = (u64, u32, u64);
+
 /// One payload equality index shared by individual tiles and tile runs.
-/// Buckets hold `(offset, length, fingerprint)` rather than a `BlobRef` plus
-/// fingerprint: the tuple is this index's private 24-byte entry, which the
-/// RAM-ledger counter in `write_to` sizes, and naming it would buy nothing.
+///
+/// Flat on purpose: almost every key holds exactly one payload, so the first
+/// entry per key lives inline in `primary` and only a second distinct
+/// payload under the same key allocates a `Vec`, in `overflow`. Lookup
+/// probes the inline entry, then the overflow entries in insertion order -
+/// the same order the old one-`Vec`-per-key buckets probed - so dedup
+/// decisions and placement are unchanged by the layout.
 struct DedupIndex {
-    buckets: FxHashMap<u64, Vec<(u64, u32, u64)>>,
+    primary: FxHashMap<u64, DedupEntry>,
+    overflow: FxHashMap<u64, Vec<DedupEntry>>,
     entries: usize,
     cap: usize,
 }
@@ -253,9 +257,29 @@ struct DedupIndex {
 impl DedupIndex {
     fn new(cap: usize) -> Self {
         Self {
-            buckets: FxHashMap::default(),
+            primary: FxHashMap::default(),
+            overflow: FxHashMap::default(),
             entries: 0,
             cap,
+        }
+    }
+
+    fn candidates(&self, hash: u64) -> Option<impl Iterator<Item = &DedupEntry>> {
+        let first = self.primary.get(&hash)?;
+        let rest = self.overflow.get(&hash).into_iter().flatten();
+        Some(std::iter::once(first).chain(rest))
+    }
+
+    fn push(&mut self, hash: u64, entry: DedupEntry) -> bool {
+        match self.primary.entry(hash) {
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(entry);
+                false
+            }
+            std::collections::hash_map::Entry::Occupied(_) => {
+                self.overflow.entry(hash).or_default().push(entry);
+                true
+            }
         }
     }
 
@@ -274,7 +298,7 @@ impl DedupIndex {
             fingerprint,
         };
 
-        if let Some(candidates) = self.buckets.get(&hash) {
+        if let Some(candidates) = self.candidates(hash) {
             stats.candidates += 1;
             for &(offset, candidate_length, candidate_fingerprint) in candidates {
                 if candidate_length != length {
@@ -292,11 +316,9 @@ impl DedupIndex {
 
     fn insert(&mut self, key: DedupKey, offset: u64, stats: &mut DedupStats) {
         if self.entries < self.cap {
-            let bucket = self.buckets.entry(key.hash).or_default();
-            if !bucket.is_empty() {
+            if self.push(key.hash, (offset, key.length, key.fingerprint)) {
                 stats.hash_bucket_collisions += 1;
             }
-            bucket.push((offset, key.length, key.fingerprint));
             self.entries += 1;
         } else {
             stats.insert_skipped_cap += 1;
@@ -307,34 +329,41 @@ impl DedupIndex {
         self.entries
     }
 
-    fn bucket_count(&self) -> usize {
-        self.buckets.len()
+    /// Estimated heap bytes: the inline table plus overflow keys, `Vec`
+    /// headers and their entries. Dominated by the inline table.
+    fn bytes_estimate(&self) -> usize {
+        let entry = std::mem::size_of::<DedupEntry>();
+        let key = std::mem::size_of::<u64>();
+        let overflow_entries: usize = self.overflow.values().map(Vec::len).sum();
+        self.primary.len() * (key + entry)
+            + self.overflow.len() * (key + std::mem::size_of::<Vec<DedupEntry>>())
+            + overflow_entries * entry
     }
 
     fn release(&mut self) {
-        self.buckets = FxHashMap::default();
+        self.primary = FxHashMap::default();
+        self.overflow = FxHashMap::default();
         self.entries = 0;
     }
 
     #[cfg(test)]
     fn inject(&mut self, hash: u64, offset: u64, length: u32, fingerprint: u64) {
-        self.buckets
-            .entry(hash)
-            .or_default()
-            .push((offset, length, fingerprint));
+        self.push(hash, (offset, length, fingerprint));
         self.entries += 1;
     }
 }
 
+/// One XXH3-128 pass over the stored bytes: the low half keys the index,
+/// the high half is the fingerprint. Both only select candidates; equality
+/// is decided by `TileBlob::matches`. This replaced two SipHash passes that
+/// ran over every payload on the single ordered writer thread; XXH3 is an
+/// order of magnitude faster, which is why the digest is computed here
+/// rather than carried from the encode workers (that would grow every
+/// queued batch item to save a cost XXH3 already makes negligible).
+#[allow(clippy::cast_possible_truncation)]
 fn dedup_hashes(data: &[u8]) -> (u64, u64) {
-    let mut primary = DefaultHasher::new();
-    data.hash(&mut primary);
-
-    let mut fingerprint = DefaultHasher::new();
-    DEDUP_FP2_SALT.hash(&mut fingerprint);
-    data.hash(&mut fingerprint);
-
-    (primary.finish(), fingerprint.finish())
+    let digest = xxhash_rust::xxh3::xxh3_128(data);
+    (digest as u64, (digest >> 64) as u64)
 }
 
 // ---------------------------------------------------------------------------
@@ -812,7 +841,7 @@ fn file_bytes_match(file: &File, mut offset: u64, data: &[u8]) -> bool {
 /// Tile IDs must increase strictly in Hilbert order across calls to
 /// [`add_tile()`](Self::add_tile) and [`add_run()`](Self::add_run).
 /// Duplicate tile contents are automatically deduplicated by comparing bytes
-/// after filtering candidates by compressed length and dual SipHash fingerprints.
+/// after filtering candidates by compressed length and an XXH3-128 digest.
 ///
 /// Two storage modes are available:
 /// - [`new()`](Self::new) - in-memory (tile data in a `Vec`). Best for small
@@ -1013,8 +1042,19 @@ impl PmtilesWriter {
     /// increasing, the payload is too large, or a streaming file write fails.
     #[hotpath::measure]
     pub fn add_tile(&mut self, z: u8, x: u32, y: u32, data: &[u8]) -> io::Result<bool> {
+        let tile_id = TileId::from_coord(z, x, y)?;
+        self.add_tile_id(tile_id, data)
+    }
+
+    /// [`add_tile`](Self::add_tile) for a caller that already holds the
+    /// tile's Hilbert id, skipping the coordinate round trip.
+    ///
+    /// # Errors
+    /// As [`add_tile`](Self::add_tile), less the coordinate validation.
+    #[hotpath::measure]
+    pub fn add_tile_id(&mut self, tile_id: TileId, data: &[u8]) -> io::Result<bool> {
         self.directory.check()?;
-        let tile_id = TileId::from_coord(z, x, y)?.raw();
+        let tile_id = tile_id.raw();
         self.check_tile_order(tile_id)?;
         let (key, duplicate_offset) = self.dedup.lookup(data, &self.blob, &mut self.dedup_stats)?;
 
@@ -1121,14 +1161,13 @@ impl PmtilesWriter {
     #[hotpath::measure]
     pub fn write_to(mut self, path: &Path) -> io::Result<()> {
         // RAM-ledger snapshot of the dedup map at its final (largest) size,
-        // taken before it is dropped. The byte figure is an estimate: bucket
-        // entries are 24-byte (u64, u32, u64) tuples plus per-bucket Vec
-        // headers and the map's own table, dominated by the entry payload.
+        // taken before it is dropped. The byte figure is an estimate that
+        // ignores hash-table load-factor slack.
         crate::telemetry::emit_counter_usize("pmtiles_dedup_entries", self.dedup.entry_count());
-        let dedup_bytes_est = self.dedup.entry_count() * std::mem::size_of::<(u64, u32, u64)>()
-            + self.dedup.bucket_count()
-                * (std::mem::size_of::<u64>() + std::mem::size_of::<Vec<(u64, u32, u64)>>());
-        crate::telemetry::emit_counter_usize("pmtiles_dedup_bytes_est", dedup_bytes_est);
+        crate::telemetry::emit_counter_usize(
+            "pmtiles_dedup_bytes_est",
+            self.dedup.bytes_estimate(),
+        );
 
         // Free dedup map - no longer needed after all tiles are added.
         self.dedup.release();
@@ -1292,7 +1331,7 @@ impl PmtilesWriter {
     /// Override the dedup map capacity. Caps the payload dedup map's entry
     /// count; tile content is identical under any cap - what changes is how
     /// many duplicate payload copies the archive stores, and the map's RAM
-    /// (~56 bytes/entry). A cap of zero prevents new map entries. Existing
+    /// (a few tens of bytes per entry). A cap of zero prevents new map entries. Existing
     /// entries remain eligible for lookups, so set zero before adding tiles to
     /// disable tile-to-tile deduplication from the start. Run entries still
     /// share one payload across their addressed tile range.

@@ -28,11 +28,10 @@ impl WriteTally {
         pmtiles: &mut PmtilesWriter,
         tile: &EncodedTile,
     ) -> Result<(), PipelineError> {
-        let (z, x, y) = tile.tile_id.coord();
         let bytes = tile.compressed.len() as u64;
         record_tile_size_diagnostics(&mut self.size_diag, tile.tile_id, bytes);
-        let unique = pmtiles.add_tile(z, x, y, &tile.compressed)?;
-        self.addressed(z, 1, unique, bytes);
+        let unique = pmtiles.add_tile_id(tile.tile_id, &tile.compressed)?;
+        self.addressed(tile.tile_id.zoom(), 1, unique, bytes);
         Ok(())
     }
 

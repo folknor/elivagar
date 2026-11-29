@@ -1247,6 +1247,10 @@ fn dedup_checks_payload_bytes_before_reusing_an_offset() {
                 .add_tile(1, 0, 0, data)
                 .expect("store colliding tile")
         );
+        // The real payload now sits in overflow behind two false
+        // candidates. A cap below the entry count must still let lookup
+        // probe through to it and reuse it without admitting anything.
+        writer.set_dedup_cap(0);
         assert!(!writer.add_tile(1, 0, 1, data).expect("reuse buffered tile"));
 
         writer.blob.sink.flush().expect("flush colliding tile");

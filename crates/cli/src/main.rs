@@ -152,7 +152,7 @@ struct RunArgs {
     /// Explicit zero is rejected; omit this flag to use the default.
     /// Tile content is identical under any cap; past it duplicate payloads
     /// are stored instead of referenced (archive bytes), and the map costs
-    /// ~56 bytes per entry of RAM.
+    /// a few tens of bytes per entry of RAM.
     #[arg(long, value_parser = parse_dedup_cap)]
     dedup_cap: Option<std::num::NonZeroUsize>,
 
