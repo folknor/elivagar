@@ -1,6 +1,7 @@
 //! Way dispatch: a dispatcher thread admits whole way blocks into rayon
 //! under a count ceiling and a raw-byte budget, each task builds its block's
-//! plans and processes its ways into a task-local accumulator whose records
+//! pin input and processes its ways, in one walk, into a task-local
+//! accumulator whose records
 //! all leave through the spill coalescer, and a drain thread owns the way
 //! index and the merged record tally for the duration.
 
@@ -27,18 +28,23 @@ use super::super::stats::{FanoutStats, MissingRefStatsAtomic};
 use super::extent::CoordinateExtent;
 use super::input::{BlockKind, WayBlock, WayMembers, foreign_element_error};
 use super::plans::{
-    BlockPins, BlockWayPlans, MembersForBlock, PinSource, WayPlan, build_way_plans,
-    fill_mask_from_pin_bitmap,
+    BlockPins, MembersForBlock, PinSource, WayPlan, block_pins, fill_mask_from_pin_bitmap,
 };
 
 /// Per-task accumulator flush threshold. Small, because a flush is a memcpy
 /// into the spill coalescer, not a chunk-file write.
 const WAY_ACC_FLUSH_BYTES: usize = 8 * 1024 * 1024;
 
+/// How many bytes of queued member coordinates a task gathers before
+/// charging them to its admission ticket: batched so the shared admission
+/// lock is taken a few times per block, not once per member way.
+const PUT_CHARGE_BATCH_BYTES: usize = 1024 * 1024;
+
 /// Counters the way phase updates from many tasks and phase12 reads once.
 #[derive(Default)]
 pub(super) struct WayCounters {
-    /// High-water mark of admitted raw bytes (block plus plan bytes).
+    /// High-water mark of admitted raw bytes (block, pin set and queued
+    /// member coordinates).
     pub(super) inflight_hwm: AtomicUsize,
     pub(super) ways: AtomicU64,
     pub(super) members_marked: AtomicU64,
@@ -276,13 +282,14 @@ impl Drop for Ticket {
     }
 }
 
-/// The dispatcher loop. Plan build happens inside the spawned task, not
-/// here: this loop is the pipeline stage the ordered consumer blocks behind
-/// (way_block_send), so any serial work here rate-limits the whole PBF read.
-/// Measured on germany locations: 26.9s of serial build_way_plans - half of
-/// phase12. The admission claim therefore uses the block's decompressed size
-/// alone; the task adds the plans' measured bytes once built (bounded
-/// overshoot: at most max_inflight blocks' plan bytes escape the wait).
+/// The dispatcher loop. Per-way preparation happens inside the spawned task,
+/// not here: this loop is the pipeline stage the ordered consumer blocks
+/// behind (way_block_send), so any serial work here rate-limits the whole PBF
+/// read. Measured on germany locations when per-way plans were still built
+/// here: 26.9s of serial plan build - half of phase12. The admission claim
+/// therefore uses the block's decompressed size alone; the task adds its pin
+/// set and its queued member coordinates without waiting (bounded overshoot:
+/// at most max_inflight tasks' additions escape the wait).
 fn dispatch(
     cfg: &WayDispatchConfig,
     block_rx: &std::sync::mpsc::Receiver<WayBlock>,
@@ -305,8 +312,10 @@ fn dispatch(
     drop(result_tx);
 }
 
-/// One block's task: build its plans, process its ways, ship the residual.
-/// The plans' bytes are added to the task's admission ticket.
+/// One block's task: build its pin input, then in one walk over its ways
+/// resolve each way's membership and refs and process it, and ship the
+/// residual. The pin set and queued member coordinates are added to the
+/// task's admission ticket.
 fn run_way_task(
     cfg: &WayDispatchConfig,
     mut ticket: Ticket,
@@ -318,33 +327,19 @@ fn run_way_task(
     if cfg.counters.failed() {
         return;
     }
-    // Summed across rayon workers, not a serial stage: read
-    // phase12_plan_build_ns as thread-time.
-    let plan_busy = wait_span(&BUSY.phase12_plan_build);
     let members = match &way_block.members {
         WayMembers::Injected(members) => MembersForBlock::Bitmap(members.bitmap()),
         WayMembers::Plan(needed_ways) => MembersForBlock::Set(needed_ways),
     };
-    let built = build_way_plans(
-        &way_block.block,
-        &members,
-        cfg.pin_source,
-        cfg.locations_on_ways,
-    );
-    drop(plan_busy);
-    cfg.counters
-        .ways
-        .fetch_add(built.plans.len() as u64, Ordering::Relaxed);
-    cfg.counters
-        .members_marked
-        .fetch_add(built.marked, Ordering::Relaxed);
-    ticket.add(built.estimate_bytes());
-    let BlockWayPlans {
-        plans,
-        location_extent,
-        pins,
-        ..
-    } = built;
+    // One ref scratch for the block: the pin pre-pass and then each way in
+    // turn decode their refs into it.
+    let mut ref_buf: Vec<i64> = Vec::new();
+    // Summed across rayon workers, not a serial stage: read
+    // phase12_block_pins_ns as thread-time.
+    let pins_busy = wait_span(&BUSY.phase12_block_pins);
+    let pins = block_pins(&way_block.block, cfg.pin_source, &mut ref_buf);
+    drop(pins_busy);
+    ticket.add(pins.estimate_bytes());
 
     let ctx = WayCtx {
         node_reader: cfg.node_reader.as_deref(),
@@ -354,43 +349,79 @@ fn run_way_task(
         polygon_simplify_factor: cfg.polygon_simplify_factor,
         pins: &pins,
         boundary_way_meta: &cfg.boundary_way_meta,
+        locations_on_ways: cfg.locations_on_ways,
     };
     let mut acc = WayAcc::new(&cfg.spill, acc_flush_bytes);
-    acc.location_extent = location_extent;
-    let mut plans = plans.into_iter();
     // Tag pairs borrow the block, so the scratch is block-scoped: it lives
     // for this task's ways and dies before the block drops.
     let mut tag_buf = Vec::new();
+    let mut way_pos = 0usize;
+    let mut marked = 0u64;
+    // Member coordinates queued for the way index, charged to the ticket in
+    // batches as they accumulate so the dispatcher sees them while the task
+    // still runs; the drain releases them with the ticket.
+    let mut uncharged_put_bytes = 0usize;
     for element in way_block.block.elements() {
         // The block was routed by its group labels, which name only each
-        // group's first element (see `routed_kind`). Plans and an injected
-        // bitmap index ways alone, so a foreign element cannot misalign
-        // them; it fails the run here before the block's result ships.
+        // group's first element (see `routed_kind`). The injected bitmap and
+        // the pin pre-pass index ways alone, so a foreign element cannot
+        // misalign them; it fails the run here before the block's result
+        // ships.
         let Element::Way(way) = element else {
             cfg.counters
                 .record_failure(foreign_element_error(BlockKind::Ways));
             return;
         };
-        let Some(plan) = plans.next() else {
-            continue;
+        // Every way advances the position, empty and skipped ones too.
+        let is_member = members.is_member(way_pos, way.id());
+        way_pos += 1;
+        marked += u64::from(is_member);
+        ref_buf.clear();
+        ref_buf.extend(way.refs());
+        let plan = WayPlan {
+            way_id: WayId::new(way.id()),
+            node_refs: &ref_buf,
+            is_member,
         };
-        debug_assert_eq!(
-            plan.way_id.as_i64(),
-            way.id(),
-            "way plan misaligned with block ways"
-        );
-        let pins_marked = match process_planned_way_into(&way, &plan, &ctx, &mut acc, &mut tag_buf)
-        {
-            Ok(pins_marked) => pins_marked,
+        let puts_before = acc.way_puts.len();
+        let outcome = match process_planned_way_into(&way, &plan, &ctx, &mut acc, &mut tag_buf) {
+            Ok(outcome) => outcome,
             Err(err) => {
                 cfg.counters.record_failure(err);
                 return;
             }
         };
+        // Enriched PBFs may omit untagged node elements, so every way's
+        // inline coordinates bound the extract, independently of tags and
+        // matching. A way that reached coordinate resolution included them
+        // there, from the one decode; the rest are read for extent alone.
+        if cfg.locations_on_ways && !outcome.extent_included {
+            for location in way.node_locations() {
+                acc.location_extent
+                    .include(location.decimicro_lat(), location.decimicro_lon());
+            }
+        }
+        if let Some(put) = acc.way_puts.get(puts_before) {
+            uncharged_put_bytes += put.3.capacity() * std::mem::size_of::<LatLonE7>();
+            if uncharged_put_bytes >= PUT_CHARGE_BATCH_BYTES {
+                ticket.add(uncharged_put_bytes);
+                uncharged_put_bytes = 0;
+            }
+        }
         cfg.counters
             .pins_marked
-            .fetch_add(pins_marked, Ordering::Relaxed);
+            .fetch_add(outcome.pins_marked, Ordering::Relaxed);
     }
+    ticket.add(
+        uncharged_put_bytes
+            + acc.way_puts.capacity() * std::mem::size_of::<(WayId, i64, i64, Vec<LatLonE7>)>(),
+    );
+    cfg.counters
+        .ways
+        .fetch_add(way_pos as u64, Ordering::Relaxed);
+    cfg.counters
+        .members_marked
+        .fetch_add(marked, Ordering::Relaxed);
     // The acc dies with the task: residual records flush to the shared
     // coalescer, way_index puts and the tally ship through the drain. Accs
     // deliberately do NOT outlive their task - a phase-lifetime acc pool
@@ -405,8 +436,8 @@ fn run_way_task(
     // coalescer instead of funneling through the drain thread's serial
     // sort_writer pushes - measured on germany locations: 12.3 GB of records
     // through one thread, 141s of tasks blocked on way_result_send behind it.
-    drop(plans);
     drop(pins);
+    drop(ref_buf);
     drop(tag_buf);
     drop(way_block);
     let result = acc.finish();
@@ -421,8 +452,8 @@ fn run_way_task(
 
 struct AdmittedWayResult {
     result: WayTaskResult,
-    // Keep the block and plan charge while the drain owns the accumulated
-    // coordinate clones. Field order drops those clones first if the
+    // Keep the block, pin and member-coordinate charge while the drain owns
+    // the queued coordinates. Field order drops those clones first if the
     // result is discarded.
     _ticket: Ticket,
 }
@@ -518,10 +549,20 @@ pub(super) struct WayCtx<'a> {
     pub(super) polygon_simplify_factor: f64,
     pub(super) pins: &'a BlockPins,
     pub(super) boundary_way_meta: &'a BoundaryWayMeta,
+    /// Inline coordinates bound the extract (see `run_way_task`).
+    pub(super) locations_on_ways: bool,
 }
 
-/// Process one planned way into a task-local accumulator. Returns the number
-/// of vertices pinned for DP.
+/// What processing one way reports back to its task's walk.
+pub(super) struct WayOutcome {
+    /// Vertices pinned for DP.
+    pub(super) pins_marked: u64,
+    /// Whether the way's inline coordinates were decoded and folded into the
+    /// accumulator's extent; when not, the walk reads them for extent alone.
+    pub(super) extent_included: bool,
+}
+
+/// Process one planned way into a task-local accumulator.
 ///
 /// `tag_buf` is the caller's per-block scratch: its pairs borrow the block,
 /// so it cannot outlive it, but it spares each tagged way its own
@@ -532,11 +573,15 @@ pub(super) struct WayCtx<'a> {
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
 fn process_planned_way_into<'block>(
     way: &Way<'block>,
-    plan: &WayPlan,
+    plan: &WayPlan<'_>,
     ctx: &WayCtx<'_>,
     acc: &mut WayAcc<'_>,
     tag_buf: &mut Vec<(&'block str, &'block str)>,
-) -> Result<u64, PipelineError> {
+) -> Result<WayOutcome, PipelineError> {
+    const SKIPPED: WayOutcome = WayOutcome {
+        pins_marked: 0,
+        extent_included: false,
+    };
     let way_id = plan.way_id.as_i64();
     let boundary_way_meta = ctx.boundary_way_meta;
     // Resolve every tag before matching anything: a bad tag after a valid
@@ -549,7 +594,7 @@ fn process_planned_way_into<'block>(
         })?);
     }
     if tag_buf.is_empty() && !plan.is_member && !boundary_way_meta.contains_key(&way_id) {
-        return Ok(0);
+        return Ok(SKIPPED);
     }
     let tag_helper = Tags::new(tag_buf.as_slice());
     let boundary = boundary_way_meta.get(&way_id).copied();
@@ -570,7 +615,7 @@ fn process_planned_way_into<'block>(
     if !plan.is_member && boundary.is_none() && !source_closed {
         let open = shortbread::match_element(&tag_helper, OsmGeomType::OpenWay, None);
         if open.is_empty() {
-            return Ok(0);
+            return Ok(SKIPPED);
         }
         open_probe = Some(open);
     } else if !plan.is_member && boundary.is_none() {
@@ -585,7 +630,7 @@ fn process_planned_way_into<'block>(
         };
         closed_probe = Some(closed);
         if !possible_feature {
-            return Ok(0);
+            return Ok(SKIPPED);
         }
     }
 
@@ -609,10 +654,7 @@ fn process_planned_way_into<'block>(
                 }
             }
             match resolved_refs {
-                None => (
-                    resolved,
-                    std::borrow::Cow::Borrowed(plan.node_refs.as_slice()),
-                ),
+                None => (resolved, std::borrow::Cow::Borrowed(plan.node_refs)),
                 Some(refs) => {
                     ctx.missing_ref_stats
                         .record_way_missing_nodes(plan.node_refs.len() - refs.len());
@@ -623,10 +665,24 @@ fn process_planned_way_into<'block>(
                 }
             }
         } else {
-            let coords: Vec<LatLonE7> = way
-                .node_locations()
-                .map(|loc| LatLonE7::new(loc.decimicro_lat(), loc.decimicro_lon()))
-                .collect();
+            // The way's one decode of its inline locations: the extent
+            // takes each coordinate here, so the walk does not read them
+            // again (see `WayOutcome::extent_included`).
+            let extent = ctx.locations_on_ways.then_some(&mut acc.location_extent);
+            let coords: Vec<LatLonE7> = match extent {
+                Some(extent) => way
+                    .node_locations()
+                    .map(|loc| {
+                        let (lat, lon) = (loc.decimicro_lat(), loc.decimicro_lon());
+                        extent.include(lat, lon);
+                        LatLonE7::new(lat, lon)
+                    })
+                    .collect(),
+                None => way
+                    .node_locations()
+                    .map(|loc| LatLonE7::new(loc.decimicro_lat(), loc.decimicro_lon()))
+                    .collect(),
+            };
             // pbfhogg accepts a way with refs and no location arrays at all
             // (block construction refuses only a partial or mismatched run).
             // Its geometry is unresolvable, like the raw path's missing refs,
@@ -635,14 +691,15 @@ fn process_planned_way_into<'block>(
                 ctx.missing_ref_stats
                     .record_way_missing_nodes(plan.node_refs.len());
             }
-            (
-                coords,
-                std::borrow::Cow::Borrowed(plan.node_refs.as_slice()),
-            )
+            (coords, std::borrow::Cow::Borrowed(plan.node_refs))
         };
+    let skipped = WayOutcome {
+        pins_marked: 0,
+        extent_included: ctx.node_reader.is_none(),
+    };
 
     if coords_e7.is_empty() {
-        return Ok(0);
+        return Ok(skipped);
     }
     // A member's coordinates move into its way-index put, whether or not
     // the way emits anything itself, and are read back from there; a
@@ -713,7 +770,7 @@ fn process_planned_way_into<'block>(
         .unwrap_or_else(|| shortbread::match_way(&tag_helper, geom_type, source_closed, boundary));
 
     if hits.is_empty() {
-        return Ok(0);
+        return Ok(skipped);
     }
 
     #[allow(clippy::cast_sign_loss)]
@@ -729,7 +786,7 @@ fn process_planned_way_into<'block>(
             // arrays disagree with its ref count, and a way with none
             // returned above on empty coordinates. The pin bitmap was
             // checked against the ref count at decode
-            // (`validate_way_pin_bitmaps`), so the mask fill below stays in
+            // (`scan_ways` in `input.rs`), so the mask fill below stays in
             // bounds.
             assert_eq!(
                 coords_e7.len(),
@@ -847,7 +904,10 @@ fn process_planned_way_into<'block>(
         }
         records.record_fanout(&mut acc.fanout);
     }
-    Ok(pins_marked)
+    Ok(WayOutcome {
+        pins_marked,
+        ..skipped
+    })
 }
 
 #[cfg(test)]
@@ -1066,14 +1126,22 @@ mod spill_tests {
             polygon_simplify_factor: 1.0,
             pins: &BlockPins::BlockLocal(rustc_hash::FxHashSet::default()),
             boundary_way_meta: &BoundaryWayMeta::default(),
+            locations_on_ways: true,
         };
         let plan = WayPlan {
             way_id: WayId::new(7),
-            node_refs: vec![1, 2],
+            node_refs: &[1, 2],
             is_member: true,
         };
 
-        process_planned_way_into(&way, &plan, &ctx, &mut acc, &mut Vec::new()).expect("emit way");
+        let outcome = process_planned_way_into(&way, &plan, &ctx, &mut acc, &mut Vec::new())
+            .expect("emit way");
+        // The one inline decode fed the extent.
+        assert!(outcome.extent_included);
+        assert_eq!(acc.location_extent.min_lat_e7, 10_000_000);
+        assert_eq!(acc.location_extent.max_lat_e7, 10_005_000);
+        assert_eq!(acc.location_extent.min_lon_e7, 10_000_000);
+        assert_eq!(acc.location_extent.max_lon_e7, 10_005_000);
         assert_eq!(
             writer.chunk_count(),
             2,

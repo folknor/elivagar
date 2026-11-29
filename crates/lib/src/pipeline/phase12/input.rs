@@ -181,16 +181,22 @@ fn validate_and_take_members(
     Ok(InjectedMembers(bitmap.into()))
 }
 
-fn validate_way_pin_bitmaps(block: &PrimitiveBlock) -> Result<(), PipelineError> {
-    for element in block.elements() {
-        let Element::Way(way) = element else {
+/// Count the block's ways and, when `check_pins`, find the first way whose
+/// injected pin bitmap is not its ref count rounded up to bytes. Iterates
+/// the groups' way fields, the same way subsequence `elements()` yields,
+/// without stepping through dense nodes.
+fn scan_ways(block: &PrimitiveBlock, check_pins: bool) -> (usize, Option<PipelineError>) {
+    let mut count = 0usize;
+    let mut pin_error = None;
+    for way in block.groups().flat_map(|group| group.ways()) {
+        count += 1;
+        if !check_pins || pin_error.is_some() {
             continue;
-        };
+        }
         if let Some(bitmap) = way.shared_node_pins() {
-            let ref_count = way.refs().count();
-            let expected_len = ref_count.div_ceil(8);
+            let expected_len = way.refs().count().div_ceil(8);
             if bitmap.len() != expected_len {
-                return Err(PipelineError::input(format!(
+                pin_error = Some(PipelineError::input(format!(
                     "injected shared-node pins bitmap length mismatch for way {}: got {}, expected {expected_len}",
                     way.id(),
                     bitmap.len()
@@ -198,7 +204,7 @@ fn validate_way_pin_bitmaps(block: &PrimitiveBlock) -> Result<(), PipelineError>
             }
         }
     }
-    Ok(())
+    (count, pin_error)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -493,17 +499,24 @@ fn decode_blob(blob: &pbfhogg::Blob, injected_members: bool, injected_pins: bool
     // The same classification routes the block, so the bitmap is validated
     // for exactly the blocks the way tasks receive.
     let kind = routed_kind(&block)?;
-    let members = if injected_members && kind == Some(BlockKind::Ways) {
-        let actual_way_count = block
-            .elements()
-            .filter(|element| matches!(element, Element::Way(_)))
-            .count();
-        Some(validate_and_take_members(members, actual_way_count)?)
+    let count_ways = injected_members && kind == Some(BlockKind::Ways);
+    // One scan over the block's ways alone (group way fields, never its
+    // dense nodes) counts them for the membership check and remembers the
+    // first bad pin bitmap. Every block is scanned for pins, whatever its
+    // routing, and a membership refusal still takes precedence over a pin
+    // refusal, as when these were two walks over every element.
+    let (way_count, pin_error) = if count_ways || injected_pins {
+        scan_ways(&block, injected_pins)
+    } else {
+        (0, None)
+    };
+    let members = if count_ways {
+        Some(validate_and_take_members(members, way_count)?)
     } else {
         None
     };
-    if injected_pins {
-        validate_way_pin_bitmaps(&block)?;
+    if let Some(err) = pin_error {
+        return Err(err);
     }
     Ok(Decoded {
         block,

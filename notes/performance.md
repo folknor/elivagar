@@ -223,28 +223,20 @@ Rewrite of the decoder-to-consumer path (medium value alone, more as the
 ingress to PERF-012). Reported by the phase12-actors,
 node-way-resolution and line-kernels hunters.
 
-Construction validates way arrays; injected-membership validation walks ways
-to count them; injected-pin validation walks again counting refs; plan
-construction (`phase12/plans.rs`) materializes every way's reference ids and
-decodes every inline location for extent; processing (`ways.rs`) decodes
-locations again, clones the plan's refs into `resolved_node_refs`, allocates
-E7 coordinates and a pin mask, then fills the projected vector. pbfhogg's
-geometry validation already counts refs and locations. With injected pins and
-membership, reference values have no geometry purpose (membership is
-positional, pins arrive as a bitmap); counts are still needed for validation
-and missing-reference accounting.
-
-Redesign. An elivagar-shaped validated block result: way descriptors with id,
-tags, membership, validated counts, pin positions and coordinate spans. Decode
-inline coordinates once, accumulating extent in the same pass, and project
-selected geometry straight into its consumer; keep E7 arrays only for
-consumers that need them (relation members). For locations input without
-injected pins, decode refs once for block-local sharing and produce positional
-pin masks directly. Build on pbfhogg's `BlockBuffer::project`,
-`GroupProjection`, `WaySpans` and fused transforms (crate-private today;
-changing pbfhogg's boundary is warranted). The projection hook runs after
-array validation, so removing the validator's packed scan too needs a
-deliberately fused validate-and-decode.
+Residue after the in-elivagar fusion (way tasks now make one walk: refs into
+a per-block scratch, inline locations decoded once with extent folded in,
+skipped ways read for extent alone; decode-time validation is one way-only
+scan that no longer steps through dense node blocks). What remains needs
+pbfhogg's boundary: its block construction already scans every way's ref and
+location arrays, and `decode_blob`'s pin check counts refs a second time;
+processing still builds an E7 vector and a pin mask per way before
+projecting, where only relation members need E7. Ref values are not
+geometry-free under injected pins: closure is node identity (first and last
+ref), and the raw path resolves by id. Redesign: an elivagar-shaped validated
+block result built on pbfhogg's `BlockBuffer::project`, `GroupProjection`,
+`WaySpans` (crate-private in 0.6.0, so a pbfhogg release first), carrying
+validated counts, endpoint ids and coordinate spans, and projecting selected
+geometry straight into its consumer.
 
 Risks. Extent must stay comprehensive (unselected and untagged ways count,
 because locations input can omit untagged nodes) and keep both ordinary and

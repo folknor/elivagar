@@ -4,9 +4,7 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::way_index::WayId;
-use pbfhogg::{Element, PrimitiveBlock};
-
-use super::extent::CoordinateExtent;
+use pbfhogg::PrimitiveBlock;
 
 /// Where membership information is supplied for this run.
 #[derive(Clone, Copy)]
@@ -45,12 +43,30 @@ pub(super) fn fill_mask_from_pin_bitmap(bitmap: &[u8], mask: &mut [bool]) {
     }
 }
 
-pub(in crate::pipeline) struct WayPlan {
+impl MembersForBlock<'_> {
+    /// Whether the way at position `pos` among the block's ways, with id
+    /// `way_id`, is a relation member. The bitmap is positional, so the
+    /// caller advances `pos` for every way, empty and skipped ones included.
+    pub(in crate::pipeline) fn is_member(&self, pos: usize, way_id: i64) -> bool {
+        match self {
+            Self::Bitmap(bitmap) => member_bit(bitmap, pos),
+            Self::Set(needed_ways) => needed_ways.contains(&way_id),
+        }
+    }
+}
+
+/// One way's per-way inputs, built in the way task's single walk over the
+/// block immediately before the way is processed. The refs borrow the
+/// task's scratch, so nothing per way outlives its processing: an earlier
+/// shape built a plan with an owned ref vector for every way of the block
+/// in a separate walk, decoding every inline location there for the extent
+/// and again when the way was processed.
+pub(in crate::pipeline) struct WayPlan<'r> {
     pub(in crate::pipeline) way_id: WayId,
-    pub(in crate::pipeline) node_refs: Vec<i64>,
+    pub(in crate::pipeline) node_refs: &'r [i64],
     /// Whether this way is a member of a shortbread-matched multipolygon/
-    /// boundary relation, resolved once at plan build from the bitmap or the
-    /// relation plan's `needed_ways` set.
+    /// boundary relation, from the bitmap or the relation plan's
+    /// `needed_ways` set.
     pub(in crate::pipeline) is_member: bool,
 }
 
@@ -75,7 +91,7 @@ impl BlockPins {
     /// Retained bytes, for the task's admission charge. Coarse on purpose:
     /// 16 bytes per usable slot over-covers the table's i64 slots, control
     /// bytes and spare buckets.
-    fn estimate_bytes(&self) -> usize {
+    pub(in crate::pipeline) fn estimate_bytes(&self) -> usize {
         match self {
             Self::Injected => 0,
             Self::BlockLocal(shared) => shared.capacity() * 16,
@@ -83,78 +99,30 @@ impl BlockPins {
     }
 }
 
-pub(in crate::pipeline) struct BlockWayPlans {
-    pub(in crate::pipeline) plans: Vec<WayPlan>,
-    pub(in crate::pipeline) marked: u64,
-    pub(in crate::pipeline) location_extent: CoordinateExtent,
-    pub(in crate::pipeline) pins: BlockPins,
-}
-
-impl BlockWayPlans {
-    pub(super) fn estimate_bytes(&self) -> usize {
-        self.plans
-            .iter()
-            .map(|p| std::mem::size_of::<WayPlan>() + p.node_refs.len() * 8)
-            .sum::<usize>()
-            + self.pins.estimate_bytes()
-    }
-}
-
-pub(in crate::pipeline) fn build_way_plans(
+/// The block's DP pin input, built before any of its ways is processed.
+///
+/// Block-local pins count over every way of the block, before any tag,
+/// membership or coordinate filtering: a way the task later skips still
+/// makes a junction. Refs decode into `scratch`, reused per way, so the
+/// pre-pass retains only the shared set. Injected pins need no pre-pass.
+/// The way subsequence is the same `run_way_task` walks; a foreign element
+/// there fails the block before anything this set decided is shipped.
+pub(in crate::pipeline) fn block_pins(
     block: &PrimitiveBlock,
-    members: &MembersForBlock<'_>,
-    pins: PinSource,
-    locations_on_ways: bool,
-) -> BlockWayPlans {
-    let mut way_pos = 0usize;
-    let mut marked = 0u64;
-    let mut location_extent = CoordinateExtent::default();
-    let plans: Vec<WayPlan> = block
-        .elements()
-        .filter_map(|element| {
-            let Element::Way(way) = element else {
-                return None;
-            };
-            // Emit a plan for EVERY way element (even one with zero node refs).
-            // The task loop zips this list positionally against the block's
-            // ways; dropping any way here would shift every following plan
-            // onto the wrong way. Empty-ref ways resolve to empty coords and
-            // are dropped inside `process_planned_way_into`.
-            let way_id = way.id();
-            let is_member = match members {
-                MembersForBlock::Bitmap(bitmap) => member_bit(bitmap, way_pos),
-                MembersForBlock::Set(needed_ways) => needed_ways.contains(&way_id),
-            };
-            // Enriched PBFs may omit untagged node elements, so the inline way
-            // coordinates must also bound the extract independently of tags.
-            if locations_on_ways {
-                for location in way.node_locations() {
-                    location_extent.include(location.decimicro_lat(), location.decimicro_lon());
-                }
-            }
-            way_pos += 1;
-            marked += u64::from(is_member);
-            Some(WayPlan {
-                way_id: WayId::new(way_id),
-                node_refs: way.refs().collect(),
-                is_member,
-            })
-        })
-        .collect();
-
-    // Counted over every plan, before any tag, membership or coordinate
-    // filtering: a way the worker later skips still makes a junction.
-    let pins = match pins {
+    source: PinSource,
+    scratch: &mut Vec<i64>,
+) -> BlockPins {
+    match source {
         PinSource::Injected => BlockPins::Injected,
-        PinSource::BlockLocal => BlockPins::BlockLocal(shared_block_nodes(
-            plans.iter().map(|p| p.node_refs.as_slice()),
-        )),
-    };
-    BlockWayPlans {
-        plans,
-        marked,
-        location_extent,
-        pins,
+        PinSource::BlockLocal => {
+            let mut counts = FxHashMap::default();
+            for way in block.groups().flat_map(|group| group.ways()) {
+                scratch.clear();
+                scratch.extend(way.refs());
+                count_scan_slice(&mut counts, scratch);
+            }
+            BlockPins::BlockLocal(shared_from_counts(counts))
+        }
     }
 }
 
@@ -184,16 +152,25 @@ fn shared_scan_slice(node_refs: &[i64]) -> &[i64] {
 /// intersections because OSM PBF primitive blocks are spatially clustered.
 /// Limitation: cross-block shared nodes are intentionally not detected here.
 /// Occurrences count, so a non-closing ref repeated within one way pins too.
+#[cfg(test)]
 fn shared_block_nodes<'a>(ways: impl Iterator<Item = &'a [i64]>) -> FxHashSet<i64> {
     let mut counts: FxHashMap<i64, u8> = FxHashMap::default();
     for refs in ways {
-        for &node_id in shared_scan_slice(refs) {
-            counts
-                .entry(node_id)
-                .and_modify(|c| *c = c.saturating_add(1))
-                .or_insert(1);
-        }
+        count_scan_slice(&mut counts, refs);
     }
+    shared_from_counts(counts)
+}
+
+fn count_scan_slice(counts: &mut FxHashMap<i64, u8>, refs: &[i64]) {
+    for &node_id in shared_scan_slice(refs) {
+        counts
+            .entry(node_id)
+            .and_modify(|c| *c = c.saturating_add(1))
+            .or_insert(1);
+    }
+}
+
+fn shared_from_counts(counts: FxHashMap<i64, u8>) -> FxHashSet<i64> {
     // A fresh set, not the count map retained: the map's table is sized for
     // every distinct id of the block and would outlive this call.
     counts
@@ -206,8 +183,8 @@ fn shared_block_nodes<'a>(ways: impl Iterator<Item = &'a [i64]>) -> FxHashSet<i6
 #[cfg(test)]
 mod tests {
     use super::{
-        BlockPins, MembersForBlock, PinSource, build_way_plans, fill_mask_from_pin_bitmap,
-        member_bit, shared_block_nodes,
+        BlockPins, MembersForBlock, PinSource, block_pins, fill_mask_from_pin_bitmap, member_bit,
+        shared_block_nodes,
     };
     use crate::test_support::way_block_for_members;
 
@@ -237,44 +214,25 @@ mod tests {
         assert_eq!(zeroes, [false; 5]);
     }
 
+    fn members_of(block: &pbfhogg::PrimitiveBlock, members: &MembersForBlock<'_>) -> Vec<bool> {
+        block
+            .groups()
+            .flat_map(|group| group.ways())
+            .enumerate()
+            .map(|(pos, way)| members.is_member(pos, way.id()))
+            .collect()
+    }
+
     #[test]
-    fn build_way_plans_bitmap_arm_marks_positionally() {
+    fn bitmap_membership_is_positional() {
         let three = way_block_for_members(&[10, 11, 12]);
-        let built = build_way_plans(
-            &three,
-            &MembersForBlock::Bitmap(&[0x05]),
-            PinSource::BlockLocal,
-            true,
-        );
-        assert_eq!(built.marked, 2);
-        let extent = built.location_extent;
-        assert_eq!(extent.min_lat_e7, 590_000_000);
-        assert_eq!(extent.max_lat_e7, 590_000_100);
-        assert_eq!(extent.min_lon_e7, 100_000_000);
-        assert_eq!(extent.max_lon_e7, 100_000_100);
         assert_eq!(
-            built
-                .plans
-                .iter()
-                .map(|plan| plan.is_member)
-                .collect::<Vec<_>>(),
+            members_of(&three, &MembersForBlock::Bitmap(&[0x05])),
             [true, false, true]
         );
-
         let nine = way_block_for_members(&(1..=9).collect::<Vec<_>>());
-        let built = build_way_plans(
-            &nine,
-            &MembersForBlock::Bitmap(&[0, 1]),
-            PinSource::BlockLocal,
-            true,
-        );
-        assert_eq!(built.marked, 1);
         assert_eq!(
-            built
-                .plans
-                .iter()
-                .map(|plan| plan.is_member)
-                .collect::<Vec<_>>(),
+            members_of(&nine, &MembersForBlock::Bitmap(&[0, 1])),
             [false, false, false, false, false, false, false, false, true]
         );
     }
@@ -283,40 +241,26 @@ mod tests {
     fn bitmap_and_set_arms_agree() {
         let block = way_block_for_members(&[10, 11, 12]);
         let expected: rustc_hash::FxHashSet<i64> = [11].into_iter().collect();
-        let bitmap = build_way_plans(
-            &block,
-            &MembersForBlock::Bitmap(&[0x02]),
-            PinSource::BlockLocal,
-            true,
-        );
-        let set = build_way_plans(
-            &block,
-            &MembersForBlock::Set(&expected),
-            PinSource::BlockLocal,
-            true,
-        );
         assert_eq!(
-            bitmap
-                .plans
-                .iter()
-                .map(|plan| plan.is_member)
-                .collect::<Vec<_>>(),
-            set.plans
-                .iter()
-                .map(|plan| plan.is_member)
-                .collect::<Vec<_>>()
+            members_of(&block, &MembersForBlock::Bitmap(&[0x02])),
+            members_of(&block, &MembersForBlock::Set(&expected))
         );
-        let (BlockPins::BlockLocal(a), BlockPins::BlockLocal(b)) = (&bitmap.pins, &set.pins) else {
+    }
+
+    #[test]
+    fn block_pins_follow_the_pin_source() {
+        let block = way_block_for_members(&[10, 11, 12]);
+        let mut scratch = Vec::new();
+        // Each fixture way has its own two refs: nothing is shared.
+        let BlockPins::BlockLocal(shared) = block_pins(&block, PinSource::BlockLocal, &mut scratch)
+        else {
             panic!("block-local pin source must build a block-local set");
         };
-        assert_eq!(a, b);
-        let injected = build_way_plans(
-            &block,
-            &MembersForBlock::Set(&expected),
-            PinSource::Injected,
-            true,
-        );
-        assert!(matches!(injected.pins, BlockPins::Injected));
+        assert!(shared.is_empty());
+        assert!(matches!(
+            block_pins(&block, PinSource::Injected, &mut scratch),
+            BlockPins::Injected
+        ));
     }
 
     fn shared(ways: &[&[i64]]) -> Vec<i64> {

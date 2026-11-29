@@ -238,7 +238,8 @@ counter_group!(OsmWayCounters, "osm_way_" {
     winding_interior_matches_refused,
 });
 
-// Phase12 work spans cover node-block processing, per-way plan building,
+// Phase12 work spans cover node-block processing, the way tasks'
+// block-local pin pre-pass,
 // drain-thread result handling, and relation processing. The way and relation
 // totals sum work across Rayon threads. Read these alongside the wait counters
 // to see how busy the pipeline's workers are.
@@ -246,7 +247,7 @@ counter_group!(
     BusyCounters,
     Busy {
         phase12_node_blocks,
-        phase12_plan_build,
+        phase12_block_pins,
         phase12_drain,
         phase12_relation_tail,
     }
