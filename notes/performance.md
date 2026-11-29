@@ -194,21 +194,28 @@ change accepted coordinates on pathological input.
 
 Reported by the host-assignment landing that certified long inner shells.
 
-Mechanism. Once host assignment stopped falling back to Difference, a
-Norway locations hotpath run (ef3897db, dirty tree on 488c83e) still spent
-21.1 s in 50126 `boolean::difference_into` calls (420 us each). Nearly all
-of them are `compose_outer` cutting holes out of an outer that fails the
-`isolated` fast path: the outer has holes, a hole touches its host or has
-holes of its own, or two hole bboxes overlap. That landing moved several thousand
-cuts onto `difference_disjoint_holes` by certifying long shells as isolated.
+Mechanism. A per-reason hotpath split of the `compose_outer` Difference
+calls (Norway locations, ce77afb3, dirty tree on 0406771; 50126 calls,
+21.0 s) gave: all holes isolated but two hole bboxes overlap, 17631 calls
+11.3 s (now cut directly once the contours are proven separated); some
+holes isolated and some touching the host, 19547 calls 9.4 s; a single
+touching hole 12160 calls 0.22 s; every hole touching 544 calls; clip or
+outer with holes of its own, 17 calls together.
 
-Next step. Count which `isolated` condition fails, weighted by the cut's
-cost, before choosing a mechanism. Candidate levers: allow overlapping hole
-bboxes when the holes are proven disjoint, cut the isolated holes directly
-and send only the touching ones to Difference, or carry host holes through
-the fast path.
+The separated-bbox lever landed as `disjoint_clips`: Norway locations 28.5 s
+(892f187f, 0406771) to 28.2 s (545d447e), corpus unchanged.
 
-Payoff. Up to about 21 s CPU on Norway, about 5% of relation time.
+Residue: the mixed bucket. Cutting the isolated holes directly and sending
+only the touching ones to Difference is NOT sound as is: the integer
+overlay rounds and snaps the crossings of a touching hole with the shell,
+which can move a surviving shell edge onto an isolated hole that was clear
+of the input (e.g. host (0,1) (10,0) (10,10) (0,10), touching clip
+[4,8]x[-3,5], isolated triangle (1,2) (2,1) (3,2): the crossing at (4,0.6)
+rounds to (4,1) and the new shell edge runs through (2,1)). A fix needs a
+clearance certificate covering the splitter's rounding, or a proof at the
+splitter itself.
+
+Payoff. Up to about 9.4 s CPU on Norway.
 
 ## PERF-007 - Locations-on-ways blocks are walked and decoded several times
 

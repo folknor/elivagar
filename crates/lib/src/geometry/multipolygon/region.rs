@@ -655,14 +655,52 @@ fn assignments(
     Ok(hosts)
 }
 
-fn disjoint_clip_boxes(mut boxes: Vec<Bounds>) -> bool {
-    boxes.sort_unstable_by_key(|bbox| bbox.min_x());
-    for (i, bbox) in boxes.iter().copied().enumerate() {
-        for &other in boxes[i + 1..]
+/// Whether single-contour clips are pairwise separated: no two contours
+/// touch, by `contours_touch`'s inclusive test, and neither of a pair lies
+/// inside the other. Only pairs whose bboxes overlap are examined. Once
+/// contact is excluded, a vertex of one contour is strictly inside or
+/// strictly outside the other, so one vertex in each direction decides
+/// nesting.
+///
+/// Bbox disjointness alone refused 17631 cuts costing 11.3 s on a Norway
+/// locations build at 0406771, about half of compose_outer's Difference.
+/// This proof does not license cutting isolated holes directly while
+/// touching holes go through Difference: the integer overlay rounds and
+/// snaps the crossings of a touching hole with the shell, which can move a
+/// surviving shell edge onto an isolated hole that was clear of the input.
+fn disjoint_clips(clips: &[BasePolygon]) -> bool {
+    let mut order: Vec<_> = (0..clips.len()).map(|i| (clips[i].bbox(), i)).collect();
+    order.sort_unstable_by_key(|(bbox, _)| bbox.min_x());
+    let indexes: Vec<OnceCell<BoundaryIndex>> = clips.iter().map(|_| OnceCell::new()).collect();
+    for (n, &(bbox, i)) in order.iter().enumerate() {
+        for &(other, j) in order[n + 1..]
             .iter()
-            .take_while(|other| other.min_x() <= bbox.max_x())
+            .take_while(|(other, _)| other.min_x() <= bbox.max_x())
         {
-            if overlaps(bbox, other, 0) {
+            if !overlaps(bbox, other, 0) {
+                continue;
+            }
+            let (a, b) = (clips[i].outer(), clips[j].outer());
+            let index = indexes[j].get_or_init(|| BoundaryIndex::from_rings(std::iter::once(b)));
+            let touch = a.iter().zip(a.iter().cycle().skip(1)).any(|(&c, &d)| {
+                let edge = Rect::new(
+                    GRID.space(),
+                    c.x.min(d.x),
+                    c.y.min(d.y),
+                    c.x.max(d.x),
+                    c.y.max(d.y),
+                );
+                overlaps(edge, other, 0)
+                    && index
+                        .query(index.nodes.len() - 1, edge, &mut |e, f| {
+                            (!contours_touch(c, d, e, f, 0)).then_some(())
+                        })
+                        .is_none()
+            });
+            if touch
+                || crate::geometry::poly::ring::point_in_contour(a[0].x, a[0].y, b)
+                || crate::geometry::poly::ring::point_in_contour(b[0].x, b[0].y, a)
+            {
                 return false;
             }
         }
@@ -801,15 +839,14 @@ fn compose_outer(
     let isolated = outer.polygon.holes().is_empty()
         && holes
             .iter()
-            .all(|(clip, _, _, isolated)| *isolated && clip.holes().is_empty())
-        && disjoint_clip_boxes(holes.iter().map(|(clip, _, _, _)| clip.bbox()).collect());
+            .all(|(clip, _, _, isolated)| *isolated && clip.holes().is_empty());
     let mut clips = Vec::with_capacity(holes.len());
     let mut sources = vec![(outer.network, 0)];
     for (polygon, network, shift, _) in holes {
         clips.push(polygon);
         sources.push((network, shift));
     }
-    if isolated {
+    if isolated && disjoint_clips(&clips) {
         result.push(boolean::difference_disjoint_holes(
             scratch,
             outer.polygon,
@@ -896,6 +933,52 @@ mod shell_tests {
             polygon,
             network: 0,
         }
+    }
+
+    fn pts(points: &[(i32, i32)]) -> Vec<IntPoint> {
+        points.iter().map(|&(x, y)| IntPoint::new(x, y)).collect()
+    }
+
+    // Two L shapes whose bboxes overlap but whose contours stay apart.
+    fn interlocked() -> [Vec<IntPoint>; 2] {
+        [
+            pts(&[(10, 10), (40, 10), (40, 20), (20, 20), (20, 40), (10, 40)]),
+            pts(&[(45, 15), (45, 45), (15, 45), (15, 42), (42, 42), (42, 15)]),
+        ]
+    }
+
+    #[test]
+    fn interlocked_holes_with_overlapping_boxes_cut_directly() {
+        let [a, b] = interlocked();
+        let clips = [region(&[a]).polygon, region(&[b]).polygon];
+        assert!(overlaps(clips[0].bbox(), clips[1].bbox(), 0));
+        assert!(disjoint_clips(&clips));
+        // The debug build checks the direct cut against Difference.
+        let mut scratch = IntEmitScratch::new();
+        let host = region(&[square(0, 100)]).polygon;
+        let cut = boolean::difference_disjoint_holes(&mut scratch, host, clips.to_vec());
+        assert_eq!(cut.holes().len(), 2);
+    }
+
+    #[test]
+    fn touching_or_nested_holes_are_not_disjoint() {
+        let [a, _] = interlocked();
+        let touching = pts(&[(40, 15), (60, 15), (60, 30), (40, 30)]);
+        let clips = [region(std::slice::from_ref(&a)).polygon, region(&[touching]).polygon];
+        assert!(!disjoint_clips(&clips));
+        let corner = pts(&[(40, 20), (60, 20), (60, 30)]);
+        let clips = [region(&[a]).polygon, region(&[corner]).polygon];
+        assert!(!disjoint_clips(&clips));
+        let clips = [
+            region(&[square(10, 50)]).polygon,
+            region(&[square(20, 30)]).polygon,
+        ];
+        assert!(!disjoint_clips(&clips));
+        let clips = [
+            region(&[square(20, 30)]).polygon,
+            region(&[square(10, 50)]).polygon,
+        ];
+        assert!(!disjoint_clips(&clips));
     }
 
     fn square(lo: i32, hi: i32) -> Vec<IntPoint> {

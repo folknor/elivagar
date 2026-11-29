@@ -265,7 +265,7 @@ pub(crate) fn difference_into<Sp: SpaceTag>(
 
 /// Difference with certified isolated clips. The subject and each clip
 /// have a single contour. Each clip lies strictly inside the subject,
-/// and the clip bboxes are pairwise disjoint. No boundary can be split
+/// and no two clips touch or nest. No boundary can be split
 /// or shared, so extraction only reverses the clip contours into holes.
 pub(crate) fn difference_disjoint_holes<Sp: SpaceTag>(
     scratch: &mut IntEmitScratch,
