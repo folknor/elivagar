@@ -146,3 +146,23 @@ params.tilegen = { from = "host.tilegen", default = "default", help = "the host'
 params.skip-to = { choices = ["ocean", "sort", "assemble"], help = "resume at this phase from a checkpoint an untimed setup run makes in the same iteration" }
 params.stop = { validated = true, help = "stop at a marker: FOO_END, FOO, -FOO, -FOO_END or =FOO_START, for PHASE12, OCEAN, SORT, ASSEMBLE" }
 params.verbose = { choices = ["yes", "no"], default = "no", help = "yes: print the child's captured output" }
+
+[bench.tilegen-mlt]
+script_file = "../benches/run/tilegen-mlt.lua"
+description = "elivagar run of a dataset under the host's tilegen block, on a build with the mlt feature"
+version = 1
+date = 2026-11-29
+changelog = [
+  { version = 1, date = 2026-11-29, note = "The tilegen workload built with the mlt feature, so an MLT tilegen block can run" },
+]
+target = "elivagar"
+profile = "release"
+features = ["mlt"]
+hotpath_features = ["hotpath"]
+alloc_features = ["hotpath-alloc"]
+params.dataset = { from = "datasets", default = "denmark", help = "the dataset" }
+params.variant = { from = "datasets.{dataset}.pbf", default = "raw", help = "the input PBF variant; its locations_on_ways and force_sorted assertions become flags" }
+params.tilegen = { from = "host.tilegen", default = "default", help = "the host's tilegen block, the whole pipeline contract; it must set tile_format = \"mlt\" to measure MLT" }
+params.skip-to = { choices = ["ocean", "sort", "assemble"], help = "resume at this phase from a checkpoint an untimed setup run makes in the same iteration" }
+params.stop = { validated = true, help = "stop at a marker: FOO_END, FOO, -FOO, -FOO_END or =FOO_START, for PHASE12, OCEAN, SORT, ASSEMBLE" }
+params.verbose = { choices = ["yes", "no"], default = "no", help = "yes: print the child's captured output" }

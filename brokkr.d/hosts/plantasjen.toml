@@ -27,6 +27,13 @@ ocean = [
     "z8-z14:water-polygons-split-3857/water_polygons.shp",
 ]
 
+[plantasjen.tilegen.mlt]
+ocean = [
+    "z0-z7:simplified-water-polygons-split-3857/simplified_water_polygons.shp",
+    "z8-z14:water-polygons-split-3857/water_polygons.shp",
+]
+tile_format = "mlt"
+
 [plantasjen.datasets.denmark]
 origin = "Geofabrik"
 download_date = "2026-02-20"

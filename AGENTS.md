@@ -136,6 +136,8 @@ suite: each bench runs on its own.
 brokkr bench [--iterations N] [--hotpath | --alloc] [--commit REF] [--dry-run]
              tilegen [--dataset D] [--variant V] [--tilegen BLOCK]
                      [--skip-to ocean|sort|assemble] [--stop MARKER]
+brokkr bench [...] tilegen-mlt [the tilegen params]   # mlt feature build;
+                   # --tilegen names a block with tile_format = "mlt"
 brokkr bench [...] pmtiles-writer [--tiles N] [--runs N]
 brokkr bench [...] node-store [--nodes M] [--ways K] [--random M] [--runs N]
                               [--build-only yes|no]
