@@ -36,17 +36,24 @@ pub(super) const PARTITION_BASES: [usize; ZOOM_COUNT + 1] = {
 
 /// Number of ordered partition ids produced by the `PARTITION_SPLIT_Z` scheme.
 pub const SORT_PARTITIONS: usize = PARTITION_BASES[ZOOM_COUNT];
+
+/// Bit offset of the tile id in a [`SortKey`], above the layer byte and the
+/// 16-bit rank.
+const TILE_SHIFT: u32 = 24;
 // ---------------------------------------------------------------------------
 // Sort key helpers
 // ---------------------------------------------------------------------------
 
-/// Sort key: a u64 packing `(tile_id << 16) | (layer << 8) | paint_rank`.
+/// Sort key: a u64 packing `(tile_id << 24) | (layer << 16) | paint_rank`,
+/// the rank a 16-bit field (the street z-order needs 13,416 values) and the
+/// tile a 40-bit one (z14 ids need 29 bits).
 ///
 /// Packed rather than a `{ tile, layer, rank }` struct so the dominant chunk
 /// sort stays an integer sort on `raw()` and `SortRecord` stays 24 bytes;
 /// numeric order of the packed value is the record order. The layer is a
-/// [`Layer`] at mint, so the two adjacent bytes cannot be swapped. The rank
-/// stays a plain `u8`: the kind methods that produce it are its only source.
+/// [`Layer`] at mint, so the layer and rank fields cannot be swapped. The
+/// rank stays a plain `u16`: the profile's rank functions are its only
+/// source.
 ///
 /// Keys read back from chunk files come through [`SortKey::from_raw`] and are
 /// not validated there, so the decoders that can meet a malformed key
@@ -61,19 +68,35 @@ impl SortKey {
 
     /// Mint a key for a feature of `layer` on `tile`.
     ///
-    /// Packs the tile id into bits 63-16, a 48-bit field that would drop bits
-    /// above z23, so the tile must lie in the profile domain
+    /// Packs the tile id into bits 63-24, a 40-bit field that would drop bits
+    /// above z19, so the tile must lie in the profile domain
     /// (`z <= MAX_ZOOM`). That is checked here, at the one place keys are
     /// minted, rather than trusted from the zoom validation in `run`: a key
     /// that lost bits would decode to a different, valid-looking tile and be
     /// misfiled silently.
     #[inline]
-    pub fn new(tile: TileId, layer: Layer, rank: u8) -> Self {
+    pub fn new(tile: TileId, layer: Layer, rank: u16) -> Self {
         assert!(
             tile.is_profile(),
             "sort key minted for tile {tile} beyond z{MAX_ZOOM}"
         );
-        Self((tile.raw() << 16) | (u64::from(layer as u8) << 8) | u64::from(rank))
+        Self((tile.raw() << TILE_SHIFT) | (u64::from(layer as u8) << 16) | u64::from(rank))
+    }
+
+    /// The smallest key of `tile`: layer and rank fields zero. Built from
+    /// the raw packing rather than [`SortKey::new`], which would spell layer
+    /// zero with whatever `Layer` has id 0. Unchecked, like
+    /// [`Self::from_raw`].
+    #[inline]
+    pub const fn tile_start(tile: u64) -> Self {
+        Self(tile << TILE_SHIFT)
+    }
+
+    /// The key with its rank field cleared: equal for every record of one
+    /// tile and layer, whatever their ranks.
+    #[inline]
+    pub const fn tile_layer(self) -> Self {
+        Self(self.0 & !0xFFFF)
     }
 
     /// A key as stored on the chunk wire. Unchecked; see the type docs.
@@ -89,8 +112,8 @@ impl SortKey {
 
     #[inline]
     pub fn tile(self) -> TileId {
-        // 48 bits always fit below the archive id ceiling.
-        TileId::new(self.0 >> 16).expect("a 48-bit tile id is addressable")
+        // 40 bits always fit below the archive id ceiling.
+        TileId::new(self.0 >> TILE_SHIFT).expect("a 40-bit tile id is addressable")
     }
 
     /// The layer byte as stored, for diagnostics on a key [`Self::layer`]
@@ -98,7 +121,7 @@ impl SortKey {
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
     pub const fn layer_byte(self) -> u8 {
-        ((self.0 >> 8) & 0xFF) as u8
+        ((self.0 >> 16) & 0xFF) as u8
     }
 
     /// The layer, or `None` for a layer byte no [`Layer`] has.
@@ -110,8 +133,8 @@ impl SortKey {
     /// The paint rank within the tile and layer.
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
-    pub const fn rank(self) -> u8 {
-        (self.0 & 0xFF) as u8
+    pub const fn rank(self) -> u16 {
+        (self.0 & 0xFFFF) as u16
     }
 
     /// The sort partition holding this key.
@@ -269,13 +292,12 @@ pub fn partition_tile_range(partition: usize) -> (u64, u64) {
     (start, end)
 }
 
-/// The smallest key past `partition`. Built from the raw packing rather than
-/// [`SortKey::new`] because it needs layer and rank zero, the bottom of the
-/// next tile, which `new` would spell with whatever `Layer` has id 0.
+/// The smallest key past `partition`: the bottom of the next partition's
+/// first tile.
 pub(super) fn partition_next_key(partition: usize) -> SortKey {
     if partition + 1 >= SORT_PARTITIONS {
         SortKey::MAX
     } else {
-        SortKey::from_raw(partition_start_tile_id(partition + 1).raw() << 16)
+        SortKey::tile_start(partition_start_tile_id(partition + 1).raw())
     }
 }

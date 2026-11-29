@@ -210,7 +210,7 @@ impl<'r> LayerModel<'r> {
 #[hotpath::measure]
 pub(crate) fn compile_layer<'r>(
     layer: Layer,
-    records: impl Iterator<Item = (u8, Result<FeatureRecord<'r>, RecordDecodeError>)>,
+    records: impl Iterator<Item = (u16, Result<FeatureRecord<'r>, RecordDecodeError>)>,
     zoom: u8,
     line_merge: &mut LineMergeBuffers,
 ) -> Result<LayerModel<'r>, RecordDecodeError> {
@@ -243,17 +243,24 @@ pub(crate) fn compile_layer<'r>(
         // a topology requirement: the merger concatenates complete polygons,
         // and MapLibre's 500-ring cap applies per polygon, not per feature.
         //
-        // A layer ranked by the OSM `layer` tag (water_lines) puts the rank
-        // in the consolidation key: the strata are invisible in the
-        // attributes, so the rank is the only thing that keeps them apart.
-        // Records arrive in ascending rank, so first appearance orders the
-        // features by stratum and no feature, nor line merge, spans two.
-        // Attribute-ranked layers deliberately leave it out: streets rank by
-        // link, tunnel and bridge, which are hidden below their zoom floor,
-        // so equal emitted attributes there can carry different ranks, and
-        // splitting them would only fragment lines a style cannot tell apart.
+        // A layer ranked by hidden tags (water_lines by the OSM `layer` tag,
+        // streets and street_polygons by the z-order over it) puts the full
+        // rank in the consolidation key: the rank is not a function of the
+        // emitted attributes, so it is the only thing that keeps records of
+        // different ranks apart. Records arrive in ascending rank, so first
+        // appearance orders the features by rank and no feature, nor line
+        // merge, spans two. Merging across ranks would paint later-rank
+        // geometry at the first rank's position: a footway bridge merged into
+        // a ground footway would paint under a ground motorway, and below
+        // z11, where link, tunnel and bridge are not emitted, a motorway
+        // would paint at its link's rank. Attribute-ranked layers (land)
+        // need no stratum: equal attributes mean equal rank.
         let next = features.len();
-        let stratum = if layer.ranks_by_layer_tag() { rank } else { 0 };
+        let stratum = if layer.ranks_by_hidden_tags() {
+            rank
+        } else {
+            0
+        };
         let index = if layer == Layer::Ocean || kind == GeomKind::Point {
             next
         } else {

@@ -6,7 +6,10 @@ pub(super) const WHOLE_CHUNK_HEADER_LEN: u64 = 12;
 pub(super) const MAGIC_LEN: u64 = 8;
 
 fn chunk_magic(compression: ChunkCompression, whole: bool, order: u8) -> [u8; 8] {
-    let mut magic = *b"ELVGSRT1";
+    // Byte 4 names the key layout: `K` is the 40-bit tile, 8-bit layer,
+    // 16-bit rank packing of `SortKey`. Chunks of the older 8-bit-rank
+    // layout (`S`) read as corrupt rather than as misfiled keys.
+    let mut magic = *b"ELVGKRT1";
     if whole {
         magic[5] = b'W';
     }
@@ -1056,9 +1059,9 @@ mod tests {
         ] {
             for partition in [SORT_PARTITIONS - 2, SORT_PARTITIONS - 1] {
                 let (start, end) = partition_tile_range(partition);
-                for tile in [start - 1, start, end - 1, end, u64::MAX >> 16] {
+                for tile in [start - 1, start, end - 1, end, u64::MAX >> 24] {
                     let records = [SortRecord {
-                        key: SortKey::from_raw(tile << 16),
+                        key: SortKey::tile_start(tile),
                         data: Box::from([7u8]),
                     }];
                     for multi in [false, true] {
@@ -1142,7 +1145,7 @@ mod tests {
             let records: Vec<_> = [start, start + 1, end - 1]
                 .into_iter()
                 .map(|tile| SortRecord {
-                    key: SortKey::from_raw(tile << 16),
+                    key: SortKey::tile_start(tile),
                     data: Box::from([7u8]),
                 })
                 .collect();
@@ -1328,7 +1331,9 @@ mod tests {
                 })
                 .collect();
             records.push(SortRecord {
-                key: SortKey::from_raw(key % (crate::tiling::PROFILE_ID_END << 16)),
+                key: SortKey::from_raw(
+                    key % SortKey::tile_start(crate::tiling::PROFILE_ID_END).raw(),
+                ),
                 data: data.into_boxed_slice(),
             });
         }

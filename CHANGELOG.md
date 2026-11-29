@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- `streets` and `street_polygons` features are now ordered by the
+  Shortbread z-order computed from the OSM `layer` tag, `bridge`,
+  `tunnel` and road class, elevation first as in the Shortbread authors'
+  Tilemaker profile: the clamped `layer` value plus one for a bridge or
+  minus one for a tunnel, a bridge winning when both are tagged, then
+  road class, then a link below its parent road. A footway bridge now
+  paints above the ground motorway it crosses; before, class decided
+  first. Features of different z-order rank no longer merge into one
+  tile feature, so below z11 a link and its parent road stay separate
+  features. `verify` no longer checks street order, since the `layer`
+  tag is not an output attribute, and
+  `verify::PaintOrderError::UnknownStreetKind` is gone. The sort key's
+  rank widens to 16 bits, so `sort::SortKey::new` and `SortKey::rank`
+  take and return `u16`, and sort chunk files change format; a
+  `--skip-to` resume refuses checkpoints from earlier builds.
+
 - A way whose first and last refs are one node now reads its own
   `area=yes` even when it has too few points to be a ring - a 2 or 3
   point out-and-back, or a ring shortened by missing refs - so it draws

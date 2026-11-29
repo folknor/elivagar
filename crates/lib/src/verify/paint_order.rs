@@ -3,9 +3,11 @@
 //! (`Layer::has_recoverable_paint_order`, `Layer::paint_rank_for`); this
 //! module only reads the rank attributes off the wire, which is why the
 //! attribute extraction stays here rather than coupling `shortbread/` to MVT
-//! value messages. `water_lines` is ordered by the OSM `layer` tag, which
-//! is not an output attribute, so its order is not checkable here and
-//! passes like an unordered layer.
+//! value messages. `water_lines`, `streets` and `street_polygons` are
+//! ordered by the OSM `layer` tag (streets elevation-major, the tag
+//! dominating class), which is not an output attribute, so their order is
+//! not checkable here and they pass like unordered layers: any decrease in
+//! the visible attributes could be a hidden layer step.
 
 use super::finding::{Finding, PaintOrderError};
 use super::tile::{CheckedFeature, CheckedLayer};
@@ -27,25 +29,14 @@ pub(super) fn check_layer(layer: &CheckedLayer<'_>) -> Result<(), Finding> {
             feature: feature_idx,
             cause,
         };
-        let attrs = paint_attrs(layer, feature).map_err(finding)?;
-        let kind = attrs
-            .kind
+        let kind = paint_kind(layer, feature)
+            .map_err(finding)?
             .ok_or_else(|| finding(PaintOrderError::MissingKind))?;
-        let rank = match rank_layer.paint_rank_for(&RankAttributes {
-            kind,
-            link: attrs.link,
-            tunnel: attrs.tunnel,
-            bridge: attrs.bridge,
-        }) {
+        let rank = match rank_layer.paint_rank_for(&RankAttributes { kind }) {
             Ok(Some(rank)) => rank,
             Ok(None) => unreachable!("layer was filtered to ordered layers"),
             Err(RankError::UnknownLandKind) => {
                 return Err(finding(PaintOrderError::UnknownLandKind(kind.to_string())));
-            }
-            Err(RankError::UnknownStreetKind) => {
-                return Err(finding(PaintOrderError::UnknownStreetKind(
-                    kind.to_string(),
-                )));
             }
         };
         if let Some(previous) = previous
@@ -149,64 +140,29 @@ impl std::fmt::Display for WireNumber {
     }
 }
 
-#[derive(Default)]
-struct PaintAttrs<'a> {
-    kind: Option<&'a str>,
-    link: bool,
-    tunnel: bool,
-    bridge: bool,
-    seen_link: bool,
-    seen_tunnel: bool,
-    seen_bridge: bool,
-}
-
-/// The paint-rank attributes of one feature; `parse_checked_tile` has
-/// already bounds-checked every tag index.
-fn paint_attrs<'a>(
+/// The `kind` attribute of one feature, the only paint-rank attribute;
+/// `parse_checked_tile` has already bounds-checked every tag index.
+fn paint_kind<'a>(
     layer: &CheckedLayer<'a>,
     feature: &CheckedFeature<'a>,
-) -> Result<PaintAttrs<'a>, PaintOrderError> {
-    let mut attrs = PaintAttrs::default();
+) -> Result<Option<&'a str>, PaintOrderError> {
+    let mut found = None;
     for &(key_idx, value_idx) in &feature.tags {
-        let key = &layer.message.keys[key_idx];
-        let value = layer.values[value_idx];
-        match *key {
-            "kind" => match value {
-                ValueMessage::String(kind) if attrs.kind.replace(kind).is_none() => {}
-                ValueMessage::String(_) => {
-                    return Err(PaintOrderError::DuplicateAttribute("kind".to_string()));
-                }
-                _ => {
-                    return Err(PaintOrderError::WrongAttributeType {
-                        attribute: "kind".to_string(),
-                        expected: "string",
-                    });
-                }
-            },
-            "link" | "tunnel" | "bridge" => {
-                let flag = match value {
-                    ValueMessage::Bool(flag) => flag,
-                    _ => {
-                        return Err(PaintOrderError::WrongAttributeType {
-                            attribute: key.to_string(),
-                            expected: "bool",
-                        });
-                    }
-                };
-                let (slot, seen) = match *key {
-                    "link" => (&mut attrs.link, &mut attrs.seen_link),
-                    "tunnel" => (&mut attrs.tunnel, &mut attrs.seen_tunnel),
-                    "bridge" => (&mut attrs.bridge, &mut attrs.seen_bridge),
-                    _ => unreachable!(),
-                };
-                if *seen {
-                    return Err(PaintOrderError::DuplicateAttribute(key.to_string()));
-                }
-                *slot = flag;
-                *seen = true;
+        if layer.message.keys[key_idx] != "kind" {
+            continue;
+        }
+        match layer.values[value_idx] {
+            ValueMessage::String(kind) if found.replace(kind).is_none() => {}
+            ValueMessage::String(_) => {
+                return Err(PaintOrderError::DuplicateAttribute("kind".to_string()));
             }
-            _ => {}
+            _ => {
+                return Err(PaintOrderError::WrongAttributeType {
+                    attribute: "kind".to_string(),
+                    expected: "string",
+                });
+            }
         }
     }
-    Ok(attrs)
+    Ok(found)
 }

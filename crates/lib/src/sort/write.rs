@@ -623,7 +623,7 @@ mod resume_tests {
             .expect("test directory");
         let retained = multi_chunk_path(dir.path(), 0);
         let leftover = multi_chunk_path(dir.path(), 1);
-        fs::write(&retained, b"ELVGSRL1").expect("write retained magic");
+        fs::write(&retained, b"ELVGKRL1").expect("write retained magic");
         fs::write(&leftover, b"leftover").expect("write leftover");
         let error = SortWriter::<ByteOrder>::resume(dir.path(), 1024, 1, ChunkCompression::None)
             .err()
@@ -653,7 +653,7 @@ mod spill_tests {
         // The chunk directory is gone, so the budget-tripping write fails.
         fs::remove_dir_all(&chunks).expect("remove chunk dir");
         let record = [PayloadRef {
-            key: SortKey::from_raw(1 << 16),
+            key: SortKey::tile_start(1),
             offset: 0,
             len: 4,
         }];

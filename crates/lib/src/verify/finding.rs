@@ -11,7 +11,6 @@ pub enum PaintOrderError {
         expected: &'static str,
     },
     UnknownLandKind(String),
-    UnknownStreetKind(String),
     DecreasingRank {
         rank: u8,
         previous: u8,
@@ -33,7 +32,6 @@ impl fmt::Display for PaintOrderError {
                 expected,
             } => write!(f, "{attribute} attribute is not a {expected}"),
             Self::UnknownLandKind(k) => write!(f, "unknown land kind {k:?}"),
-            Self::UnknownStreetKind(k) => write!(f, "unknown street kind {k:?}"),
             Self::DecreasingRank { rank, previous } => {
                 write!(f, "paint rank {rank} follows {previous}")
             }

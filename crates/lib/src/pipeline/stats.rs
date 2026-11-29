@@ -496,8 +496,8 @@ pub(super) fn record_fanout_from_payload_records(
 ) {
     let mut keys: SmallVec<[sort::SortKey; 16]> = records.iter().map(|record| record.key).collect();
     keys.sort_unstable();
-    // The low byte is paint rank. All ranks in one tile and layer count once.
-    keys.dedup_by_key(|key| key.raw() >> 8);
+    // All ranks in one tile and layer count once.
+    keys.dedup_by_key(|key| key.tile_layer());
 
     let mut counts: SmallVec<[(LayerZoom, u32); 8]> = SmallVec::new();
     for key in keys {

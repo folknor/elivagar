@@ -6,8 +6,8 @@ use super::attrs::{
 };
 use super::matcher::{KindRow, first_tag_match, kind_rows};
 use super::tags::Tags;
-use super::types::{GeomExpect, Hits, Layer, LayerMatch, RankAttributes, RankError};
-use super::{has_name, is_bridge, is_tunnel};
+use super::types::{GeomExpect, Hits, Layer, LayerMatch};
+use super::{has_name, is_bridge, is_tunnel, layer_tag};
 use smallvec::{SmallVec, smallvec};
 
 const STREET_FLAG_ATTRIBUTE_MIN_ZOOM: u8 = 11;
@@ -68,17 +68,35 @@ impl StreetClass {
         )
     }
 
-    /// Within-layer paint rank: class-major, then tunnel below normal below
-    /// bridge, then link below its parent. The largest value is 25*6+2*2+1.
-    pub const fn paint_rank(self, link: bool, tunnel: bool, bridge: bool) -> u8 {
-        let elev = if tunnel {
-            0
-        } else if bridge {
-            2
+    /// Within-layer paint rank, the Shortbread street z-order "computed from
+    /// road class, OSM layer=*, bridge=* and tunnel=* tags". Elevation-major,
+    /// as the Shortbread authors' Tilemaker profile and Planetiler's imposm
+    /// `wayzorder` both are: the elevation is the clamped OSM `layer` tag
+    /// (`layer_tag`, -128..=127) plus one for a bridge or minus one for a
+    /// tunnel, a bridge taking precedence when both are tagged (as in that
+    /// profile), so a `layer=0` bridge ties a `layer=1` surface road and
+    /// class decides. Within an elevation the class rank (the discriminant)
+    /// orders, then a link sits below its parent. The elevation spans
+    /// -129..=128, so the largest value is 257*52+25*2+1 = 13415.
+    #[allow(clippy::cast_sign_loss)]
+    pub const fn paint_rank(self, layer: i16, link: bool, tunnel: bool, bridge: bool) -> u16 {
+        let layer = if layer < -128 {
+            -128
+        } else if layer > 127 {
+            127
         } else {
-            1
+            layer
         };
-        (self as u8) * 6 + elev * 2 + if link { 0 } else { 1 }
+        let offset = if bridge {
+            1
+        } else if tunnel {
+            -1
+        } else {
+            0
+        };
+        // layer is at least -128, so the elevation stratum is non-negative.
+        let stratum = (layer + offset + 129) as u16;
+        stratum * 52 + (self as u16) * 2 + if link { 0 } else { 1 }
     }
 }
 
@@ -136,11 +154,6 @@ impl StreetKind {
             StreetKind::Link(link) => attr_kind(link),
         }
     }
-}
-
-pub(super) fn recover_paint_rank(attrs: &RankAttributes<'_>) -> Result<u8, RankError> {
-    let class = StreetClass::from_name(attrs.kind).ok_or(RankError::UnknownStreetKind)?;
-    Ok(class.paint_rank(attrs.link, attrs.tunnel, attrs.bridge))
 }
 
 // ---------------------------------------------------------------------------
@@ -258,7 +271,12 @@ pub(super) fn match_streets_line(tags: &Tags<'_>, out: &mut Hits) {
     if let Some(v) = tags.get("horse") {
         attrs.push(attr_dyn(StrKey::Horse, v).visible_from(14));
     }
-    let paint_rank = class.paint_rank(is_link, is_tunnel(tags), is_bridge(tags));
+    let paint_rank = class.paint_rank(
+        layer_tag(tags.get("layer")),
+        is_link,
+        is_tunnel(tags),
+        is_bridge(tags),
+    );
     out.push(LayerMatch {
         layer: Layer::Streets,
         min_zoom,
@@ -287,7 +305,12 @@ pub(super) fn match_street_polygons(tags: &Tags<'_>, out: &mut Hits) {
         if let Some(v) = tags.get("surface") {
             attrs.push(attr_dyn(StrKey::Surface, v));
         }
-        let paint_rank = class.paint_rank(false, is_tunnel(tags), is_bridge(tags));
+        let paint_rank = class.paint_rank(
+            layer_tag(tags.get("layer")),
+            false,
+            is_tunnel(tags),
+            is_bridge(tags),
+        );
         out.push(LayerMatch {
             layer: Layer::StreetPolygons,
             min_zoom,
@@ -498,7 +521,12 @@ mod street_kind_tests {
         assert_eq!(fixture.len(), StreetClass::ALL.len());
         for (name, rank, rail) in fixture {
             let class = StreetClass::from_name(name).expect("fixture class is a StreetClass");
-            assert_eq!(class.paint_rank(true, true, false), rank * 6, "{name}");
+            // layer=-128 tunnel link: the bottom stratum, class times two.
+            assert_eq!(
+                class.paint_rank(-128, true, true, false),
+                rank * 2,
+                "{name}"
+            );
             assert_eq!(class.is_rail(), rail, "{name}");
         }
     }
@@ -506,11 +534,48 @@ mod street_kind_tests {
     #[test]
     fn link_below_parent_and_bridge_above_tunnel() {
         let m = StreetClass::Motorway;
-        assert!(m.paint_rank(true, false, false) < m.paint_rank(false, false, false));
-        assert!(m.paint_rank(false, true, false) < m.paint_rank(false, false, true));
+        assert!(m.paint_rank(0, true, false, false) < m.paint_rank(0, false, false, false));
+        assert!(m.paint_rank(0, false, true, false) < m.paint_rank(0, false, false, true));
         assert_eq!(
-            StreetClass::Rail.paint_rank(false, false, true),
-            25 * 6 + 2 * 2 + 1
+            StreetClass::Rail.paint_rank(127, false, false, true),
+            257 * 52 + 25 * 2 + 1
+        );
+        assert_eq!(
+            StreetClass::Rail.paint_rank(i16::MAX, false, false, true),
+            StreetClass::Rail.paint_rank(127, false, false, true)
+        );
+    }
+
+    #[test]
+    fn elevation_dominates_class() {
+        use StreetClass::{Footway, Motorway, Residential};
+        // A footway bridge paints above a ground motorway.
+        assert!(
+            Footway.paint_rank(0, false, false, true) > Motorway.paint_rank(0, false, false, false)
+        );
+        // A layer=1 road paints above a layer=0 motorway.
+        assert!(
+            Residential.paint_rank(1, false, false, false)
+                > Motorway.paint_rank(0, false, false, false)
+        );
+        // A layer=0 bridge and a layer=1 surface road tie on elevation, so
+        // class decides.
+        assert!(
+            Motorway.paint_rank(0, false, false, true)
+                > Residential.paint_rank(1, false, false, false)
+        );
+        assert!(
+            Residential.paint_rank(0, false, false, true)
+                < Motorway.paint_rank(1, false, false, false)
+        );
+        // A layer=0 bridge paints above a layer=1 tunnel.
+        assert!(
+            Footway.paint_rank(0, false, false, true) > Motorway.paint_rank(1, false, true, false)
+        );
+        // Bridge takes precedence over tunnel.
+        assert_eq!(
+            Footway.paint_rank(0, false, true, true),
+            Footway.paint_rank(0, false, false, true)
         );
     }
 }

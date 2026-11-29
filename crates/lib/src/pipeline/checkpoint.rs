@@ -85,7 +85,12 @@ const COMPLETION_FILE: &str = "chunks_complete.json";
 /// v19: a way whose first and last refs are one node reads its own `area`
 /// tag even when it has too few points to be a ring, so `area=yes` drops
 /// its lines. Older chunks still hold those lines.
-pub(super) const CHECKPOINT_VERSION: u32 = 19;
+///
+/// v20: the sort-key rank widens to 16 bits (tile, layer and rank fields
+/// all move), and `streets` and `street_polygons` rank by the elevation-major
+/// z-order over the OSM `layer` tag. Older chunks carry the 8-bit layout,
+/// which their chunk magic also refuses.
+pub(super) const CHECKPOINT_VERSION: u32 = 20;
 
 /// What produced the PBF chunks, and what phase12 derived from the input.
 ///

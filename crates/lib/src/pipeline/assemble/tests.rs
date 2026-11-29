@@ -36,7 +36,7 @@ fn tile_features_ordered_by_paint_rank() {
         sort::SortWriter::<FeatureOrder>::new(dir.path(), 1, sort::ChunkCompression::None)
             .expect("create sort writer");
     let tile_id = TileId::at(10, 1, 1);
-    let ranks = [5u8, 0, 3, 2];
+    let ranks = [5u16, 0, 3, 2];
     for (osm_id, rank) in ranks.into_iter().enumerate() {
         let osm_id = u8::try_from(osm_id).expect("test id fits in u8");
         writer
@@ -72,7 +72,7 @@ fn tile_features_ordered_by_paint_rank() {
         }
     }
     assert_eq!(observed, [0, 2, 3, 5]);
-    let batched: Vec<u8> = grouped
+    let batched: Vec<u16> = grouped
         .tile(0)
         .features()
         .map(|(_, rank, _)| rank)

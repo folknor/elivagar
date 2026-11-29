@@ -1085,13 +1085,15 @@ mod tests {
         TileId::new(raw).unwrap()
     }
 
-    fn key(tile: TileId, layer: u8, rank: u8) -> sort::SortKey {
+    fn key(tile: TileId, layer: u8, rank: u16) -> sort::SortKey {
         sort::SortKey::new(tile, Layer::ALL[usize::from(layer)], rank)
     }
 
     #[test]
     fn records_with_an_unknown_layer_byte_are_refused_at_read_back() {
-        let forged = sort::SortKey::from_raw((TileId::at(3, 4, 5).raw() << 16) | (255 << 8));
+        let forged = sort::SortKey::from_raw(
+            sort::SortKey::tile_start(TileId::at(3, 4, 5).raw()).raw() | (255 << 16),
+        );
         let error = record_layer(forged).expect_err("layer byte 255 names no layer");
         assert!(
             error

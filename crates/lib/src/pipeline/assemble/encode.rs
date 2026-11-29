@@ -517,6 +517,70 @@ mod tests {
         assert_eq!(words, [first, merged]);
     }
 
+    /// Streets carry the elevation-major z-order as their rank, and below
+    /// z11, where link, tunnel and bridge are not emitted, records of equal
+    /// attributes but different ranks stay separate features in ascending
+    /// rank: a link does not absorb its touching parent, and a bridge does
+    /// not merge back into the ground road it touches. A `layer=0` bridge
+    /// ties a `layer=1` road on elevation and the higher class paints above.
+    #[test]
+    fn streets_keep_z_order_ranks_apart_and_in_order() {
+        use crate::shortbread::StreetClass::{Motorway, Residential};
+        let line = |id: u64, kind: &'static str, coords: &[(i32, i32)]| {
+            let attrs = vec![(
+                "kind",
+                crate::shortbread::AttrValue::Str(std::borrow::Cow::Borrowed(kind)),
+                0,
+            )];
+            let mut geometry = Vec::new();
+            mvt::encode_linestring(&mut geometry, coords);
+            crate::wire_format::encode_feature_data(
+                id,
+                mvt::GeomType::LineString,
+                &geometry,
+                &attrs,
+                10,
+            )
+        };
+        let link = Motorway.paint_rank(0, true, false, false);
+        let ground = Motorway.paint_rank(0, false, false, false);
+        let raised = Residential.paint_rank(1, false, false, false);
+        let bridge = Motorway.paint_rank(0, false, false, true);
+        assert!(link < ground && ground < raised && raised < bridge);
+        let mut batch = RawBatch::default();
+        batch.begin_tile(TileId::at(10, 0, 0)).expect("open tile");
+        // Records arrive in sort-key order.
+        let rows = [
+            (1, link, "motorway", [(100, 100), (200, 100)]),
+            (2, ground, "motorway", [(200, 100), (300, 100)]),
+            (3, raised, "residential", [(250, 0), (250, 200)]),
+            (4, bridge, "motorway", [(300, 100), (400, 100)]),
+        ];
+        for (id, rank, kind, coords) in rows {
+            batch
+                .push_feature(Layer::Streets, rank, &line(id, kind, &coords))
+                .expect("push street");
+        }
+        let compiled = compile_tile(&batch.tile(0)).expect("compile tile");
+        let streets = compiled[Layer::Streets as usize]
+            .as_ref()
+            .expect("streets layer");
+        let words: Vec<Vec<u32>> = streets
+            .features()
+            .iter()
+            .map(|feature| mvt::model_words(streets, feature))
+            .collect();
+        let expected: Vec<Vec<u32>> = rows
+            .iter()
+            .map(|(_, _, _, coords)| {
+                let mut geometry = Vec::new();
+                mvt::encode_linestring(&mut geometry, coords);
+                geometry
+            })
+            .collect();
+        assert_eq!(words, expected);
+    }
+
     /// Fixture for the MLT/MVT layer-model parity test.
     #[cfg(feature = "mlt")]
     fn parity_pending_tile(tile_id: TileId) -> RawBatch {

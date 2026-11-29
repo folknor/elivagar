@@ -221,8 +221,8 @@ impl FeatureSpillSink<'_, '_> {
 }
 
 fn fanout_key(record: &sort::PayloadRef) -> sort::SortKey {
-    // Ignore paint rank, the low byte of the key.
-    sort::SortKey::from_raw(record.key.raw() & !0xff)
+    // Ignore paint rank.
+    record.key.tile_layer()
 }
 
 impl FeatureRecordSink for FeatureSpillSink<'_, '_> {

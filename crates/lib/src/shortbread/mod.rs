@@ -132,10 +132,11 @@ pub(crate) use types::{
 
 type PaintRank = fn(&RankAttributes<'_>) -> Result<u8, RankError>;
 
-/// A layer's within-layer paint order, carried by the sort key's rank byte:
-/// smaller ranks are emitted first and painted below. For `LayerTag` layers
-/// assembly also keeps ranks apart when it consolidates features
-/// (`tile_model::compile_layer`), so lines from different strata never merge.
+/// A layer's within-layer paint order, carried by the sort key's 16-bit
+/// rank: smaller ranks are emitted first and painted below. For the
+/// tag-ranked orders assembly also keeps ranks apart when it consolidates
+/// features (`tile_model::compile_layer`), so no feature, nor line merge,
+/// spans two ranks.
 #[derive(Clone, Copy)]
 enum PaintOrder {
     /// Every match carries rank 0.
@@ -143,14 +144,21 @@ enum PaintOrder {
     /// The rank is a function of the match's output attributes, so `verify`
     /// recovers it from a decoded tile and checks it in wire order.
     Attributes(PaintRank),
-    /// The rank is the OSM `layer` tag (`layer_tag_rank`). The tag is not an
-    /// output attribute, so the order cannot be recovered from an archive
-    /// and `verify` does not check it; fixtures pin it source to wire.
+    /// The rank is the OSM `layer` tag (`layer_tag_rank`), minted by the
+    /// generic row matcher. The tag is not an output attribute, so the order
+    /// cannot be recovered from an archive and `verify` does not check it;
+    /// fixtures pin it source to wire.
     LayerTag,
+    /// The rank is the Shortbread street z-order (`StreetClass::paint_rank`),
+    /// minted by the street matchers: elevation-major over the OSM `layer`
+    /// tag plus bridge and tunnel, then class and link. The `layer` tag is
+    /// hidden at every zoom, so, as for `LayerTag`, `verify` does not check
+    /// it and fixtures pin it.
+    StreetZOrder,
 }
 
-/// The rank of an OSM `layer` tag, for layers Shortbread sorts by it in
-/// ascending order with a default of 0 (`water_lines`).
+/// The OSM `layer` tag as a signed integer, for layers Shortbread sorts by
+/// it in ascending order with a default of 0.
 ///
 /// The value is a signed integer after trimming (`+1` accepted). Missing,
 /// empty or non-integer values (`0.5`, `1;2`, words) take the default 0:
@@ -159,7 +167,7 @@ enum PaintOrder {
 /// OSM mapper plausibly uses keeps a stratum of its own, unlike tilemaker's
 /// +-7 clamp; integers beyond the clamp, including those past the i64
 /// range, collapse at the ends and share a rank there.
-pub(crate) fn layer_tag_rank(value: Option<&str>) -> u8 {
+pub(crate) fn layer_tag(value: Option<&str>) -> i16 {
     use std::num::IntErrorKind;
     let layer = value.map_or(0, |raw| {
         let raw = raw.trim();
@@ -179,7 +187,13 @@ pub(crate) fn layer_tag_rank(value: Option<&str>) -> u8 {
             },
         }
     });
-    u8::try_from(layer.clamp(-128, 127) + 128).expect("clamped layer fits a u8")
+    i16::try_from(layer.clamp(-128, 127)).expect("clamped layer fits an i16")
+}
+
+/// The rank of an OSM `layer` tag (`layer_tag`) for `water_lines`: the
+/// clamped layer offset to 0..=255, ground at 128.
+pub(crate) fn layer_tag_rank(value: Option<&str>) -> u16 {
+    u16::try_from(layer_tag(value) + 128).expect("clamped layer is at least -128")
 }
 
 /// The per-zoom polygon area drop for a layer.
@@ -537,7 +551,7 @@ define_layers! {
         accepts = [OpenWay, ClosedWay], polygon_point = None,
         fields = [Kind, Link, Rail, Tunnel, Bridge, Oneway, OnewayReverse, Tracktype, Surface, Service, Bicycle, Horse],
         matcher = Matcher::Tags(streets::match_streets_line),
-        paint_order = PaintOrder::Attributes(streets::recover_paint_rank),
+        paint_order = PaintOrder::StreetZOrder,
         descending_by = None;
     StreetPolygons, "street_polygons",
         tile_order = 16, min_zoom = 11, fanout_cap = true,
@@ -546,7 +560,7 @@ define_layers! {
         accepts = [ClosedWay, MultiPolygon], polygon_point = None,
         fields = [Kind, Bridge, Tunnel, Service, Surface],
         matcher = Matcher::Tags(streets::match_street_polygons),
-        paint_order = PaintOrder::Attributes(streets::recover_paint_rank),
+        paint_order = PaintOrder::StreetZOrder,
         descending_by = None;
     StreetLabels, "street_labels",
         tile_order = 17, min_zoom = 10, fanout_cap = false,
@@ -782,30 +796,39 @@ pub use streets::{LinkClass, StreetClass, StreetKind};
 impl Layer {
     /// Whether the layer's paint order is recoverable from its output
     /// attributes, so `verify` can check it: smaller `LayerMatch::paint_rank`
-    /// values are emitted first and painted below. A layer ranked by the OSM
-    /// `layer` tag is ordered but not recoverable.
+    /// values are emitted first and painted below. A layer ranked by tags
+    /// that are not output attributes is ordered but not recoverable.
     pub(crate) const fn has_recoverable_paint_order(self) -> bool {
         matches!(self.spec().paint_order, PaintOrder::Attributes(_))
     }
 
-    /// Whether matches take their rank from the OSM `layer` tag.
+    /// Whether the generic row matcher mints the rank from the OSM `layer`
+    /// tag.
     pub(crate) const fn ranks_by_layer_tag(self) -> bool {
         matches!(self.spec().paint_order, PaintOrder::LayerTag)
     }
 
+    /// Whether the rank comes from tags hidden in the output, so the rank
+    /// itself must keep features apart in consolidation and cannot be
+    /// checked against attributes.
+    pub(crate) const fn ranks_by_hidden_tags(self) -> bool {
+        matches!(
+            self.spec().paint_order,
+            PaintOrder::LayerTag | PaintOrder::StreetZOrder
+        )
+    }
+
     /// Recover the producer's paint rank from decoded attributes, through the
     /// same kind methods the matchers call. `Ok(None)` means the rank is not
-    /// a function of attributes (unordered, or ranked by the `layer` tag); a
-    /// recoverable layer with an unknown kind is an error. Missing
-    /// boolean attributes are false: below their zoom floor they are absent
-    /// for the whole layer, leaving class order unchanged.
+    /// a function of attributes (unordered, or ranked by hidden tags); a
+    /// recoverable layer with an unknown kind is an error.
     pub(crate) fn paint_rank_for(
         self,
         attrs: &RankAttributes<'_>,
     ) -> Result<Option<u8>, RankError> {
         match self.spec().paint_order {
             PaintOrder::Attributes(rank) => rank(attrs).map(Some),
-            PaintOrder::Unordered | PaintOrder::LayerTag => Ok(None),
+            PaintOrder::Unordered | PaintOrder::LayerTag | PaintOrder::StreetZOrder => Ok(None),
         }
     }
 

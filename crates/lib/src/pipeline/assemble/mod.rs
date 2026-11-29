@@ -57,14 +57,14 @@ struct TileSlot {
 pub(in crate::pipeline) struct FeatureRef {
     layer: Layer,
     /// The sort key's paint rank. The payload does not carry it, and
-    /// `compile_layer` needs it to keep `layer`-tag strata out of each
-    /// other's features.
-    rank: u8,
+    /// `compile_layer` needs it to keep hidden-tag ranks out of each other's
+    /// features.
+    rank: u16,
     /// Slab range `start..start + len`.
     start: u32,
     len: u32,
 }
-// The rank rides in the padding after the layer byte.
+// The rank rides in the padding after the layer byte, two-byte aligned.
 const _: () = assert!(std::mem::size_of::<FeatureRef>() == 12);
 
 fn batch_index(value: usize, what: &str) -> Result<u32, PipelineError> {
@@ -117,7 +117,7 @@ impl RawBatch {
     pub(in crate::pipeline) fn push_feature_range(
         &mut self,
         layer: Layer,
-        rank: u8,
+        rank: u16,
         range: std::ops::Range<usize>,
     ) -> Result<(), PipelineError> {
         let start = batch_index(range.start, "payload slab")?;
@@ -143,7 +143,7 @@ impl RawBatch {
     pub(in crate::pipeline) fn push_feature(
         &mut self,
         layer: Layer,
-        rank: u8,
+        rank: u16,
         data: &[u8],
     ) -> Result<(), PipelineError> {
         let start = self.bytes.len();
@@ -173,7 +173,9 @@ pub(in crate::pipeline) struct PendingTile<'a> {
 impl<'a> PendingTile<'a> {
     /// The tile's features in sort order: layer, paint rank and encoded
     /// payload.
-    pub(in crate::pipeline) fn features(&self) -> impl Iterator<Item = (Layer, u8, &'a [u8])> + 'a {
+    pub(in crate::pipeline) fn features(
+        &self,
+    ) -> impl Iterator<Item = (Layer, u16, &'a [u8])> + 'a {
         let bytes = self.bytes;
         self.features.iter().map(move |f| {
             let start = f.start as usize;

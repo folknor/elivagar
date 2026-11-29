@@ -9,7 +9,7 @@ struct TestMatch {
     layer: Layer,
     min_zoom: u8,
     geom_expect: GeomExpect,
-    paint_rank: u8,
+    paint_rank: u16,
     attrs: Vec<(&'static str, AttrValue, u8)>,
 }
 
@@ -1727,6 +1727,48 @@ fn water_lines_rank_by_the_layer_tag_and_their_labels_do_not() {
     };
     assert_eq!(rank_of(Layer::WaterLines), layer_tag_rank(Some("-2")));
     assert_eq!(rank_of(Layer::WaterLinesLabels), 0);
+}
+
+#[test]
+fn streets_and_street_polygons_rank_by_the_street_z_order() {
+    let rank = |tags: &[(&'static str, &'static str)], geom, layer| {
+        match_element(&Tags(tags), geom)
+            .iter()
+            .find(|m| m.layer == layer)
+            .map(|m| m.paint_rank)
+            .expect("layer matched")
+    };
+    let street = |tags| rank(tags, OsmGeomType::OpenWay, Layer::Streets);
+    // A layer=1 footway paints above a ground motorway, a ground motorway
+    // above a layer=-1 one, and a bridge counts one layer step.
+    let ground_motorway = street(&[("highway", "motorway")]);
+    assert!(street(&[("highway", "footway"), ("layer", "1")]) > ground_motorway);
+    assert!(street(&[("highway", "motorway"), ("layer", "-1")]) < ground_motorway);
+    assert_eq!(
+        street(&[("highway", "motorway"), ("bridge", "yes")]),
+        StreetClass::Motorway.paint_rank(1, false, false, false)
+    );
+    assert_eq!(
+        street(&[
+            ("highway", "motorway_link"),
+            ("layer", "2"),
+            ("tunnel", "yes")
+        ]),
+        StreetClass::Motorway.paint_rank(2, true, true, false)
+    );
+    // A malformed layer tag is ground.
+    assert_eq!(
+        street(&[("highway", "motorway"), ("layer", "high")]),
+        ground_motorway
+    );
+    assert_eq!(
+        rank(
+            &[("highway", "service"), ("area", "yes"), ("layer", "1")],
+            OsmGeomType::ClosedWay,
+            Layer::StreetPolygons
+        ),
+        StreetClass::Service.paint_rank(1, false, false, false)
+    );
 }
 
 type PriorityCase<'a> = (&'a [(&'a str, &'a str)], OsmGeomType, Layer, &'a str, u8);

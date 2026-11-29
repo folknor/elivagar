@@ -92,12 +92,13 @@ pub(crate) struct LayerMatch {
     pub(crate) layer: Layer,
     pub(crate) min_zoom: u8,
     pub(crate) geom_expect: GeomExpect,
-    /// The sort key's low byte. A bare `u8` on purpose: the only invariant
-    /// it carries, that it is the rank `Layer::paint_rank_for` recovers from
-    /// the match's own attributes (0 for unordered layers), is relational,
-    /// and test builds assert it on every match instead. Layers ranked by
-    /// the OSM `layer` tag are exempt: the tag is not an attribute.
-    pub(crate) paint_rank: u8,
+    /// The sort key's 16-bit rank. A bare `u16` on purpose: the only
+    /// invariant it carries, that it is the rank `Layer::paint_rank_for`
+    /// recovers from the match's own attributes (0 for unordered layers), is
+    /// relational, and test builds assert it on every match instead. Layers
+    /// ranked by hidden tags (the OSM `layer` tag: water_lines, streets,
+    /// street_polygons) are exempt: the tag is not an attribute.
+    pub(crate) paint_rank: u16,
     pub(crate) attrs: SmallVec<[Attr; 8]>,
 }
 // Inline in every `Hits` and in relation memory accounting.
@@ -298,17 +299,12 @@ impl Hits {
 pub(crate) struct RankAttributes<'a> {
     /// The feature's `kind` string.
     pub kind: &'a str,
-    pub link: bool,
-    pub tunnel: bool,
-    pub bridge: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum RankError {
     /// The land feature's kind is not a `LandKind`.
     UnknownLandKind,
-    /// The streets or street_polygons feature's kind is not a `StreetClass`.
-    UnknownStreetKind,
 }
 
 #[cfg(test)]
@@ -347,17 +343,12 @@ fn check_match(matched: &LayerMatch, geom_type: OsmGeomType) {
     }
     // The rank a match carries is the rank verify recovers from its
     // attributes: ordered layers through their kind methods, others 0.
-    // A layer ranked by the OSM `layer` tag has no attribute to recover it
-    // from; its rank is pinned by the matcher and the source-to-wire tests.
-    if matched.layer.ranks_by_layer_tag() {
+    // A layer ranked by hidden tags (the OSM `layer` tag) has no attribute
+    // to recover it from; its rank is pinned by the matcher and the
+    // source-to-wire tests.
+    if matched.layer.ranks_by_hidden_tags() {
         return;
     }
-    let flag = |key: AttrKey| {
-        matched
-            .attrs
-            .iter()
-            .any(|a| a.key() == key && a.value() == &AttrValue::Bool(true))
-    };
     let kind = matched
         .attrs
         .iter()
@@ -366,16 +357,11 @@ fn check_match(matched: &LayerMatch, geom_type: OsmGeomType) {
         .unwrap_or("");
     let recovered = matched
         .layer
-        .paint_rank_for(&RankAttributes {
-            kind,
-            link: flag(AttrKey::Link),
-            tunnel: flag(AttrKey::Tunnel),
-            bridge: flag(AttrKey::Bridge),
-        })
+        .paint_rank_for(&RankAttributes { kind })
         .unwrap_or_else(|e| panic!("{name} rank is unrecoverable: {e:?}"));
     assert_eq!(
         matched.paint_rank,
-        recovered.unwrap_or(0),
+        u16::from(recovered.unwrap_or(0)),
         "{name} paint rank differs from its attributes"
     );
 }

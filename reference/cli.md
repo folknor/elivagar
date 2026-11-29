@@ -604,13 +604,17 @@ Observed attribute keys must be allowed for their Shortbread layer, and
 values must match the schema, including integer versus floating-point types.
 Each metadata `vector_layers` entry must carry the complete canonical
 `fields` map. TileJSON advertises both numeric types as `Number`.
-Within-layer order is checked where the profile defines one: `land`,
-`streets` and `street_polygons` paint ranks never decrease, and
+Within-layer order is checked where the profile defines one from output
+attributes: `land` paint ranks never decrease, and
 `water_polygons_labels` and `boundary_labels` (`way_area`) and
 `place_labels` (`population`) never increase in wire order, with every
 feature carrying its sort attribute exactly once as a number.
-`water_lines` is ordered by the OSM `layer` tag, which is not an output
-attribute, so its order is not checked.
+`water_lines` is ordered by the OSM `layer` tag, and `streets` and
+`street_polygons` by a z-order whose major key is that tag (plus one for
+a bridge, minus one for a tunnel), then road class, then link below its
+parent. The tag is not an output attribute, so a decrease in the visible
+attributes can be a correct hidden layer step, and these orders are not
+checked.
 
 | flag | meaning |
 |---|---|

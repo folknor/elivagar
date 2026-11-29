@@ -198,7 +198,9 @@ it absorbs gzip bytes, layer/feature/attribute ordering, key/value-table
 permutation, and multi-geometry component ordering. Shortbread gives
 within-layer feature order meaning in some layers (paint ranks, the
 descending label orders), so the corpus cannot see an order regression
-there: `elivagar verify` checks those orders. Unknown fields error
+there: `elivagar verify` checks those orders that output attributes
+determine, and the `layer`-tag orders (`water_lines`, `streets`,
+`street_polygons`) are pinned by source-to-wire tests only. Unknown fields error
 at all four MVT message levels, and repeated packed tag/geometry fields
 concatenate - each direction pinned by mutation tests in the corpus crate's suite
 that assert the streaming hash and the detail decode path remain one

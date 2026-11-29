@@ -135,7 +135,7 @@ fn land_layer_match(kind: LandKind, geom_expect: GeomExpect) -> LayerMatch {
         layer: Layer::Land,
         min_zoom: kind.min_zoom(),
         geom_expect,
-        paint_rank: kind.paint_rank(),
+        paint_rank: u16::from(kind.paint_rank()),
         attrs: smallvec![attr_kind(kind)],
     }
 }

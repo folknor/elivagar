@@ -372,7 +372,7 @@ fn push_sort_record<T: FeatureRecordSink + ?Sized>(
     tile_id: TileId,
     osm_id: u64,
     layer: Layer,
-    paint_rank: u8,
+    paint_rank: u16,
     geom: GeomView<'_>,
     attrs_buf: &[u8],
     records: &mut T,

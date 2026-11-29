@@ -381,7 +381,7 @@ mod tests {
 
     /// Raw-id spelling for fixtures; the real constructor takes a `TileId`
     /// and a `Layer`.
-    fn make_sort_key(tile_id: u64, layer: u8, priority: u8) -> SortKey {
+    fn make_sort_key(tile_id: u64, layer: u8, priority: u16) -> SortKey {
         SortKey::new(
             TileId::new(tile_id).expect("sort test operation"),
             Layer::ALL[usize::from(layer)],
@@ -443,10 +443,11 @@ mod tests {
     #[test]
     fn sort_key_round_trip() {
         let last_layer = u8::try_from(Layer::count() - 1).expect("sort test operation");
-        let cases: Vec<(u64, u8, u8)> = vec![
+        let cases: Vec<(u64, u8, u16)> = vec![
             (0, 0, 0),
             (1, 2, 3),
-            (PROFILE_ID_END - 1, last_layer, 0xFF),
+            (PROFILE_ID_END - 1, last_layer, 0xFFFF),
+            (7, 1, 13_415),
             (42, 7, 128),
             (1_000_000, 0, 255),
         ];
@@ -470,19 +471,19 @@ mod tests {
             );
         }
         // A layer byte no Layer has decodes, but names no layer.
-        let forged = SortKey::from_raw(0xFF << 8);
+        let forged = SortKey::from_raw(0xFF << 16);
         assert_eq!(forged.layer_byte(), 0xFF);
         assert_eq!(forged.layer(), None);
     }
 
-    /// The 48-bit key field would silently drop the high bits of a z24+ id
+    /// The 40-bit key field would silently drop the high bits of a z20+ id
     /// and the partitions cover z0-z14 only, so a tile beyond the profile's
     /// top zoom is refused at minting and at partitioning, not clamped.
     #[test]
     fn keys_beyond_the_profile_zoom_are_refused() {
         let first_z15 = TileId::at(15, 0, 0);
         assert!(std::panic::catch_unwind(|| SortKey::new(first_z15, Layer::ALL[0], 0)).is_err());
-        let forged = SortKey::from_raw(first_z15.raw() << 16);
+        let forged = SortKey::tile_start(first_z15.raw());
         assert!(std::panic::catch_unwind(|| partition_from_key(forged)).is_err());
         let last_z14 = make_sort_key(PROFILE_ID_END - 1, 0, 0);
         assert_eq!(partition_from_key(last_z14), SORT_PARTITIONS - 1);
@@ -623,7 +624,7 @@ mod tests {
             let mut records: Vec<SortRecord> = (0..40)
                 .map(|_| {
                     // One tile, so every chunk file is one partition's.
-                    let key = make_sort_key(7, 11, u8::try_from(step() % 3).unwrap());
+                    let key = make_sort_key(7, 11, u16::try_from(step() % 3).unwrap());
                     let len = usize::try_from(step() % 70).unwrap();
                     let data: Vec<u8> = (0..len)
                         .map(|_| u8::try_from(step() % 4).unwrap())
@@ -686,8 +687,9 @@ mod tests {
             partition_next_key(first),
             make_sort_key(z14_base + 16_384, 0, 0)
         );
-        // The largest key a tile can carry, layer and rank bytes both full.
-        let last_of_prefix = SortKey::from_raw(((z14_base + 16_383) << 16) | 0xFFFF);
+        // The largest key a tile can carry, layer and rank fields all full.
+        let last_of_prefix =
+            SortKey::from_raw(SortKey::tile_start(z14_base + 16_383).raw() | 0xFF_FFFF);
         assert!(last_of_prefix < partition_next_key(first));
 
         // One z7 prefix at z13 spans 4^(13-7) = 4,096 child tile ids.

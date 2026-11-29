@@ -46,20 +46,14 @@ spec-exact baseline with named opt-in extensions, or the current list
 declared as the profile. The spec harness pins parking as the one example
 that exercises it.
 
-## BUG-078 - Street z-order ignores the OSM layer tag
+## BUG-079 - `tunnel=culvert` is not a tunnel
 
-Shortbread 1.0 orders `streets` and `street_polygons` by a z-order
-"computed from road class, OSM layer=*, bridge=* and tunnel=* tags".
-`streets::recover_paint_rank` uses class, link, tunnel and bridge only; no
-street matcher reads `layer`. The transport exists now: `water_lines`
-carries the clamped `layer` tag as its sort-key rank (`PaintOrder::LayerTag`
-in `shortbread/mod.rs`) and `compile_layer` keeps such strata out of each
-other's features. What remains open is the composite: how class, layer,
-bridge and tunnel fold into one 8-bit rank, whether street features on
-different layers must then stop merging (today streets consolidate by
-attributes alone, deliberately, since link, tunnel and bridge are hidden
-below their zoom floor), and what `verify` can still check once part of
-the rank is not an output attribute.
+`is_tunnel` (`shortbread/mod.rs`) accepts `tunnel` yes and
+building_passage and `covered=yes`. The Shortbread authors' Tilemaker
+profile `toTunnelBool` (`research/shortbread-tilemaker/process.lua`) also
+accepts `tunnel=culvert`. It feeds the streets and street_labels `tunnel`
+attribute and the street z-order, which puts a tunnel one layer step down.
+Unverified against the Shortbread 1.0 text, which is not vendored.
 
 ---
 

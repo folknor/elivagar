@@ -1401,7 +1401,10 @@ mod tests {
     }
 
     #[test]
-    fn order_check_uses_street_details_without_every_boolean_key() {
+    fn street_order_is_not_checked_since_the_layer_tag_is_hidden() {
+        // A bridge before a ground road of one class is a correct order when
+        // the ground road carries a higher OSM `layer` tag, which no output
+        // attribute shows, so neither order is a finding.
         for name in ["streets", "street_polygons"] {
             for bridge_first in [false, true] {
                 let mut layer = FixtureLayer::new(name);
@@ -1423,18 +1426,7 @@ mod tests {
                 }
                 let tile = encode_tile(&[&layer]);
                 let result = validate_mvt_geometry(&tile, ValidationClass::for_tile(14, 1));
-                assert!(
-                    match &result {
-                        Err(Finding::PaintOrder {
-                            layer,
-                            feature: 1,
-                            cause: PaintOrderError::DecreasingRank { .. },
-                        }) => bridge_first && layer == name,
-                        Ok(()) => !bridge_first,
-                        _ => false,
-                    },
-                    "{name}: {result:?}"
-                );
+                assert!(result.is_ok(), "{name}: {result:?}");
             }
         }
     }
