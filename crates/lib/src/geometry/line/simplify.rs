@@ -1,10 +1,18 @@
 use super::{BaseLine, IntPoint};
 
+/// Per-vertex retention levels of one source line, shared by every
+/// tolerance of a level list.
 #[derive(Default)]
 pub(crate) struct DpScratch {
-    keep: Vec<bool>,
-    stack: Vec<(usize, usize)>,
+    /// The lowest level index that keeps each vertex, `NEVER` for none.
+    level: Vec<u8>,
+    stack: Vec<(usize, usize, u8)>,
 }
+
+const NEVER: u8 = u8::MAX;
+
+/// One level per zoom at most.
+const MAX_LEVELS: usize = 16;
 
 fn offset(p: IntPoint, a: IntPoint) -> (i128, i128) {
     (
@@ -17,23 +25,42 @@ fn squared((x, y): (i128, i128)) -> u128 {
     (x * x + y * y).unsigned_abs()
 }
 
-/// Exact integer Douglas-Peucker in base space. Every vertex farther than
-/// `tol` (segment distance, strict) from its span is split on, first in span
-/// on ties. Open lines keep both ends; pins partition the spans. A closed
-/// line runs the two-sweep anchor search from its least `(y, x, pinned)`
-/// rotation, so the kept set is independent of the stored start, and the
-/// output is re-closed in source order.
+/// Exact integer Douglas-Peucker in base space at one tolerance. Every
+/// vertex farther than `tol` (segment distance, strict) from its span is
+/// split on, first in span on ties. Open lines keep both ends; pins
+/// partition the spans. A closed line runs the two-sweep anchor search from
+/// its least `(y, x, pinned)` rotation (the anchor sweeps settle ties on the
+/// last vertex in rotation order), so the kept set is independent of the
+/// stored start, and the output is re-closed in source order.
+#[cfg(test)]
 pub(crate) fn simplify(line: &BaseLine, tol: i64, out: &mut BaseLine, scratch: &mut DpScratch) {
-    out.points.clear();
-    out.pins.clear();
-    out.closed = line.closed;
-    if line.points.len() < 2 {
+    build_levels(line, &[tol], scratch);
+    extract(line, 0, out, scratch);
+}
+
+/// Runs the Douglas-Peucker subdivision of `line` once for every tolerance
+/// in `tols`, which must be positive and non-increasing. Extracting level `k` afterwards
+/// yields exactly what a separate run at `tols[k]` keeps.
+///
+/// That holds because nothing in the subdivision depends on the tolerance
+/// except where it stops: source, pins and closed-line anchors are fixed,
+/// and the split chosen for a span is the exact farthest vertex (first in
+/// span on ties) whatever the threshold, which only decides whether that
+/// split happens. A vertex therefore survives a tolerance exactly when every
+/// split on its ancestor path exceeds it, so its level is the largest of
+/// the first levels each ancestor split passes. The tree is built down to
+/// the last (finest) tolerance only.
+pub(crate) fn build_levels(line: &BaseLine, tols: &[i64], scratch: &mut DpScratch) {
+    let level = &mut scratch.level;
+    level.clear();
+    // Positive and non-increasing, so the squares are non-increasing too.
+    debug_assert!(tols.iter().all(|&t| t > 0) && tols.windows(2).all(|w| w[0] >= w[1]));
+    assert!(tols.len() <= MAX_LEVELS, "at most one level per zoom");
+    if tols.is_empty() || line.points.len() < 2 {
         return;
     }
     let end = line.points.len() - 1;
-    let keep = &mut scratch.keep;
-    keep.clear();
-    keep.extend_from_slice(&line.pins);
+    level.extend(line.pins.iter().map(|&pin| if pin { 0 } else { NEVER }));
 
     let (start, span_end, cycle) = if line.closed {
         let canonical = line.cycle_start(end);
@@ -45,7 +72,7 @@ pub(crate) fn simplify(line: &BaseLine, tol: i64, out: &mut BaseLine, scratch: &
         };
         let a = farthest(canonical);
         let b = farthest(a);
-        keep[b] = true;
+        level[b] = 0;
         (a, a + end, end)
     } else {
         (0, end, 0)
@@ -57,39 +84,85 @@ pub(crate) fn simplify(line: &BaseLine, tol: i64, out: &mut BaseLine, scratch: &
             i
         }
     };
-    keep[start] = true;
-    keep[index(span_end)] = true;
+    level[start] = 0;
+    level[index(span_end)] = 0;
 
-    let tol_sq = (i128::from(tol) * i128::from(tol)).unsigned_abs();
+    let mut squares = [0; MAX_LEVELS];
+    for (square, &t) in squares.iter_mut().zip(tols) {
+        *square = (i128::from(t) * i128::from(t)).unsigned_abs();
+    }
+    let squares = &squares[..tols.len()];
+    let tol_sq = squares[tols.len() - 1];
     let mut left = start;
     for right in start + 1..=span_end {
-        if !keep[index(right)] {
+        if level[index(right)] != 0 {
             continue;
         }
         if right > left + 1 {
-            scratch.stack.push((left, right));
+            scratch.stack.push((left, right, 0));
         }
-        while let Some((lo, hi)) = scratch.stack.pop() {
-            if let Some(split) = farthest_over(lo, hi, tol_sq, |i| line.points[index(i)]) {
-                keep[index(split)] = true;
+        while let Some((lo, hi, parent)) = scratch.stack.pop() {
+            if let Some((split, distance)) =
+                farthest_over(lo, hi, tol_sq, |i| line.points[index(i)])
+            {
+                // The finest tolerance passed, so some level at or past the
+                // parent's does.
+                let first = (usize::from(parent)..squares.len())
+                    .find(|&k| distance.exceeds(squares[k]))
+                    .expect("the finest tolerance passed");
+                let own = u8::try_from(first).expect("fewer levels than NEVER");
+                level[index(split)] = own;
                 if hi > split + 1 {
-                    scratch.stack.push((split, hi));
+                    scratch.stack.push((split, hi, own));
                 }
                 if split > lo + 1 {
-                    scratch.stack.push((lo, split));
+                    scratch.stack.push((lo, split, own));
                 }
             }
         }
         left = right;
     }
-    let unique_len = if line.closed { end } else { line.points.len() };
-    for (i, &retained) in keep[..unique_len].iter().enumerate() {
-        if retained {
+}
+
+/// The line `build_levels` keeps at level `k`, compacted into `out`.
+pub(crate) fn extract(line: &BaseLine, k: u8, out: &mut BaseLine, scratch: &DpScratch) {
+    out.points.clear();
+    out.pins.clear();
+    out.closed = line.closed;
+    if scratch.level.is_empty() {
+        return;
+    }
+    let unique_len = if line.closed {
+        line.points.len() - 1
+    } else {
+        line.points.len()
+    };
+    for (i, &level) in scratch.level[..unique_len].iter().enumerate() {
+        if level <= k {
             out.push(line.points[i], line.pins[i]);
         }
     }
     if line.closed {
         out.close_cycle();
+    }
+}
+
+/// The exact distance of a split vertex from its span, as `farthest_over`
+/// compared it.
+#[derive(Clone, Copy)]
+enum Distance {
+    /// Squared distance to the nearer span endpoint.
+    Endpoint(u128),
+    /// Squared cross product over the squared span length.
+    Interior { cross_sq: u128, len_sq: u128 },
+}
+
+impl Distance {
+    fn exceeds(self, tol_sq: u128) -> bool {
+        match self {
+            Self::Endpoint(distance) => distance > tol_sq,
+            Self::Interior { cross_sq, len_sq } => cross_sq > tol_sq * len_sq,
+        }
     }
 }
 
@@ -100,7 +173,7 @@ fn farthest_over(
     hi: usize,
     tol_sq: u128,
     point: impl Fn(usize) -> IntPoint,
-) -> Option<usize> {
+) -> Option<(usize, Distance)> {
     let a = point(lo);
     let b = point(hi);
     let (dx, dy) = offset(b, a);
@@ -133,17 +206,18 @@ fn farthest_over(
     if cross_sq > tol_sq * len_sq {
         // Defer division until there is an endpoint contender. Comparing
         // quotients avoids cross multiplication with a squared determinant.
+        let split = Some((interior.1, Distance::Interior { cross_sq, len_sq }));
         if endpoint.1 == lo {
-            return Some(interior.1);
+            return split;
         }
         let quotient = cross_sq / len_sq;
         if quotient > endpoint.0
             || (quotient == endpoint.0 && (cross_sq % len_sq != 0 || interior.1 < endpoint.1))
         {
-            return Some(interior.1);
+            return split;
         }
     }
-    (endpoint.1 != lo).then_some(endpoint.1)
+    (endpoint.1 != lo).then_some((endpoint.1, Distance::Endpoint(endpoint.0)))
 }
 
 #[cfg(test)]
@@ -194,12 +268,18 @@ pub(super) mod tests {
         let [a, end, interior, b] =
             [(0, 0), (-3, 4), (2, 5), (4, 0)].map(|(x, y)| IntPoint::new(x, y));
         for points in [[a, end, interior, b], [a, interior, end, b]] {
-            assert_eq!(farthest_over(0, 3, 0, |i| points[i]), Some(1));
+            assert_eq!(
+                farthest_over(0, 3, 0, |i| points[i]).map(|(i, _)| i),
+                Some(1)
+            );
         }
 
         // The interior distance squared is 49/10, just above the endpoint's 4.
         let points = [(0, 0), (-2, 0), (2, 3), (3, 1)].map(|(x, y)| IntPoint::new(x, y));
-        assert_eq!(farthest_over(0, 3, 4, |i| points[i]), Some(2));
+        assert_eq!(
+            farthest_over(0, 3, 4, |i| points[i]).map(|(i, _)| i),
+            Some(2)
+        );
     }
 
     #[test]
@@ -226,7 +306,10 @@ pub(super) mod tests {
                     winner = Some(i);
                 }
             }
-            assert_eq!(farthest_over(0, 11, tolerance, |i| points[i]), winner);
+            assert_eq!(
+                farthest_over(0, 11, tolerance, |i| points[i]).map(|(i, _)| i),
+                winner
+            );
         }
     }
 }

@@ -11,7 +11,7 @@ use crate::geometry::line::{
     cover::line_cover,
     quantize::quantize_line,
     route::route,
-    simplify::simplify,
+    simplify::{build_levels, extract},
     tile::{line_is_subpixel, localize_piece, localize_point},
 };
 use crate::geometry::multipolygon::{BasePins, BasePolygon, Component, WORLD_BASE};
@@ -985,6 +985,8 @@ fn emit_line_feature(
     let skip_size_filter = m.layer.keeps_subpixel_lines();
     let mut count = 0;
 
+    let mut built = false;
+
     // Every zoom below z14 simplifies the quantized SOURCE at that zoom's
     // tolerance, with the pins (possibly none) required; z14 emits the
     // source verbatim. Each zoom is therefore a function of the source and
@@ -1002,7 +1004,20 @@ fn emit_line_feature(
             if !skip_size_filter && subpixel_at(source_bbox, z) {
                 break;
             }
-            simplify(base, RENDER_PX.get() << OSM_GRID.shift(z), simplified, dp);
+            // One subdivision serves every zoom this copy simplifies, built
+            // at the first (finest) of them: level `k` is zoom `z_lo + k`,
+            // and a coarser zoom extracts only the vertices whose whole
+            // ancestor path beat its tolerance.
+            if !built {
+                let mut tols = [0; MAX_ZOOM as usize];
+                let levels = (z_lo..=z)
+                    .zip(&mut tols)
+                    .map(|(z, tol)| *tol = RENDER_PX.get() << OSM_GRID.shift(z))
+                    .count();
+                build_levels(base, &tols[..levels], dp);
+                built = true;
+            }
+            extract(base, z - z_lo, simplified, dp);
             if simplified.points.len() < 2 {
                 break;
             }

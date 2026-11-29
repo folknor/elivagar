@@ -385,6 +385,54 @@ fn dp_output_within_tolerance_of_the_quantized_source() {
 }
 
 #[test]
+fn one_level_build_matches_a_run_per_tolerance() {
+    use super::simplify::{build_levels, extract};
+    let tols = [64, 32, 32, 16, 8, 4, 2, 1];
+    let mut state = 7_u32;
+    let mut next = || {
+        state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+        state >> 16
+    };
+    for case in 0..400 {
+        let len = 3 + next() as usize % 40;
+        // A coarse grid makes coincident vertices and distance ties common.
+        let mut coords: Vec<_> = (0..len)
+            .map(|_| (f64::from(next() % 24), f64::from(next() % 24)))
+            .collect();
+        let closed = case % 3 == 0;
+        if closed {
+            coords.push(coords[0]);
+        }
+        let pins: Vec<_> = (0..coords.len()).map(|_| next() % 7 == 0).collect();
+        let line = quantized(&coords, if case % 2 == 0 { &pins } else { &[] }, closed);
+        if line.points.len() < 2 || (closed && line.points.iter().all(|&q| q == line.points[0])) {
+            continue;
+        }
+        let mut scratch = LineScratch::default();
+        for skip in 0..tols.len() {
+            build_levels(&line, &tols[skip..], &mut scratch.dp);
+            for (k, &tol) in tols[skip..].iter().enumerate() {
+                extract(
+                    &line,
+                    u8::try_from(k).expect("few levels"),
+                    &mut scratch.simplified,
+                    &scratch.dp,
+                );
+                let single = simplified(&line, tol);
+                assert_eq!(
+                    scratch.simplified.points, single.points,
+                    "case {case} tol {tol}"
+                );
+                assert_eq!(
+                    scratch.simplified.pins, single.pins,
+                    "case {case} tol {tol}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn shared_edge_pinning_preserves_endpoints() {
     let coords = [(0., 1.), (10., 0.), (20., 1.), (30., 0.), (40., 1.)];
     let mut reversed = coords;

@@ -700,28 +700,17 @@ a wire-format change needs a semantic tie-break. Area measurement in
 `Hits::finish` is already lazy and only boundary labels trigger it; replacing
 `area_sq_meters` changes `way_area`.
 
-## PERF-023 - Douglas-Peucker reruns from source at every zoom and for every match
+## PERF-023 - Line Douglas-Peucker repeats per match of one way
 
-Kernel rewrite. Reported by the emission and line-kernels hunters.
-
-Every zoom below z14 reruns DP on the original source (keep flags reset,
-splits rediscovered, output compacted); closed lines repeat canonical
-rotation, two farthest-point sweeps and allocations (`geometry/line/simplify.rs`).
-`ways.rs` dispatches matches separately, so a road and its label, or a
-waterway and its label, repeat the work at overlapping zooms. Source,
-required vertices and closed-line anchors do not depend on tolerance, so these
-are traversals of one subdivision tree at different thresholds. Build it once
-per source geometry down to the finest requested tolerance and record which
-zooms keep each vertex; a vertex is visible only if every ancestor split
-passed (traverse with active zooms, or use minimum deviation along the
-ancestor path). Required vertices partition into independent intervals. Keep
-the strict `>` comparison, farthest-point ties, source order and the current
-exact integer distance comparison (reassociation changes borderline decisions). The same
-traversal yields per-zoom bboxes. Limits: many roads start at z13 and streams
-at z14, so the saving is concentrated on major roads, rail, rivers and
-boundaries. Antimeridian copies, closed-line start rules, coincident
-vertices, closing duplicates and narrowed zoom windows need identical
-treatment. Backlog item 25 parks line DP cost on older profiles.
+Residue. Each line copy now builds one DP subdivision for all its zooms
+(`build_levels`/`extract` in `geometry/line/simplify.rs`). `ways.rs` still
+dispatches matches separately, so a road and its label, or a waterway and
+its label, rebuild the same tree. Every match of one way passes the same
+pins, `line_start_required`, `closed` and `crosses_seam`, so a way-local
+cache keyed by world shift, built through the finest zoom any match needs,
+would be exact; copy reach, zoom windows and size filters only change which
+shifts and levels are consumed. Claim no speedup without an isolating
+hotpath run.
 
 ---
 
