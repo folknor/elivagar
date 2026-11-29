@@ -190,29 +190,25 @@ so the result needs explicit validity; pbfhogg's raw coordinate scanner uses
 checked scaling while the element accessors wrap and narrow, so reuse can
 change accepted coordinates on pathological input.
 
-## PERF-006 - Difference dominates multipolygon host assignment
+## PERF-046 - Hole cuts in `compose_outer` run the general Difference
 
-Narrowed from "role inference and host pairing are exhaustive": the
-candidate-index redesign was measured and refused (reasons at
-`assign_roles` and the `assignments` loop in
-`geometry/multipolygon/region.rs`).
+Reported by the host-assignment landing that certified long inner shells.
 
-Mechanism. On Norway locations at 908af86 (hotpath runs 73424e10 and
-c2b929d0), `assignments` spent 23.9 s of 26.6 s instrumented thread time in
-37835 `boolean::difference_into` calls (630 us each), about 5.6% of relation
-processing. Those calls come from three sites: the containment fallback when
-neither `contained_box` nor `contained_short_shell` decides, the union
-Difference against all bbox-overlapping hosts, and the per-host re-difference
-for a partially covered inner. The split between them is unmeasured.
+Mechanism. Once host assignment stopped falling back to Difference, a
+Norway locations hotpath run (ef3897db, dirty tree on 488c83e) still spent
+21.1 s in 50126 `boolean::difference_into` calls (420 us each). Nearly all
+of them are `compose_outer` cutting holes out of an outer that fails the
+`isolated` fast path: the outer has holes, a hole touches its host or has
+holes of its own, or two hole bboxes overlap. That landing moved several thousand
+cuts onto `difference_disjoint_holes` by certifying long shells as isolated.
 
-Next step. Attribute calls and time per site before choosing a mechanism.
-The containment site needs only emptiness of the remainder yet materializes
-a normalized result; the partial-coverage sites need areas. Levers: wider
-certificate coverage, or a cheaper exact integer emptiness decision. Any
-replacement must keep the `isolated` flag sound independently of the
-containment verdict, since `compose_outer` relies on it.
+Next step. Count which `isolated` condition fails, weighted by the cut's
+cost, before choosing a mechanism. Candidate levers: allow overlapping hole
+bboxes when the holes are proven disjoint, cut the isolated holes directly
+and send only the touching ones to Difference, or carry host holes through
+the fast path.
 
-Payoff. Up to about 24 s CPU on Norway, a few percent of relation time.
+Payoff. Up to about 21 s CPU on Norway, about 5% of relation time.
 
 ## PERF-007 - Locations-on-ways blocks are walked and decoded several times
 

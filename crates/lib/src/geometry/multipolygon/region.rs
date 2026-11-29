@@ -9,7 +9,7 @@ use smallvec::{SmallVec, smallvec};
 
 use crate::geometry::poly::frame::{Base, grid::Unrepresentable};
 use crate::geometry::poly::polygon::Rect;
-use crate::geometry::poly::{IntEmitScratch, IntPoint, boolean};
+use crate::geometry::poly::{Contour, IntEmitScratch, IntPoint, boolean};
 use crate::geometry::rotation::least_rotation_by;
 use crate::geometry::{self, projection::Point};
 use crate::tiling::MAX_ZOOM;
@@ -236,9 +236,12 @@ enum BoundaryEntries {
 
 impl BoundaryIndex {
     fn new(polygon: &BasePolygon) -> Self {
-        let mut edges: Vec<_> = polygon
-            .rings()
-            .flat_map(|(_, ring)| {
+        Self::from_rings(polygon.rings().map(|(_, ring)| ring))
+    }
+
+    fn from_rings<'a>(rings: impl Iterator<Item = &'a Contour>) -> Self {
+        let mut edges: Vec<_> = rings
+            .flat_map(|ring| {
                 ring.iter()
                     .copied()
                     .zip(ring.iter().copied().cycle().skip(1))
@@ -447,21 +450,32 @@ fn contours_touch(a: IntPoint, b: IntPoint, c: IntPoint, d: IntPoint, shift: i64
         )
 }
 
+/// An inner shell this long gets an edge index for the shell certificate.
+/// Below it, scanning the shell per host edge is cheaper than building one.
+const SHELL_INDEX_MIN: usize = 65;
+
 /// A host edge can cross the inner's bbox without touching the inner.
-/// For short inner contours, prove separation using the actual edges
-/// before sending that case to Difference. A host hole entirely inside
-/// the inner also invalidates the certificate.
+/// Prove separation using the actual edges before sending that case to
+/// Difference. A host contour entirely inside the inner shell also
+/// invalidates the certificate. Once no host edge touches the shell, a
+/// host vertex lies strictly inside or strictly outside it, so the ray
+/// parity over the shell index decides the same as `point_in_contour`.
+///
+/// On a Norway locations build at 488c83e, shells over 64 vertices were
+/// 37630 of the 37803 containment cases that reached Difference, which
+/// cost 23.8 s at about 630 us each, when this certificate was capped at
+/// 64 vertices; short shells it rejects were the other 173.
 #[hotpath::measure]
-fn contained_short_shell(
+fn contained_shell(
     outer: &Region,
     inner: &Region,
+    shell: &OnceCell<BoundaryIndex>,
     bounds: Bounds,
     shift: i64,
 ) -> Option<(bool, bool)> {
     let ring = inner.polygon.outer();
-    if ring.len() > 64 {
-        return None;
-    }
+    let shell = (ring.len() >= SHELL_INDEX_MIN)
+        .then(|| shell.get_or_init(|| BoundaryIndex::from_rings(std::iter::once(ring))));
     let sample = ring[0];
     let mut inside = false;
     visit_boundary(outer, bounds, |a, b| {
@@ -474,21 +488,47 @@ fn contained_short_shell(
                 && a.x <= bounds.max_x()
                 && a.y >= bounds.min_y()
                 && a.y <= bounds.max_y();
-            if in_box
-                && crate::geometry::poly::ring::point_in_contour(
-                    i32::try_from(i64::from(a.x) - shift).ok()?,
-                    a.y,
-                    ring,
-                )
-            {
-                return None;
-            }
-            if ring
-                .iter()
-                .zip(ring.iter().cycle().skip(1))
-                .any(|(&c, &d)| contours_touch(a, b, c, d, shift))
-            {
-                return None;
+            let ax = i32::try_from(i64::from(a.x) - shift).ok()?;
+            if let Some(index) = shell {
+                // Inner-frame envelope of the host edge.
+                let edge = Rect::new(
+                    GRID.space(),
+                    ax.min(i32::try_from(i64::from(b.x) - shift).ok()?),
+                    a.y.min(b.y),
+                    ax.max(i32::try_from(i64::from(b.x) - shift).ok()?),
+                    a.y.max(b.y),
+                );
+                index.query(index.nodes.len() - 1, edge, &mut |c, d| {
+                    (!contours_touch(a, b, c, d, shift)).then_some(())
+                })?;
+                if in_box {
+                    let p = IntPoint::new(ax, a.y);
+                    let mut enclosed = false;
+                    let point = Rect::new(GRID.space(), ax, a.y, ax, a.y);
+                    index.query(index.nodes.len() - 1, point, &mut |c, d| {
+                        if (c.y > p.y) != (d.y > p.y) {
+                            let side = oriented_line(c, d, p, 0);
+                            if (d.y > c.y && side > 0) || (d.y < c.y && side < 0) {
+                                enclosed = !enclosed;
+                            }
+                        }
+                        Some(())
+                    });
+                    if enclosed {
+                        return None;
+                    }
+                }
+            } else {
+                if in_box && crate::geometry::poly::ring::point_in_contour(ax, a.y, ring) {
+                    return None;
+                }
+                if ring
+                    .iter()
+                    .zip(ring.iter().cycle().skip(1))
+                    .any(|(&c, &d)| contours_touch(a, b, c, d, shift))
+                {
+                    return None;
+                }
             }
         }
         if (a.y > sample.y) != (b.y > sample.y) {
@@ -502,6 +542,36 @@ fn contained_short_shell(
     Some((inside, true))
 }
 
+#[hotpath::measure]
+fn containment_difference(
+    scratch: &mut IntEmitScratch,
+    inner: &BasePolygon,
+    outer: &BasePolygon,
+    remainder: &mut Vec<BasePolygon>,
+) {
+    boolean::difference_into(scratch, inner, std::slice::from_ref(outer), remainder);
+}
+
+#[hotpath::measure]
+fn union_difference(
+    scratch: &mut IntEmitScratch,
+    inner: &BasePolygon,
+    clips: &[BasePolygon],
+    remainder: &mut Vec<BasePolygon>,
+) {
+    boolean::difference_into(scratch, inner, clips, remainder);
+}
+
+#[hotpath::measure]
+fn host_difference(
+    scratch: &mut IntEmitScratch,
+    inner: &BasePolygon,
+    clip: &BasePolygon,
+    remainder: &mut Vec<BasePolygon>,
+) {
+    boolean::difference_into(scratch, inner, std::slice::from_ref(clip), remainder);
+}
+
 type HostAssignments = SmallVec<[(usize, i64, bool); 1]>;
 type AlignedHole = (BasePolygon, usize, i64, bool);
 
@@ -513,11 +583,13 @@ fn assignments(
     remainder: &mut Vec<BasePolygon>,
 ) -> Result<HostAssignments, Unrepresentable> {
     let mut overlaps_inner = HostAssignments::new();
+    let shell = OnceCell::new();
     // A linear scan over the area-sorted outers. Indexing it does not pay:
     // on a Norway locations build at 908af86 this function's 26.6 s of
-    // instrumented thread time was 23.9 s of Difference across its three
-    // call sites, 2.7 s of certificates, and about 0.07 s for the scan,
-    // bbox tests and bookkeeping together. Many disjoint holed islands in
+    // instrumented thread time was 23.9 s of Difference, 2.7 s of
+    // certificates, and about 0.07 s for the scan, bbox tests and
+    // bookkeeping together. Once long shells were certified the whole
+    // function took 3.4 s, so the scan stays a small share. Many disjoint holed islands in
     // one relation make the scan quadratic in bbox rejects, which that
     // workload does not exercise.
     for (index, outer) in outers.iter().enumerate() {
@@ -531,17 +603,12 @@ fn assignments(
                     shifted = inner.polygon.translated_x(shift)?;
                     &shifted
                 };
-                boolean::difference_into(
-                    scratch,
-                    aligned,
-                    std::slice::from_ref(&outer.polygon),
-                    remainder,
-                );
+                containment_difference(scratch, aligned, &outer.polygon, remainder);
                 Ok::<_, Unrepresentable>(remainder.is_empty())
             };
             let bounds = shift_bounds(inner.bounds, shift).ok_or(Unrepresentable)?;
             let certificate = contained_box(outer, bounds)
-                .or_else(|| contained_short_shell(outer, inner, bounds, shift));
+                .or_else(|| contained_shell(outer, inner, &shell, bounds, shift));
             let (contained, isolated) = match certificate {
                 Some((contained, isolated)) => {
                     #[cfg(debug_assertions)]
@@ -565,7 +632,7 @@ fn assignments(
         .iter()
         .map(|&(index, shift, _)| outers[index].polygon.translated_x(-shift))
         .collect::<Result<Vec<_>, _>>()?;
-    boolean::difference_into(scratch, &inner.polygon, &clips, remainder);
+    union_difference(scratch, &inner.polygon, &clips, remainder);
     if remainder.is_empty() {
         return Ok(overlaps_inner);
     }
@@ -580,12 +647,7 @@ fn assignments(
     }
     let mut hosts = HostAssignments::new();
     for (host, clip) in overlaps_inner.into_iter().zip(&clips) {
-        boolean::difference_into(
-            scratch,
-            &inner.polygon,
-            std::slice::from_ref(clip),
-            remainder,
-        );
+        host_difference(scratch, &inner.polygon, clip, remainder);
         if remainder.iter().map(twice_area).sum::<i128>() < whole {
             hosts.push(host);
         }
@@ -810,4 +872,77 @@ fn ring_contains_ring(outer: &[Point], inner: &[Point], shift: f64) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod shell_tests {
+    use super::*;
+
+    fn region(rings: &[Vec<IntPoint>]) -> Region {
+        let mut scratch = IntEmitScratch::new();
+        let mut out = Vec::new();
+        let edges = rings.iter().flat_map(|ring| {
+            ring.iter()
+                .copied()
+                .zip(ring.iter().copied().cycle().skip(1))
+        });
+        boolean::even_odd_segments_into(GRID.space(), &mut scratch, edges, &mut out);
+        assert_eq!(out.len(), 1);
+        let polygon = out.pop().expect("one region");
+        Region {
+            bounds: polygon.bbox(),
+            area: twice_area(&polygon),
+            boundary: OnceCell::new(),
+            polygon,
+            network: 0,
+        }
+    }
+
+    fn square(lo: i32, hi: i32) -> Vec<IntPoint> {
+        vec![
+            IntPoint::new(lo, lo),
+            IntPoint::new(hi, lo),
+            IntPoint::new(hi, hi),
+            IntPoint::new(lo, hi),
+        ]
+    }
+
+    fn circle(center: i32, radius: f64, n: u32) -> Vec<IntPoint> {
+        (0..n)
+            .map(|i| {
+                let t = std::f64::consts::TAU * f64::from(i) / f64::from(n);
+                #[allow(clippy::cast_possible_truncation)]
+                IntPoint::new(
+                    center + (radius * t.cos()).round() as i32,
+                    center + (radius * t.sin()).round() as i32,
+                )
+            })
+            .collect()
+    }
+
+    fn certificate(host: &[Vec<IntPoint>]) -> Option<(bool, bool)> {
+        let outer = region(host);
+        let inner = region(&[circle(50_000, 10_000.0, 100)]);
+        assert!(inner.polygon.outer().len() >= SHELL_INDEX_MIN);
+        let bounds = inner.bounds;
+        contained_shell(&outer, &inner, &OnceCell::new(), bounds, 0)
+    }
+
+    #[test]
+    fn long_shell_is_certified_inside_a_plain_host() {
+        assert_eq!(certificate(&[square(0, 100_000)]), Some((true, true)));
+    }
+
+    #[test]
+    fn long_shell_around_a_host_hole_is_not_certified() {
+        assert_eq!(
+            certificate(&[square(0, 100_000), square(49_000, 51_000)]),
+            None
+        );
+    }
+
+    #[test]
+    fn long_shell_touching_its_host_is_not_certified() {
+        assert_eq!(certificate(&[square(40_000, 100_000)]), None);
+    }
 }

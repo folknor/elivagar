@@ -810,6 +810,58 @@ fn indexed_host_containment_agrees_with_difference() {
     assert!(!fill(&components, (4000, 10_000)));
 }
 
+fn long_inner_arc(radius: f64) -> Vec<Xy> {
+    let mut points = vec![(200_000, 200_000)];
+    for i in 0..=100 {
+        let t = std::f64::consts::FRAC_PI_2 * f64::from(i) / 100.0;
+        #[allow(clippy::cast_possible_truncation)]
+        points.push((
+            200_000 + (radius * t.cos()).round() as i32,
+            200_000 + (radius * t.sin()).round() as i32,
+        ));
+    }
+    points
+}
+
+/// A shell past the short-scan length takes the indexed certificate. The
+/// host hypotenuse crosses the inner's bbox without touching the inner.
+#[test]
+fn long_inner_shell_can_clear_a_host_boundary_through_its_bbox() {
+    let ways = [
+        ring(
+            Outer,
+            1,
+            &[(100_000, 100_000), (700_000, 100_000), (100_000, 700_000)],
+        ),
+        ring(Inner, 2, &long_inner_arc(280_000.0)),
+    ];
+    let (components, stats) = assembled(&ways);
+    assert_eq!(stats.orphan_inners, 0);
+    assert_eq!(components.len(), 1);
+    assert_eq!(components[0].polygon.holes().len(), 1);
+    assert!(components[0].polygon.holes()[0].len() > 64);
+    assert!(!fill(&components, (250_000, 250_000)));
+    assert!(fill(&components, (150_000, 150_000)));
+}
+
+/// A long shell the host hypotenuse cuts through refuses the certificate
+/// and is decided by Difference: the hole is clipped, not filled.
+#[test]
+fn long_inner_shell_crossing_its_host_is_clipped() {
+    let ways = [
+        ring(
+            Outer,
+            1,
+            &[(100_000, 100_000), (700_000, 100_000), (100_000, 700_000)],
+        ),
+        ring(Inner, 2, &long_inner_arc(320_000.0)),
+    ];
+    let (components, stats) = assembled(&ways);
+    assert_eq!(stats.orphan_inners, 0);
+    assert!(!fill(&components, (250_000, 250_000)));
+    assert!(fill(&components, (150_000, 150_000)));
+}
+
 #[test]
 fn inner_shell_can_clear_a_host_boundary_through_its_bbox() {
     let ways = [
