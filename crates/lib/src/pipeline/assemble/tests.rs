@@ -187,20 +187,17 @@ fn ocean_artifact_assembly_has_world_bounds_and_no_run_provenance() {
         compression_level: 6,
     };
     let output_path = dir.path().join("ocean.pmtiles");
-    let tmp_dir = dir.path().join("scratch");
-    // The artifact streams its tile blob through scratch, as ocean_build does.
-    std::fs::create_dir_all(&tmp_dir).expect("scratch dir");
     // A key whose level or zoom range the artifact cannot honour is refused.
     let mut bad_level = key.clone();
     bad_level.compression_level = 11;
-    assert!(AssembleSpec::ocean_artifact(bad_level, &output_path, &tmp_dir).is_err());
+    assert!(AssembleSpec::ocean_artifact(bad_level, &output_path).is_err());
     let mut bad_zooms = key.clone();
     bad_zooms.source.max_zoom = 12;
-    assert!(AssembleSpec::ocean_artifact(bad_zooms, &output_path, &tmp_dir).is_err());
+    assert!(AssembleSpec::ocean_artifact(bad_zooms, &output_path).is_err());
     let mut sort_reader = one_tile_sort_reader(&dir.path().join("chunks"));
     phase_assemble_with_ocean(
         &mut sort_reader,
-        AssembleSpec::ocean_artifact(key.clone(), &output_path, &tmp_dir).expect("artifact spec"),
+        AssembleSpec::ocean_artifact(key.clone(), &output_path).expect("artifact spec"),
         &test_resources(&TilegenConfig::for_test()),
     )
     .expect("artifact assembly opens no PBF");

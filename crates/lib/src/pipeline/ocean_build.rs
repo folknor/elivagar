@@ -113,7 +113,7 @@ pub fn ocean_build(
     // identifies its shapefile sources and policy without changing the wire
     // metadata consumed by brokkr and OceanTiles::open. Assembly counts the
     // expected absence of run-shaped provenance without opening a PBF.
-    let spec = assemble::AssembleSpec::ocean_artifact(key, output_path, tmp_dir)?;
+    let spec = assemble::AssembleSpec::ocean_artifact(key, output_path)?;
     let assemble_span = PhaseSpan::enter(Phase::Assemble, &PhaseMarker::emit);
     let _ = assemble::phase_assemble_with_ocean(&mut reader, spec, &resources)?;
     drop(assemble_span);

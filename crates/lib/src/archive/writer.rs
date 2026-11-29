@@ -25,8 +25,13 @@
 //! tile has been added.
 //!
 //! The reserved init section is the spec's constraint that the root
-//! directory must live in the first 16,384 bytes; `finalize_directories`
-//! grows the leaf fanout until the compressed root fits. The fixed 16,384
+//! directory must live in the first 16,384 bytes; `Directory::finish`
+//! merges adjacent leaves (doubling the fanout) until the compressed root
+//! fits.
+//!
+//! Leaf directories are encoded and compressed on a dedicated thread while
+//! tiles arrive, and held in memory (tens of MB at planet scale), so close
+//! only compresses the tail leaf. Raw entries are never spilled to disk. The fixed 16,384
 //! data offset also keeps the data section 4 KiB-aligned for O_DIRECT
 //! serving.
 //!
@@ -54,11 +59,13 @@
 use rustc_hash::FxHashMap;
 use std::fs::File;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::{self, BufReader, BufWriter, Cursor, Seek, Write};
+use std::io::{self, BufWriter, Cursor, Seek, Write};
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{SyncSender, sync_channel};
+use std::thread::JoinHandle;
 
-use super::directory::{WireEntry, encode_directory};
+use super::directory::{WireEntry, decode_directory, encode_directory};
 use super::header::{
     Clustering, Compression as HeaderCompression, E7Bbox, E7Center, HEADER_LEN, Header, LonLatBbox,
     MapCenter, Section, TileType,
@@ -336,206 +343,275 @@ fn dedup_hashes(data: &[u8]) -> (u64, u64) {
 
 const _: () = assert!(std::mem::size_of::<WireEntry>() == 24);
 
-/// Storage contract for directory entries. Both stores expose the same
-/// sequential read passes, so directory layout does not depend on storage.
-trait DirSpill: Send + Sync {
-    fn append(&mut self, entry: WireEntry) -> io::Result<()>;
-    fn flush(&mut self) -> io::Result<()>;
-    fn entry_count(&self) -> u64;
-    fn begin_read(&mut self) -> io::Result<()>;
-    fn read_chunk(&mut self, count: usize) -> io::Result<Vec<WireEntry>>;
-    fn release_read(&mut self);
-    fn release_entries(&mut self);
-    fn cleanup(&mut self);
+/// Entry count up to which the directory may be root-only; above it the
+/// directory always has leaves.
+const MAX_ROOT_ENTRIES: usize = 16384;
+
+/// Entries per leaf directory before any root-fit retry.
+const LEAF_SIZE: usize = 4096;
+
+/// Completed leaves queued for the compressor thread. Bounds the raw entries
+/// in flight; a full queue blocks the ordered writer until a leaf drains.
+const LEAF_QUEUE: usize = 32;
+
+/// Compressed leaf directories in leaf order, plus the root's pointer to
+/// each (`run_length` 0, offset relative to the leaf section).
+#[derive(Default)]
+struct LeafSet {
+    blob: Vec<u8>,
+    pointers: Vec<WireEntry>,
 }
 
-/// Small in-memory directory store used by tests and small sinks.
-struct MemoryDirSpill {
-    entries: Vec<WireEntry>,
-    read_position: usize,
-}
-
-impl MemoryDirSpill {
-    fn new() -> Self {
-        Self {
-            entries: Vec::new(),
-            read_position: 0,
-        }
+impl LeafSet {
+    fn push(&mut self, entries: &[WireEntry]) -> io::Result<()> {
+        let compressed = gzip_compress(&encode_directory(entries)?)?;
+        self.push_compressed(entries[0].tile_id, &compressed)
     }
-}
 
-impl DirSpill for MemoryDirSpill {
-    fn append(&mut self, entry: WireEntry) -> io::Result<()> {
-        self.entries.push(entry);
+    fn push_compressed(&mut self, tile_id: u64, compressed: &[u8]) -> io::Result<()> {
+        let length = u32::try_from(compressed.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "PMTiles leaf directory exceeds 4 GiB",
+            )
+        })?;
+        self.pointers.push(WireEntry {
+            tile_id,
+            offset: self.blob.len() as u64,
+            length,
+            run_length: 0,
+        });
+        self.blob.extend_from_slice(compressed);
         Ok(())
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
+    fn root(&self) -> io::Result<Vec<u8>> {
+        gzip_compress(&encode_directory(&self.pointers)?)
     }
 
     #[allow(clippy::cast_possible_truncation)]
-    fn entry_count(&self) -> u64 {
-        self.entries.len() as u64
+    fn leaf(&self, pointer: &WireEntry) -> &[u8] {
+        let start = pointer.offset as usize;
+        &self.blob[start..start + pointer.length as usize]
     }
 
-    fn begin_read(&mut self) -> io::Result<()> {
-        self.read_position = 0;
-        Ok(())
-    }
+    /// Merge adjacent leaf pairs. Leaves start at multiples of the leaf
+    /// size, so pair `k` holds exactly the entries of chunk `k` at twice the
+    /// size, and the result is byte-identical to chunking every entry afresh
+    /// at the doubled size. An unpaired last leaf carries over unchanged.
+    fn merge_pairs(&self) -> io::Result<LeafSet> {
+        use rayon::prelude::*;
 
-    fn read_chunk(&mut self, count: usize) -> io::Result<Vec<WireEntry>> {
-        let end = self
-            .read_position
-            .checked_add(count)
-            .filter(|&end| end <= self.entries.len())
-            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "short directory store"))?;
-        let chunk = self.entries[self.read_position..end].to_vec();
-        self.read_position = end;
-        Ok(chunk)
-    }
+        /// Pairs merged per parallel batch, so a retry holds one batch of
+        /// merged leaves beside the two blobs rather than a whole pass.
+        const MERGE_BATCH: usize = 256;
 
-    fn release_read(&mut self) {
-        self.read_position = 0;
+        let mut out = LeafSet::default();
+        for batch in self.pointers.chunks(2 * MERGE_BATCH) {
+            let merged: Vec<io::Result<(u64, Vec<u8>)>> = batch
+                .par_chunks(2)
+                .map(|pair| {
+                    if let [single] = pair {
+                        return Ok((single.tile_id, self.leaf(single).to_vec()));
+                    }
+                    let mut entries = Vec::new();
+                    for pointer in pair {
+                        let raw =
+                            super::gzip_decompress(self.leaf(pointer)).map_err(io::Error::other)?;
+                        entries.extend(decode_directory(&raw).map_err(io::Error::other)?);
+                    }
+                    Ok((
+                        pair[0].tile_id,
+                        gzip_compress(&encode_directory(&entries)?)?,
+                    ))
+                })
+                .collect();
+            for leaf in merged {
+                let (tile_id, compressed) = leaf?;
+                out.push_compressed(tile_id, &compressed)?;
+            }
+        }
+        Ok(out)
     }
-
-    fn release_entries(&mut self) {
-        self.entries = Vec::new();
-        self.read_position = 0;
-    }
-
-    fn cleanup(&mut self) {}
 }
 
-/// Disk-backed directory spill. Its reader is reopened for each layout pass.
-struct FileDirSpill {
-    writer: BufWriter<File>,
-    reader: Option<BufReader<File>>,
-    path: PathBuf,
-    count: u64,
+/// The compressor thread: encodes and gzips completed leaves in order while
+/// assembly is still producing tiles. A dedicated thread rather than rayon,
+/// so the ordered writer's backpressure never waits on a pool that assembly
+/// work may be holding.
+struct LeafWorker {
+    sender: Option<SyncSender<Vec<WireEntry>>>,
+    handle: Option<JoinHandle<io::Result<LeafSet>>>,
 }
 
-impl FileDirSpill {
-    fn new(tmp_dir: &Path) -> io::Result<Self> {
-        let path = tmp_dir.join("dir_entries.bin");
-        let file = File::create(&path)?;
-        let writer = BufWriter::with_capacity(1 << 16, file);
+impl LeafWorker {
+    fn spawn() -> io::Result<Self> {
+        let (sender, receiver) = sync_channel::<Vec<WireEntry>>(LEAF_QUEUE);
+        let handle = std::thread::Builder::new()
+            .name("pmtiles-leaves".into())
+            .spawn(move || {
+                let mut leaves = LeafSet::default();
+                for entries in receiver {
+                    leaves.push(&entries)?;
+                }
+                Ok(leaves)
+            })?;
         Ok(Self {
-            writer,
-            reader: None,
-            path,
-            count: 0,
+            sender: Some(sender),
+            handle: Some(handle),
         })
     }
+
+    /// Queue one leaf. A failed send means the thread has stopped, so the
+    /// thread's own error is the one returned.
+    fn send(&mut self, entries: Vec<WireEntry>) -> io::Result<()> {
+        let sent = self
+            .sender
+            .as_ref()
+            .is_some_and(|sender| sender.send(entries).is_ok());
+        if sent {
+            return Ok(());
+        }
+        Err(self
+            .join()
+            .err()
+            .unwrap_or_else(|| io::Error::other("PMTiles leaf compressor stopped")))
+    }
+
+    /// Close the queue and collect every leaf. Closing comes first, or the
+    /// join would wait on a thread still waiting for more leaves.
+    fn join(&mut self) -> io::Result<LeafSet> {
+        self.sender = None;
+        let handle = self
+            .handle
+            .take()
+            .ok_or_else(|| io::Error::other("PMTiles leaf compressor already joined"))?;
+        handle
+            .join()
+            .map_err(|_| io::Error::other("PMTiles leaf compressor panicked"))?
+    }
 }
 
-impl DirSpill for FileDirSpill {
+impl Drop for LeafWorker {
+    fn drop(&mut self) {
+        self.sender = None;
+        if let Some(handle) = self.handle.take() {
+            drop(handle.join());
+        }
+    }
+}
+
+/// Directory entries as they complete. The first [`MAX_ROOT_ENTRIES`] stay
+/// raw, so a root-only directory needs no decode. The entry after them
+/// starts the compressor thread with every full leaf; from then on each leaf
+/// is handed off as it fills, so close only compresses the tail leaf and
+/// lays out the root. Leaf boundaries are a function of entry index alone,
+/// exactly as when the directory was spilled raw and chunked at close.
+///
+/// Any failure is sticky: an add path can fail after it has written payload
+/// bytes or taken the open run, so a writer whose directory failed must not
+/// publish.
+struct Directory {
+    pending: Vec<WireEntry>,
+    count: u64,
+    leaf_size: usize,
+    worker: Option<LeafWorker>,
+    failed: bool,
+}
+
+impl Directory {
+    fn new() -> Self {
+        Self::with_leaf_size(LEAF_SIZE)
+    }
+
+    /// Tests start small to reach the leaf-size retry without millions of
+    /// entries.
+    fn with_leaf_size(leaf_size: usize) -> Self {
+        assert!(leaf_size > 0, "leaf size must be positive");
+        Self {
+            pending: Vec::new(),
+            count: 0,
+            leaf_size,
+            worker: None,
+            failed: false,
+        }
+    }
+
+    fn check(&self) -> io::Result<()> {
+        if self.failed {
+            return Err(io::Error::other(
+                "PMTiles directory failed or was finished earlier",
+            ));
+        }
+        Ok(())
+    }
+
     fn append(&mut self, entry: WireEntry) -> io::Result<()> {
-        self.writer.write_all(&entry.tile_id.to_le_bytes())?;
-        self.writer.write_all(&entry.offset.to_le_bytes())?;
-        self.writer.write_all(&entry.length.to_le_bytes())?;
-        self.writer.write_all(&entry.run_length.to_le_bytes())?;
+        self.check()?;
+        let result = self.append_entry(entry);
+        if result.is_err() {
+            self.failed = true;
+        }
+        result
+    }
+
+    fn append_entry(&mut self, entry: WireEntry) -> io::Result<()> {
+        self.pending.push(entry);
         self.count += 1;
+        if let Some(worker) = &mut self.worker {
+            if self.pending.len() == self.leaf_size {
+                let full = std::mem::replace(&mut self.pending, Vec::with_capacity(self.leaf_size));
+                worker.send(full)?;
+            }
+        } else if self.pending.len() > MAX_ROOT_ENTRIES {
+            let mut worker = LeafWorker::spawn()?;
+            let full_len = self.pending.len() / self.leaf_size * self.leaf_size;
+            let mut tail = self.pending.split_off(full_len);
+            tail.reserve(self.leaf_size);
+            for chunk in self.pending.chunks(self.leaf_size) {
+                worker.send(chunk.to_vec())?;
+            }
+            self.pending = tail;
+            self.worker = Some(worker);
+        }
         Ok(())
     }
 
-    fn flush(&mut self) -> io::Result<()> {
-        self.writer.flush()
-    }
-
-    fn entry_count(&self) -> u64 {
-        self.count
-    }
-
-    fn begin_read(&mut self) -> io::Result<()> {
-        self.flush()?;
-        self.reader = Some(BufReader::with_capacity(1 << 16, File::open(&self.path)?));
-        Ok(())
-    }
-
-    fn read_chunk(&mut self, count: usize) -> io::Result<Vec<WireEntry>> {
-        let reader = self.reader.as_mut().ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "directory read pass not started",
-            )
-        })?;
-        read_dir_entries(reader, count)
-    }
-
-    fn release_read(&mut self) {
-        self.reader = None;
-    }
-
-    fn release_entries(&mut self) {}
-
-    fn cleanup(&mut self) {
-        self.release_read();
-        drop(std::fs::remove_file(&self.path));
-    }
-}
-
-/// Concrete directory store keeps the writer's auto traits while dispatching
-/// storage-specific operations through the spill contract.
-enum DirectorySpill {
-    Memory(MemoryDirSpill),
-    File(FileDirSpill),
-}
-
-impl DirSpill for DirectorySpill {
-    fn append(&mut self, entry: WireEntry) -> io::Result<()> {
-        match self {
-            Self::Memory(store) => store.append(entry),
-            Self::File(store) => store.append(entry),
-        }
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        match self {
-            Self::Memory(store) => store.flush(),
-            Self::File(store) => store.flush(),
-        }
-    }
-
-    fn entry_count(&self) -> u64 {
-        match self {
-            Self::Memory(store) => store.entry_count(),
-            Self::File(store) => store.entry_count(),
-        }
-    }
-
-    fn begin_read(&mut self) -> io::Result<()> {
-        match self {
-            Self::Memory(store) => store.begin_read(),
-            Self::File(store) => store.begin_read(),
-        }
-    }
-
-    fn read_chunk(&mut self, count: usize) -> io::Result<Vec<WireEntry>> {
-        match self {
-            Self::Memory(store) => store.read_chunk(count),
-            Self::File(store) => store.read_chunk(count),
-        }
-    }
-
-    fn release_read(&mut self) {
-        match self {
-            Self::Memory(store) => store.release_read(),
-            Self::File(store) => store.release_read(),
-        }
-    }
-
-    fn release_entries(&mut self) {
-        match self {
-            Self::Memory(store) => store.release_entries(),
-            Self::File(store) => store.release_entries(),
-        }
-    }
-
-    fn cleanup(&mut self) {
-        match self {
-            Self::Memory(store) => store.cleanup(),
-            Self::File(store) => store.cleanup(),
+    /// Root-only output when the entries allow it, else leaves, merging
+    /// adjacent pairs until the compressed root fits the reserved prologue.
+    /// Returns `(root_compressed, leaf_compressed, num_entries)`.
+    fn finish(&mut self) -> io::Result<(Vec<u8>, Vec<u8>, u64)> {
+        self.check()?;
+        self.failed = true;
+        let pending = std::mem::take(&mut self.pending);
+        let mut leaves = if let Some(mut worker) = self.worker.take() {
+            if !pending.is_empty() {
+                worker.send(pending)?;
+            }
+            worker.join()?
+        } else {
+            let root = gzip_compress(&encode_directory(&pending)?)?;
+            if root.len() <= MAX_ROOT_BYTES {
+                return Ok((root, Vec::new(), self.count));
+            }
+            let mut leaves = LeafSet::default();
+            for chunk in pending.chunks(self.leaf_size) {
+                leaves.push(chunk)?;
+            }
+            leaves
+        };
+        loop {
+            let root = leaves.root()?;
+            if root.len() <= MAX_ROOT_BYTES {
+                return Ok((root, leaves.blob, self.count));
+            }
+            if leaves.pointers.len() <= 1 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "PMTiles root directory cannot fit the init section",
+                ));
+            }
+            leaves = leaves.merge_pairs()?;
         }
     }
 }
@@ -741,9 +817,9 @@ fn file_bytes_match(file: &File, mut offset: u64, data: &[u8]) -> bool {
 /// Two storage modes are available:
 /// - [`new()`](Self::new) - in-memory (tile data in a `Vec`). Best for small
 ///   extracts and tests.
-/// - [`new_streaming()`](Self::new_streaming) - file-backed (tile data and
-///   directory entries streamed to disk). Required for planet-scale runs to
-///   avoid multi-GB RAM usage.
+/// - [`new_streaming()`](Self::new_streaming) - file-backed (tile data
+///   streamed to disk). Required for planet-scale runs to avoid multi-GB RAM
+///   usage.
 pub struct PmtilesWriter {
     config: PmtilesConfig,
     tile_data_format: TileDataFormat,
@@ -764,8 +840,8 @@ pub struct PmtilesWriter {
     num_addressed: u64,
     /// Current run being built (flushed when a new non-extending tile arrives).
     current_run: Option<WireEntry>,
-    /// Directory entries (in-memory or streamed to disk).
-    dir_store: DirectorySpill,
+    /// Directory entries, compressed into leaves as they complete.
+    directory: Directory,
     /// Shared payload equality index for individual tiles and tile runs.
     dedup: DedupIndex,
     /// Number of unique tile contents (after dedup).
@@ -882,7 +958,7 @@ impl PmtilesWriter {
             },
             num_addressed: 0,
             current_run: None,
-            dir_store: DirectorySpill::Memory(MemoryDirSpill::new()),
+            directory: Directory::new(),
             dedup: DedupIndex::new(DEFAULT_DEDUP_CAP),
             unique_count: 0,
             dedup_stats: DedupStats::default(),
@@ -892,16 +968,11 @@ impl PmtilesWriter {
 
     /// Create a streaming writer. Tile data is written directly into a fresh
     /// `<output_path>.partial-<pid>-<n>` sibling at its final archive offset;
-    /// `write_to()` completes the prologue and renames it to `output_path`. Directory
-    /// entries stream to a temp file in `tmp_dir` as before.
+    /// `write_to()` completes the prologue and renames it to `output_path`.
     ///
     /// # Errors
-    /// Returns `io::Error` if creating either file fails.
-    pub fn new_streaming(
-        config: PmtilesConfig,
-        tmp_dir: &Path,
-        output_path: &Path,
-    ) -> io::Result<Self> {
+    /// Returns `io::Error` if creating the partial file fails.
+    pub fn new_streaming(config: PmtilesConfig, output_path: &Path) -> io::Result<Self> {
         let (partial, file) = Partial::create(output_path)?;
         let mut writer = BufWriter::with_capacity(1 << 20, file); // 1 MB buffer
         // Reserve the init section (header + root + zeros); the zeros between
@@ -909,8 +980,6 @@ impl PmtilesWriter {
         // has to pad, only to overwrite the front.
         #[allow(clippy::cast_possible_truncation)]
         writer.write_all(&vec![0_u8; INIT_SECTION as usize])?;
-
-        let dir_store = DirectorySpill::File(FileDirSpill::new(tmp_dir)?);
 
         Ok(PmtilesWriter {
             config,
@@ -927,7 +996,7 @@ impl PmtilesWriter {
             },
             num_addressed: 0,
             current_run: None,
-            dir_store,
+            directory: Directory::new(),
             dedup: DedupIndex::new(DEFAULT_DEDUP_CAP),
             unique_count: 0,
             dedup_stats: DedupStats::default(),
@@ -944,6 +1013,7 @@ impl PmtilesWriter {
     /// increasing, the payload is too large, or a streaming file write fails.
     #[hotpath::measure]
     pub fn add_tile(&mut self, z: u8, x: u32, y: u32, data: &[u8]) -> io::Result<bool> {
+        self.directory.check()?;
         let tile_id = TileId::from_coord(z, x, y)?.raw();
         self.check_tile_order(tile_id)?;
         let (key, duplicate_offset) = self.dedup.lookup(data, &self.blob, &mut self.dedup_stats)?;
@@ -976,6 +1046,7 @@ impl PmtilesWriter {
     /// large, or a streaming write failure.
     #[hotpath::measure]
     pub fn add_run(&mut self, tile_id: TileId, run_length: u32, data: &[u8]) -> io::Result<bool> {
+        self.directory.check()?;
         if run_length == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1062,8 +1133,8 @@ impl PmtilesWriter {
         // Free dedup map - no longer needed after all tiles are added.
         self.dedup.release();
 
-        // Build directories through sequential passes over the shared spill
-        // interface. File-backed leaf construction reads bounded chunks.
+        // Leaves were compressed while tiles arrived; close sends the tail
+        // leaf and lays out the root.
         let (root_bytes, leaf_bytes, num_entries) = self.finalize_directories()?;
         crate::telemetry::emit_counter_u64("pmtiles_dir_entries", num_entries);
         crate::telemetry::emit_counter_usize("pmtiles_root_dir_bytes", root_bytes.len());
@@ -1082,9 +1153,6 @@ impl PmtilesWriter {
             )?
         };
         let metadata_compressed = gzip_compress(&metadata_json)?;
-
-        // Best-effort cleanup of the streaming directory spill.
-        self.dir_store.cleanup();
 
         let data_length = self.blob.data_length;
 
@@ -1154,7 +1222,7 @@ impl PmtilesWriter {
     /// Flush the current run-length entry to the dir store.
     fn flush_run(&mut self) -> io::Result<()> {
         if let Some(run) = self.current_run.take() {
-            self.dir_store.append(run)?;
+            self.directory.append(run)?;
         }
         Ok(())
     }
@@ -1210,19 +1278,15 @@ impl PmtilesWriter {
         Ok(())
     }
 
-    /// Collect all directory entries (flushing the current run and reading back
-    /// from the streaming temp file if necessary).
+    /// Collect all directory entries, flushing the current run. Only while
+    /// they are all still raw, i.e. before the leaf compressor starts.
     #[cfg(test)]
-    #[hotpath::measure]
     fn collect_dir_entries(&mut self) -> io::Result<Vec<WireEntry>> {
         self.flush_run()?;
-        self.dir_store.flush()?;
-        let count = directory_entry_count(self.dir_store.entry_count())?;
-        self.dir_store.begin_read()?;
-        let entries = self.dir_store.read_chunk(count)?;
-        self.dir_store.release_read();
-        self.dir_store.release_entries();
-        Ok(entries)
+        if self.directory.worker.is_some() {
+            return Err(io::Error::other("directory entries already compressed"));
+        }
+        Ok(self.directory.pending.clone())
     }
 
     /// Override the dedup map capacity. Caps the payload dedup map's entry
@@ -1257,137 +1321,13 @@ impl PmtilesWriter {
         dedup_hashes(data)
     }
 
-    /// Build root and leaf directory bytes from the dir store.
-    ///
-    /// Directory storage supplies sequential passes; one layout loop chooses
-    /// root-only output or retries leaf fanout until the compressed root fits.
-    /// Streaming stores reread their spill file per attempt, while the memory
-    /// sink is intended for tests and small outputs.
-    ///
-    /// Returns `(root_compressed, leaf_compressed, num_entries)`.
+    /// Build root and leaf directory bytes. Returns
+    /// `(root_compressed, leaf_compressed, num_entries)`.
     #[hotpath::measure]
     fn finalize_directories(&mut self) -> io::Result<(Vec<u8>, Vec<u8>, u64)> {
         self.flush_run()?;
-        let result = layout_directories(&mut self.dir_store);
-        self.dir_store.release_read();
-        self.dir_store.release_entries();
-        result
+        self.directory.finish()
     }
-}
-
-/// Convert the stored entry count for a platform-sized read pass.
-fn directory_entry_count(count: u64) -> io::Result<usize> {
-    usize::try_from(count).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "PMTiles directory entry count exceeds addressable memory",
-        )
-    })
-}
-
-/// Choose root-only output or retry larger leaf chunks until the compressed
-/// root fits the reserved prologue. Every retry reads through the same spill
-/// interface, so memory and file stores use identical layout decisions.
-#[hotpath::measure]
-fn layout_directories(store: &mut dyn DirSpill) -> io::Result<(Vec<u8>, Vec<u8>, u64)> {
-    const LEAF_SIZE: usize = 4096;
-    layout_directories_from(store, LEAF_SIZE)
-}
-
-/// [`layout_directories`] starting from `leaf_size`; tests start small to
-/// reach the leaf-size retry without millions of entries.
-fn layout_directories_from(
-    store: &mut dyn DirSpill,
-    mut leaf_size: usize,
-) -> io::Result<(Vec<u8>, Vec<u8>, u64)> {
-    const MAX_ROOT_ENTRIES: usize = 16384;
-
-    store.flush()?;
-    let entry_count = store.entry_count();
-    let count = directory_entry_count(entry_count)?;
-    let mut root_only = count <= MAX_ROOT_ENTRIES;
-
-    loop {
-        if root_only {
-            store.begin_read()?;
-            let entries = store.read_chunk(count)?;
-            store.release_read();
-            let root = gzip_compress(&encode_directory(&entries)?)?;
-            if root.len() <= MAX_ROOT_BYTES {
-                return Ok((root, Vec::new(), entry_count));
-            }
-            root_only = false;
-        } else {
-            let (root, leaves) = build_leaf_directories(store, count, leaf_size)?;
-            if root.len() <= MAX_ROOT_BYTES {
-                return Ok((root, leaves, entry_count));
-            }
-            leaf_size = leaf_size.checked_mul(2).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "PMTiles leaf size overflow")
-            })?;
-        }
-    }
-}
-
-/// Leaves read from the spill store per parallel encode batch: enough to
-/// keep every core busy, bounded so a planet directory (tens of millions of
-/// entries) is never materialized at once.
-const LEAF_BATCH: usize = 256;
-
-/// Build leaf directories from the current spill store in `leaf_size` chunks.
-/// Returns (root_compressed, all_leaves_compressed).
-///
-/// Leaves are independent, so each batch is encoded and gzipped in parallel
-/// and appended in leaf order: the bytes, the leaf offsets and the root are
-/// exactly what a serial pass writes. At planet the serial pass held the
-/// archive close for several seconds on one core.
-#[hotpath::measure]
-fn build_leaf_directories(
-    store: &mut dyn DirSpill,
-    count: usize,
-    leaf_size: usize,
-) -> io::Result<(Vec<u8>, Vec<u8>)> {
-    use rayon::prelude::*;
-
-    store.begin_read()?;
-    let mut leaf_blob: Vec<u8> = Vec::new();
-    let mut root_entries: Vec<WireEntry> = Vec::new();
-    let mut remaining = count;
-    let mut batch: Vec<Vec<WireEntry>> = Vec::with_capacity(LEAF_BATCH);
-
-    while remaining > 0 {
-        batch.clear();
-        while remaining > 0 && batch.len() < LEAF_BATCH {
-            let chunk_size = remaining.min(leaf_size);
-            batch.push(store.read_chunk(chunk_size)?);
-            remaining -= chunk_size;
-        }
-        let compressed: Vec<io::Result<Vec<u8>>> = batch
-            .par_iter()
-            .map(|chunk| gzip_compress(&encode_directory(chunk)?))
-            .collect();
-
-        for (chunk, compressed) in batch.iter().zip(compressed) {
-            let compressed = compressed?;
-            #[allow(clippy::cast_possible_truncation)]
-            let leaf_len = compressed.len() as u32;
-            let leaf_offset = leaf_blob.len() as u64;
-            leaf_blob.extend_from_slice(&compressed);
-
-            // run_length=0 marks a leaf directory pointer
-            root_entries.push(WireEntry {
-                tile_id: chunk[0].tile_id,
-                offset: leaf_offset,
-                length: leaf_len,
-                run_length: 0,
-            });
-        }
-    }
-
-    let root_raw = encode_directory(&root_entries)?;
-    let root_compressed = gzip_compress(&root_raw)?;
-
-    Ok((root_compressed, leaf_blob))
 }
 
 // ---------------------------------------------------------------------------
@@ -1541,31 +1481,6 @@ fn build_metadata(
         metadata_extensions,
         tileset,
     )
-}
-
-// ---------------------------------------------------------------------------
-// Binary helpers
-// ---------------------------------------------------------------------------
-
-/// Read `count` directory entries from a reader, 24 bytes at a time.
-/// Eliminates the double-buffer from the old `read_to_end` + parse approach.
-fn read_dir_entries<R: io::Read>(reader: &mut R, count: usize) -> io::Result<Vec<WireEntry>> {
-    let mut entries = Vec::with_capacity(count);
-    let mut buf = [0u8; 24];
-    for _ in 0..count {
-        reader.read_exact(&mut buf)?;
-        entries.push(WireEntry {
-            tile_id: u64::from_le_bytes([
-                buf[0], buf[1], buf[2], buf[3], buf[4], buf[5], buf[6], buf[7],
-            ]),
-            offset: u64::from_le_bytes([
-                buf[8], buf[9], buf[10], buf[11], buf[12], buf[13], buf[14], buf[15],
-            ]),
-            length: u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]),
-            run_length: u32::from_le_bytes([buf[20], buf[21], buf[22], buf[23]]),
-        });
-    }
-    Ok(entries)
 }
 
 // ---------------------------------------------------------------------------

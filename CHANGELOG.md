@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- `PmtilesWriter::new_streaming` no longer takes a `tmp_dir`: leaf
+  directories are now compressed on a background thread while tiles
+  arrive, so the raw directory-entry spill file (`dir_entries.bin`, about
+  1.4 GB at planet scale) is gone. Archive bytes are unchanged.
 - `streets` and `street_polygons` features are now ordered by the
   Shortbread z-order computed from the OSM `layer` tag, `bridge`,
   `tunnel` and road class, elevation first as in the Shortbread authors'

@@ -520,7 +520,7 @@ fn write_to_streaming_produces_valid_header() {
     .expect("valid archive config");
 
     let out_path = dir.path().join("test_streaming.pmtiles");
-    let mut writer = PmtilesWriter::new_streaming(config, dir.path(), &out_path).unwrap();
+    let mut writer = PmtilesWriter::new_streaming(config, &out_path).unwrap();
 
     let tile_a = gzip_compress(b"tile-a").unwrap();
     let tile_b = gzip_compress(b"tile-b").unwrap();
@@ -557,7 +557,6 @@ fn write_to_streaming_produces_valid_header() {
 #[test]
 fn write_to_never_rewrites_an_existing_inode() {
     let dir = tempfile::tempdir().unwrap();
-    let spill = tempfile::tempdir().unwrap();
     let config = || {
         PmtilesConfig::new(
             0,
@@ -590,13 +589,13 @@ fn write_to_never_rewrites_an_existing_inode() {
 
     std::fs::remove_file(&out_path).unwrap();
     std::fs::hard_link(&link_path, &out_path).unwrap();
-    let mut streaming = PmtilesWriter::new_streaming(config(), spill.path(), &out_path).unwrap();
+    let mut streaming = PmtilesWriter::new_streaming(config(), &out_path).unwrap();
     streaming.add_tile(0, 0, 0, &tile).unwrap();
     streaming.write_to(&out_path).unwrap();
     assert_eq!(std::fs::read(&link_path).unwrap(), old);
     assert_ne!(std::fs::read(&out_path).unwrap(), old);
 
-    let mut abandoned = PmtilesWriter::new_streaming(config(), spill.path(), &out_path).unwrap();
+    let mut abandoned = PmtilesWriter::new_streaming(config(), &out_path).unwrap();
     abandoned.add_tile(0, 0, 0, &tile).unwrap();
     drop(abandoned);
     let mut names: Vec<_> = std::fs::read_dir(dir.path())
@@ -644,8 +643,7 @@ fn write_to_streaming_matches_in_memory() {
 
     // Streaming writer
     let stream_path = dir.path().join("stream.pmtiles");
-    let mut stream_writer =
-        PmtilesWriter::new_streaming(make_config(), dir.path(), &stream_path).unwrap();
+    let mut stream_writer = PmtilesWriter::new_streaming(make_config(), &stream_path).unwrap();
     stream_writer.add_tile(0, 0, 0, &tile_a).unwrap();
     stream_writer.add_tile(1, 0, 0, &tile_b).unwrap();
     stream_writer.add_tile(1, 1, 0, &tile_c).unwrap();
@@ -1229,8 +1227,7 @@ fn dedup_checks_payload_bytes_before_reusing_an_offset() {
 
     for streaming in [false, true] {
         let mut writer = if streaming {
-            PmtilesWriter::new_streaming(config, dir.path(), &path)
-                .expect("create streaming writer")
+            PmtilesWriter::new_streaming(config, &path).expect("create streaming writer")
         } else {
             PmtilesWriter::new(config)
         };
@@ -1650,53 +1647,137 @@ fn serial_leaf_directories(entries: &[WireEntry], leaf_size: usize) -> (Vec<u8>,
     (root, leaf_blob)
 }
 
-fn memory_store(entries: &[WireEntry]) -> MemoryDirSpill {
-    let mut store = MemoryDirSpill::new();
-    for entry in entries {
-        store.append(*entry).unwrap();
+/// The layout rule stated over all entries at once: root-only when at most
+/// `MAX_ROOT_ENTRIES` entries compress to a fitting root, else fresh
+/// `leaf_size` chunks, doubled until the root fits. Returns the settled leaf
+/// size alongside the bytes.
+fn expected_layout(entries: &[WireEntry], start: usize) -> (Vec<u8>, Vec<u8>, usize) {
+    if entries.len() <= MAX_ROOT_ENTRIES {
+        let root = gzip_compress(&encode_directory(entries).unwrap()).unwrap();
+        if root.len() <= MAX_ROOT_BYTES {
+            return (root, Vec::new(), 0);
+        }
     }
-    store.flush().unwrap();
-    store
+    let mut leaf_size = start;
+    loop {
+        let (root, leaves) = serial_leaf_directories(entries, leaf_size);
+        if root.len() <= MAX_ROOT_BYTES {
+            return (root, leaves, leaf_size);
+        }
+        leaf_size *= 2;
+    }
 }
 
-#[test]
-fn parallel_leaf_directories_match_the_serial_build() {
-    // More than one LEAF_BATCH of leaves, with a short last leaf, so batch
-    // boundaries and the final partial batch are both exercised.
-    let leaf_size = 64;
-    let count = leaf_size * (LEAF_BATCH * 2 + 3) + 17;
+fn directory_layout(entries: &[WireEntry], leaf_size: usize) -> (Vec<u8>, Vec<u8>, u64) {
+    let mut directory = Directory::with_leaf_size(leaf_size);
+    for entry in entries {
+        directory.append(*entry).unwrap();
+    }
+    directory.finish().unwrap()
+}
+
+fn assert_matches_serial(count: usize, leaf_size: usize) -> usize {
     let entries = irregular_entries(count);
-    let mut store = memory_store(&entries);
-    let parallel = build_leaf_directories(&mut store, count, leaf_size).unwrap();
-    assert_eq!(parallel, serial_leaf_directories(&entries, leaf_size));
+    let (root, leaves, num_entries) = directory_layout(&entries, leaf_size);
+    assert_eq!(num_entries, count as u64);
+    let (expected_root, expected_leaves, settled) = expected_layout(&entries, leaf_size);
+    assert_eq!(root, expected_root, "root bytes, {count} entries");
+    assert_eq!(leaves, expected_leaves, "leaf bytes, {count} entries");
+    settled
 }
 
 #[test]
-fn layout_retry_matches_the_serial_build_at_the_fitting_leaf_size() {
+fn streamed_leaves_match_the_serial_build() {
+    // Around the root-only threshold, with full and short tail leaves.
+    for count in [
+        0,
+        1,
+        MAX_ROOT_ENTRIES,
+        MAX_ROOT_ENTRIES + 1,
+        LEAF_SIZE * 7,
+        LEAF_SIZE * 7 + 13,
+    ] {
+        assert_matches_serial(count, LEAF_SIZE);
+    }
+    // Many leaves through the compressor thread, short last leaf.
+    assert_matches_serial(64 * 301 + 17, 64);
+}
+
+#[test]
+fn root_retry_merges_to_the_serial_build_at_the_fitting_leaf_size() {
     // 16,000 irregular entries overflow a root-only directory (see
     // oversized_root_demotes_to_leaf_directories); starting the leaf fanout
-    // at 1 gives the first leaf root one entry per tile, which overflows the
-    // same way, so the layout must double the leaf size at least once and
-    // still equal the serial build at the size it settled on.
-    const START: usize = 1;
-    let count = 16_000;
-    let entries = irregular_entries(count);
-    let mut store = memory_store(&entries);
-    let (root, leaves, num_entries) = layout_directories_from(&mut store, START).unwrap();
-    assert_eq!(num_entries, count as u64);
-    let mut leaf_size = START;
-    let (mut expected_root, mut expected_leaves) = serial_leaf_directories(&entries, leaf_size);
-    while expected_root.len() > MAX_ROOT_BYTES {
-        leaf_size *= 2;
-        (expected_root, expected_leaves) = serial_leaf_directories(&entries, leaf_size);
+    // at 1 gives a leaf root with one entry per tile, which overflows the
+    // same way, so the layout must merge leaves at least once.
+    let settled = assert_matches_serial(16_000, 1);
+    assert!(settled > 1, "the fixture must force at least one retry");
+    // Past the root-only threshold, so the leaves come from the compressor
+    // thread; 20,001 leaves is odd, and later rounds pair a short tail.
+    let settled = assert_matches_serial(20_001, 1);
+    assert!(settled > 1, "the fixture must force at least one retry");
+}
+
+#[test]
+fn merging_pairs_a_full_leaf_with_a_short_tail() {
+    // Seven entries at leaf size 2: leaves of 2, 2, 2, 1; merging pairs the
+    // third full leaf with the short tail.
+    let entries = irregular_entries(7);
+    let mut leaves = LeafSet::default();
+    for chunk in entries.chunks(2) {
+        leaves.push(chunk).unwrap();
     }
-    assert!(
-        leaf_size > START,
-        "the fixture must force at least one retry"
-    );
-    assert!(
-        !leaves.is_empty(),
-        "the fixture must settle on leaf directories"
-    );
-    assert_eq!((root, leaves), (expected_root, expected_leaves));
+    let merged = leaves.merge_pairs().unwrap();
+    let (expected_root, expected_leaves) = serial_leaf_directories(&entries, 4);
+    assert_eq!(merged.root().unwrap(), expected_root);
+    assert_eq!(merged.blob, expected_leaves);
+    // An odd leaf count carries the last leaf over unchanged.
+    let entries = irregular_entries(6);
+    let mut leaves = LeafSet::default();
+    for chunk in entries.chunks(2) {
+        leaves.push(chunk).unwrap();
+    }
+    let merged = leaves.merge_pairs().unwrap();
+    assert_eq!(merged.blob, serial_leaf_directories(&entries, 4).1);
+}
+
+#[test]
+fn compressor_errors_reach_the_writer_and_poison_the_directory() {
+    // Non-increasing tile ids make the worker's encode fail.
+    let entry = irregular_entries(1)[0];
+    let mut worker = LeafWorker::spawn().unwrap();
+    // The send may land before the worker fails; the join reports it.
+    drop(worker.send(vec![entry, entry]));
+    assert!(worker.join().is_err());
+
+    // Through the directory: the bad leaf fails at a later send or at
+    // finish, never publishes, and the failure sticks.
+    let mut bad = Directory::with_leaf_size(2);
+    for entry in irregular_entries(MAX_ROOT_ENTRIES + 1) {
+        bad.append(entry).unwrap();
+    }
+    assert!(bad.worker.is_some());
+    bad.pending.push(entry);
+    bad.pending.push(entry);
+    assert!(bad.finish().is_err());
+    assert!(bad.append(entry).is_err());
+    assert!(bad.finish().is_err());
+}
+
+#[test]
+fn directory_refuses_a_second_finish_and_drops_with_queued_leaves() {
+    let entries = irregular_entries(MAX_ROOT_ENTRIES + 3 * 64);
+    let mut finished = Directory::with_leaf_size(64);
+    for entry in &entries {
+        finished.append(*entry).unwrap();
+    }
+    finished.finish().unwrap();
+    assert!(finished.finish().is_err());
+    assert!(finished.append(entries[0]).is_err());
+
+    // Dropping with leaves still queued closes the queue and joins.
+    let mut abandoned = Directory::with_leaf_size(1);
+    for entry in &entries {
+        abandoned.append(*entry).unwrap();
+    }
+    drop(abandoned);
 }

@@ -1190,6 +1190,15 @@ Same host and spelling as the section above; one iteration per row.
 
 - `3295854` parallel leaf directories: the window from the dedup counters
   to the directory counters fell from 9.1 s (`938a987b`) to 2.8 s.
+- Leaf directories compressed during assembly (2026-11-29, plantasjen,
+  landed after `3f8607b`): the raw directory-entry spill and its reread
+  at close are gone, with identical directory bytes. Not yet measured at
+  planet, where the spill was ~1.4 GB and the close window 2.8 s. On
+  denmark locations (230,494 entries) the window fell 11.6 -> 9.0 ms and
+  `pmtiles_write_wait_ns` 12.1 -> 9.2 ms, with wall unchanged (7628 ms
+  `91dc84a9` vs 7647 ms `c6d499eb`, inside noise); the 500K-tile
+  pmtiles-writer bench's best writer pass went 143.0 -> 139.5 ms
+  (`521d0f36` vs `693d864a`), also inside its run-to-run spread.
 - Allocator: wall is par across all three arms, so the system allocator
   stays (`crates/cli/src/main.rs` records the ruling). The arms split by
   phase - jemalloc 21 s faster in assemble, 17 s slower in phase12 with

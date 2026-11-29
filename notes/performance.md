@@ -635,20 +635,6 @@ column order, feature order, id handling, polygon grouping and encoder profile.
 Polygon structure now arrives from typed geometry, so no winding
 reclassification remains in generation.
 
-## PERF-019 - Directory entries are spilled raw and replayed at close
-
-Partial writer rewrite, medium, strongest at very large tile counts.
-Reported by the encode-write hunter.
-
-The streaming writer spills each completed run as a 24-byte entry; finalize
-rereads them, chunks, encodes and compresses leaves (already parallel and
-batched) and accumulates all compressed leaves in one `leaf_blob`. 50 million
-entries means 1.2 GB written and 1.2 GB read before encoding. Accumulate
-entries into leaf-sized blocks during assembly, compress completed leaves into
-a spool with root summaries, append at finalize; if the root overflows its
-reserve, compact adjacent leaves deterministically. Risks: root-size
-handling, changed leaf boundaries, codec work competing during assembly.
-
 ---
 
 # Matching and emission

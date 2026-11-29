@@ -328,7 +328,6 @@ pub(in crate::pipeline) struct AssembleSpec<'a> {
     zooms: crate::tiling::ZoomRange,
     chunk_compression: sort::ChunkCompression,
     output_path: &'a std::path::Path,
-    tmp_dir: &'a std::path::Path,
     in_memory: bool,
     role: ArchiveRole<'a>,
 }
@@ -388,7 +387,6 @@ impl<'a> AssembleSpec<'a> {
             zooms: config.window,
             chunk_compression: config.compress_sort_chunks,
             output_path: &config.output_path,
-            tmp_dir: &config.tmp_dir,
             in_memory: config.in_memory,
             role: ArchiveRole::Tileset {
                 contract: &config.contract,
@@ -409,7 +407,6 @@ impl<'a> AssembleSpec<'a> {
     pub(in crate::pipeline) fn ocean_artifact(
         key: crate::ocean::OceanArtifactKey,
         output_path: &'a std::path::Path,
-        tmp_dir: &'a std::path::Path,
     ) -> Result<Self, PipelineError> {
         super::validate_compression_level(key.compression_level)?;
         let (first, last) = (
@@ -431,7 +428,6 @@ impl<'a> AssembleSpec<'a> {
                 .expect("the artifact zoom contract is a profile range"),
             chunk_compression: sort::ChunkCompression::None,
             output_path,
-            tmp_dir,
             in_memory: false,
             role: ArchiveRole::OceanArtifact { key },
         })
@@ -486,7 +482,7 @@ pub(in crate::pipeline) fn phase_assemble_with_ocean(
     let mut pmtiles = if spec.in_memory {
         PmtilesWriter::new(pmtiles_config)
     } else {
-        PmtilesWriter::new_streaming(pmtiles_config, spec.tmp_dir, spec.output_path)?
+        PmtilesWriter::new_streaming(pmtiles_config, spec.output_path)?
     };
     pmtiles.set_dedup_cap(resources.dedup_cap);
     let (tile_format, tile_compression) = spec.tile.writer();
