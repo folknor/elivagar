@@ -1126,13 +1126,14 @@ depends on how much of the relation tail labels occupy.
 
 # Small local changes
 
-## PERF-043 - Node worker allocates a tag vector per tagged node
+## PERF-044 - Way and relation paths allocate a tag vector per element
 
-Local, unmeasured. `NodeWorker::handle` (`phase12/nodes.rs`) collects every
-tagged node's tags into a fresh `Vec<(&str, &str)>` before matching, one heap
-allocation per tagged node, including the majority that match no rule. The
-slices borrow the block, so a worker-held buffer needs a lifetime-erasing
-reuse scheme, or matching could run over the tag iterator directly.
+Local, unmeasured. `phase12/ways.rs` (`tags_ref`, before
+`process_planned_way_into`) and `pipeline/relations.rs` collect each
+element's tags into a fresh `Vec<(&str, &str)>` before matching. The node
+worker now reuses a per-block scratch passed into its handler (the pairs
+borrow the block, so a block-scoped `Vec` needs no lifetime erasure); the
+same shape applies here if the per-element allocation shows in a profile.
 
 ## PERF-037 - Node cache swaps 2 KiB entries by value
 

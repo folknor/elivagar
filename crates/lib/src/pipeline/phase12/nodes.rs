@@ -218,6 +218,7 @@ impl NodeWorker {
             // (input outside the distinct-id contract). Distinct-id input
             // gets the same stored coordinates, extent and features in
             // either order.
+            let mut tag_buf = Vec::new();
             for element in block.elements_skip_metadata() {
                 if self.failure.is_some() {
                     break;
@@ -228,12 +229,14 @@ impl NodeWorker {
                         node.decimicro_lat(),
                         node.decimicro_lon(),
                         node.tags_checked(),
+                        &mut tag_buf,
                     ),
                     Element::Node(node) => self.handle(
                         node.id(),
                         node.decimicro_lat(),
                         node.decimicro_lon(),
                         node.tags_checked(),
+                        &mut tag_buf,
                     ),
                     // The block was routed by its group labels, which name
                     // only each group's first element (see `routed_kind`).
@@ -254,12 +257,17 @@ impl NodeWorker {
 
     /// One node, dense or not: `Node` and `DenseNode` are distinct pbfhogg
     /// types with no shared trait, so the caller hands over the fields.
-    fn handle<'a>(
+    ///
+    /// `tag_buf` is the caller's per-block scratch: its pairs borrow the
+    /// block, so it cannot outlive it, but it spares a tagged node its own
+    /// allocation whenever its tags fit the capacity an earlier node left.
+    fn handle<'block>(
         &mut self,
         id: i64,
         lat_e7: i32,
         lon_e7: i32,
-        tags: impl Iterator<Item = pbfhogg::Result<(&'a str, &'a str)>>,
+        tags: impl Iterator<Item = pbfhogg::Result<(&'block str, &'block str)>>,
+        tag_buf: &mut Vec<(&'block str, &'block str)>,
     ) -> Result<(), PipelineError> {
         self.node_count += 1;
         if let Some(ns) = self.node_store.as_mut() {
@@ -267,11 +275,16 @@ impl NodeWorker {
         }
         self.extent.include(lat_e7, lon_e7);
 
-        // Collecting an empty iterator does not allocate.
-        let tags_vec: Vec<_> = tags.collect::<pbfhogg::Result<_>>().map_err(|e| {
-            PipelineError::input(format!("invalid tags on PBF node {id}")).with_cause(e)
-        })?;
-        if tags_vec.is_empty() {
+        // Resolve every tag before matching anything: a bad tag after a valid
+        // one fails the node with nothing emitted. A valid prefix may stay in
+        // the scratch on error; the next node clears it first.
+        tag_buf.clear();
+        for tag in tags {
+            tag_buf.push(tag.map_err(|e| {
+                PipelineError::input(format!("invalid tags on PBF node {id}")).with_cause(e)
+            })?);
+        }
+        if tag_buf.is_empty() {
             return Ok(());
         }
         // Records go straight into the worker's arena. An emit error can
@@ -283,7 +296,7 @@ impl NodeWorker {
             id as u64,
             lat_e7,
             lon_e7,
-            &tags_vec,
+            tag_buf,
             self.window,
             &mut self.sink,
             &mut self.point,
@@ -347,10 +360,10 @@ mod tests {
         let Some(Element::DenseNode(dense)) = elements.next() else {
             panic!("expected a dense node");
         };
-        for result in [
-            worker.handle(node.id(), 0, 0, node.tags_checked()),
-            worker.handle(dense.id(), 0, 0, dense.tags_checked()),
-        ] {
+        let mut tag_buf = Vec::new();
+        let plain = worker.handle(node.id(), 0, 0, node.tags_checked(), &mut tag_buf);
+        let dense = worker.handle(dense.id(), 0, 0, dense.tags_checked(), &mut tag_buf);
+        for result in [plain, dense] {
             let err = result.expect_err("partial tags must fail the run");
             assert_eq!(err.kind(), crate::ErrorKind::InputRefused);
             assert!(err.to_string().contains("invalid tags on PBF node"));
