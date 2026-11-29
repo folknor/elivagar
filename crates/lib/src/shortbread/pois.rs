@@ -1,9 +1,10 @@
 //! Point of interest tag matching for the Shortbread schema.
 //!
-//! Value lists such as `AMENITY_VALUES` are searched with linear `.contains()`
-//! after the element's relevant tag key is found. Profiling found tag matching
-//! was a small part of the run. The lists fit in L1 cache, and hits are rare
-//! enough that binary search or a perfect hash would save little.
+//! One decision, [`poi_category`], says whether an element is a POI and of
+//! which category; the POI layer builds its attributes from that category,
+//! and the address layer asks the same decision (through
+//! [`would_match_poi`]) without building any. Value lists are searched with
+//! linear `.contains()` after the element's key is found.
 //!
 //! The lists are not Shortbread 1.0's. They hold values the schema lacks
 //! (`amenity=parking`, `charging_station`, `fuel` and others; charging
@@ -17,7 +18,7 @@ use super::attrs::{
     Attr, BoolKey, IntKey, StrKey, attr_bool, attr_dyn, attr_int, attr_str, name_attrs,
 };
 use super::osm_value;
-use super::tags::Tags;
+use super::tags::{Key, Tags, k};
 use super::types::{Hits, Layer, LayerMatch, OsmGeomType};
 use smallvec::{SmallVec, smallvec};
 
@@ -25,18 +26,15 @@ use smallvec::{SmallVec, smallvec};
 // Entry points (called from shortbread dispatch)
 // ---------------------------------------------------------------------------
 
-/// Returns true if the tags would match a POI (used by address layer to exclude POI elements).
-/// Uses the same matching logic as `pois_match` - only specific values are considered POIs,
-/// not bare key presence. It builds and discards the category attributes; a
-/// separate predicate would be a second copy of every rule below, kept in
-/// step by hand, to save an allocation on the rare element that has a POI
-/// key at all.
+/// Whether the tags make a POI, which excludes the element from the address
+/// layer. Only listed values count, not bare key presence.
 pub(crate) fn would_match_poi(tags: &Tags<'_>) -> bool {
-    pois_match(tags).is_some()
+    poi_category(tags).is_some()
 }
 
 pub(super) fn match_pois(tags: &Tags<'_>, geom: OsmGeomType, out: &mut Hits) {
-    if let Some(mut attrs) = pois_match(tags) {
+    if let Some(category) = poi_category(tags) {
+        let mut attrs = category_attrs(category, tags);
         attrs.extend(pois_common_attrs(tags));
         out.push(LayerMatch {
             layer: Layer::Pois,
@@ -55,142 +53,160 @@ pub(super) fn match_pois(tags: &Tags<'_>, geom: OsmGeomType, out: &mut Hits) {
 fn pois_common_attrs(tags: &Tags<'_>) -> SmallVec<[Attr; 8]> {
     let mut attrs = SmallVec::new();
     attrs.extend(name_attrs(tags));
-    if let Some(v) = tags.get("addr:housename") {
+    if let Some(v) = tags.get(k!("addr:housename")) {
         attrs.push(attr_dyn(StrKey::Housename, v));
     }
-    if let Some(v) = tags.get("addr:housenumber") {
+    if let Some(v) = tags.get(k!("addr:housenumber")) {
         attrs.push(attr_dyn(StrKey::Housenumber, v));
     }
     attrs
 }
 
 // ---------------------------------------------------------------------------
-// Tag matching
+// The category decision
 // ---------------------------------------------------------------------------
 
-/// Match POI tags. Returns the base attrs (the category key) if matched.
-fn pois_match(tags: &Tags<'_>) -> Option<SmallVec<[Attr; 8]>> {
-    if let Some(attrs) = pois_match_amenity(tags) {
-        return Some(attrs);
+/// What made an element a POI, carrying the matched tag value.
+#[derive(Clone, Copy)]
+enum PoiCategory<'a> {
+    Amenity(&'a str),
+    Emergency(&'a str),
+    EmergencyAccessPoint(&'a str),
+    Historic(&'a str),
+    Leisure(&'a str),
+    ManMade(&'a str),
+    /// `natural` peak or volcano.
+    Natural(&'a str),
+    /// `mountain_pass=yes`.
+    Pass,
+    /// `office=diplomatic`.
+    Diplomatic,
+    Shop(&'a str),
+    Tourism(&'a str),
+}
+
+/// The first category in priority order. Listed keys read their first
+/// occurrence; `mountain_pass=yes` and `office=diplomatic` match any.
+fn poi_category<'a>(tags: &Tags<'a>) -> Option<PoiCategory<'a>> {
+    use PoiCategory::*;
+    if let Some(v) = listed(tags, k!("amenity"), AMENITY_VALUES) {
+        return Some(Amenity(v));
     }
-    if let Some(attrs) = pois_match_emergency(tags) {
-        return Some(attrs);
+    if let Some(v) = listed(tags, k!("emergency"), EMERGENCY_VALUES) {
+        return Some(Emergency(v));
     }
-    if let Some(v) = tags.get("highway")
+    if let Some(v) = tags.get(k!("highway"))
         && v == "emergency_access_point"
     {
-        return Some(smallvec![attr_dyn(StrKey::Highway, v)]);
+        return Some(EmergencyAccessPoint(v));
     }
-    if let Some(attrs) = pois_match_historic(tags) {
-        return Some(attrs);
+    if let Some(v) = listed(tags, k!("historic"), HISTORIC_VALUES) {
+        return Some(Historic(v));
     }
-    if let Some(attrs) = pois_match_leisure(tags) {
-        return Some(attrs);
+    if let Some(v) = listed(tags, k!("leisure"), LEISURE_VALUES) {
+        return Some(Leisure(v));
     }
-    if let Some(attrs) = pois_match_man_made(tags) {
-        return Some(attrs);
+    if let Some(v) = listed(tags, k!("man_made"), MAN_MADE_VALUES) {
+        return Some(ManMade(v));
     }
-    if let Some(attrs) = pois_match_natural(tags) {
-        return Some(attrs);
+    if let Some(v) = tags.get(k!("natural"))
+        && (v == "peak" || v == "volcano")
+    {
+        return Some(Natural(v));
     }
-    if tags.has_value("office", "diplomatic") {
-        return Some(smallvec![attr_str(StrKey::Office, "diplomatic")]);
+    if tags.has_value(k!("mountain_pass"), "yes") {
+        return Some(Pass);
     }
-    if let Some(attrs) = pois_match_shop(tags) {
-        return Some(attrs);
+    if tags.has_value(k!("office"), "diplomatic") {
+        return Some(Diplomatic);
     }
-    if let Some(attrs) = pois_match_tourism(tags) {
-        return Some(attrs);
+    if let Some(v) = listed(tags, k!("shop"), SHOP_VALUES) {
+        return Some(Shop(v));
+    }
+    if let Some(v) = listed(tags, k!("tourism"), TOURISM_VALUES) {
+        return Some(Tourism(v));
     }
     None
 }
 
-#[allow(clippy::too_many_lines)]
-fn pois_match_amenity(tags: &Tags<'_>) -> Option<SmallVec<[Attr; 8]>> {
-    static AMENITY_VALUES: &[&str] = &[
-        "arts_centre",
-        "atm",
-        "bank",
-        "bar",
-        "bench",
-        "bicycle_parking",
-        "bicycle_rental",
-        "biergarten",
-        "bus_station",
-        "cafe",
-        "car_sharing",
-        "cinema",
-        "clinic",
-        "charging_station",
-        "college",
-        "community_centre",
-        "courthouse",
-        "dentist",
-        "doctors",
-        "drinking_water",
-        "embassy",
-        "fast_food",
-        "fire_station",
-        "fountain",
-        "fuel",
-        "hospital",
-        "hunting_stand",
-        "ice_cream",
-        "kindergarten",
-        "library",
-        "marketplace",
-        "nightclub",
-        "nursing_home",
-        "parking",
-        "pharmacy",
-        "place_of_worship",
-        "police",
-        "post_box",
-        "post_office",
-        "prison",
-        "pub",
-        "recycling",
-        "restaurant",
-        "school",
-        "shelter",
-        "swimming_pool",
-        "taxi",
-        "telephone",
-        "theatre",
-        "toilets",
-        "townhall",
-        "university",
-        "vending_machine",
-        "veterinary",
-        "waste_basket",
-    ];
-    let v = tags.get("amenity")?;
-    if !AMENITY_VALUES.contains(&v) {
-        return None;
+/// The key's first value, if it is one of `allowed`.
+fn listed<'a>(tags: &Tags<'a>, key: Key, allowed: &[&str]) -> Option<&'a str> {
+    tags.get(key).filter(|v| allowed.contains(v))
+}
+
+/// The category attribute, then the attributes the category adds.
+fn category_attrs(category: PoiCategory<'_>, tags: &Tags<'_>) -> SmallVec<[Attr; 8]> {
+    match category {
+        PoiCategory::Amenity(v) => {
+            let mut attrs = smallvec![attr_dyn(StrKey::Amenity, v)];
+            poi_amenity_special_attrs(tags, v, &mut attrs);
+            attrs
+        }
+        PoiCategory::Emergency(v) => smallvec![attr_dyn(StrKey::Emergency, v)],
+        PoiCategory::EmergencyAccessPoint(v) => smallvec![attr_dyn(StrKey::Highway, v)],
+        PoiCategory::Historic(v) => smallvec![attr_dyn(StrKey::Historic, v)],
+        PoiCategory::Leisure(v) => {
+            let mut attrs = smallvec![attr_dyn(StrKey::Leisure, v)];
+            // pitch and sports_centre get sport attr
+            if (v == "pitch" || v == "sports_centre")
+                && let Some(s) = tags.get(k!("sport"))
+            {
+                attrs.push(attr_dyn(StrKey::Sport, s));
+            }
+            attrs
+        }
+        PoiCategory::ManMade(v) => {
+            let mut attrs = smallvec![attr_dyn(StrKey::ManMade, v)];
+            if v == "tower"
+                && let Some(tt) = tags.get(k!("tower:type"))
+            {
+                attrs.push(attr_dyn(StrKey::TowerType, tt));
+            }
+            attrs
+        }
+        PoiCategory::Natural(v) => with_ele(attr_dyn(StrKey::Natural, v), tags),
+        PoiCategory::Pass => with_ele(attr_str(StrKey::Natural, "pass"), tags),
+        PoiCategory::Diplomatic => smallvec![attr_str(StrKey::Office, "diplomatic")],
+        PoiCategory::Shop(v) => smallvec![attr_dyn(StrKey::Shop, v)],
+        PoiCategory::Tourism(v) => {
+            let mut attrs = smallvec![attr_dyn(StrKey::Tourism, v)];
+            if v == "information"
+                && let Some(i) = tags.get(k!("information"))
+            {
+                attrs.push(attr_dyn(StrKey::Information, i));
+            }
+            attrs
+        }
     }
-    let mut attrs = smallvec![attr_dyn(StrKey::Amenity, v)];
-    // Special attrs per amenity type
-    poi_amenity_special_attrs(tags, v, &mut attrs);
-    Some(attrs)
+}
+
+fn with_ele(natural: Attr, tags: &Tags<'_>) -> SmallVec<[Attr; 8]> {
+    let mut attrs = smallvec![natural];
+    if let Some(ele) = tags.get(k!("ele"))
+        && let Some(meters) = parse_ele_meters(ele)
+    {
+        attrs.push(attr_int(IntKey::Ele, meters));
+    }
+    attrs
 }
 
 fn poi_amenity_special_attrs(tags: &Tags<'_>, amenity: &str, attrs: &mut SmallVec<[Attr; 8]>) {
     match amenity {
         "restaurant" | "fast_food" | "pub" | "bar" | "cafe" => {
-            if let Some(v) = tags.get("cuisine") {
+            if let Some(v) = tags.get(k!("cuisine")) {
                 attrs.push(attr_dyn(StrKey::Cuisine, v));
             }
         }
         "vending_machine" => {
-            if let Some(v) = tags.get("vending") {
+            if let Some(v) = tags.get(k!("vending")) {
                 attrs.push(attr_dyn(StrKey::Vending, v));
             }
         }
         "place_of_worship" => {
-            if let Some(v) = tags.get("religion") {
+            if let Some(v) = tags.get(k!("religion")) {
                 attrs.push(attr_dyn(StrKey::Religion, v));
             }
-            if let Some(v) = tags.get("denomination") {
+            if let Some(v) = tags.get(k!("denomination")) {
                 attrs.push(attr_dyn(StrKey::Denomination, v));
             }
         }
@@ -198,7 +214,7 @@ fn poi_amenity_special_attrs(tags: &Tags<'_>, amenity: &str, attrs: &mut SmallVe
             poi_recycling_attrs(tags, attrs);
         }
         "bank" => {
-            let has_atm = tags.has_value("atm", "yes");
+            let has_atm = tags.has_value(k!("atm"), "yes");
             attrs.push(attr_bool(BoolKey::Atm, has_atm));
         }
         _ => {}
@@ -206,103 +222,18 @@ fn poi_amenity_special_attrs(tags: &Tags<'_>, amenity: &str, attrs: &mut SmallVe
 }
 
 fn poi_recycling_attrs(tags: &Tags<'_>, attrs: &mut SmallVec<[Attr; 8]>) {
-    // Each attribute key is the OSM tag it reads.
-    for key in [
-        BoolKey::RecyclingGlassBottles,
-        BoolKey::RecyclingPaper,
-        BoolKey::RecyclingClothes,
-        BoolKey::RecyclingScrapMetal,
+    // Each attribute key is named after the OSM tag it reads.
+    for (key, tag) in [
+        (
+            BoolKey::RecyclingGlassBottles,
+            k!("recycling:glass_bottles"),
+        ),
+        (BoolKey::RecyclingPaper, k!("recycling:paper")),
+        (BoolKey::RecyclingClothes, k!("recycling:clothes")),
+        (BoolKey::RecyclingScrapMetal, k!("recycling:scrap_metal")),
     ] {
-        attrs.push(attr_bool(key, tags.has_value(key.name(), "yes")));
+        attrs.push(attr_bool(key, tags.has_value(tag, "yes")));
     }
-}
-
-/// Match a tag key against an allowed values list. Returns attrs with the
-/// matched value; the attribute key is the OSM tag it reads.
-fn match_tag_in_list(
-    tags: &Tags<'_>,
-    key: StrKey,
-    allowed: &[&str],
-) -> Option<SmallVec<[Attr; 8]>> {
-    let v = tags.get(key.name())?;
-    if !allowed.contains(&v) {
-        return None;
-    }
-    Some(smallvec![attr_dyn(key, v)])
-}
-
-fn pois_match_emergency(tags: &Tags<'_>) -> Option<SmallVec<[Attr; 8]>> {
-    static VALUES: &[&str] = &[
-        "defibrillator",
-        "fire_hydrant",
-        "phone",
-        "fire_extinguisher",
-        "fire_water_pond",
-        "water_tank",
-        "suction_point",
-    ];
-    match_tag_in_list(tags, StrKey::Emergency, VALUES)
-}
-
-fn pois_match_historic(tags: &Tags<'_>) -> Option<SmallVec<[Attr; 8]>> {
-    static VALUES: &[&str] = &[
-        "archaeological_site",
-        "battlefield",
-        "castle",
-        "fort",
-        "memorial",
-        "monument",
-        "ruins",
-        "wayside_cross",
-        "wayside_shrine",
-    ];
-    match_tag_in_list(tags, StrKey::Historic, VALUES)
-}
-
-fn pois_match_leisure(tags: &Tags<'_>) -> Option<SmallVec<[Attr; 8]>> {
-    static LEISURE_VALUES: &[&str] = &[
-        "dog_park",
-        "golf_course",
-        "ice_rink",
-        "miniature_golf",
-        "pitch",
-        "playground",
-        "sports_centre",
-    ];
-    let v = tags.get("leisure")?;
-    if !LEISURE_VALUES.contains(&v) {
-        return None;
-    }
-    let mut attrs = smallvec![attr_dyn(StrKey::Leisure, v)];
-    // pitch and sports_centre get sport attr
-    if (v == "pitch" || v == "sports_centre")
-        && let Some(s) = tags.get("sport")
-    {
-        attrs.push(attr_dyn(StrKey::Sport, s));
-    }
-    Some(attrs)
-}
-
-fn pois_match_man_made(tags: &Tags<'_>) -> Option<SmallVec<[Attr; 8]>> {
-    static MAN_MADE_VALUES: &[&str] = &[
-        "lighthouse",
-        "mast",
-        "tower",
-        "water_tower",
-        "water_well",
-        "windmill",
-    ];
-    let v = tags.get("man_made")?;
-    if !MAN_MADE_VALUES.contains(&v) {
-        return None;
-    }
-    let mut attrs = smallvec![attr_dyn(StrKey::ManMade, v)];
-    if v == "tower"
-        && let Some(tt) = tags.get("tower:type")
-    {
-        attrs.push(attr_dyn(StrKey::TowerType, tt));
-    }
-    Some(attrs)
 }
 
 fn parse_ele_meters(raw: &str) -> Option<i64> {
@@ -323,103 +254,166 @@ fn parse_ele_meters(raw: &str) -> Option<i64> {
     }
 }
 
-fn pois_match_natural(tags: &Tags<'_>) -> Option<SmallVec<[Attr; 8]>> {
-    if let Some(v) = tags.get("natural")
-        && (v == "peak" || v == "volcano")
-    {
-        let mut attrs = smallvec![attr_dyn(StrKey::Natural, v)];
-        if let Some(ele) = tags.get("ele")
-            && let Some(meters) = parse_ele_meters(ele)
-        {
-            attrs.push(attr_int(IntKey::Ele, meters));
-        }
-        return Some(attrs);
-    }
-    if tags.has_value("mountain_pass", "yes") {
-        let mut attrs = smallvec![attr_str(StrKey::Natural, "pass")];
-        if let Some(ele) = tags.get("ele")
-            && let Some(meters) = parse_ele_meters(ele)
-        {
-            attrs.push(attr_int(IntKey::Ele, meters));
-        }
-        return Some(attrs);
-    }
-    None
-}
+// ---------------------------------------------------------------------------
+// Value lists
+// ---------------------------------------------------------------------------
 
-fn pois_match_shop(tags: &Tags<'_>) -> Option<SmallVec<[Attr; 8]>> {
-    static VALUES: &[&str] = &[
-        "alcohol",
-        "bakery",
-        "beauty",
-        "beverages",
-        "bicycle",
-        "books",
-        "butcher",
-        "car",
-        "car_parts",
-        "car_repair",
-        "chemist",
-        "clothes",
-        "computer",
-        "confectionery",
-        "convenience",
-        "department_store",
-        "doityourself",
-        "electronics",
-        "florist",
-        "furniture",
-        "garden_centre",
-        "gift",
-        "greengrocer",
-        "hairdresser",
-        "hardware",
-        "jewelry",
-        "kiosk",
-        "laundry",
-        "mall",
-        "mobile_phone",
-        "optician",
-        "outdoor",
-        "pet",
-        "shoes",
-        "sports",
-        "stationery",
-        "supermarket",
-        "toys",
-    ];
-    match_tag_in_list(tags, StrKey::Shop, VALUES)
-}
+static AMENITY_VALUES: &[&str] = &[
+    "arts_centre",
+    "atm",
+    "bank",
+    "bar",
+    "bench",
+    "bicycle_parking",
+    "bicycle_rental",
+    "biergarten",
+    "bus_station",
+    "cafe",
+    "car_sharing",
+    "cinema",
+    "clinic",
+    "charging_station",
+    "college",
+    "community_centre",
+    "courthouse",
+    "dentist",
+    "doctors",
+    "drinking_water",
+    "embassy",
+    "fast_food",
+    "fire_station",
+    "fountain",
+    "fuel",
+    "hospital",
+    "hunting_stand",
+    "ice_cream",
+    "kindergarten",
+    "library",
+    "marketplace",
+    "nightclub",
+    "nursing_home",
+    "parking",
+    "pharmacy",
+    "place_of_worship",
+    "police",
+    "post_box",
+    "post_office",
+    "prison",
+    "pub",
+    "recycling",
+    "restaurant",
+    "school",
+    "shelter",
+    "swimming_pool",
+    "taxi",
+    "telephone",
+    "theatre",
+    "toilets",
+    "townhall",
+    "university",
+    "vending_machine",
+    "veterinary",
+    "waste_basket",
+];
 
-fn pois_match_tourism(tags: &Tags<'_>) -> Option<SmallVec<[Attr; 8]>> {
-    static TOURISM_VALUES: &[&str] = &[
-        "alpine_hut",
-        "artwork",
-        "attraction",
-        "camp_site",
-        "caravan_site",
-        "gallery",
-        "guest_house",
-        "hostel",
-        "hotel",
-        "information",
-        "motel",
-        "museum",
-        "picnic_site",
-        "viewpoint",
-    ];
-    let v = tags.get("tourism")?;
-    if !TOURISM_VALUES.contains(&v) {
-        return None;
-    }
-    let mut attrs = smallvec![attr_dyn(StrKey::Tourism, v)];
-    if v == "information"
-        && let Some(i) = tags.get("information")
-    {
-        attrs.push(attr_dyn(StrKey::Information, i));
-    }
-    Some(attrs)
-}
+static EMERGENCY_VALUES: &[&str] = &[
+    "defibrillator",
+    "fire_hydrant",
+    "phone",
+    "fire_extinguisher",
+    "fire_water_pond",
+    "water_tank",
+    "suction_point",
+];
+
+static HISTORIC_VALUES: &[&str] = &[
+    "archaeological_site",
+    "battlefield",
+    "castle",
+    "fort",
+    "memorial",
+    "monument",
+    "ruins",
+    "wayside_cross",
+    "wayside_shrine",
+];
+
+static LEISURE_VALUES: &[&str] = &[
+    "dog_park",
+    "golf_course",
+    "ice_rink",
+    "miniature_golf",
+    "pitch",
+    "playground",
+    "sports_centre",
+];
+
+static MAN_MADE_VALUES: &[&str] = &[
+    "lighthouse",
+    "mast",
+    "tower",
+    "water_tower",
+    "water_well",
+    "windmill",
+];
+
+static SHOP_VALUES: &[&str] = &[
+    "alcohol",
+    "bakery",
+    "beauty",
+    "beverages",
+    "bicycle",
+    "books",
+    "butcher",
+    "car",
+    "car_parts",
+    "car_repair",
+    "chemist",
+    "clothes",
+    "computer",
+    "confectionery",
+    "convenience",
+    "department_store",
+    "doityourself",
+    "electronics",
+    "florist",
+    "furniture",
+    "garden_centre",
+    "gift",
+    "greengrocer",
+    "hairdresser",
+    "hardware",
+    "jewelry",
+    "kiosk",
+    "laundry",
+    "mall",
+    "mobile_phone",
+    "optician",
+    "outdoor",
+    "pet",
+    "shoes",
+    "sports",
+    "stationery",
+    "supermarket",
+    "toys",
+];
+
+static TOURISM_VALUES: &[&str] = &[
+    "alpine_hut",
+    "artwork",
+    "attraction",
+    "camp_site",
+    "caravan_site",
+    "gallery",
+    "guest_house",
+    "hostel",
+    "hotel",
+    "information",
+    "motel",
+    "museum",
+    "picnic_site",
+    "viewpoint",
+];
 
 #[cfg(test)]
 mod tests {
@@ -429,7 +423,7 @@ mod tests {
 
     #[test]
     fn poi_dispatch_preserves_geometry_and_attribute_order() {
-        let tags = Tags(&[("name", "School"), ("amenity", "school")]);
+        let tags = Tags::new(&[("name", "School"), ("amenity", "school")]);
         for (geom, expected) in [
             (OsmGeomType::Node, GeomExpect::Point),
             (OsmGeomType::ClosedWay, GeomExpect::PolygonPointOnSurface),

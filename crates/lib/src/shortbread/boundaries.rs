@@ -1,7 +1,7 @@
 // Boundary line and label matching for the Shortbread schema.
 
 use super::attrs::{BoolKey, IntKey, attr_bool, attr_int, name_attrs};
-use super::tags::Tags;
+use super::tags::{Tags, k};
 pub(crate) use super::types::AdminLevel;
 use super::types::{AreaRule, GeomExpect, Hits, Layer, LayerMatch};
 use smallvec::smallvec;
@@ -48,24 +48,24 @@ impl BoundaryMeta {
     pub(crate) fn from_relation(tags: &Tags<'_>) -> Option<Self> {
         let meta = Self {
             min_admin_level: boundary_level(tags),
-            disputed: tags.has_value("boundary", "disputed"),
+            disputed: tags.has_value(k!("boundary"), "disputed"),
         };
         (meta.min_admin_level.is_some() || meta.disputed).then_some(meta)
     }
 }
 
 fn boundary_level(tags: &Tags<'_>) -> Option<AdminLevel> {
-    if !tags.has_value("boundary", "administrative") {
+    if !tags.has_value(k!("boundary"), "administrative") {
         return None;
     }
-    AdminLevel::parse(tags.get("admin_level")?)
+    AdminLevel::parse(tags.get(k!("admin_level"))?)
 }
 
 pub(crate) fn boundary_line(tags: &Tags<'_>, relation: Option<BoundaryMeta>) -> Option<LayerMatch> {
     let mut meta = relation.unwrap_or_default();
     meta.fold_relation(BoundaryMeta {
         min_admin_level: boundary_level(tags),
-        disputed: tags.has_value("disputed", "yes"),
+        disputed: tags.has_value(k!("disputed"), "yes"),
     });
     line_for(tags, meta)
 }
@@ -81,7 +81,7 @@ fn line_for(tags: &Tags<'_>, meta: BoundaryMeta) -> Option<LayerMatch> {
             attr_int(IntKey::AdminLevel, i64::from(level as u8)),
             attr_bool(
                 BoolKey::Maritime,
-                tags.has_value("maritime", "yes") || tags.has_value("natural", "coastline")
+                tags.has_value(k!("maritime"), "yes") || tags.has_value(k!("natural"), "coastline")
             ),
             attr_bool(BoolKey::Disputed, meta.disputed),
         ],
@@ -150,7 +150,7 @@ mod tests {
             ("256", None),
         ] {
             let pairs = [("boundary", "administrative"), ("admin_level", raw)];
-            let tags = Tags(&pairs);
+            let tags = Tags::new(&pairs);
             assert_eq!(boundary_level(&tags), expected);
             assert_eq!(
                 BoundaryMeta::from_relation(&tags).and_then(|m| m.min_admin_level),

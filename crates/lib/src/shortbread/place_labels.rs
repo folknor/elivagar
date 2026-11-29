@@ -1,7 +1,7 @@
 // Place label matching for the Shortbread schema.
 
 use super::attrs::{IntKey, attr_int, attr_kind, name_attrs};
-use super::tags::Tags;
+use super::tags::{Tags, k};
 use super::types::{GeomExpect, Hits, Layer, LayerMatch};
 use super::{has_name, parse_i64};
 use smallvec::smallvec;
@@ -30,7 +30,7 @@ pub(super) fn match_place_labels(tags: &Tags<'_>, out: &mut Hits) {
     if !has_name(tags) {
         return;
     }
-    let place = match tags.get("place") {
+    let place = match tags.get(k!("place")) {
         Some(v) => v,
         None => return,
     };
@@ -38,7 +38,7 @@ pub(super) fn match_place_labels(tags: &Tags<'_>, out: &mut Hits) {
         let mut attrs = smallvec![attr_kind(kind)];
         attrs.extend(name_attrs(tags));
         let population = tags
-            .get("population")
+            .get(k!("population"))
             .and_then(parse_i64)
             .unwrap_or(pop_default);
         attrs.push(attr_int(IntKey::Population, population));
@@ -60,8 +60,8 @@ fn place_label_info(tags: &Tags<'_>, place: &str) -> Option<(PlaceKind, u8, i64)
     // but neither Planetiler nor Tilemaker handle it - consistent gap across
     // all Shortbread implementations. Rarely used in practice (capital=yes
     // is the standard tagging for national capitals).
-    let is_capital = tags.has_value("capital", "yes");
-    let is_state_capital = tags.has_value("capital", "4");
+    let is_capital = tags.has_value(k!("capital"), "yes");
+    let is_state_capital = tags.has_value(k!("capital"), "4");
 
     // Shortbread 1.0 gives city, town, village and hamlet alike kind
     // `capital` with capital=yes and `state_capital` with capital=4, both
@@ -103,7 +103,8 @@ mod tests {
             ("hamlet", 50),
         ] {
             for (value, kind) in [("yes", PlaceKind::Capital), ("4", PlaceKind::StateCapital)] {
-                let tags = Tags(&[("place", place), ("capital", value)]);
+                let pairs = [("place", place), ("capital", value)];
+                let tags = Tags::new(&pairs);
                 assert_eq!(
                     place_label_info(&tags, place),
                     Some((kind, 4, population)),
@@ -111,7 +112,7 @@ mod tests {
                 );
             }
         }
-        let suburb = Tags(&[("place", "suburb"), ("capital", "4")]);
+        let suburb = Tags::new(&[("place", "suburb"), ("capital", "4")]);
         assert_eq!(
             place_label_info(&suburb, "suburb"),
             Some((PlaceKind::Suburb, 10, 1_000))

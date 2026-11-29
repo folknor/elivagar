@@ -13,7 +13,7 @@ fn finished_boundary_label(admin_level: &str, area_m2: f64) -> LayerMatch {
         ("name", "TestCountry"),
     ];
     shortbread::match_element(
-        &shortbread::Tags(&pairs),
+        &shortbread::Tags::new(&pairs),
         shortbread::OsmGeomType::ClosedWay,
         None,
     )
@@ -75,7 +75,7 @@ fn state_label_keeps_z5_below_the_minimum_area_threshold() {
 fn finishing_measures_area_only_for_area_rules() {
     let building = [("building", "yes")];
     let matches = shortbread::match_element(
-        &shortbread::Tags(&building),
+        &shortbread::Tags::new(&building),
         shortbread::OsmGeomType::ClosedWay,
         None,
     )
@@ -90,7 +90,7 @@ fn finishing_measures_area_only_for_area_rules() {
     let calls = std::cell::Cell::new(0);
     let label = [("boundary", "administrative"), ("admin_level", "2")];
     let _ = shortbread::match_element(
-        &shortbread::Tags(&label),
+        &shortbread::Tags::new(&label),
         shortbread::OsmGeomType::ClosedWay,
         None,
     )
@@ -253,7 +253,7 @@ fn relation_boundary_area_subtracts_holes_before_selecting_label_zoom() {
         ];
         let relation = PreparedRelation {
             osm_id: 42,
-            matches: shortbread::area_relation_matches(&shortbread::Tags(&tags))
+            matches: shortbread::area_relation_matches(&shortbread::Tags::new(&tags))
                 .expect("boundary matches"),
             member_ways,
         };

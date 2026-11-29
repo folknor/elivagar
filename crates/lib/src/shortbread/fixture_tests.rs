@@ -109,7 +109,7 @@ fn layer_matches(
     if !tags.iter().any(|(key, _)| *key == "name") {
         tags.push(("name", "Fixture label"));
     }
-    match_element(&Tags(&tags), geom, None)
+    match_element(&Tags::new(&tags), geom, None)
         .finish(|| area_m2)
         .into_iter()
         .filter(|hit| hit.layer == layer)
@@ -377,7 +377,7 @@ fn profile_covers_upstream_filters_and_zoom_overrides() {
 
 #[test]
 fn row_dispatch_preserves_hit_order_and_duplicate_value_policy() {
-    let tags = Tags(&[
+    let tags = Tags::new(&[
         ("natural", "unknown"),
         ("natural", "water"),
         ("natural", "cliff"),

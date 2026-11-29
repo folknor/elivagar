@@ -2,10 +2,10 @@
 // street_labels_points, streets_polygons_labels, bridges.
 
 use super::attrs::{
-    Attr, BoolKey, IntKey, StrKey, attr_bool, attr_dyn, attr_int, attr_kind, name_attrs,
+    Attr, BoolKey, IntKey, StrKey, attr_bool, attr_dyn, attr_int, attr_kind, attr_owned, name_attrs,
 };
 use super::matcher::{KindRow, first_tag_match, kind_rows};
-use super::tags::Tags;
+use super::tags::{Key, Tags, k};
 use super::types::{GeomExpect, Hits, Layer, LayerMatch};
 use super::{has_name, is_bridge, is_tunnel, layer_tag};
 use smallvec::{SmallVec, smallvec};
@@ -166,43 +166,85 @@ fn street_match(tags: &Tags<'_>) -> Option<(StreetKind, u8)> {
     use StreetKind::{Link, Road};
     let (kind, mut zoom) = first_tag_match(
         tags,
-        &[
-            ("highway", "motorway", (Road(C::Motorway), 5)),
-            ("highway", "trunk", (Road(C::Trunk), 6)),
-            // Shortbread 1.0 lists "Motorways and their links" at 5+ and
-            // "Trunk roads and their links" at 6+: every link class shares
-            // its parent's zoom. The `link` attribute itself only appears
-            // from z11, so below that a ramp reads as its parent road.
-            ("highway", "motorway_link", (Link(LinkClass::Motorway), 5)),
-            ("highway", "trunk_link", (Link(LinkClass::Trunk), 6)),
-            ("highway", "primary", (Road(C::Primary), 8)),
-            ("highway", "primary_link", (Link(LinkClass::Primary), 8)),
-            ("highway", "secondary", (Road(C::Secondary), 9)),
-            ("highway", "secondary_link", (Link(LinkClass::Secondary), 9)),
-            ("highway", "tertiary", (Road(C::Tertiary), 10)),
-            ("highway", "tertiary_link", (Link(LinkClass::Tertiary), 10)),
-            ("highway", "unclassified", (Road(C::Unclassified), 12)),
-            ("highway", "residential", (Road(C::Residential), 12)),
-            ("highway", "busway", (Road(C::Busway), 12)),
-            ("highway", "bus_guideway", (Road(C::BusGuideway), 12)),
-            ("highway", "living_street", (Road(C::LivingStreet), 13)),
-            ("highway", "service", (Road(C::Service), 13)),
-            ("highway", "pedestrian", (Road(C::Pedestrian), 13)),
-            ("highway", "track", (Road(C::Track), 13)),
-            ("highway", "footway", (Road(C::Footway), 13)),
-            ("highway", "steps", (Road(C::Steps), 13)),
-            ("highway", "path", (Road(C::Path), 13)),
-            ("highway", "cycleway", (Road(C::Cycleway), 13)),
-            ("aeroway", "runway", (Road(C::Runway), 11)),
-            ("aeroway", "taxiway", (Road(C::Taxiway), 13)),
-            ("railway", "rail", (Road(C::Rail), 10)),
-            ("railway", "narrow_gauge", (Road(C::NarrowGauge), 10)),
-            ("railway", "light_rail", (Road(C::LightRail), 10)),
-            ("railway", "subway", (Road(C::Subway), 10)),
-            ("railway", "tram", (Road(C::Tram), 10)),
-            ("railway", "funicular", (Road(C::Funicular), 10)),
-            ("railway", "monorail", (Road(C::Monorail), 10)),
-        ],
+        const {
+            &[
+                (Key::of("highway"), "motorway", (Road(C::Motorway), 5)),
+                (Key::of("highway"), "trunk", (Road(C::Trunk), 6)),
+                // Shortbread 1.0 lists "Motorways and their links" at 5+ and
+                // "Trunk roads and their links" at 6+: every link class shares
+                // its parent's zoom. The `link` attribute itself only appears
+                // from z11, so below that a ramp reads as its parent road.
+                (
+                    Key::of("highway"),
+                    "motorway_link",
+                    (Link(LinkClass::Motorway), 5),
+                ),
+                (
+                    Key::of("highway"),
+                    "trunk_link",
+                    (Link(LinkClass::Trunk), 6),
+                ),
+                (Key::of("highway"), "primary", (Road(C::Primary), 8)),
+                (
+                    Key::of("highway"),
+                    "primary_link",
+                    (Link(LinkClass::Primary), 8),
+                ),
+                (Key::of("highway"), "secondary", (Road(C::Secondary), 9)),
+                (
+                    Key::of("highway"),
+                    "secondary_link",
+                    (Link(LinkClass::Secondary), 9),
+                ),
+                (Key::of("highway"), "tertiary", (Road(C::Tertiary), 10)),
+                (
+                    Key::of("highway"),
+                    "tertiary_link",
+                    (Link(LinkClass::Tertiary), 10),
+                ),
+                (
+                    Key::of("highway"),
+                    "unclassified",
+                    (Road(C::Unclassified), 12),
+                ),
+                (
+                    Key::of("highway"),
+                    "residential",
+                    (Road(C::Residential), 12),
+                ),
+                (Key::of("highway"), "busway", (Road(C::Busway), 12)),
+                (
+                    Key::of("highway"),
+                    "bus_guideway",
+                    (Road(C::BusGuideway), 12),
+                ),
+                (
+                    Key::of("highway"),
+                    "living_street",
+                    (Road(C::LivingStreet), 13),
+                ),
+                (Key::of("highway"), "service", (Road(C::Service), 13)),
+                (Key::of("highway"), "pedestrian", (Road(C::Pedestrian), 13)),
+                (Key::of("highway"), "track", (Road(C::Track), 13)),
+                (Key::of("highway"), "footway", (Road(C::Footway), 13)),
+                (Key::of("highway"), "steps", (Road(C::Steps), 13)),
+                (Key::of("highway"), "path", (Road(C::Path), 13)),
+                (Key::of("highway"), "cycleway", (Road(C::Cycleway), 13)),
+                (Key::of("aeroway"), "runway", (Road(C::Runway), 11)),
+                (Key::of("aeroway"), "taxiway", (Road(C::Taxiway), 13)),
+                (Key::of("railway"), "rail", (Road(C::Rail), 10)),
+                (
+                    Key::of("railway"),
+                    "narrow_gauge",
+                    (Road(C::NarrowGauge), 10),
+                ),
+                (Key::of("railway"), "light_rail", (Road(C::LightRail), 10)),
+                (Key::of("railway"), "subway", (Road(C::Subway), 10)),
+                (Key::of("railway"), "tram", (Road(C::Tram), 10)),
+                (Key::of("railway"), "funicular", (Road(C::Funicular), 10)),
+                (Key::of("railway"), "monorail", (Road(C::Monorail), 10)),
+            ]
+        },
     )?;
     // Shortbread 1.0 for rail and narrow_gauge: "ways with service=* on
     // zoom level 10+, other ways on zoom level 8+". Mainline track, with
@@ -211,7 +253,7 @@ fn street_match(tags: &Tags<'_>) -> Option<(StreetKind, u8)> {
     // text and the Shortbread authors' Tilemaker profile do not, and the
     // text is followed.
     if matches!(kind, Road(C::Rail | C::NarrowGauge))
-        && tags.get("service").is_none_or(str::is_empty)
+        && tags.get(k!("service")).is_none_or(str::is_empty)
     {
         zoom = 8;
     }
@@ -226,6 +268,8 @@ pub(super) fn match_streets_line(tags: &Tags<'_>, out: &mut Hits) {
     let class = street.class();
     let is_link = street.is_link();
     let is_rail = class.is_rail();
+    let tunnel = is_tunnel(tags);
+    let bridge = is_bridge(tags);
     // kind: always emitted. Boolean attrs only when true (saves ~3-6 tags/feature).
     let mut attrs = smallvec![attr_kind(class)];
     if is_link {
@@ -234,15 +278,15 @@ pub(super) fn match_streets_line(tags: &Tags<'_>, out: &mut Hits) {
     if is_rail {
         attrs.push(attr_bool(BoolKey::Rail, true));
     }
-    if is_tunnel(tags) {
+    if tunnel {
         attrs.push(attr_bool(BoolKey::Tunnel, true).visible_from(STREET_FLAG_ATTRIBUTE_MIN_ZOOM));
     }
-    if is_bridge(tags) {
+    if bridge {
         attrs.push(attr_bool(BoolKey::Bridge, true).visible_from(STREET_FLAG_ATTRIBUTE_MIN_ZOOM));
     }
     // Oneway: only for non-railway, only when true
     if !is_rail {
-        let oneway_val = tags.get("oneway");
+        let oneway_val = tags.get(k!("oneway"));
         let is_oneway = matches!(
             oneway_val,
             Some("yes") | Some("1") | Some("true") | Some("-1")
@@ -256,27 +300,22 @@ pub(super) fn match_streets_line(tags: &Tags<'_>, out: &mut Hits) {
         }
     }
     // Optional string attrs
-    if let Some(v) = tags.get("tracktype") {
+    if let Some(v) = tags.get(k!("tracktype")) {
         attrs.push(attr_dyn(StrKey::Tracktype, v).visible_from(11));
     }
-    if let Some(v) = tags.get("surface") {
+    if let Some(v) = tags.get(k!("surface")) {
         attrs.push(attr_dyn(StrKey::Surface, v).visible_from(11));
     }
-    if let Some(v) = tags.get("service") {
+    if let Some(v) = tags.get(k!("service")) {
         attrs.push(attr_dyn(StrKey::Service, v).visible_from(11));
     }
-    if let Some(v) = tags.get("bicycle") {
+    if let Some(v) = tags.get(k!("bicycle")) {
         attrs.push(attr_dyn(StrKey::Bicycle, v).visible_from(14));
     }
-    if let Some(v) = tags.get("horse") {
+    if let Some(v) = tags.get(k!("horse")) {
         attrs.push(attr_dyn(StrKey::Horse, v).visible_from(14));
     }
-    let paint_rank = class.paint_rank(
-        layer_tag(tags.get("layer")),
-        is_link,
-        is_tunnel(tags),
-        is_bridge(tags),
-    );
+    let paint_rank = class.paint_rank(layer_tag(tags.get(k!("layer"))), is_link, tunnel, bridge);
     out.push(LayerMatch {
         layer: Layer::Streets,
         min_zoom,
@@ -293,24 +332,21 @@ pub(super) fn match_streets_line(tags: &Tags<'_>, out: &mut Hits) {
 pub(super) fn match_street_polygons(tags: &Tags<'_>, out: &mut Hits) {
     if let Some((class, min_zoom)) = street_polygon_match(tags) {
         let mut attrs = smallvec![attr_kind(class)];
-        if is_bridge(tags) {
+        let tunnel = is_tunnel(tags);
+        let bridge = is_bridge(tags);
+        if bridge {
             attrs.push(attr_bool(BoolKey::Bridge, true));
         }
-        if is_tunnel(tags) {
+        if tunnel {
             attrs.push(attr_bool(BoolKey::Tunnel, true));
         }
-        if let Some(v) = tags.get("service") {
+        if let Some(v) = tags.get(k!("service")) {
             attrs.push(attr_dyn(StrKey::Service, v));
         }
-        if let Some(v) = tags.get("surface") {
+        if let Some(v) = tags.get(k!("surface")) {
             attrs.push(attr_dyn(StrKey::Surface, v));
         }
-        let paint_rank = class.paint_rank(
-            layer_tag(tags.get("layer")),
-            false,
-            is_tunnel(tags),
-            is_bridge(tags),
-        );
+        let paint_rank = class.paint_rank(layer_tag(tags.get(k!("layer"))), false, tunnel, bridge);
         out.push(LayerMatch {
             layer: Layer::StreetPolygons,
             min_zoom,
@@ -324,12 +360,22 @@ pub(super) fn match_street_polygons(tags: &Tags<'_>, out: &mut Hits) {
 fn street_polygon_match(tags: &Tags<'_>) -> Option<(StreetClass, u8)> {
     first_tag_match(
         tags,
-        &[
-            ("area:aeroway", "runway", (StreetClass::Runway, 11)),
-            ("area:aeroway", "taxiway", (StreetClass::Taxiway, 13)),
-            ("highway", "pedestrian", (StreetClass::Pedestrian, 14)),
-            ("highway", "service", (StreetClass::Service, 14)),
-        ],
+        const {
+            &[
+                (Key::of("area:aeroway"), "runway", (StreetClass::Runway, 11)),
+                (
+                    Key::of("area:aeroway"),
+                    "taxiway",
+                    (StreetClass::Taxiway, 13),
+                ),
+                (
+                    Key::of("highway"),
+                    "pedestrian",
+                    (StreetClass::Pedestrian, 14),
+                ),
+                (Key::of("highway"), "service", (StreetClass::Service, 14)),
+            ]
+        },
     )
 }
 
@@ -338,7 +384,7 @@ fn street_polygon_match(tags: &Tags<'_>) -> Option<(StreetClass, u8)> {
 // ---------------------------------------------------------------------------
 
 pub(super) fn match_street_labels_line(tags: &Tags<'_>, out: &mut Hits) {
-    let has_ref = tags.has("ref");
+    let has_ref = tags.has(k!("ref"));
     if !has_name(tags) && !has_ref {
         return;
     }
@@ -349,7 +395,7 @@ pub(super) fn match_street_labels_line(tags: &Tags<'_>, out: &mut Hits) {
     let mut attrs = smallvec![kind.label_attr()];
     attrs.extend(name_attrs(tags));
     // ref: semicolons become newlines
-    if let Some(r) = tags.get("ref") {
+    if let Some(r) = tags.get(k!("ref")) {
         let replaced = r.replace(';', "\n");
         let ref_rows = replaced.lines().count();
         let ref_cols = replaced
@@ -357,7 +403,7 @@ pub(super) fn match_street_labels_line(tags: &Tags<'_>, out: &mut Hits) {
             .map(|s| s.chars().count())
             .max()
             .unwrap_or(0);
-        attrs.push(attr_dyn(StrKey::Ref, &replaced));
+        attrs.push(attr_owned(StrKey::Ref, replaced));
         #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
         {
             attrs.push(attr_int(IntKey::RefRows, ref_rows as i64));
@@ -381,43 +427,81 @@ fn street_label_kind_and_zoom(tags: &Tags<'_>) -> Option<(StreetKind, u8)> {
     use StreetKind::{Link, Road};
     first_tag_match(
         tags,
-        &[
-            ("highway", "motorway", (Road(C::Motorway), 10)),
-            ("highway", "trunk", (Road(C::Trunk), 12)),
-            ("highway", "primary", (Road(C::Primary), 12)),
-            ("highway", "secondary", (Road(C::Secondary), 13)),
-            ("highway", "tertiary", (Road(C::Tertiary), 13)),
-            ("highway", "motorway_link", (Link(LinkClass::Motorway), 13)),
-            ("highway", "trunk_link", (Link(LinkClass::Trunk), 13)),
-            ("highway", "primary_link", (Link(LinkClass::Primary), 13)),
-            (
-                "highway",
-                "secondary_link",
-                (Link(LinkClass::Secondary), 13),
-            ),
-            ("highway", "tertiary_link", (Link(LinkClass::Tertiary), 14)),
-            ("highway", "unclassified", (Road(C::Unclassified), 14)),
-            ("highway", "residential", (Road(C::Residential), 14)),
-            ("highway", "busway", (Road(C::Busway), 14)),
-            ("highway", "bus_guideway", (Road(C::BusGuideway), 14)),
-            ("highway", "living_street", (Road(C::LivingStreet), 14)),
-            ("highway", "service", (Road(C::Service), 14)),
-            ("highway", "pedestrian", (Road(C::Pedestrian), 14)),
-            ("highway", "track", (Road(C::Track), 14)),
-            ("highway", "footway", (Road(C::Footway), 14)),
-            ("highway", "steps", (Road(C::Steps), 14)),
-            ("highway", "path", (Road(C::Path), 14)),
-            ("highway", "cycleway", (Road(C::Cycleway), 14)),
-            ("aeroway", "runway", (Road(C::Runway), 11)),
-            ("aeroway", "taxiway", (Road(C::Taxiway), 13)),
-            ("railway", "rail", (Road(C::Rail), 10)),
-            ("railway", "narrow_gauge", (Road(C::NarrowGauge), 10)),
-            ("railway", "light_rail", (Road(C::LightRail), 10)),
-            ("railway", "subway", (Road(C::Subway), 10)),
-            ("railway", "tram", (Road(C::Tram), 10)),
-            ("railway", "funicular", (Road(C::Funicular), 10)),
-            ("railway", "monorail", (Road(C::Monorail), 10)),
-        ],
+        const {
+            &[
+                (Key::of("highway"), "motorway", (Road(C::Motorway), 10)),
+                (Key::of("highway"), "trunk", (Road(C::Trunk), 12)),
+                (Key::of("highway"), "primary", (Road(C::Primary), 12)),
+                (Key::of("highway"), "secondary", (Road(C::Secondary), 13)),
+                (Key::of("highway"), "tertiary", (Road(C::Tertiary), 13)),
+                (
+                    Key::of("highway"),
+                    "motorway_link",
+                    (Link(LinkClass::Motorway), 13),
+                ),
+                (
+                    Key::of("highway"),
+                    "trunk_link",
+                    (Link(LinkClass::Trunk), 13),
+                ),
+                (
+                    Key::of("highway"),
+                    "primary_link",
+                    (Link(LinkClass::Primary), 13),
+                ),
+                (
+                    Key::of("highway"),
+                    "secondary_link",
+                    (Link(LinkClass::Secondary), 13),
+                ),
+                (
+                    Key::of("highway"),
+                    "tertiary_link",
+                    (Link(LinkClass::Tertiary), 14),
+                ),
+                (
+                    Key::of("highway"),
+                    "unclassified",
+                    (Road(C::Unclassified), 14),
+                ),
+                (
+                    Key::of("highway"),
+                    "residential",
+                    (Road(C::Residential), 14),
+                ),
+                (Key::of("highway"), "busway", (Road(C::Busway), 14)),
+                (
+                    Key::of("highway"),
+                    "bus_guideway",
+                    (Road(C::BusGuideway), 14),
+                ),
+                (
+                    Key::of("highway"),
+                    "living_street",
+                    (Road(C::LivingStreet), 14),
+                ),
+                (Key::of("highway"), "service", (Road(C::Service), 14)),
+                (Key::of("highway"), "pedestrian", (Road(C::Pedestrian), 14)),
+                (Key::of("highway"), "track", (Road(C::Track), 14)),
+                (Key::of("highway"), "footway", (Road(C::Footway), 14)),
+                (Key::of("highway"), "steps", (Road(C::Steps), 14)),
+                (Key::of("highway"), "path", (Road(C::Path), 14)),
+                (Key::of("highway"), "cycleway", (Road(C::Cycleway), 14)),
+                (Key::of("aeroway"), "runway", (Road(C::Runway), 11)),
+                (Key::of("aeroway"), "taxiway", (Road(C::Taxiway), 13)),
+                (Key::of("railway"), "rail", (Road(C::Rail), 10)),
+                (
+                    Key::of("railway"),
+                    "narrow_gauge",
+                    (Road(C::NarrowGauge), 10),
+                ),
+                (Key::of("railway"), "light_rail", (Road(C::LightRail), 10)),
+                (Key::of("railway"), "subway", (Road(C::Subway), 10)),
+                (Key::of("railway"), "tram", (Road(C::Tram), 10)),
+                (Key::of("railway"), "funicular", (Road(C::Funicular), 10)),
+                (Key::of("railway"), "monorail", (Road(C::Monorail), 10)),
+            ]
+        },
     )
 }
 
@@ -439,7 +523,7 @@ pub(super) const STREET_LABEL_POINTS: &[KindRow] = kind_rows![(
 )];
 
 pub(super) fn append_junction_attrs(tags: &Tags<'_>, attrs: &mut SmallVec<[Attr; 8]>) {
-    if let Some(v) = tags.get("ref") {
+    if let Some(v) = tags.get(k!("ref")) {
         attrs.push(attr_dyn(StrKey::Ref, v));
     }
     attrs.extend(name_attrs(tags));

@@ -29,9 +29,9 @@ mod tests {
         let admin4 = [("boundary", "administrative"), ("admin_level", "4")];
         let admin2 = [("boundary", "administrative"), ("admin_level", "2")];
         let disputed = [("boundary", "disputed")];
-        fold_relation(&Tags(&admin4), [42], &mut out);
-        fold_relation(&Tags(&admin2), [42], &mut out);
-        fold_relation(&Tags(&disputed), [42], &mut out);
+        fold_relation(&Tags::new(&admin4), [42], &mut out);
+        fold_relation(&Tags::new(&admin2), [42], &mut out);
+        fold_relation(&Tags::new(&disputed), [42], &mut out);
         assert_eq!(
             out[&42],
             BoundaryMeta {
@@ -45,7 +45,7 @@ mod tests {
     fn ignores_unsupported_admin_levels() {
         let mut out = BoundaryWayMeta::default();
         let tags = [("boundary", "administrative"), ("admin_level", "6")];
-        fold_relation(&Tags(&tags), [42], &mut out);
+        fold_relation(&Tags::new(&tags), [42], &mut out);
         assert!(out.is_empty());
     }
 }

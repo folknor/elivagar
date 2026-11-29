@@ -169,7 +169,7 @@ fn polygon_point_strategies_follow_shortbread_fixture_geometry() {
 
 #[test]
 fn test_highway_motorway_matches_streets_z5() {
-    let tags = Tags(&[("highway", "motorway")]);
+    let tags = Tags::new(&[("highway", "motorway")]);
     let matches = match_element(&tags, OsmGeomType::OpenWay);
     let street = matches
         .iter()
@@ -186,7 +186,7 @@ fn test_highway_motorway_matches_streets_z5() {
 
 #[test]
 fn test_building_yes_matches_buildings_z14() {
-    let tags = Tags(&[("building", "yes")]);
+    let tags = Tags::new(&[("building", "yes")]);
     let matches = match_element(&tags, OsmGeomType::ClosedWay);
     let bldg = matches
         .iter()
@@ -198,7 +198,7 @@ fn test_building_yes_matches_buildings_z14() {
 
 #[test]
 fn test_building_no_does_not_match() {
-    let tags = Tags(&[("building", "no")]);
+    let tags = Tags::new(&[("building", "no")]);
     let matches = match_element(&tags, OsmGeomType::ClosedWay);
     let bldg = matches.iter().find(|m| m.layer == Layer::Buildings);
     assert!(bldg.is_none(), "building=no should not match Buildings");
@@ -206,7 +206,7 @@ fn test_building_no_does_not_match() {
 
 #[test]
 fn test_building_emits_height_level_attrs() {
-    let tags = Tags(&[
+    let tags = Tags::new(&[
         ("building", "yes"),
         ("height", "24.5"),
         ("min_height", "10 ft"),
@@ -250,7 +250,7 @@ fn test_building_emits_height_level_attrs() {
 
 #[test]
 fn test_building_ignores_unparseable_height_level_attrs() {
-    let tags = Tags(&[
+    let tags = Tags::new(&[
         ("building", "yes"),
         ("height", "unknown"),
         ("min_height", "NaN"),
@@ -269,7 +269,7 @@ fn test_building_ignores_unparseable_height_level_attrs() {
 
 #[test]
 fn test_building_parses_real_world_measurement_variants() {
-    let tags = Tags(&[
+    let tags = Tags::new(&[
         ("building", "yes"),
         ("height", "24,5 m"),
         ("min_height", "24 meters"),
@@ -321,7 +321,7 @@ fn test_shared_osm_value_parser_policies() {
 
 #[test]
 fn test_building_levels_policy_edges() {
-    let zero = Tags(&[("building", "yes"), ("building:levels", "0")]);
+    let zero = Tags::new(&[("building", "yes"), ("building:levels", "0")]);
     let zero_matches = match_element(&zero, OsmGeomType::ClosedWay);
     let zero_bldg = zero_matches
         .iter()
@@ -334,7 +334,7 @@ fn test_building_levels_policy_edges() {
         .expect("zero levels should be retained");
     assert_eq!(levels.1, AttrValue::Float(0.0));
 
-    let negative = Tags(&[("building", "yes"), ("building:levels", "-1")]);
+    let negative = Tags::new(&[("building", "yes"), ("building:levels", "-1")]);
     let negative_matches = match_element(&negative, OsmGeomType::ClosedWay);
     let negative_bldg = negative_matches
         .iter()
@@ -348,7 +348,7 @@ fn test_building_levels_policy_edges() {
         "negative levels should be rejected",
     );
 
-    let fractional = Tags(&[("building", "yes"), ("building:levels", "7.5")]);
+    let fractional = Tags::new(&[("building", "yes"), ("building:levels", "7.5")]);
     let fractional_matches = match_element(&fractional, OsmGeomType::ClosedWay);
     let fractional_bldg = fractional_matches
         .iter()
@@ -364,7 +364,7 @@ fn test_building_levels_policy_edges() {
 
 #[test]
 fn test_place_city_capital() {
-    let tags = Tags(&[
+    let tags = Tags::new(&[
         ("place", "city"),
         ("name", "Oslo"),
         ("capital", "yes"),
@@ -386,7 +386,7 @@ fn test_place_city_capital() {
 
 #[test]
 fn test_natural_wood_becomes_forest() {
-    let tags = Tags(&[("natural", "wood")]);
+    let tags = Tags::new(&[("natural", "wood")]);
     let matches = match_element(&tags, OsmGeomType::ClosedWay);
     let land = matches
         .iter()
@@ -459,7 +459,7 @@ fn all_layers_have_consistent_profile_and_vector_layer_descriptors() {
 
 #[test]
 fn test_water_polygon_natural_water() {
-    let tags = Tags(&[("natural", "water")]);
+    let tags = Tags::new(&[("natural", "water")]);
     let matches = match_element(&tags, OsmGeomType::ClosedWay);
     let water = matches
         .iter()
@@ -476,7 +476,7 @@ fn test_water_polygon_natural_water() {
 
 #[test]
 fn test_boundary_admin_level_2() {
-    let tags = Tags(&[
+    let tags = Tags::new(&[
         ("boundary", "administrative"),
         ("admin_level", "2"),
         ("maritime", "yes"),
@@ -497,7 +497,7 @@ fn test_boundary_admin_level_2() {
 
 #[test]
 fn test_streets_tunnel_bridge() {
-    let tags = Tags(&[
+    let tags = Tags::new(&[
         ("highway", "primary"),
         ("tunnel", "yes"),
         ("bridge", "viaduct"),
@@ -523,7 +523,7 @@ fn test_streets_tunnel_bridge() {
 
 #[test]
 fn test_street_link_stripped() {
-    let tags = Tags(&[("highway", "motorway_link")]);
+    let tags = Tags::new(&[("highway", "motorway_link")]);
     let matches = match_element(&tags, OsmGeomType::OpenWay);
     let street = matches
         .iter()
@@ -545,7 +545,7 @@ fn test_street_link_stripped() {
 
 #[test]
 fn test_ferry_with_motor_vehicle_no() {
-    let tags = Tags(&[
+    let tags = Tags::new(&[
         ("route", "ferry"),
         ("motor_vehicle", "no"),
         ("name", "Foot Ferry"),
@@ -560,7 +560,7 @@ fn test_ferry_with_motor_vehicle_no() {
 
 #[test]
 fn test_ferry_default_zoom() {
-    let tags = Tags(&[("route", "ferry"), ("name", "Car Ferry")]);
+    let tags = Tags::new(&[("route", "ferry"), ("name", "Car Ferry")]);
     let matches = match_element(&tags, OsmGeomType::OpenWay);
     let ferry = matches
         .iter()
@@ -571,7 +571,7 @@ fn test_ferry_default_zoom() {
 
 #[test]
 fn test_pois_restaurant_cuisine() {
-    let tags = Tags(&[
+    let tags = Tags::new(&[
         ("amenity", "restaurant"),
         ("name", "Pasta House"),
         ("cuisine", "italian"),
@@ -591,7 +591,7 @@ fn test_pois_restaurant_cuisine() {
 
 #[test]
 fn test_pois_ev_charging_station() {
-    let tags = Tags(&[
+    let tags = Tags::new(&[
         ("amenity", "charging_station"),
         ("name", "FastCharge"),
         ("addr:housenumber", "12"),
@@ -615,7 +615,7 @@ fn test_pois_ev_charging_station() {
 
 #[test]
 fn test_pois_ev_charging_station_closed_way_and_multipolygon() {
-    let tags = Tags(&[
+    let tags = Tags::new(&[
         ("amenity", "charging_station"),
         ("name", "Area Charger"),
         ("addr:housenumber", "7"),
@@ -648,7 +648,7 @@ fn test_pois_ev_charging_station_closed_way_and_multipolygon() {
 
 #[test]
 fn test_pois_ev_charging_station_rich_tag_matrix_is_stable() {
-    let tags = Tags(&[
+    let tags = Tags::new(&[
         ("amenity", "charging_station"),
         ("name", "FastCharge Downtown"),
         ("name:en", "FastCharge Downtown"),
@@ -693,7 +693,7 @@ fn test_pois_ev_charging_station_rich_tag_matrix_is_stable() {
 
 #[test]
 fn test_pois_peak_with_ele_meters() {
-    let tags = Tags(&[("natural", "peak"), ("name", "Peak One"), ("ele", "2469")]);
+    let tags = Tags::new(&[("natural", "peak"), ("name", "Peak One"), ("ele", "2469")]);
     let matches = match_element(&tags, OsmGeomType::Node);
     let poi = matches
         .iter()
@@ -715,7 +715,7 @@ fn test_pois_peak_with_ele_meters() {
 
 #[test]
 fn test_pois_peak_with_ele_feet_conversion() {
-    let tags = Tags(&[("natural", "peak"), ("ele", "3281 ft")]);
+    let tags = Tags::new(&[("natural", "peak"), ("ele", "3281 ft")]);
     let matches = match_element(&tags, OsmGeomType::Node);
     let poi = matches
         .iter()
@@ -742,7 +742,8 @@ fn test_pois_elevation_parser_format_coverage() {
         ("bad-value", None),
     ];
     for (raw, expected_ele) in cases {
-        let tags = Tags(&[("natural", "peak"), ("ele", raw)]);
+        let pairs = [("natural", "peak"), ("ele", raw)];
+        let tags = Tags::new(&pairs);
         let matches = match_element(&tags, OsmGeomType::Node);
         let poi = matches
             .iter()
@@ -763,7 +764,7 @@ fn test_pois_elevation_parser_format_coverage() {
 
 #[test]
 fn test_pois_volcano_and_mountain_pass_branches() {
-    let volcano_tags = Tags(&[("natural", "volcano"), ("ele", "2,500")]);
+    let volcano_tags = Tags::new(&[("natural", "volcano"), ("ele", "2,500")]);
     let volcano_matches = match_element(&volcano_tags, OsmGeomType::Node);
     let volcano = volcano_matches
         .iter()
@@ -782,7 +783,7 @@ fn test_pois_volcano_and_mountain_pass_branches() {
         .expect("volcano should have ele attr");
     assert_eq!(ele.1, AttrValue::Int(2500));
 
-    let pass_tags = Tags(&[("mountain_pass", "yes"), ("ele", "1500")]);
+    let pass_tags = Tags::new(&[("mountain_pass", "yes"), ("ele", "1500")]);
     let pass_matches = match_element(&pass_tags, OsmGeomType::Node);
     let pass = pass_matches
         .iter()
@@ -804,7 +805,7 @@ fn test_pois_volcano_and_mountain_pass_branches() {
 
 #[test]
 fn test_aerialway_cable_car() {
-    let tags = Tags(&[("aerialway", "cable_car")]);
+    let tags = Tags::new(&[("aerialway", "cable_car")]);
     let matches = match_element(&tags, OsmGeomType::OpenWay);
     let aerial = matches
         .iter()
@@ -821,7 +822,7 @@ fn test_aerialway_cable_car() {
 
 #[test]
 fn test_public_transport_aerodrome() {
-    let tags = Tags(&[
+    let tags = Tags::new(&[
         ("aeroway", "aerodrome"),
         ("name", "Oslo Airport"),
         ("iata", "OSL"),
@@ -842,7 +843,7 @@ fn test_public_transport_aerodrome() {
 
 #[test]
 fn test_address_excluded_by_poi() {
-    let tags = Tags(&[
+    let tags = Tags::new(&[
         ("amenity", "restaurant"),
         ("addr:housenumber", "42"),
         ("name", "Bistro"),
@@ -860,7 +861,7 @@ fn test_address_excluded_by_poi() {
 
 #[test]
 fn test_address_housenumber() {
-    let tags = Tags(&[("addr:housenumber", "12B")]);
+    let tags = Tags::new(&[("addr:housenumber", "12B")]);
     let matches = match_element(&tags, OsmGeomType::Node);
     let addr = matches
         .iter()
@@ -877,20 +878,50 @@ fn test_address_housenumber() {
 
 #[test]
 fn test_tags_helper() {
-    let tags = Tags(&[("highway", "motorway"), ("name", "E6")]);
-    assert_eq!(tags.get("highway"), Some("motorway"));
-    assert_eq!(tags.get("missing"), None);
-    assert!(tags.has("name"));
-    assert!(!tags.has("ref"));
-    assert!(tags.has_value("highway", "motorway"));
-    assert!(!tags.has_value("highway", "trunk"));
-    assert!(tags.has_any("highway", &["trunk", "motorway"]));
-    assert!(!tags.has_any("highway", &["trunk", "primary"]));
+    let tags = Tags::new(&[("highway", "motorway"), ("name", "E6")]);
+    assert_eq!(tags.get(k!("highway")), Some("motorway"));
+    assert_eq!(tags.get(k!("surface")), None);
+    assert!(tags.has(k!("name")));
+    assert!(!tags.has(k!("ref")));
+    assert!(tags.has_value(k!("highway"), "motorway"));
+    assert!(!tags.has_value(k!("highway"), "trunk"));
+    assert!(tags.has_any(k!("highway"), &["trunk", "motorway"]));
+    assert!(!tags.has_any(k!("highway"), &["trunk", "primary"]));
+}
+
+/// The index keeps the linear scan's semantics: first occurrence for `get`
+/// and `has`, any occurrence for `has_value` and `has_any`, present-empty
+/// distinct from absent, keys outside the vocabulary ignored, and the same
+/// answers for an element too long to index.
+#[test]
+fn indexed_tags_keep_first_and_any_occurrence_semantics() {
+    let mut pairs = vec![
+        ("source:geometry", "survey"),
+        ("highway", "steps"),
+        ("ref", ""),
+        ("highway", "primary"),
+        ("highway", "motorway"),
+        ("nam", "x"),
+        ("namee", "x"),
+    ];
+    let check = |tags: &Tags<'_>| {
+        assert_eq!(tags.get(k!("highway")), Some("steps"));
+        assert!(tags.has_value(k!("highway"), "motorway"));
+        assert!(tags.has_any(k!("highway"), &["trunk", "primary"]));
+        assert!(!tags.has_value(k!("highway"), "trunk"));
+        assert_eq!(tags.get(k!("ref")), Some(""));
+        assert!(tags.has(k!("ref")));
+        assert!(!tags.has(k!("name")));
+        assert!(!tags.has_value(k!("ref"), "x"));
+    };
+    check(&Tags::new(&pairs));
+    pairs.extend(std::iter::repeat_n(("fixme", "x"), 300));
+    check(&Tags::new(&pairs));
 }
 
 #[test]
 fn test_state_capital() {
-    let tags = Tags(&[("place", "city"), ("name", "Bergen"), ("capital", "4")]);
+    let tags = Tags::new(&[("place", "city"), ("name", "Bergen"), ("capital", "4")]);
     let matches = match_element(&tags, OsmGeomType::Node);
     let place = matches
         .iter()
@@ -906,7 +937,7 @@ fn test_state_capital() {
 
 #[test]
 fn test_sites_hospital() {
-    let tags = Tags(&[("amenity", "hospital")]);
+    let tags = Tags::new(&[("amenity", "hospital")]);
     let matches = match_element(&tags, OsmGeomType::ClosedWay);
     let site = matches
         .iter()
@@ -923,7 +954,7 @@ fn test_sites_hospital() {
 
 #[test]
 fn test_sites_matches_osm_sports_centre_and_emits_profile_kind() {
-    let osm_spelling = Tags(&[("leisure", "sports_centre")]);
+    let osm_spelling = Tags::new(&[("leisure", "sports_centre")]);
     let matches = match_element(&osm_spelling, OsmGeomType::ClosedWay);
     let site = matches
         .iter()
@@ -938,7 +969,7 @@ fn test_sites_matches_osm_sports_centre_and_emits_profile_kind() {
         AttrValue::Str(Cow::Borrowed("sports_center")),
     );
 
-    let fixture_spelling = Tags(&[("leisure", "sports_center")]);
+    let fixture_spelling = Tags::new(&[("leisure", "sports_center")]);
     let matches = match_element(&fixture_spelling, OsmGeomType::ClosedWay);
     assert!(
         matches.iter().all(|m| m.layer != Layer::Sites),
@@ -948,7 +979,7 @@ fn test_sites_matches_osm_sports_centre_and_emits_profile_kind() {
 
 #[test]
 fn test_street_polygon_labels_use_aeroway_key() {
-    let aeroway = Tags(&[("aeroway", "runway"), ("name", "Runway")]);
+    let aeroway = Tags::new(&[("aeroway", "runway"), ("name", "Runway")]);
     let matches = match_element(&aeroway, OsmGeomType::ClosedWay);
     assert!(
         matches
@@ -957,7 +988,7 @@ fn test_street_polygon_labels_use_aeroway_key() {
         "aeroway=runway with a name should get a polygon label",
     );
 
-    let area_aeroway = Tags(&[("area:aeroway", "runway"), ("name", "Runway")]);
+    let area_aeroway = Tags::new(&[("area:aeroway", "runway"), ("name", "Runway")]);
     let matches = match_element(&area_aeroway, OsmGeomType::ClosedWay);
     assert!(
         matches
@@ -969,7 +1000,7 @@ fn test_street_polygon_labels_use_aeroway_key() {
 
 #[test]
 fn test_dam_line() {
-    let tags = Tags(&[("waterway", "dam")]);
+    let tags = Tags::new(&[("waterway", "dam")]);
     let matches = match_element(&tags, OsmGeomType::OpenWay);
     let dam = matches
         .iter()
@@ -980,7 +1011,7 @@ fn test_dam_line() {
 
 #[test]
 fn test_bridge_polygon() {
-    let tags = Tags(&[("man_made", "bridge")]);
+    let tags = Tags::new(&[("man_made", "bridge")]);
     let matches = match_element(&tags, OsmGeomType::ClosedWay);
     let bridge = matches
         .iter()
@@ -997,7 +1028,7 @@ fn test_bridge_polygon() {
 
 #[test]
 fn test_oneway_reverse() {
-    let tags = Tags(&[("highway", "residential"), ("oneway", "-1")]);
+    let tags = Tags::new(&[("highway", "residential"), ("oneway", "-1")]);
     let matches = match_element(&tags, OsmGeomType::OpenWay);
     let street = matches
         .iter()
@@ -1019,7 +1050,7 @@ fn test_oneway_reverse() {
 
 #[test]
 fn test_place_population_default() {
-    let tags = Tags(&[("place", "hamlet"), ("name", "Tiny")]);
+    let tags = Tags::new(&[("place", "hamlet"), ("name", "Tiny")]);
     let matches = match_element(&tags, OsmGeomType::Node);
     let place = matches
         .iter()
@@ -1035,7 +1066,7 @@ fn test_place_population_default() {
 
 #[test]
 fn test_recycling_attrs() {
-    let tags = Tags(&[
+    let tags = Tags::new(&[
         ("amenity", "recycling"),
         ("recycling:glass_bottles", "yes"),
         ("recycling:paper", "yes"),
@@ -1061,7 +1092,7 @@ fn test_recycling_attrs() {
 
 #[test]
 fn test_street_ref_semicolons() {
-    let tags = Tags(&[
+    let tags = Tags::new(&[
         ("highway", "motorway"),
         ("ref", "E6;E18"),
         ("name", "Motorveien"),
@@ -1093,7 +1124,7 @@ fn test_street_ref_semicolons() {
 
 #[test]
 fn test_motorway_junction() {
-    let tags = Tags(&[
+    let tags = Tags::new(&[
         ("highway", "motorway_junction"),
         ("ref", "23"),
         ("name", "Exit 23"),
@@ -1383,7 +1414,7 @@ fn shortbread_spec_yaml() {
         };
         let geometry = input["geometry"].as_str().expect("input geometry");
         for &geom in input_geom_types(geometry) {
-            check_spec_matches(name, geom, &Tags(&tag_refs), outputs);
+            check_spec_matches(name, geom, &Tags::new(&tag_refs), outputs);
         }
     }
 }
@@ -1392,7 +1423,7 @@ fn shortbread_spec_yaml() {
 fn street_attributes_are_visible_at_their_declared_zoom_boundaries() {
     use AttrKey::{Bicycle, Bridge, Horse, Kind, Link, Oneway, OnewayReverse, Tunnel};
 
-    let tags = Tags(&[
+    let tags = Tags::new(&[
         ("highway", "primary_link"),
         ("tunnel", "yes"),
         ("bridge", "yes"),
@@ -1436,7 +1467,7 @@ fn street_attributes_are_visible_at_their_declared_zoom_boundaries() {
 fn test_b1_wetland_with_natural_tag() {
     // B1: natural=wetland + wetland=bog must match land layer as "bog".
     // Previously, the early-return on natural= blocked the wetland= check.
-    let tags = Tags(&[("natural", "wetland"), ("wetland", "bog")]);
+    let tags = Tags::new(&[("natural", "wetland"), ("wetland", "bog")]);
     let matches = match_element(&tags, OsmGeomType::ClosedWay);
     let land = matches
         .iter()
@@ -1455,7 +1486,8 @@ fn test_b1_wetland_with_natural_tag() {
 fn test_b1_all_wetland_subtypes() {
     // All 5 wetland subtypes should match when accompanied by natural=wetland.
     for subtype in &["bog", "marsh", "swamp", "string_bog", "wet_meadow"] {
-        let tags = Tags(&[("natural", "wetland"), ("wetland", subtype)]);
+        let pairs = [("natural", "wetland"), ("wetland", subtype)];
+        let tags = Tags::new(&pairs);
         let matches = match_element(&tags, OsmGeomType::ClosedWay);
         let land = matches.iter().find(|m| m.layer == Layer::Land);
         assert!(
@@ -1468,7 +1500,7 @@ fn test_b1_all_wetland_subtypes() {
 #[test]
 fn test_b2_maritime_no() {
     // B2: maritime=no must NOT set maritime=true on boundaries.
-    let tags = Tags(&[
+    let tags = Tags::new(&[
         ("boundary", "administrative"),
         ("admin_level", "2"),
         ("maritime", "no"),
@@ -1493,7 +1525,7 @@ fn test_b2_maritime_no() {
 #[test]
 fn test_b2_maritime_yes() {
     // Ensure maritime=yes still works.
-    let tags = Tags(&[
+    let tags = Tags::new(&[
         ("boundary", "administrative"),
         ("admin_level", "2"),
         ("maritime", "yes"),
@@ -1518,7 +1550,7 @@ fn test_b2_maritime_yes() {
 #[test]
 fn test_b5_multipolygon_address() {
     // B5: multipolygon relations with addr:housenumber should produce address features.
-    let tags = Tags(&[("building", "yes"), ("addr:housenumber", "7")]);
+    let tags = Tags::new(&[("building", "yes"), ("addr:housenumber", "7")]);
     let matches = match_element(&tags, OsmGeomType::MultiPolygon);
     let addr = matches.iter().find(|m| m.layer == Layer::Addresses);
     assert!(
@@ -1530,7 +1562,7 @@ fn test_b5_multipolygon_address() {
 #[test]
 fn test_b6_unrecognized_amenity_gets_address() {
     // B6: amenity=parking_entrance is not a POI - address should not be suppressed.
-    let tags = Tags(&[("amenity", "parking_entrance"), ("addr:housenumber", "5")]);
+    let tags = Tags::new(&[("amenity", "parking_entrance"), ("addr:housenumber", "5")]);
     let matches = match_element(&tags, OsmGeomType::Node);
     let addr = matches.iter().find(|m| m.layer == Layer::Addresses);
     assert!(
@@ -1544,7 +1576,7 @@ fn test_b6_unrecognized_amenity_gets_address() {
 #[test]
 fn test_b6_office_company_gets_address() {
     // B6: office=company is not a POI - address should not be suppressed.
-    let tags = Tags(&[("office", "company"), ("addr:housenumber", "10")]);
+    let tags = Tags::new(&[("office", "company"), ("addr:housenumber", "10")]);
     let matches = match_element(&tags, OsmGeomType::Node);
     let addr = matches.iter().find(|m| m.layer == Layer::Addresses);
     assert!(addr.is_some(), "office=company should not suppress address");
@@ -1553,7 +1585,7 @@ fn test_b6_office_company_gets_address() {
 #[test]
 fn test_b6_recognized_amenity_still_excludes_address() {
     // Ensure recognized POI values still suppress addresses.
-    let tags = Tags(&[("amenity", "restaurant"), ("addr:housenumber", "42")]);
+    let tags = Tags::new(&[("amenity", "restaurant"), ("addr:housenumber", "42")]);
     let matches = match_element(&tags, OsmGeomType::Node);
     let addr = matches.iter().find(|m| m.layer == Layer::Addresses);
     assert!(addr.is_none(), "restaurant should suppress address");
@@ -1565,7 +1597,7 @@ fn test_b6_recognized_amenity_still_excludes_address() {
 fn test_b7_land_fallthrough_multi_tag() {
     // B7: An element with an unrecognized landuse + recognized leisure should
     // fall through and match via leisure.
-    let tags = Tags(&[("landuse", "military"), ("leisure", "park")]);
+    let tags = Tags::new(&[("landuse", "military"), ("leisure", "park")]);
     let matches = match_element(&tags, OsmGeomType::ClosedWay);
     let land = matches
         .iter()
@@ -1583,7 +1615,7 @@ fn test_b7_land_fallthrough_multi_tag() {
 fn test_b7_water_fallthrough_multi_tag() {
     // B7: An element with an unrecognized natural + recognized waterway should
     // fall through and match via waterway.
-    let tags = Tags(&[("natural", "cliff"), ("waterway", "riverbank")]);
+    let tags = Tags::new(&[("natural", "cliff"), ("waterway", "riverbank")]);
     let matches = match_element(&tags, OsmGeomType::ClosedWay);
     let water = matches
         .iter()
@@ -1599,7 +1631,7 @@ fn test_b7_water_fallthrough_multi_tag() {
 
 #[test]
 fn test_land_line_cliff_matches() {
-    let tags = Tags(&[("natural", "cliff")]);
+    let tags = Tags::new(&[("natural", "cliff")]);
     let matches = match_element(&tags, OsmGeomType::OpenWay);
     let cliff = matches
         .iter()
@@ -1616,7 +1648,7 @@ fn test_land_line_cliff_matches() {
 
 #[test]
 fn test_land_line_cliff_matches_closed_way() {
-    let tags = Tags(&[("natural", "cliff")]);
+    let tags = Tags::new(&[("natural", "cliff")]);
     let matches = match_element(&tags, OsmGeomType::ClosedWay);
     let cliff = matches
         .iter()
@@ -1633,7 +1665,7 @@ fn test_land_line_cliff_matches_closed_way() {
 
 #[test]
 fn test_land_line_cliff_conflict_with_highway_keeps_both_matches() {
-    let tags = Tags(&[("natural", "cliff"), ("highway", "primary")]);
+    let tags = Tags::new(&[("natural", "cliff"), ("highway", "primary")]);
     let matches = match_element(&tags, OsmGeomType::OpenWay);
 
     let cliff = matches
@@ -1661,7 +1693,7 @@ fn test_land_line_cliff_conflict_with_highway_keeps_both_matches() {
 
 #[test]
 fn test_land_line_cliff_conflict_with_waterway_keeps_both_matches() {
-    let tags = Tags(&[("natural", "cliff"), ("waterway", "stream")]);
+    let tags = Tags::new(&[("natural", "cliff"), ("waterway", "stream")]);
     let matches = match_element(&tags, OsmGeomType::OpenWay);
 
     let cliff = matches
@@ -1716,7 +1748,7 @@ fn layer_tag_rank_orders_strata_and_defaults_malformed_values_to_zero() {
 
 #[test]
 fn water_lines_rank_by_the_layer_tag_and_their_labels_do_not() {
-    let tags = Tags(&[("waterway", "river"), ("name", "A"), ("layer", "-2")]);
+    let tags = Tags::new(&[("waterway", "river"), ("name", "A"), ("layer", "-2")]);
     let matches = match_element(&tags, OsmGeomType::OpenWay);
     let rank_of = |layer| {
         matches
@@ -1732,7 +1764,7 @@ fn water_lines_rank_by_the_layer_tag_and_their_labels_do_not() {
 #[test]
 fn streets_and_street_polygons_rank_by_the_street_z_order() {
     let rank = |tags: &[(&'static str, &'static str)], geom, layer| {
-        match_element(&Tags(tags), geom)
+        match_element(&Tags::new(tags), geom)
             .iter()
             .find(|m| m.layer == layer)
             .map(|m| m.paint_rank)
@@ -2022,7 +2054,7 @@ fn test_specific_tag_rows_fall_through_and_keep_priority() {
             if reverse {
                 pairs.reverse();
             }
-            let tags = Tags(&pairs);
+            let tags = Tags::new(&pairs);
             let matches = match_element(&tags, geom);
             let hits: Vec<_> = matches.iter().filter(|m| m.layer == layer).collect();
             assert_eq!(hits.len(), 1, "{pairs:?}: {layer:?}");
@@ -2043,7 +2075,7 @@ fn test_specific_tag_rows_fall_through_and_keep_priority() {
 
 #[test]
 fn test_unlisted_values_do_not_create_layer_matches() {
-    let tags = Tags(&[
+    let tags = Tags::new(&[
         ("aerialway", "unknown"),
         ("aeroway", "unknown"),
         ("area:aeroway", "unknown"),
@@ -2082,7 +2114,7 @@ fn closed_way_area_tag_picks_the_line_or_area_reading() {
     let layers = |extra: &[(&'static str, &'static str)]| {
         let mut pairs = vec![("highway", "pedestrian"), ("name", "Plaza")];
         pairs.extend_from_slice(extra);
-        let mut layers: Vec<_> = match_element(&Tags(&pairs), OsmGeomType::ClosedWay)
+        let mut layers: Vec<_> = match_element(&Tags::new(&pairs), OsmGeomType::ClosedWay)
             .iter()
             .map(|m| m.layer)
             .collect();
@@ -2107,13 +2139,13 @@ fn closed_way_area_tag_picks_the_line_or_area_reading() {
         [Layer::Streets, Layer::StreetLabels]
     );
     // Open ways and relations ignore the tag.
-    let open = Tags(&[("highway", "pedestrian"), ("area", "yes")]);
+    let open = Tags::new(&[("highway", "pedestrian"), ("area", "yes")]);
     assert!(
         match_element(&open, OsmGeomType::OpenWay)
             .iter()
             .any(|m| m.layer == Layer::Streets)
     );
-    let relation = Tags(&[("building", "yes"), ("area", "no")]);
+    let relation = Tags::new(&[("building", "yes"), ("area", "no")]);
     assert!(
         match_element(&relation, OsmGeomType::MultiPolygon)
             .iter()
@@ -2124,7 +2156,7 @@ fn closed_way_area_tag_picks_the_line_or_area_reading() {
 #[test]
 fn an_area_yes_boundary_member_keeps_only_its_relation_line() {
     use super::boundaries::{AdminLevel, BoundaryMeta};
-    let own = Tags(&[
+    let own = Tags::new(&[
         ("boundary", "administrative"),
         ("admin_level", "2"),
         ("area", "yes"),
@@ -2163,7 +2195,7 @@ fn an_area_yes_boundary_member_keeps_only_its_relation_line() {
 
 #[test]
 fn water_polygons_and_labels_carry_the_measured_way_area() {
-    let tags = Tags(&[("natural", "water"), ("name", "Lake")]);
+    let tags = Tags::new(&[("natural", "water"), ("name", "Lake")]);
     for geom in [OsmGeomType::ClosedWay, OsmGeomType::MultiPolygon] {
         let hits = super::match_element(&tags, geom, None).finish(|| 1234.5);
         for layer in [Layer::WaterPolygons, Layer::WaterPolygonsLabels] {

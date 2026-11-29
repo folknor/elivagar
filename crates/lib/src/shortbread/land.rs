@@ -3,7 +3,7 @@
 use super::attrs::{FloatKey, StrKey, attr_dyn, attr_float, attr_kind};
 use super::matcher::{KindRow, kind_rows};
 use super::osm_value;
-use super::tags::Tags;
+use super::tags::{Tags, k};
 use super::types::{GeomExpect, Hits, Layer, LayerMatch, OsmGeomType, RankAttributes, RankError};
 use smallvec::{SmallVec, smallvec};
 
@@ -147,7 +147,7 @@ pub(super) fn match_land(tags: &Tags<'_>, geom: OsmGeomType, out: &mut Hits) {
         out.push(land_layer_match(kind, GeomExpect::Polygon));
     }
     if matches!(geom, OsmGeomType::OpenWay | OsmGeomType::ClosedWay)
-        && tags.has_value("natural", "cliff")
+        && tags.has_value(k!("natural"), "cliff")
     {
         out.push(land_layer_match(LandKind::Cliff, GeomExpect::Line));
     }
@@ -161,27 +161,27 @@ pub(super) fn recover_paint_rank(attrs: &RankAttributes<'_>) -> Result<u8, RankE
 /// Tag precedence: amenity, landuse, leisure, natural, then wetland. The
 /// first key carrying a listed value wins.
 fn land_match(tags: &Tags<'_>) -> Option<LandKind> {
-    if let Some(v) = tags.get("amenity")
+    if let Some(v) = tags.get(k!("amenity"))
         && v == "grave_yard"
     {
         return Some(LandKind::GraveYard);
     }
-    if let Some(v) = tags.get("landuse")
+    if let Some(v) = tags.get(k!("landuse"))
         && let r @ Some(_) = land_match_landuse(v)
     {
         return r;
     }
-    if let Some(v) = tags.get("leisure")
+    if let Some(v) = tags.get(k!("leisure"))
         && let r @ Some(_) = land_match_leisure(v)
     {
         return r;
     }
-    if let Some(v) = tags.get("natural")
+    if let Some(v) = tags.get(k!("natural"))
         && let r @ Some(_) = land_match_natural(v)
     {
         return r;
     }
-    if let Some(v) = tags.get("wetland") {
+    if let Some(v) = tags.get(k!("wetland")) {
         return land_match_wetland(v);
     }
     None
@@ -294,17 +294,23 @@ pub(super) const SITES: &[KindRow] = kind_rows![
 // ---------------------------------------------------------------------------
 
 pub(super) fn match_buildings(tags: &Tags<'_>, out: &mut Hits) {
-    if let Some(v) = tags.get("building")
+    if let Some(v) = tags.get(k!("building"))
         && v != "no"
     {
         let mut attrs = SmallVec::new();
-        if let Some(height) = tags.get("height").and_then(osm_value::parse_length_m) {
+        if let Some(height) = tags.get(k!("height")).and_then(osm_value::parse_length_m) {
             attrs.push(attr_float(FloatKey::Height, height));
         }
-        if let Some(min_height) = tags.get("min_height").and_then(osm_value::parse_length_m) {
+        if let Some(min_height) = tags
+            .get(k!("min_height"))
+            .and_then(osm_value::parse_length_m)
+        {
             attrs.push(attr_float(FloatKey::MinHeight, min_height));
         }
-        if let Some(levels) = tags.get("building:levels").and_then(osm_value::parse_count) {
+        if let Some(levels) = tags
+            .get(k!("building:levels"))
+            .and_then(osm_value::parse_count)
+        {
             attrs.push(attr_float(FloatKey::BuildingLevels, levels));
         }
         out.push(LayerMatch {
@@ -334,16 +340,16 @@ pub(super) fn match_addresses(tags: &Tags<'_>, geom: OsmGeomType, out: &mut Hits
     if is_poi_element(tags) {
         return;
     }
-    let has_number = tags.has("addr:housenumber");
-    let has_housename = tags.has("addr:housename");
+    let has_number = tags.has(k!("addr:housenumber"));
+    let has_housename = tags.has(k!("addr:housename"));
     if !has_number && !has_housename {
         return;
     }
     let mut attrs = SmallVec::new();
-    if let Some(v) = tags.get("addr:housename") {
+    if let Some(v) = tags.get(k!("addr:housename")) {
         attrs.push(attr_dyn(StrKey::Housename, v));
     }
-    if let Some(v) = tags.get("addr:housenumber") {
+    if let Some(v) = tags.get(k!("addr:housenumber")) {
         attrs.push(attr_dyn(StrKey::Housenumber, v));
     }
     out.push(LayerMatch {

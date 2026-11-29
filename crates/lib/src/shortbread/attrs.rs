@@ -1,4 +1,4 @@
-use super::tags::Tags;
+use super::tags::{Tags, k};
 use smallvec::SmallVec;
 use std::borrow::Cow;
 
@@ -335,6 +335,11 @@ pub(crate) fn attr_dyn(key: StrKey, val: &str) -> Attr {
     attr(key, AttrValue::Str(Cow::Owned(val.to_string())))
 }
 
+/// A string attribute taking an already-owned transform of tag text.
+pub(crate) fn attr_owned(key: StrKey, val: String) -> Attr {
+    attr(key, AttrValue::Str(Cow::Owned(val)))
+}
+
 pub(crate) fn attr_int(key: IntKey, val: i64) -> Attr {
     attr(key, AttrValue::Int(val))
 }
@@ -349,17 +354,17 @@ pub(crate) fn attr_float(key: FloatKey, val: f64) -> Attr {
 
 pub(crate) fn name_attrs(tags: &Tags<'_>) -> SmallVec<[Attr; 8]> {
     let mut attrs = SmallVec::new();
-    if let Some(v) = tags.get("name")
+    if let Some(v) = tags.get(k!("name"))
         && !v.is_empty()
     {
         attrs.push(attr_dyn(StrKey::Name, v));
     }
-    if let Some(v) = tags.get("name:en")
+    if let Some(v) = tags.get(k!("name:en"))
         && !v.is_empty()
     {
         attrs.push(attr_dyn(StrKey::NameEn, v));
     }
-    if let Some(v) = tags.get("name:de")
+    if let Some(v) = tags.get(k!("name:de"))
         && !v.is_empty()
     {
         attrs.push(attr_dyn(StrKey::NameDe, v));
@@ -373,7 +378,7 @@ mod tests {
 
     #[test]
     fn names_keep_schema_order_and_skip_empty_values() {
-        let tags = Tags(&[("name:de", "Deutsch"), ("name:en", ""), ("name", "Local")]);
+        let tags = Tags::new(&[("name:de", "Deutsch"), ("name:en", ""), ("name", "Local")]);
         let attrs = name_attrs(&tags);
         let names: Vec<_> = attrs
             .iter()

@@ -587,59 +587,32 @@ the dedup rework (flattening the dedup index included), not here.
 
 # Matching and emission
 
-## PERF-020 - Shortbread matching rescans the tag list per layer and per row
+## PERF-020 - Shortbread matching still classifies tags per element, on the serial side
 
-Rewrite; the shortbread-matching hunter's first priority.
+Residue of a landed rewrite. `Tags` is now an indexed view over a closed
+compile-time `Key` vocabulary (one hashed classification per tag, O(1)
+lookups, duplicate keys falling back to the any-occurrence scan), row
+tables skip absent key runs, source-open ways match once as open ways, the
+POI category decision is shared by addresses and POIs, street flags are
+computed once, and `osm_value` length parsing no longer allocates in the
+common case. Measured on denmark locations, the landing against 9b136a3
+(fastest of 3): 7.1 s to 6.8 s wall, phase12 3.66 s to 3.47 s, phase12
+CPU down 7.5% (runs 939980a8, a59493b2); output raw-exact identical.
+Before it, a hotpath profile (4b13fbe8) put `match_way` at 12.1M calls,
+838 ns each, about 18% of way-worker thread time.
 
-`Tags` lookups are linear scans and `match_element` invokes each
-geometry-compatible layer independently. `street_match` has 31 ordered rows,
-each a separate `first_tag_match` scan, so an element with no street class
-answers 31 negative queries, and named or referenced elements hit another
-31-row label table; buildings and other non-street ways pay this too. Sites and
-public transport add nine-row searches. Water geometry and water labels
-classify the same tags separately; street attributes and paint rank recompute
-bridge and tunnel; `match_addresses` calls `would_match_poi`, which builds and
-discards category attributes before checking whether an address exists, and
-the POI layer then repeats classification; name lookups repeat across
-layers. Tagged nodes and ways collect a fresh `Vec<(&str, &str)>` before
-matching.
-
-Redesign. Per PBF block, a dictionary over string-table ids classifies
-referenced keys into a fixed Shortbread vocabulary and relevant values into
-tokens (unknown values keep their string-table reference); each element makes
-one pass over integer pairs accumulating presence and first-value refs,
-recognized predicates, precedence-ranked candidates, shared flags (bridge,
-tunnel, oneway) and dynamic-value refs; a compiled profile-specific decision
-program (direct code or static tables, not an interpreter) yields every
-output. pbfhogg already exposes `raw_tags()` for all element kinds and
-`string_table_entry`. Classify an id lazily when it is used in a relevant
-role; keep caches block- or worker-local. The strongest form runs on decode
-workers (PERF-008) so the raw-node owner and relation producer stop matching
-(PERF-004; tag matching and role validation are what remains on the
-relation tail's serial `par_bridge` side), and way processing gets classification facts before
-geometry work instead of probing closed then open matching and matching again
-(`process_planned_way_into`). Dense-node tags are walked at validation, again
-to locate slices and again through the iterator; removing all three needs a
-decoder change, not just the projection hook.
-
-Semantics to preserve. `get` takes a key's first occurrence while `has_value`
-and `has_any` look at any occurrence; row priority decides winners
-independent of tag order, and an unrecognized higher-priority value lets a
-later candidate win; street geometry and street labels have different
-precedence tables; present-empty, unknown and absent are distinct; outputs
-are a sequence (a closed way can emit a polygon and a cliff line in `Land`);
-closure stays decided by node identity with both source endpoints resolved
-(`process_planned_way_into`), never by coinciding coordinates. The backlog lists
-micro-tuning `match_element` as a non-target; this proposal is a structural
-replacement.
-
-Local steps (subsumed by the rewrite): one POI category decision shared by
-addresses and POIs (the strongest isolated fix); one lookup per key with
-direct value dispatch; allocation-free numeric parsing in `osm_value.rs`
-(`parse_length_m` lowercases into a `String`, decimal normalization allocates
-without commas; integer, count and length parsing differ deliberately);
-transform street refs once (`replace` then `attr_dyn` copies again; keep
-Unicode counts, newline and empty-ref behaviour).
+What remains is the block-level form. Key classification still runs per
+element over resolved strings; a per-PBF-block dictionary over string-table
+ids would classify each id once (pbfhogg exposes `raw_tags()` and
+`string_table_entry`; equal strings at two ids must classify identically
+and count as duplicate keys, and the checked walk must still reject invalid
+indices). The strongest form moves matching to decode workers (PERF-008), so
+the raw-node owner and the relation tail's serial `par_bridge` side stop
+matching (PERF-004). Way processing still matches a source-closed way as a
+ring before it knows it is one, and re-matches a source-closed non-ring.
+Dense-node tags are walked at validation, again to locate slices and again
+through the iterator; removing all three needs a decoder change. Attribute
+materialization is PERF-021.
 
 ## PERF-021 - Matches materialize owned attribute trees that emission re-serializes
 

@@ -316,7 +316,7 @@ pub(super) fn process_node(
     sink: &mut RecordSink,
     point: &mut PointEmitScratch,
 ) -> Result<u64, PipelineError> {
-    let tag_helper = Tags(tags);
+    let tag_helper = Tags::new(tags);
     let hits = shortbread::match_element(&tag_helper, OsmGeomType::Node, None);
     if hits.is_empty() {
         return Ok(0);

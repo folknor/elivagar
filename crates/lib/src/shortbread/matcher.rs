@@ -1,12 +1,12 @@
 use super::attrs::{Attr, attr_kind_id, name_attrs};
 use super::boundaries;
 use super::has_name;
-use super::tags::Tags;
+use super::tags::{Key, Tags, k};
 use super::types::{AreaRule, GeomExpect, Hits, Layer, LayerMatch, OsmGeomType};
 use crate::wire_format::KindId;
 use smallvec::{SmallVec, smallvec};
 
-type TagRow<T> = (&'static str, &'static str, T);
+pub(super) type TagRow<T> = (Key, &'static str, T);
 pub(super) type KindRow = TagRow<(KindId, Option<u8>)>;
 type MatchAttrs = SmallVec<[Attr; 8]>;
 /// Tags, the geometry type that selected the layer set, whether the element
@@ -16,7 +16,7 @@ type ElementMatcher = fn(&Tags<'_>, OsmGeomType, bool, Option<boundaries::Bounda
 
 macro_rules! kind_rows {
     ($(($key:literal, $value:literal, $kind:path $(, $zoom:literal)?)),+ $(,)?) => {
-        &[$(($key, $value, (($kind).kind_id(), kind_rows!(@zoom $($zoom)?)))),+]
+        &[$(($crate::shortbread::tags::Key::of($key), $value, (($kind).kind_id(), kind_rows!(@zoom $($zoom)?)))),+]
     };
     (@zoom $zoom:literal) => { Some($zoom) };
     (@zoom) => { None };
@@ -130,7 +130,7 @@ impl TagMatcher {
                 min_zoom: zoom.unwrap_or(layer.min_zoom()).max(layer.min_zoom()),
                 geom_expect,
                 paint_rank: if layer.ranks_by_layer_tag() {
-                    super::layer_tag_rank(tags.get("layer"))
+                    super::layer_tag_rank(tags.get(k!("layer")))
                 } else {
                     0
                 },
@@ -145,15 +145,27 @@ impl TagMatcher {
     }
 }
 
-/// The first listed pair present anywhere in the element's tags wins.
+/// The first listed pair present anywhere in the element's tags wins. A run
+/// of rows on a key the element lacks is skipped with one lookup, so a table
+/// costs one lookup per key run, not one per row, on an element it misses.
 pub(super) fn first_tag_match<T: Copy>(tags: &Tags<'_>, rows: &[TagRow<T>]) -> Option<T> {
-    rows.iter()
-        .find(|(key, value, _)| tags.has_value(key, value))
-        .map(|(_, _, result)| *result)
+    for group in rows.chunk_by(|a, b| a.0 == b.0) {
+        let key = group[0].0;
+        if !tags.has(key) {
+            continue;
+        }
+        if let Some((_, _, result)) = group
+            .iter()
+            .find(|(_, value, _)| tags.has_value(key, value))
+        {
+            return Some(*result);
+        }
+    }
+    None
 }
 
-/// The first tag for each key controls whether that key matches. Group equal
-/// keys so each of them requires only one scan of the element's tags.
+/// The first tag for each key controls whether that key matches: one lookup
+/// per run of rows on a key.
 fn first_value_match<T: Copy>(tags: &Tags<'_>, rows: &[TagRow<T>]) -> Option<T> {
     for group in rows.chunk_by(|a, b| a.0 == b.0) {
         let Some(value) = tags.get(group[0].0) else {

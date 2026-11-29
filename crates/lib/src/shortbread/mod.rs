@@ -121,6 +121,7 @@ pub(crate) use attrs::{
 };
 use matcher::{Matcher, Shape, TagMatcher};
 pub(crate) use tags::Tags;
+use tags::k;
 pub use types::Layer;
 pub(crate) use types::{
     GeomExpect, Hits, LayerMatch, OsmGeomType, PolygonPointStrategy, RankAttributes, RankError,
@@ -485,7 +486,7 @@ define_layers! {
         matcher = Matcher::Element(|tags, _, source_closed, boundary, out| {
             // The same first-occurrence lookup `match_way` applies, keyed to
             // source closure rather than ring-ness, as there.
-            let own_line = !(source_closed && tags.get("area") == Some("yes"));
+            let own_line = !(source_closed && tags.get(k!("area")) == Some("yes"));
             boundaries::match_boundaries_line(tags, boundary, own_line, out);
         }),
         paint_order = PaintOrder::Unordered,
@@ -682,7 +683,7 @@ const MULTIPOLYGON_LAYER_SET: ([Layer; LAYER_COUNT], usize) =
 
 /// Whether relation members can supply area geometry (including unmatched areas).
 pub(crate) fn is_area_relation(tags: &Tags<'_>) -> bool {
-    matches!(tags.get("type"), Some("multipolygon" | "boundary"))
+    matches!(tags.get(k!("type")), Some("multipolygon" | "boundary"))
 }
 
 /// The shared profile gate for storing and consuming area-relation member ways.
@@ -751,7 +752,7 @@ pub(crate) fn match_way(
     // Relations take their area reading from their type; only a way's own
     // `area` tag picks between its line and area readings.
     if source_closed {
-        out.apply_closed_way_area_tag(tags.get("area"));
+        out.apply_closed_way_area_tag(tags.get(k!("area")));
     }
     #[cfg(test)]
     out.check_matches(geom_type);
@@ -769,12 +770,12 @@ pub(crate) fn match_way(
 /// exhaustive here and leaves no gap for the profile to break a tie in, so
 /// culvert is deliberately not a tunnel.
 fn is_tunnel(tags: &Tags<'_>) -> bool {
-    tags.has_any("tunnel", &["yes", "building_passage"]) || tags.has_value("covered", "yes")
+    tags.has_any(k!("tunnel"), &["yes", "building_passage"]) || tags.has_value(k!("covered"), "yes")
 }
 
 fn is_bridge(tags: &Tags<'_>) -> bool {
     tags.has_any(
-        "bridge",
+        k!("bridge"),
         &[
             "yes",
             "viaduct",
@@ -789,7 +790,7 @@ fn is_bridge(tags: &Tags<'_>) -> bool {
 }
 
 fn has_name(tags: &Tags<'_>) -> bool {
-    tags.get("name").is_some_and(|v| !v.is_empty())
+    tags.get(k!("name")).is_some_and(|v| !v.is_empty())
 }
 
 // ---------------------------------------------------------------------------

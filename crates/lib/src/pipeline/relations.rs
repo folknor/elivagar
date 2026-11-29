@@ -76,7 +76,7 @@ pub(super) fn relation_job(
     missing_ref_stats: &MissingRefStatsAtomic,
 ) -> Result<Option<RelationJob>, PipelineError> {
     let tags = relation_tags(rel)?;
-    let tag_helper = Tags(&tags);
+    let tag_helper = Tags::new(&tags);
     let bad_role = |error| {
         PipelineError::input(format!("invalid member role on PBF relation {}", rel.id()))
             .with_cause(error)

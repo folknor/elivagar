@@ -551,7 +551,7 @@ fn process_planned_way_into<'block>(
     if tag_buf.is_empty() && !plan.is_member && !boundary_way_meta.contains_key(&way_id) {
         return Ok(0);
     }
-    let tag_helper = Tags(tag_buf.as_slice());
+    let tag_helper = Tags::new(tag_buf.as_slice());
     let boundary = boundary_way_meta.get(&way_id).copied();
     // Members are always resolved (a relation reads their geometry back), so the
     // both-geom pre-filter is only worth computing for non-members, where it
@@ -560,10 +560,20 @@ fn process_planned_way_into<'block>(
     // tags and the geometry type, so a probe's result is the match for its
     // type and is kept; the type the way actually has is decided below from
     // its node identity and resolved geometry, and a type the short-circuit left unprobed
-    // is matched then.
+    // is matched then. A way whose first and last refs differ can never be
+    // a ring (closure is node identity), so it is probed as an open way only.
+    // A way refused here never resolves its refs, so the missing-ref
+    // counters count only ways that could emit.
+    let source_closed = plan.node_refs.len() > 1 && plan.node_refs.first() == plan.node_refs.last();
     let mut closed_probe = None;
     let mut open_probe = None;
-    if !plan.is_member && boundary.is_none() {
+    if !plan.is_member && boundary.is_none() && !source_closed {
+        let open = shortbread::match_element(&tag_helper, OsmGeomType::OpenWay, None);
+        if open.is_empty() {
+            return Ok(0);
+        }
+        open_probe = Some(open);
+    } else if !plan.is_member && boundary.is_none() {
         let closed = shortbread::match_element(&tag_helper, OsmGeomType::ClosedWay, None);
         let possible_feature = if closed.is_empty() {
             let open = shortbread::match_element(&tag_helper, OsmGeomType::OpenWay, None);
@@ -666,7 +676,6 @@ fn process_planned_way_into<'block>(
     // first and last refs being one node (Planetiler's `isClosed`), so a
     // way too short to be a ring, or whose endpoints did not resolve, still
     // loses its lines to `area=yes`.
-    let source_closed = plan.node_refs.len() > 1 && plan.node_refs.first() == plan.node_refs.last();
     let line_closed = match (
         plan.node_refs.first(),
         plan.node_refs.last(),
@@ -853,7 +862,7 @@ mod boundary_synthesis_tests {
         meta: &BoundaryWayMeta,
     ) -> SmallVec<[shortbread::LayerMatch; 4]> {
         let mut matches = shortbread::match_element(
-            &Tags(way_tags),
+            &Tags::new(way_tags),
             OsmGeomType::OpenWay,
             meta.get(&42).copied(),
         )
@@ -888,12 +897,12 @@ mod boundary_synthesis_tests {
     fn shared_member_takes_min_admin_level() {
         let mut meta = BoundaryWayMeta::default();
         fold_relation(
-            &Tags(&[("boundary", "administrative"), ("admin_level", "2")]),
+            &Tags::new(&[("boundary", "administrative"), ("admin_level", "2")]),
             [42],
             &mut meta,
         );
         fold_relation(
-            &Tags(&[("boundary", "administrative"), ("admin_level", "4")]),
+            &Tags::new(&[("boundary", "administrative"), ("admin_level", "4")]),
             [42],
             &mut meta,
         );
@@ -908,7 +917,7 @@ mod boundary_synthesis_tests {
     fn untagged_member_synthesizes_match() {
         let mut meta = BoundaryWayMeta::default();
         fold_relation(
-            &Tags(&[("boundary", "administrative"), ("admin_level", "2")]),
+            &Tags::new(&[("boundary", "administrative"), ("admin_level", "2")]),
             [42],
             &mut meta,
         );
@@ -922,7 +931,7 @@ mod boundary_synthesis_tests {
     fn maritime_comes_from_way_own_tags() {
         let mut meta = BoundaryWayMeta::default();
         fold_relation(
-            &Tags(&[("boundary", "administrative"), ("admin_level", "2")]),
+            &Tags::new(&[("boundary", "administrative"), ("admin_level", "2")]),
             [42],
             &mut meta,
         );
@@ -939,11 +948,11 @@ mod boundary_synthesis_tests {
     fn independent_admin_and_disputed_parentage() {
         let mut meta = BoundaryWayMeta::default();
         fold_relation(
-            &Tags(&[("boundary", "administrative"), ("admin_level", "2")]),
+            &Tags::new(&[("boundary", "administrative"), ("admin_level", "2")]),
             [42],
             &mut meta,
         );
-        fold_relation(&Tags(&[("boundary", "disputed")]), [42], &mut meta);
+        fold_relation(&Tags::new(&[("boundary", "disputed")]), [42], &mut meta);
         let matches = synthesize(&[], &meta);
         assert_eq!(matches.len(), 1);
         assert_eq!(admin_level(&matches[0]), 2);
