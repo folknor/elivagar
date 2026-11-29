@@ -12,6 +12,7 @@ use crate::tiling::MAX_ZOOM;
 pub(crate) mod clip;
 pub(crate) mod cover;
 pub(crate) mod quantize;
+pub(crate) mod route;
 pub(crate) mod simplify;
 pub(crate) mod tile;
 
@@ -88,6 +89,8 @@ pub(crate) struct LineScratch {
     pub(crate) dp: simplify::DpScratch,
     pub(crate) piece: Vec<IntPoint>,
     pub(crate) tile: Vec<(i32, i32)>,
+    /// Sorted cell and segment incidences from `route::route`.
+    pub(crate) pairs: Vec<u64>,
 }
 
 #[cfg(test)]

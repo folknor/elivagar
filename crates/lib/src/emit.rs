@@ -7,14 +7,20 @@ use std::sync::atomic::Ordering;
 
 use crate::geometry::line::{
     LineScratch,
-    clip::for_each_piece,
+    clip::{for_each_piece, for_each_piece_of},
     cover::line_cover,
     quantize::quantize_line,
+    route::route,
     simplify::simplify,
     tile::{line_is_subpixel, localize_piece, localize_point},
 };
 use crate::geometry::multipolygon::{BasePins, BasePolygon, Component, WORLD_BASE};
-use crate::geometry::poly::frame::grid::CellRange;
+use crate::geometry::poly::IntPoint;
+use crate::geometry::poly::frame::grid::{Cell, CellRange};
+
+/// Line covers up to this many cells clip every segment against every cell;
+/// larger ones route segments to cells first. Both give identical output.
+const ROUTE_MIN_CELLS: u64 = 4;
 use crate::geometry::poly::frame::{Base, cell::RingCapError};
 use crate::geometry::poly::policy::{PolygonPolicy, Simplify, ZoomPolicy};
 use crate::geometry::poly::polygon::PinnedRings;
@@ -952,6 +958,7 @@ fn emit_line_feature(
         dp,
         piece,
         tile,
+        pairs,
     } = &mut scratch.geometry;
     // Whole-copy refusal is the policy even where the visible part fits:
     // keeping it would need the copy reduced before the i32 engine, with
@@ -1005,33 +1012,56 @@ fn emit_line_feature(
             continue;
         };
         encode_attrs_bytes(&mut scratch.attrs_buf, &m.attrs, z);
-        for cell in cover.cells() {
+        let mut emit_piece = |cell: Cell<MAX_ZOOM>, piece: &[IntPoint]| {
+            let ends = localize_piece(piece, cell, tile);
+            if tile.len() < 2 || (!skip_size_filter && z < MAX_ZOOM && line_is_subpixel(tile)) {
+                return;
+            }
+            scratch.tile_geom.clear();
+            if !scratch.tile_geom.push_line(tile.iter().copied(), ends) {
+                return;
+            }
+            push_sort_record(
+                TileId::at(z, cell.tx(), cell.ty()),
+                osm_id,
+                m.layer,
+                m.paint_rank,
+                scratch.tile_geom.view(),
+                &scratch.attrs_buf,
+                records,
+            );
+            count += 1;
+        };
+        // `segments` lists the segments that can meet the cell, ascending;
+        // `None` walks them all.
+        let mut clip_cell = |cell: Cell<MAX_ZOOM>, segments: Option<&[u64]>| {
             let rect = OSM_GRID.buffered_rect(cell);
-            let mut emit_piece = |piece: &[_]| {
-                let ends = localize_piece(piece, cell, tile);
-                if tile.len() < 2 || (!skip_size_filter && z < MAX_ZOOM && line_is_subpixel(tile)) {
-                    return;
-                }
-                scratch.tile_geom.clear();
-                if !scratch.tile_geom.push_line(tile.iter().copied(), ends) {
-                    return;
-                }
-                push_sort_record(
-                    TileId::at(z, cell.tx(), cell.ty()),
-                    osm_id,
-                    m.layer,
-                    m.paint_rank,
-                    scratch.tile_geom.view(),
-                    &scratch.attrs_buf,
-                    records,
-                );
-                count += 1;
-            };
             // Clipping is the identity on a line inside the buffered rect.
             if bbox.intersection(rect) == bbox {
-                emit_piece(&line.points);
+                emit_piece(cell, &line.points);
+            } else if let Some(segments) = segments {
+                #[allow(clippy::cast_possible_truncation)]
+                let indices = segments.iter().map(|&p| (p & 0xffff_ffff) as usize);
+                for_each_piece_of(&line.points, indices, rect, piece, |p| emit_piece(cell, p));
             } else {
-                for_each_piece(&line.points, rect, piece, emit_piece);
+                for_each_piece(&line.points, rect, piece, |p| emit_piece(cell, p));
+            }
+        };
+        // Small covers walk every cell; larger ones clip each cell against
+        // only the segments routed to it, with identical output. See
+        // `geometry/line/route.rs`.
+        if cover.count() > ROUTE_MIN_CELLS && route(&line.points, cover, z, pairs) {
+            let ((tx0, tx1), (ty0, _)) = cover.bounds();
+            let width = u64::from(tx1 - tx0 + 1);
+            for group in pairs.chunk_by(|a, b| a >> 32 == b >> 32) {
+                let index = group[0] >> 32;
+                #[allow(clippy::cast_possible_truncation)]
+                let cell = cover.cell(tx0 + (index % width) as u32, ty0 + (index / width) as u32);
+                clip_cell(cell, Some(group));
+            }
+        } else {
+            for cell in cover.cells() {
+                clip_cell(cell, None);
             }
         }
     }

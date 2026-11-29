@@ -220,7 +220,7 @@ Payoff. Up to about 9.4 s CPU on Norway.
 ## PERF-007 - Locations-on-ways blocks are walked and decoded several times
 
 Rewrite of the decoder-to-consumer path (medium value alone, more as the
-ingress to PERF-012/PERF-022). Reported by the phase12-actors,
+ingress to PERF-012). Reported by the phase12-actors,
 node-way-resolution and line-kernels hunters.
 
 Construction validates way arrays; injected-membership validation walks ways
@@ -699,29 +699,6 @@ the same if attribute order, types, visibility and string treatment are kept;
 a wire-format change needs a semantic tie-break. Area measurement in
 `Hits::finish` is already lazy and only boundary labels trigger it; replacing
 `area_sq_meters` changes `way_area`.
-
-## PERF-022 - Line clipping scans the whole line for every tile in its bbox
-
-Rewrite. Reported by the emission and line-kernels hunters.
-
-`emit_line_feature` (`emit.rs`) simplifies per zoom, enumerates every tile in
-the line's axis-aligned bbox and clips the whole line per tile; `clip.rs`
-(`geometry/line/clip.rs`) walks all segments for every tile. Roughly N x B
-for N vertices and B bbox tiles; a diagonal through an n x n range meets
-order n tiles but scans order n^2. Long boundaries, ferries and winding rivers
-are the bad cases; threads do not remove it.
-
-Redesign. Walk each simplified segment through the tile grid (with buffer)
-and append ordered segment references per touched tile; clip only those runs,
-with a segment-bounds hierarchy to accept or reject contiguous runs; interior
-runs stay borrowed spans. Work scales with segments, actual incidences and
-output vertices. Operate on each zoom's selected geometry with the original
-segment endpoints and today's integer intersection arithmetic; clipping
-first and simplifying pieces, or reclipping parent pieces, changes output.
-Keep the buffered-rect bypass. Preserve reentry boundaries, source order, `points_near`
-behaviour and per-piece subpixel filtering; buffer edges, corners and world
-edges need care. Today's candidate set is the inclusive buffered cover of the simplified
-base bbox (`line_cover`), so a router must reproduce exactly that set.
 
 ## PERF-023 - Douglas-Peucker reruns from source at every zoom and for every match
 

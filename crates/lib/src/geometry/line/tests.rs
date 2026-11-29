@@ -26,6 +26,73 @@ fn rect(x0: i32, y0: i32, x1: i32, y1: i32) -> BaseRect {
     BaseRect::new(OSM_GRID.space(), x0, y0, x1, y1)
 }
 
+/// Every cell's pieces from the routed walk equal the whole-line walk's, and
+/// cells the router omits have none. Vertices sit on and beside buffer edges,
+/// corners and the world edge, where the closed-bound rules bite.
+#[test]
+fn routed_clip_matches_the_whole_line_walk() {
+    use super::clip::for_each_piece_of;
+    use super::route::route;
+    let z = 10;
+    let size = i32::try_from(OSM_GRID.tile_size(z)).expect("tile size");
+    let buffer = crate::geometry::poly::space::TILE_BUFFER_I32 << OSM_GRID.shift(z);
+    let offsets = [0, 1, -1, buffer, buffer + 1, -buffer, -buffer - 1, size / 3];
+    let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+    let mut next = |n: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        usize::try_from(state >> 33).expect("31 bits") % n
+    };
+    let mut scratch = LineScratch::default();
+    for _ in 0..400 {
+        let len = 2 + next(12);
+        let mut line: Vec<IntPoint> = Vec::new();
+        for _ in 0..len {
+            let coord = |t: usize, o: usize| i32::try_from(t).expect("small") * size + offsets[o];
+            let q = p(
+                coord(next(5), next(offsets.len())),
+                coord(next(5), next(offsets.len())),
+            );
+            if line.last() != Some(&q) {
+                line.push(q);
+            }
+        }
+        if line.len() < 2 {
+            continue;
+        }
+        let bbox = crate::geometry::poly::space::point_bbox(OSM_GRID.space(), line.iter())
+            .expect("points");
+        let Some(cover) = line_cover(bbox, z) else {
+            continue;
+        };
+        assert!(route(&line, cover, z, &mut scratch.pairs));
+        let ((tx0, tx1), (ty0, _)) = cover.bounds();
+        let width = u64::from(tx1 - tx0 + 1);
+        for (index, cell) in cover.cells().enumerate() {
+            let rect = OSM_GRID.buffered_rect(cell);
+            let mut whole = Vec::new();
+            for_each_piece(&line, rect, &mut scratch.piece, |q| whole.push(q.to_vec()));
+            let index = u64::try_from(index).expect("index");
+            let segments: Vec<usize> = scratch
+                .pairs
+                .iter()
+                .filter(|&&k| k >> 32 == index)
+                .map(|&k| usize::try_from(k & 0xffff_ffff).expect("segment"))
+                .collect();
+            assert_eq!(
+                (u64::from(cell.tx() - tx0), u64::from(cell.ty() - ty0)),
+                (index % width, index / width)
+            );
+            let mut routed = Vec::new();
+            for_each_piece_of(&line, segments, rect, &mut scratch.piece, |q| {
+                routed.push(q.to_vec());
+            });
+            assert_eq!(routed, whole, "line {line:?} cell {cell:?}");
+        }
+    }
+}
+
 fn pieces(line: &[IntPoint]) -> Vec<Vec<IntPoint>> {
     let mut result = Vec::new();
     let mut scratch = LineScratch::default();

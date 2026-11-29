@@ -70,6 +70,22 @@ pub(crate) fn for_each_piece(
     line: &[IntPoint],
     rect: BaseRect,
     piece: &mut Vec<IntPoint>,
+    emit: impl FnMut(&[IntPoint]),
+) {
+    for_each_piece_of(line, 0..line.len().saturating_sub(1), rect, piece, emit);
+}
+
+/// [`for_each_piece`] restricted to the ascending segment indices `segments`
+/// (segment `i` runs from `line[i]` to `line[i + 1]`). Every omitted segment
+/// must miss `rect` - `segment` would return `None` for it - so its only
+/// effect in the whole-line walk, closing the current piece, is reproduced by
+/// flushing at each index gap. The output is then identical to the
+/// whole-line walk.
+pub(crate) fn for_each_piece_of(
+    line: &[IntPoint],
+    segments: impl IntoIterator<Item = usize>,
+    rect: BaseRect,
+    piece: &mut Vec<IntPoint>,
     mut emit: impl FnMut(&[IntPoint]),
 ) {
     piece.clear();
@@ -79,8 +95,13 @@ pub(crate) fn for_each_piece(
         }
         piece.clear();
     };
-    for edge in line.windows(2) {
-        let (a, b) = (edge[0], edge[1]);
+    let mut next = None;
+    for i in segments {
+        if next.is_some_and(|n| n != i) {
+            flush(piece);
+        }
+        next = Some(i + 1);
+        let (a, b) = (line[i], line[i + 1]);
         let Some((entry, exit)) = segment(a, b, rect) else {
             flush(piece);
             continue;

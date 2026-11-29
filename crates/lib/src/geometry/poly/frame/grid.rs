@@ -422,6 +422,17 @@ impl<const G: u8> CellRange<G> {
         total
     }
 
+    /// Inclusive `(tx0, tx1)` and `(ty0, ty1)`.
+    pub(crate) fn bounds(self) -> ((u32, u32), (u32, u32)) {
+        ((self.tx0, self.tx1), (self.ty0, self.ty1))
+    }
+
+    /// The cell at `(tx, ty)`, which must lie in the range.
+    pub(crate) fn cell(self, tx: u32, ty: u32) -> Cell<G> {
+        debug_assert!((self.tx0..=self.tx1).contains(&tx) && (self.ty0..=self.ty1).contains(&ty));
+        Cell { z: self.z, tx, ty }
+    }
+
     pub(crate) fn cells(self) -> impl Iterator<Item = Cell<G>> {
         (self.ty0..=self.ty1)
             .flat_map(move |ty| (self.tx0..=self.tx1).map(move |tx| Cell { z: self.z, tx, ty }))
