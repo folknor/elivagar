@@ -337,8 +337,10 @@ pub(crate) fn encode_attrs_bytes(buf: &mut Vec<u8>, attrs: &[shortbread::Attr], 
     buf[0] = encoded_count;
 }
 
-/// Encode one feature record with pre-encoded attribute bytes. Returns an owned `Box<[u8]>` because the caller stores it as `SortRecord.data`
-/// which must own its bytes for the chunk file -> k-way merge pipeline.
+/// Encode one feature record with pre-encoded attribute bytes into an owned
+/// box. Test-only: production emitters append into a `RecordSink` arena
+/// with [`append_feature`] instead of allocating per record.
+#[cfg(test)]
 pub(crate) fn encode_feature(id: u64, geom: GeomView<'_>, attrs: &[u8]) -> Box<[u8]> {
     let mut buf = Vec::new();
     append_feature(&mut buf, id, geom, attrs);

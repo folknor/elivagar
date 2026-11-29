@@ -1,6 +1,7 @@
 use super::*;
 use crate::geometry::poly::frame::grid::Grid;
 use crate::shortbread::{Attr, AttrValue};
+use crate::sort::SortRecord;
 use crate::test_support::decode_to_layer;
 use smallvec::smallvec;
 use std::borrow::Cow;

@@ -13,7 +13,7 @@ use crate::geometry;
 use crate::node_index::{LatLonE7, NodeId, NodeStore};
 use crate::pipeline::PipelineError;
 use crate::shortbread::{self, OsmGeomType, Tags};
-use crate::sort::{FeatureOrder, RecordTally, SortRecord, SpillCoalescer};
+use crate::sort::{FeatureOrder, RecordTally, SpillCoalescer};
 use crate::telemetry::{BUSY, WAIT, wait_span};
 use crate::tiling::ZoomRange;
 use pbfhogg::{Element, PrimitiveBlock};
@@ -166,8 +166,9 @@ struct NodeWorker {
     node_count: u64,
     features_emitted: u64,
     extent: CoordinateExtent,
-    node_records: Vec<SortRecord>,
     sink: RecordSink,
+    /// Point scratch reused across nodes; every push rebuilds it.
+    point: PointEmitScratch,
     /// The first failure. Once set the worker stops storing and emitting but
     /// keeps draining its channel, so the router's send never meets a closed
     /// channel and mistakes the failure for a panic.
@@ -182,8 +183,8 @@ impl NodeWorker {
             node_count: 0,
             features_emitted: 0,
             extent: CoordinateExtent::default(),
-            node_records: Vec::new(),
             sink: RecordSink::new(),
+            point: PointEmitScratch::new(),
             failure: None,
         }
     }
@@ -273,7 +274,10 @@ impl NodeWorker {
         if tags_vec.is_empty() {
             return Ok(());
         }
-        self.node_records.clear();
+        // Records go straight into the worker's arena. An emit error can
+        // leave part of this node in the sink, but a worker failure fails
+        // phase12 before the coalescer finishes or a checkpoint is saved, so
+        // those records never reach assembly or a resume.
         #[allow(clippy::cast_sign_loss)]
         let n = process_node(
             id as u64,
@@ -281,23 +285,14 @@ impl NodeWorker {
             lon_e7,
             &tags_vec,
             self.window,
-            &mut self.node_records,
+            &mut self.sink,
+            &mut self.point,
         )?;
-        for r in self.node_records.drain(..) {
-            self.sink.tally.record(r.key, r.data.len());
-            self.sink.records.push(crate::sort::PayloadRef {
-                key: r.key,
-                offset: self.sink.payload.len(),
-                len: r.data.len(),
-            });
-            self.sink.payload.extend_from_slice(&r.data);
-        }
         self.features_emitted += n;
         Ok(())
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 #[hotpath::measure]
 pub(super) fn process_node(
     osm_id: u64,
@@ -305,7 +300,8 @@ pub(super) fn process_node(
     lon_e7: i32,
     tags: &[(&str, &str)],
     window: ZoomRange,
-    records: &mut Vec<SortRecord>,
+    sink: &mut RecordSink,
+    point: &mut PointEmitScratch,
 ) -> Result<u64, PipelineError> {
     let tag_helper = Tags(tags);
     let hits = shortbread::match_element(&tag_helper, OsmGeomType::Node, None);
@@ -321,17 +317,9 @@ pub(super) fn process_node(
         fanout_caps: &[None; shortbread::Layer::count()],
         polygon_simplify_factor: 1.0,
     };
-    let mut point = PointEmitScratch::new();
     let mut count = 0;
     for m in &matches {
-        count += emit_match(
-            osm_id,
-            FeatureGeometry::Node(&p),
-            m,
-            &ctx,
-            records,
-            &mut point,
-        )?;
+        count += emit_match(osm_id, FeatureGeometry::Node(&p), m, &ctx, sink, point)?;
     }
     Ok(count)
 }

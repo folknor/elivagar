@@ -1127,12 +1127,13 @@ depends on how much of the relation tail labels occupy.
 
 # Small local changes
 
-## PERF-035 - Node emission still boxes every record
+## PERF-043 - Node worker allocates a tag vector per tagged node
 
-Local. Reported by the emission and sort hunters. Production node processing
-(`phase12/nodes.rs`) allocates a boxed `SortRecord` payload per record, drains
-the boxes into `RecordSink` and frees them, and builds point scratch per
-matched node; pass the arena sink directly and keep scratch in the worker.
+Local, unmeasured. `NodeWorker::handle` (`phase12/nodes.rs`) collects every
+tagged node's tags into a fresh `Vec<(&str, &str)>` before matching, one heap
+allocation per tagged node, including the majority that match no rule. The
+slices borrow the block, so a worker-held buffer needs a lifetime-erasing
+reuse scheme, or matching could run over the tag iterator directly.
 
 ## PERF-037 - Node cache swaps 2 KiB entries by value
 

@@ -37,10 +37,10 @@ use crate::pipeline::stats::{CapEvent, FanoutStats};
 use crate::shortbread::{
     GeomExpect, Layer, LayerMatch, MinAreaPolicy, OsmGeomType, PolygonPointStrategy,
 };
-use crate::sort::{self, LayerZoom, RecordTally, SortRecord};
+use crate::sort::{self, LayerZoom, RecordTally};
 use crate::telemetry::{PyramidProducer, record_pyramid_stats};
 use crate::tiling::{MAX_ZOOM, TileId, ZOOM_COUNT, ZoomRange};
-use crate::wire_format::{append_feature, encode_attrs_bytes, encode_feature};
+use crate::wire_format::{append_feature, encode_attrs_bytes};
 
 // ---------------------------------------------------------------------------
 // World copies. Ways and relations share one admission rule on the z14
@@ -332,7 +332,11 @@ impl<T: FeatureRecordSink> FeatureRecordSink for NamespacedFeatureSink<'_, T> {
     }
 }
 
-impl FeatureRecordSink for Vec<SortRecord> {
+/// Test-only sink: every production emitter writes into a [`RecordSink`]
+/// arena, so a boxed payload per record never reaches the pipeline. Tests
+/// keep this impl because owned records are easier to assert over.
+#[cfg(test)]
+impl FeatureRecordSink for Vec<sort::SortRecord> {
     fn push_feature(
         &mut self,
         key: sort::SortKey,
@@ -340,8 +344,8 @@ impl FeatureRecordSink for Vec<SortRecord> {
         geom: GeomView<'_>,
         attrs_buf: &[u8],
     ) {
-        let data = encode_feature(osm_id, geom, attrs_buf);
-        self.push(SortRecord { key, data });
+        let data = crate::wire_format::encode_feature(osm_id, geom, attrs_buf);
+        self.push(sort::SortRecord { key, data });
     }
 }
 
