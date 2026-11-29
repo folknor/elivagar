@@ -26,7 +26,7 @@ wire_kinds! {
     }
 }
 
-pub(super) fn match_place_labels(tags: &Tags<'_>, out: &mut Hits) {
+pub(super) fn match_place_labels<'a>(tags: &Tags<'a>, out: &mut Hits<'a>) {
     if !has_name(tags) {
         return;
     }

@@ -583,6 +583,18 @@ caller-owned slab capacity was not done: `EncodedTile` owns its payload and
 the assemble queue charges `compressed.capacity()`, so a slab belongs with
 the dedup rework (flattening the dedup index included), not here.
 
+## PERF-048 - The leaf-directory queue can stall the ordered writer unseen
+
+Measurement gap, found by the PERF-015 scout. `LeafWorker` in
+`archive/writer.rs` hands finished leaves to the compressor thread over a
+`sync_channel` bounded by `LEAF_QUEUE`, and a full queue blocks the ordered
+writer until a leaf drains. That send carries no `wait_span`, so the stall
+has no `*_wait_ns` counter; `pmtiles_write_wait_ns` covers only `write_to`.
+On denmark the writer is not leaf-bound, but on run-heavy archives (the
+world ocean artifact, about 14M directory entries) whether leaf compression
+ever holds back tile writing cannot be read from the sidecar. Add a wait
+counter on the send, then read it on an `ocean-build` bench.
+
 ---
 
 # Matching and emission
@@ -614,32 +626,34 @@ Dense-node tags are walked at validation, again to locate slices and again
 through the iterator; removing all three needs a decoder change. Attribute
 materialization is PERF-021.
 
-## PERF-021 - Matches materialize owned attribute trees that emission re-serializes
+## PERF-021 - Match representation is a generic attribute list
 
-Rewrite coupled to emission. Reported by the shortbread-matching and
-emission hunters.
+Residue. Matches now borrow tag text (`LayerMatch<'a>`, `Attr<'a>`; only a
+queued relation owns its strings, once, through `Hits::into_owned`), and
+emission serializes each match's attributes once per distinct visibility
+interval (`AttrCache` in `emit.rs`), shared by every zoom, world copy and
+component. Output is byte-identical (corpus check passes). Denmark locations
+wall did not move: 6877.3 ms at the parent a4b9e04 (8cd68fe4) against
+6894.2 ms (33dfbbfc), phase12 3484 against 3471 ms, inside noise. The
+hotpath pair (a0e8d048 parent, 33c8b70e) shows the summed CPU it took:
+`process_planned_way_into` 48.94 to 47.67 s, `emit_line_feature` 2.98 to
+2.50 s, `process_node` 1.38 to 1.22 s, `emit_polygon_feature` 32.72 to
+31.85 s; the 13.9M per-zoom `encode_attrs_bytes` calls (563 ms) are gone.
 
-`LayerMatch` is asserted at 280 bytes with inline room for eight generic
-attributes, even for a single constant kind; `Hits` reserves four plus
-pending-rule state; `Hits::finish` collects another vector; `attr_dyn`
-allocates a `String` per dynamic attribute, a relation-lifetime requirement
-applied to every node and way although they emit while the block is alive.
-Replace with an element-level plan: static recipes for constant kinds and
-categorical values, flags for booleans, block-dictionary refs for dynamic
-strings while the block lives, compact typed numbers, output descriptors with
-layer, geometry policy, zoom and rank, and a separate pending boundary-area
-operation. Emission serializes straight from recipes into its attribute
-buffers. Relations copy their selected attributes into a compact owned arena
-once. An adapter that rebuilds `LayerMatch` would forfeit the gain. Serialize
-attributes once per distinct visibility interval and share across zooms and
-multipolygon components: point and line emission call `encode_attrs_bytes` per
-zoom; polygon emission caches per zoom and `clear_attrs_cache` sets entries to
-`None` per geometry, so later callbacks allocate fresh vectors (the emission
-hunter's local step: keep capacities, track validity). Record bytes can stay
-the same if attribute order, types, visibility and string treatment are kept;
-a wire-format change needs a semantic tie-break. Area measurement in
-`Hits::finish` is already lazy and only boundary labels trigger it; replacing
-`area_sq_meters` changes `way_area`.
+What remains is the representation. `LayerMatch` is still 280 bytes with
+inline room for eight generic attributes even for a single constant kind,
+`Hits` reserves four, and `Hits::finish` still collects a second vector
+(keeping each pending rule attached to its hit through
+`apply_closed_way_area_tag` and `finish_line_only` compaction is the
+constraint a side list of rules must honour). The element-level plan
+(static recipes, flags for booleans, output descriptors, a shared owned
+arena for relation strings) would shrink live match storage, which no
+profile has yet shown to matter; claim nothing from it without an alloc
+or hotpath run. `LayerMatch` is invariant in its lifetime (SmallVec's
+item projection), so constructors that take no tag text are generic over
+`'a` rather than returning `'static`. Wire bytes are unchanged, so any
+representation change that keeps attribute order, types, visibility and
+string treatment needs no checkpoint bump.
 
 ## PERF-023 - Line Douglas-Peucker repeats per match of one way
 

@@ -159,7 +159,7 @@ fn antimeridian_wrapped_multipolygon_emits_both_seam_tiles_without_duplicates() 
     assert_eq!(counts.get(&right), Some(&1));
 }
 
-fn test_layer_match(layer: Layer, geom_expect: GeomExpect) -> LayerMatch {
+fn test_layer_match(layer: Layer, geom_expect: GeomExpect) -> LayerMatch<'static> {
     LayerMatch {
         layer,
         min_zoom: 0,
@@ -524,6 +524,7 @@ fn line_emits_nothing_for_one_point() {
         0,
         &mut records,
         &mut scratch,
+        &mut AttrCache::for_match(&m.attrs),
     );
     assert_eq!(count, 0);
     assert!(records.is_empty());
@@ -547,6 +548,7 @@ fn line_record_preserves_vertices_and_identity() {
         0,
         &mut records,
         &mut scratch,
+        &mut AttrCache::for_match(&m.attrs),
     );
     assert_eq!(records.len(), 1);
 
@@ -598,6 +600,7 @@ fn short_streets_line_survives_at_z14() {
         14,
         &mut records,
         &mut scratch,
+        &mut AttrCache::for_match(&m.attrs),
     );
 
     // The top zoom emits the quantized source.
@@ -642,6 +645,7 @@ fn emit_line_simplifies_every_zoom_from_the_source() {
             z,
             &mut records,
             &mut scratch,
+            &mut AttrCache::for_match(&m.attrs),
         );
         assert_eq!(records.len(), 1, "z{z} should emit one record");
         let lb = decode_to_layer(&records[0].data);
@@ -663,6 +667,7 @@ fn emit_line_simplifies_every_zoom_from_the_source() {
         14,
         &mut full,
         &mut scratch,
+        &mut AttrCache::for_match(&m.attrs),
     );
     let z12: Vec<_> = full
         .iter()
@@ -704,6 +709,7 @@ fn emit_line_preserve_mask_keeps_required_vertices() {
         0,
         &mut records_pinned,
         &mut scratch_pinned,
+        &mut AttrCache::for_match(&m.attrs),
     );
     assert_eq!(records_pinned.len(), 1);
 
@@ -721,6 +727,7 @@ fn emit_line_preserve_mask_keeps_required_vertices() {
         0,
         &mut records_plain,
         &mut scratch_plain,
+        &mut AttrCache::for_match(&m.attrs),
     );
     assert_eq!(records_plain.len(), 1);
 
@@ -779,6 +786,7 @@ fn emit_closed_line_keeps_its_start_only_when_required() {
             0,
             &mut records,
             &mut scratch,
+            &mut AttrCache::for_match(&m.attrs),
         );
         assert_eq!(records.len(), 1);
         let lb = decode_to_layer(&records[0].data);
@@ -814,6 +822,7 @@ fn polygon_emits_nothing_for_three_unclosed_vertices() {
         0,
         &mut records,
         &mut scratch,
+        &mut AttrCache::for_match(&m.attrs),
         None,
         1.0,
     )
@@ -843,6 +852,7 @@ fn polygon_record_preserves_id_ring_and_tags() {
         0,
         &mut records,
         &mut scratch,
+        &mut AttrCache::for_match(&m.attrs),
         None,
         1.0,
     )
@@ -886,6 +896,7 @@ fn polygon_record_preserves_id_ring_and_tags() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn emit_polygon_zoom_dependent_attrs() {
     // Attribute with min_zoom=10 should only appear at z>=10.
     // Use a tiny polygon that fits in a single tile at each test zoom.
@@ -918,6 +929,7 @@ fn emit_polygon_zoom_dependent_attrs() {
         0,
         &mut records,
         &mut scratch,
+        &mut AttrCache::for_match(&m_z0.attrs),
         None,
         1.0,
     )
@@ -974,6 +986,7 @@ fn emit_polygon_zoom_dependent_attrs() {
         14,
         &mut records,
         &mut scratch,
+        &mut AttrCache::for_match(&m_z14.attrs),
         None,
         1.0,
     )
@@ -1019,6 +1032,7 @@ fn emit_polygon_normalizes_self_intersecting_ring_below_z14() {
         0,
         &mut records,
         &mut scratch,
+        &mut AttrCache::for_match(&m.attrs),
         None,
         1.0,
     )
@@ -1086,6 +1100,7 @@ fn emit_polygon_preserve_mask_keeps_required_vertices() {
         13,
         &mut records_plain,
         &mut scratch_plain,
+        &mut AttrCache::for_match(&m.attrs),
         None,
         1.0,
     )
@@ -1099,6 +1114,7 @@ fn emit_polygon_preserve_mask_keeps_required_vertices() {
         13,
         &mut records_pinned,
         &mut scratch_pinned,
+        &mut AttrCache::for_match(&m.attrs),
         None,
         1.0,
     )
@@ -1180,6 +1196,7 @@ fn emit_multipolygon_base_pins_keep_required_vertices() {
         13,
         &mut records_plain,
         &mut emit_plain,
+        &mut AttrCache::for_match(&m.attrs),
         None,
         1.0,
     )
@@ -1193,6 +1210,7 @@ fn emit_multipolygon_base_pins_keep_required_vertices() {
         13,
         &mut records_pinned,
         &mut emit_pinned,
+        &mut AttrCache::for_match(&m.attrs),
         None,
         1.0,
     )
@@ -1416,6 +1434,7 @@ fn multipolygon_emits_no_immediate_backtracks_at_any_tier() {
         13,
         &mut records,
         &mut scratch,
+        &mut AttrCache::for_match(&m.attrs),
         None,
         1.0,
     )
@@ -1441,6 +1460,7 @@ fn multipolygon_emits_no_immediate_backtracks_at_any_tier() {
         4,
         &mut records,
         &mut scratch,
+        &mut AttrCache::for_match(&m.attrs),
         None,
         1.0,
     )
@@ -1466,6 +1486,7 @@ fn multipolygon_emits_no_immediate_backtracks_at_any_tier() {
         4,
         &mut records,
         &mut scratch,
+        &mut AttrCache::for_match(&m.attrs),
         None,
         1.0,
     )
@@ -1936,6 +1957,7 @@ fn zoom_window_emission_equals_full_emission_restricted() {
             hi,
             &mut records,
             &mut scratch,
+            &mut AttrCache::for_match(&line_match.attrs),
         );
         records
     };
@@ -1951,6 +1973,7 @@ fn zoom_window_emission_equals_full_emission_restricted() {
             hi,
             &mut records,
             &mut scratch,
+            &mut AttrCache::for_match(&polygon_match.attrs),
             None,
             1.0,
         )
@@ -2099,6 +2122,7 @@ fn assert_z1_street_line(coords: &[Point], expected: &[(u32, [(i32, i32); 2])]) 
         1,
         &mut records,
         &mut scratch,
+        &mut AttrCache::for_match(&m.attrs),
     );
     assert_eq!(
         usize::try_from(count).expect("record count fits usize"),
@@ -2221,6 +2245,7 @@ fn emit_mercator_fixture(
             hi,
             records,
             scratch,
+            &mut AttrCache::for_match(&m.attrs),
             cap,
             tolerance,
         )?;
@@ -2603,6 +2628,27 @@ fn cap_cutoff_holds_when_a_deeper_count_fits_again() {
     assert_eq!(capped(&fanout, 2), (1, 1));
 }
 
+/// The per-match cache returns, at every zoom, the bytes the per-zoom
+/// encoder writes, whatever order its intervals are first asked for in.
+#[test]
+fn attr_cache_matches_per_zoom_encoding() {
+    let attrs = [
+        Attr::for_test("kind", AttrValue::Str(Cow::Borrowed("water")), 0),
+        Attr::for_test("surface", AttrValue::Str(Cow::Borrowed("paved")), 14),
+        Attr::for_test("bridge", AttrValue::Bool(true), 11),
+        Attr::for_test("name", AttrValue::Str(Cow::Borrowed("Vej")), 0),
+        Attr::for_test("tunnel", AttrValue::Bool(false), 11),
+    ];
+    let mut cache = AttrCache::for_match(&attrs);
+    let mut want = Vec::new();
+    for z in [14, 3, 11, 0, 12, 14, 10, 13] {
+        crate::wire_format::encode_attrs_bytes(&mut want, &attrs, z);
+        assert_eq!(cache.for_zoom(&attrs, z), want.as_slice(), "z{z}");
+    }
+    let mut none = AttrCache::for_match(&[]);
+    assert_eq!(none.for_zoom(&[], 7), [0]);
+}
+
 #[test]
 fn zoom_gated_attr_parity() {
     let m = LayerMatch {
@@ -2626,6 +2672,7 @@ fn zoom_gated_attr_parity() {
         14,
         &mut records,
         &mut scratch,
+        &mut AttrCache::for_match(&m.attrs),
         None,
         1.0,
     )
@@ -2694,6 +2741,7 @@ fn quantize_collapse_to_one_point_emits_nothing() {
                 MAX_ZOOM,
                 &mut records,
                 &mut LineEmitScratch::new(),
+                &mut AttrCache::for_match(&m.attrs)
             ),
             0
         );
@@ -2724,6 +2772,7 @@ fn closed_streets_loop_deduping_to_two_points_is_an_out_and_back() {
                 z,
                 &mut records,
                 &mut LineEmitScratch::new(),
+                &mut AttrCache::for_match(&m.attrs)
             ) > 0
         );
         let mut complete = 0;

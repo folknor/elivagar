@@ -687,7 +687,7 @@ pub(crate) fn is_area_relation(tags: &Tags<'_>) -> bool {
 }
 
 /// The shared profile gate for storing and consuming area-relation member ways.
-pub(crate) fn area_relation_matches(tags: &Tags<'_>) -> Option<Hits> {
+pub(crate) fn area_relation_matches<'a>(tags: &Tags<'a>) -> Option<Hits<'a>> {
     if !is_area_relation(tags) {
         return None;
     }
@@ -709,11 +709,11 @@ fn layers_for_geometry(geom_type: OsmGeomType) -> &'static [Layer] {
 /// `boundary` is what the element's parent boundary relations fold onto a
 /// member way (`None` for nodes, relations and unrelated ways); the
 /// boundaries layer resolves it with the way's own tags.
-pub(crate) fn match_element(
-    tags: &Tags<'_>,
+pub(crate) fn match_element<'a>(
+    tags: &Tags<'a>,
     geom_type: OsmGeomType,
     boundary: Option<boundaries::BoundaryMeta>,
-) -> Hits {
+) -> Hits<'a> {
     match_way(
         tags,
         geom_type,
@@ -733,12 +733,12 @@ pub(crate) fn match_element(
 /// `area=yes`. Every open-way layer draws a line, so `area=no` removes
 /// nothing there.
 #[hotpath::measure]
-pub(crate) fn match_way(
-    tags: &Tags<'_>,
+pub(crate) fn match_way<'a>(
+    tags: &Tags<'a>,
     geom_type: OsmGeomType,
     source_closed: bool,
     boundary: Option<boundaries::BoundaryMeta>,
-) -> Hits {
+) -> Hits<'a> {
     debug_assert!(
         geom_type != OsmGeomType::ClosedWay || source_closed,
         "a ring is source-closed"

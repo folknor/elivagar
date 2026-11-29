@@ -148,7 +148,7 @@ impl StreetKind {
 
     /// The `kind` attribute street_labels emits: the class, or the raw
     /// `_link` name.
-    pub(crate) fn label_attr(self) -> Attr {
+    pub(crate) fn label_attr(self) -> Attr<'static> {
         match self {
             StreetKind::Road(class) => attr_kind(class),
             StreetKind::Link(link) => attr_kind(link),
@@ -260,7 +260,7 @@ fn street_match(tags: &Tags<'_>) -> Option<(StreetKind, u8)> {
     Some((kind, zoom))
 }
 
-pub(super) fn match_streets_line(tags: &Tags<'_>, out: &mut Hits) {
+pub(super) fn match_streets_line<'a>(tags: &Tags<'a>, out: &mut Hits<'a>) {
     let (street, min_zoom) = match street_match(tags) {
         Some(v) => v,
         None => return,
@@ -329,7 +329,7 @@ pub(super) fn match_streets_line(tags: &Tags<'_>, out: &mut Hits) {
 // Street polygons
 // ---------------------------------------------------------------------------
 
-pub(super) fn match_street_polygons(tags: &Tags<'_>, out: &mut Hits) {
+pub(super) fn match_street_polygons<'a>(tags: &Tags<'a>, out: &mut Hits<'a>) {
     if let Some((class, min_zoom)) = street_polygon_match(tags) {
         let mut attrs = smallvec![attr_kind(class)];
         let tunnel = is_tunnel(tags);
@@ -383,7 +383,7 @@ fn street_polygon_match(tags: &Tags<'_>) -> Option<(StreetClass, u8)> {
 // Street labels
 // ---------------------------------------------------------------------------
 
-pub(super) fn match_street_labels_line(tags: &Tags<'_>, out: &mut Hits) {
+pub(super) fn match_street_labels_line<'a>(tags: &Tags<'a>, out: &mut Hits<'a>) {
     let has_ref = tags.has(k!("ref"));
     if !has_name(tags) && !has_ref {
         return;
@@ -522,7 +522,7 @@ pub(super) const STREET_LABEL_POINTS: &[KindRow] = kind_rows![(
     StreetLabelPointKind::MotorwayJunction
 )];
 
-pub(super) fn append_junction_attrs(tags: &Tags<'_>, attrs: &mut SmallVec<[Attr; 8]>) {
+pub(super) fn append_junction_attrs<'a>(tags: &Tags<'a>, attrs: &mut SmallVec<[Attr<'a>; 8]>) {
     if let Some(v) = tags.get(k!("ref")) {
         attrs.push(attr_dyn(StrKey::Ref, v));
     }

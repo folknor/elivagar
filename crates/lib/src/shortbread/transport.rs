@@ -63,7 +63,7 @@ pub(super) const AERIALWAYS: &[KindRow] = kind_rows![
 // Ferries
 // ---------------------------------------------------------------------------
 
-pub(super) fn match_ferries(tags: &Tags<'_>, out: &mut Hits) {
+pub(super) fn match_ferries<'a>(tags: &Tags<'a>, out: &mut Hits<'a>) {
     if !tags.has_value(k!("route"), "ferry") {
         return;
     }
@@ -116,7 +116,10 @@ pub(super) const PUBLIC_TRANSPORT: &[KindRow] = kind_rows![
     ),
 ];
 
-pub(super) fn append_public_transport_attrs(tags: &Tags<'_>, attrs: &mut SmallVec<[Attr; 8]>) {
+pub(super) fn append_public_transport_attrs<'a>(
+    tags: &Tags<'a>,
+    attrs: &mut SmallVec<[Attr<'a>; 8]>,
+) {
     attrs.extend(name_attrs(tags));
     if let Some(v) = tags.get(k!("iata")) {
         attrs.push(attr_dyn(StrKey::Iata, v));

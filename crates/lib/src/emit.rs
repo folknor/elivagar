@@ -40,13 +40,14 @@ use crate::geometry::{
 #[cfg(test)]
 use crate::mvt;
 use crate::pipeline::stats::{CapEvent, FanoutStats};
+use crate::shortbread::Attr;
 use crate::shortbread::{
     GeomExpect, Layer, LayerMatch, MinAreaPolicy, OsmGeomType, PolygonPointStrategy,
 };
 use crate::sort::{self, LayerZoom, RecordTally};
 use crate::telemetry::{PyramidProducer, record_pyramid_stats};
 use crate::tiling::{MAX_ZOOM, TileId, ZOOM_COUNT, ZoomRange};
-use crate::wire_format::{append_feature, encode_attrs_bytes};
+use crate::wire_format::{append_attrs_bytes, append_feature};
 
 // ---------------------------------------------------------------------------
 // World copies. Ways and relations share one admission rule on the z14
@@ -157,23 +158,82 @@ pub(crate) fn line_is_closed(points: &[Point]) -> bool {
 // Scratch types for geometry emission
 // ---------------------------------------------------------------------------
 
+/// One match's attribute bytes, serialized once per distinct visible set
+/// and shared by every zoom, world copy and component the match emits.
+/// An attribute is visible from its `from_zoom` up, so two zooms see the
+/// same attributes exactly when no `from_zoom` falls between them: the
+/// largest `from_zoom` at or below a zoom names its interval. Most matches
+/// have one interval; streets have up to three.
+pub(crate) struct AttrCache {
+    buf: Vec<u8>,
+    /// Per zoom, the start of its visibility interval.
+    interval: [u8; ZOOM_COUNT],
+    /// Per interval start, its encoded bytes in `buf`, filled on first use
+    /// so an interval nothing emits at is never encoded.
+    ranges: [Option<(usize, usize)>; ZOOM_COUNT],
+}
+
+impl AttrCache {
+    fn new() -> Self {
+        Self {
+            buf: Vec::new(),
+            interval: [0; ZOOM_COUNT],
+            ranges: [None; ZOOM_COUNT],
+        }
+    }
+
+    /// A cache started for one match, for tests driving an emitter directly.
+    #[cfg(test)]
+    pub(crate) fn for_match(attrs: &[Attr<'_>]) -> Self {
+        let mut cache = Self::new();
+        cache.reset(attrs);
+        cache
+    }
+
+    /// Start a match. Every later lookup must pass the same `attrs`.
+    fn reset(&mut self, attrs: &[Attr<'_>]) {
+        self.buf.clear();
+        self.ranges = [None; ZOOM_COUNT];
+        for (z, start) in (0u8..).zip(&mut self.interval) {
+            *start = attrs
+                .iter()
+                .map(Attr::min_zoom)
+                .filter(|&from| from <= z)
+                .max()
+                .unwrap_or(0);
+        }
+    }
+
+    /// The bytes `encode_attrs_bytes` writes for `attrs` at `z`.
+    fn for_zoom(&mut self, attrs: &[Attr<'_>], z: u8) -> &[u8] {
+        let slot = &mut self.ranges[usize::from(self.interval[usize::from(z)])];
+        let buf = &mut self.buf;
+        let (start, end) = *slot.get_or_insert_with(|| {
+            let start = buf.len();
+            append_attrs_bytes(buf, attrs, z);
+            (start, buf.len())
+        });
+        &self.buf[start..end]
+    }
+}
+
 pub(crate) struct PointEmitScratch {
     tile_geom: TileGeomBuf,
-    attrs_buf: Vec<u8>,
+    /// The current match's attributes, for every geometry kind.
+    attrs: AttrCache,
 }
 
 impl PointEmitScratch {
     pub(crate) fn new() -> Self {
         Self {
             tile_geom: TileGeomBuf::default(),
-            attrs_buf: Vec::new(),
+            attrs: AttrCache::new(),
         }
     }
 }
 
 pub(crate) struct LineEmitScratch {
     tile_geom: TileGeomBuf,
-    attrs_buf: Vec<u8>,
     geometry: LineScratch,
 }
 
@@ -181,7 +241,6 @@ impl LineEmitScratch {
     pub(crate) fn new() -> Self {
         Self {
             tile_geom: TileGeomBuf::default(),
-            attrs_buf: Vec::new(),
             geometry: LineScratch::default(),
         }
     }
@@ -189,7 +248,6 @@ impl LineEmitScratch {
 
 pub(crate) struct PolygonEmitScratch {
     pyramid: PyramidScratch<MAX_ZOOM>,
-    attrs_by_zoom: [Option<Vec<u8>>; ZOOM_COUNT],
     base_pins: PinSet<Base<MAX_ZOOM>>,
     /// Quantized base polygon storage, recycled across features
     /// (H6: one fresh base polygon per feature was 5.2 GB per denmark build).
@@ -201,7 +259,6 @@ impl PolygonEmitScratch {
     pub(crate) fn new() -> Self {
         Self {
             pyramid: PyramidScratch::new(),
-            attrs_by_zoom: std::array::from_fn(|_| None),
             base_pins: PinSet::default(),
             base_pool: ContourPool::default(),
             flags_base: PinnedRings::default(),
@@ -211,7 +268,6 @@ impl PolygonEmitScratch {
 
 pub(crate) struct MultipolygonEmitScratch {
     pyramid: PyramidScratch<MAX_ZOOM>,
-    attrs_by_zoom: [Option<Vec<u8>>; ZOOM_COUNT],
     pub(crate) assembly: geometry::poly::IntEmitScratch,
 }
 
@@ -219,7 +275,6 @@ impl MultipolygonEmitScratch {
     pub(crate) fn new() -> Self {
         Self {
             pyramid: PyramidScratch::new(),
-            attrs_by_zoom: std::array::from_fn(|_| None),
             assembly: geometry::poly::IntEmitScratch::new(),
         }
     }
@@ -456,7 +511,7 @@ struct CapShape {
 impl CapShape {
     /// `None` when the shape has no zoom at or above `z_hi`, so it can
     /// neither emit nor count.
-    fn new(bbox: Rect<Base<MAX_ZOOM>>, m: &LayerMatch, z_hi: u8) -> Option<Self> {
+    fn new(bbox: Rect<Base<MAX_ZOOM>>, m: &LayerMatch<'_>, z_hi: u8) -> Option<Self> {
         polygon_z_start_base(bbox, m.min_zoom, MAX_ZOOM)
             .filter(|&z_start| z_start <= z_hi)
             .map(|z_start| Self { bbox, z_start })
@@ -534,7 +589,7 @@ fn match_cap_floor(
 /// in the window.
 fn polygon_zoom_plan(
     bbox: Rect<Base<MAX_ZOOM>>,
-    m: &LayerMatch,
+    m: &LayerMatch<'_>,
     z_lo: u8,
     z_hi: u8,
     cap_floor: Option<u8>,
@@ -544,10 +599,6 @@ fn polygon_zoom_plan(
     let z_start = polygon_z_start_base(bbox, m.min_zoom, MAX_ZOOM)?;
     let z_bottom = cap_floor.map_or(z_hi, |floor| floor.min(z_hi));
     (z_start <= z_bottom && z_bottom >= z_lo).then_some((z_start, z_bottom))
-}
-
-fn clear_attrs_cache(cache: &mut [Option<Vec<u8>>; ZOOM_COUNT]) {
-    cache.fill_with(|| None);
 }
 
 // ---------------------------------------------------------------------------
@@ -616,7 +667,7 @@ fn relation_copy(component: &Component, shift: i64) -> Option<(BasePolygon, Base
 pub(crate) fn emit_match(
     osm_id: u64,
     geometry: FeatureGeometry<'_>,
-    m: &LayerMatch,
+    m: &LayerMatch<'_>,
     ctx: &EmitCtx<'_>,
     records: &mut impl FeatureRecordSink,
     point: &mut PointEmitScratch,
@@ -628,6 +679,7 @@ pub(crate) fn emit_match(
         return Ok(0);
     };
     let (z_lo, z_hi) = (zooms.first(), zooms.last());
+    point.attrs.reset(&m.attrs);
     let source = match &geometry {
         FeatureGeometry::Node(_) => FeatureSource::Node,
         FeatureGeometry::Way { .. } => FeatureSource::Way,
@@ -716,6 +768,7 @@ pub(crate) fn emit_match(
                                 z_hi,
                                 &mut records,
                                 polygon,
+                                &mut point.attrs,
                                 cap_floor,
                                 ctx.polygon_simplify_factor,
                             )?;
@@ -796,6 +849,7 @@ pub(crate) fn emit_match(
                                 z_hi,
                                 &mut records,
                                 line,
+                                &mut point.attrs,
                             );
                         } else {
                             count += emit_polygon_feature(
@@ -807,6 +861,7 @@ pub(crate) fn emit_match(
                                 z_hi,
                                 &mut records,
                                 polygon,
+                                &mut point.attrs,
                                 cap_floor,
                                 ctx.polygon_simplify_factor,
                             )?;
@@ -847,7 +902,7 @@ fn emit_point_or_centroid(
     osm_id: u64,
     coords: &[Point],
     inners: Option<&[Vec<Point>]>,
-    m: &LayerMatch,
+    m: &LayerMatch<'_>,
     z_lo: u8,
     z_hi: u8,
     records: &mut impl FeatureRecordSink,
@@ -886,7 +941,7 @@ fn emit_point_or_centroid(
 fn emit_projected_point(
     osm_id: u64,
     mut p: Point,
-    m: &LayerMatch,
+    m: &LayerMatch<'_>,
     z_lo: u8,
     z_hi: u8,
     records: &mut impl FeatureRecordSink,
@@ -902,7 +957,7 @@ fn emit_projected_point(
 fn emit_point_in_world_copy(
     osm_id: u64,
     p: Point,
-    m: &LayerMatch,
+    m: &LayerMatch<'_>,
     z_lo: u8,
     z_hi: u8,
     records: &mut impl FeatureRecordSink,
@@ -917,7 +972,7 @@ fn emit_point_in_world_copy(
     };
     let mut count: u64 = 0;
     for z in z_lo..=z_hi {
-        encode_attrs_bytes(&mut scratch.attrs_buf, &m.attrs, z);
+        let attrs = scratch.attrs.for_zoom(&m.attrs, z);
         geometry::tiles::for_each_tile_in_bbox(&bbox, z, |tx, ty| {
             let tile_id = TileId::at(z, tx, ty);
             let (px, py) = localize_point(base, z, tx, ty);
@@ -928,7 +983,7 @@ fn emit_point_in_world_copy(
                 m.layer,
                 m.paint_rank,
                 scratch.tile_geom.view(),
-                &scratch.attrs_buf,
+                attrs,
                 records,
             );
             count += 1;
@@ -946,11 +1001,12 @@ fn emit_line_feature(
     start_required: bool,
     closed: bool,
     crosses_seam: bool,
-    m: &LayerMatch,
+    m: &LayerMatch<'_>,
     z_lo: u8,
     z_hi: u8,
     records: &mut impl FeatureRecordSink,
     scratch: &mut LineEmitScratch,
+    attrs: &mut AttrCache,
 ) -> u64 {
     let LineScratch {
         base,
@@ -1026,7 +1082,7 @@ fn emit_line_feature(
         let Some(cover) = line_cover(bbox, z) else {
             continue;
         };
-        encode_attrs_bytes(&mut scratch.attrs_buf, &m.attrs, z);
+        let attrs = attrs.for_zoom(&m.attrs, z);
         let mut emit_piece = |cell: Cell<MAX_ZOOM>, piece: &[IntPoint]| {
             let ends = localize_piece(piece, cell, tile);
             if tile.len() < 2 || (!skip_size_filter && z < MAX_ZOOM && line_is_subpixel(tile)) {
@@ -1042,7 +1098,7 @@ fn emit_line_feature(
                 m.layer,
                 m.paint_rank,
                 scratch.tile_geom.view(),
-                &scratch.attrs_buf,
+                attrs,
                 records,
             );
             count += 1;
@@ -1100,11 +1156,12 @@ fn emit_polygon_feature(
     osm_id: u64,
     merc: &[Point],
     preserve_vertex_mask: &[bool],
-    m: &LayerMatch,
+    m: &LayerMatch<'_>,
     z_lo: u8,
     z_hi: u8,
     records: &mut impl FeatureRecordSink,
     scratch: &mut PolygonEmitScratch,
+    attrs: &mut AttrCache,
     cap_floor: Option<u8>,
     tol_scale: f64,
 ) -> Result<u64, RingCapError> {
@@ -1145,7 +1202,6 @@ fn emit_polygon_feature(
         return Ok(0);
     };
 
-    clear_attrs_cache(&mut scratch.attrs_by_zoom);
     let pins = (!scratch.base_pins.is_empty()).then_some(&scratch.base_pins);
     let policy = OsmPolygonPolicy {
         min_area: m.layer.polygon_min_area(),
@@ -1153,7 +1209,6 @@ fn emit_polygon_feature(
     };
     let params = osm_pyramid_params(z_start, z_bottom, pins, &policy);
     let mut count: u64 = 0;
-    let attrs_by_zoom = &mut scratch.attrs_by_zoom;
     let pyramid = &mut scratch.pyramid;
     let mut sink = |TileAddr { z, tx, ty }, geom: GeomView<'_>, _kind| {
         // Zooms above the window are constructed (see `polygon_zoom_plan`)
@@ -1161,14 +1216,7 @@ fn emit_polygon_feature(
         if z < z_lo {
             return;
         }
-        let attrs_buf = attrs_by_zoom
-            .get_mut(z as usize)
-            .expect("OSM polygon zoom fits attr cache")
-            .get_or_insert_with(|| {
-                let mut buf = Vec::new();
-                encode_attrs_bytes(&mut buf, &m.attrs, z);
-                buf
-            });
+        let attrs_buf = attrs.for_zoom(&m.attrs, z);
         let tile_id = TileId::at(z, tx, ty);
         push_sort_record(
             tile_id,
@@ -1194,11 +1242,12 @@ fn emit_multipolygon_feature(
     osm_id: u64,
     shape_base: &BasePolygon,
     pins: &BasePins,
-    m: &LayerMatch,
+    m: &LayerMatch<'_>,
     z_lo: u8,
     z_hi: u8,
     records: &mut impl FeatureRecordSink,
     emit_scratch: &mut MultipolygonEmitScratch,
+    attrs: &mut AttrCache,
     cap_floor: Option<u8>,
     tol_scale: f64,
 ) -> Result<u64, RingCapError> {
@@ -1207,7 +1256,6 @@ fn emit_multipolygon_feature(
         return Ok(0);
     };
 
-    clear_attrs_cache(&mut emit_scratch.attrs_by_zoom);
     let pins = (!pins.is_empty()).then_some(pins);
     let policy = OsmPolygonPolicy {
         min_area: m.layer.polygon_min_area(),
@@ -1215,7 +1263,6 @@ fn emit_multipolygon_feature(
     };
     let params = osm_pyramid_params(z_start, z_bottom, pins, &policy);
     let mut count: u64 = 0;
-    let attrs_by_zoom = &mut emit_scratch.attrs_by_zoom;
     let pyramid = &mut emit_scratch.pyramid;
     let mut sink = |TileAddr { z, tx, ty }, geom: GeomView<'_>, _kind| {
         // Zooms above the window are constructed (see `polygon_zoom_plan`)
@@ -1223,14 +1270,7 @@ fn emit_multipolygon_feature(
         if z < z_lo {
             return;
         }
-        let attrs_buf = attrs_by_zoom
-            .get_mut(z as usize)
-            .expect("OSM polygon zoom fits attr cache")
-            .get_or_insert_with(|| {
-                let mut buf = Vec::new();
-                encode_attrs_bytes(&mut buf, &m.attrs, z);
-                buf
-            });
+        let attrs_buf = attrs.for_zoom(&m.attrs, z);
         let tile_id = TileId::at(z, tx, ty);
         push_sort_record(
             tile_id,

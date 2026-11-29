@@ -218,19 +218,21 @@ attr_keys! {
 }
 
 /// Attribute value for a layer match. `Kind` carries the dictionary id of a
-/// `wire_kinds!` value; it is a string to every consumer.
+/// `wire_kinds!` value; it is a string to every consumer. `'a` is the tag
+/// data the match was taken from.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum AttrValue {
-    /// Owned when built from tag text: relation matches outlive the PBF
-    /// block their tags borrow from.
-    Str(Cow<'static, str>),
+pub(crate) enum AttrValue<'a> {
+    /// Borrowed from tag text: nodes and ways emit while their PBF block is
+    /// alive. Relation matches outlive the block, so they are owned once
+    /// through `Hits::into_owned` before they leave it.
+    Str(Cow<'a, str>),
     Int(i64),
     Bool(bool),
     Float(f64),
     Kind(crate::wire_format::KindId),
 }
 
-impl AttrValue {
+impl AttrValue<'_> {
     /// The string a consumer sees, for `Str` and `Kind` values.
     #[cfg(test)]
     pub(crate) fn as_str(&self) -> Option<&str> {
@@ -245,14 +247,14 @@ impl AttrValue {
 /// One attribute of a match. The typed constructors below ensure its value
 /// has its key's declared type and `kind` comes from a `wire_kinds!` family.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct Attr {
+pub(crate) struct Attr<'a> {
     pub(super) key: AttrKey,
     /// The first zoom the attribute is emitted at; 0 means always.
     pub(super) from_zoom: u8,
-    pub(super) value: AttrValue,
+    pub(super) value: AttrValue<'a>,
 }
 
-impl Attr {
+impl<'a> Attr<'a> {
     /// Emit this attribute only from zoom `z` up.
     #[must_use]
     pub(crate) fn visible_from(mut self, z: u8) -> Self {
@@ -264,8 +266,24 @@ impl Attr {
         self.key
     }
 
-    pub(crate) fn value(&self) -> &AttrValue {
+    pub(crate) fn value(&self) -> &AttrValue<'a> {
         &self.value
+    }
+
+    /// The same attribute owning its string, free of the tag data.
+    pub(crate) fn into_owned(self) -> Attr<'static> {
+        let value = match self.value {
+            AttrValue::Str(s) => AttrValue::Str(Cow::Owned(s.into_owned())),
+            AttrValue::Int(v) => AttrValue::Int(v),
+            AttrValue::Bool(v) => AttrValue::Bool(v),
+            AttrValue::Float(v) => AttrValue::Float(v),
+            AttrValue::Kind(v) => AttrValue::Kind(v),
+        };
+        Attr {
+            key: self.key,
+            from_zoom: self.from_zoom,
+            value,
+        }
     }
 
     #[allow(dead_code)]
@@ -281,7 +299,7 @@ impl Attr {
     /// an unknown key, a value of the wrong type or a kind missing from the
     /// dictionary panics. A `kind` string becomes the interned value.
     #[cfg(test)]
-    pub(crate) fn for_test(name: &str, value: AttrValue, from_zoom: u8) -> Self {
+    pub(crate) fn for_test(name: &str, value: AttrValue<'a>, from_zoom: u8) -> Self {
         let key = AttrKey::from_name(name).unwrap_or_else(|| panic!("unknown key {name:?}"));
         let value = match (key, value) {
             (AttrKey::Kind, AttrValue::Str(s)) => {
@@ -310,7 +328,7 @@ impl Attr {
 // type. A `kind` comes from a `wire_kinds!` family directly or through
 // its interned ID in the profile's tag rows.
 
-fn attr(key: impl Into<AttrKey>, value: AttrValue) -> Attr {
+fn attr(key: impl Into<AttrKey>, value: AttrValue<'_>) -> Attr<'_> {
     Attr {
         key: key.into(),
         from_zoom: 0,
@@ -318,41 +336,41 @@ fn attr(key: impl Into<AttrKey>, value: AttrValue) -> Attr {
     }
 }
 
-pub(crate) fn attr_kind(kind: impl WireKind) -> Attr {
+pub(crate) fn attr_kind(kind: impl WireKind) -> Attr<'static> {
     attr_kind_id(kind.kind_id())
 }
 
-pub(super) fn attr_kind_id(kind: crate::wire_format::KindId) -> Attr {
+pub(super) fn attr_kind_id(kind: crate::wire_format::KindId) -> Attr<'static> {
     attr(AttrKey::Kind, AttrValue::Kind(kind))
 }
 
-pub(crate) fn attr_str(key: StrKey, val: &'static str) -> Attr {
+pub(crate) fn attr_str(key: StrKey, val: &'static str) -> Attr<'static> {
     attr(key, AttrValue::Str(Cow::Borrowed(val)))
 }
 
-/// A string attribute copied from tag text.
-pub(crate) fn attr_dyn(key: StrKey, val: &str) -> Attr {
-    attr(key, AttrValue::Str(Cow::Owned(val.to_string())))
+/// A string attribute borrowing tag text.
+pub(crate) fn attr_dyn(key: StrKey, val: &str) -> Attr<'_> {
+    attr(key, AttrValue::Str(Cow::Borrowed(val)))
 }
 
 /// A string attribute taking an already-owned transform of tag text.
-pub(crate) fn attr_owned(key: StrKey, val: String) -> Attr {
+pub(crate) fn attr_owned(key: StrKey, val: String) -> Attr<'static> {
     attr(key, AttrValue::Str(Cow::Owned(val)))
 }
 
-pub(crate) fn attr_int(key: IntKey, val: i64) -> Attr {
+pub(crate) fn attr_int(key: IntKey, val: i64) -> Attr<'static> {
     attr(key, AttrValue::Int(val))
 }
 
-pub(crate) fn attr_bool(key: BoolKey, val: bool) -> Attr {
+pub(crate) fn attr_bool(key: BoolKey, val: bool) -> Attr<'static> {
     attr(key, AttrValue::Bool(val))
 }
 
-pub(crate) fn attr_float(key: FloatKey, val: f64) -> Attr {
+pub(crate) fn attr_float(key: FloatKey, val: f64) -> Attr<'static> {
     attr(key, AttrValue::Float(val))
 }
 
-pub(crate) fn name_attrs(tags: &Tags<'_>) -> SmallVec<[Attr; 8]> {
+pub(crate) fn name_attrs<'a>(tags: &Tags<'a>) -> SmallVec<[Attr<'a>; 8]> {
     let mut attrs = SmallVec::new();
     if let Some(v) = tags.get(k!("name"))
         && !v.is_empty()

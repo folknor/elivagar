@@ -88,7 +88,7 @@ impl PolygonPointStrategy {
 /// SmallVec avoids heap allocation: most matches have 1-6 attrs (inline up to 8),
 /// and most elements match 1-3 layers. Every profile layer's range ends at
 /// `tiling::MAX_ZOOM`, so a match carries only where it starts.
-pub(crate) struct LayerMatch {
+pub(crate) struct LayerMatch<'a> {
     pub(crate) layer: Layer,
     pub(crate) min_zoom: u8,
     pub(crate) geom_expect: GeomExpect,
@@ -99,10 +99,22 @@ pub(crate) struct LayerMatch {
     /// ranked by hidden tags (the OSM `layer` tag: water_lines, streets,
     /// street_polygons) are exempt: the tag is not an attribute.
     pub(crate) paint_rank: u16,
-    pub(crate) attrs: SmallVec<[Attr; 8]>,
+    pub(crate) attrs: SmallVec<[Attr<'a>; 8]>,
 }
 // Inline in every `Hits` and in relation memory accounting.
-const _: () = assert!(std::mem::size_of::<LayerMatch>() == 280);
+const _: () = assert!(std::mem::size_of::<LayerMatch<'_>>() == 280);
+
+impl LayerMatch<'_> {
+    fn into_owned(self) -> LayerMatch<'static> {
+        LayerMatch {
+            layer: self.layer,
+            min_zoom: self.min_zoom,
+            geom_expect: self.geom_expect,
+            paint_rank: self.paint_rank,
+            attrs: self.attrs.into_iter().map(Attr::into_owned).collect(),
+        }
+    }
+}
 
 /// Supported administrative boundary levels, ordered from country to state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -126,30 +138,30 @@ pub(super) enum AreaRule {
     WayArea,
 }
 
-struct Hit {
-    matched: LayerMatch,
+struct Hit<'a> {
+    matched: LayerMatch<'a>,
     area_rule: Option<AreaRule>,
 }
 
 /// The provisional result of matching one element. Nothing here can be
 /// emitted: [`Hits::finish`] applies every pending rule and yields the
-/// finished matches.
-pub(crate) struct Hits(SmallVec<[Hit; 4]>);
+/// finished matches. `'a` is the tag data the matches borrow.
+pub(crate) struct Hits<'a>(SmallVec<[Hit<'a>; 4]>);
 
-impl Hits {
+impl<'a> Hits<'a> {
     pub(super) fn new() -> Self {
         Self(SmallVec::new())
     }
 
     /// A match with no pending rule.
-    pub(super) fn push(&mut self, matched: LayerMatch) {
+    pub(super) fn push(&mut self, matched: LayerMatch<'a>) {
         self.0.push(Hit {
             matched,
             area_rule: None,
         });
     }
 
-    pub(super) fn push_pending(&mut self, matched: LayerMatch, rule: AreaRule) {
+    pub(super) fn push_pending(&mut self, matched: LayerMatch<'a>, rule: AreaRule) {
         self.0.push(Hit {
             matched,
             area_rule: Some(rule),
@@ -168,6 +180,20 @@ impl Hits {
             hit.matched.geom_expect == GeomExpect::Polygon
                 && hit.matched.layer.polygon_point_strategy().is_none()
         })
+    }
+
+    /// The same matches owning every string, for a relation whose matches
+    /// outlive the PBF block their tags borrow from.
+    pub(crate) fn into_owned(self) -> Hits<'static> {
+        Hits(
+            self.0
+                .into_iter()
+                .map(|hit| Hit {
+                    matched: hit.matched.into_owned(),
+                    area_rule: hit.area_rule,
+                })
+                .collect(),
+        )
     }
 
     /// Bytes reserved by match-owned heap allocations.
@@ -214,7 +240,7 @@ impl Hits {
     /// Finish every match. `area_m2` is the element's true area in square
     /// metres (`geometry::polygon::area_sq_meters` over the source rings),
     /// called at most once and only when a match needs it.
-    pub(crate) fn finish(self, area_m2: impl FnOnce() -> f64) -> SmallVec<[LayerMatch; 4]> {
+    pub(crate) fn finish(self, area_m2: impl FnOnce() -> f64) -> SmallVec<[LayerMatch<'a>; 4]> {
         let mut area_m2 = Some(area_m2);
         let mut area = None;
         self.0
@@ -243,7 +269,7 @@ impl Hits {
 
     /// Finish an element that has no area (a node or an open way). Only
     /// area-accepting layers carry area rules, so none is pending.
-    pub(crate) fn finish_without_area(self) -> SmallVec<[LayerMatch; 4]> {
+    pub(crate) fn finish_without_area(self) -> SmallVec<[LayerMatch<'a>; 4]> {
         self.finish(|| unreachable!("an area rule matched an element without area"))
     }
 
@@ -251,7 +277,7 @@ impl Hits {
     /// world, which has no interior. Every hit with a pending area rule or a
     /// geometry other than a line is dropped; returns the kept matches and
     /// how many were dropped.
-    pub(crate) fn finish_line_only(mut self) -> (SmallVec<[LayerMatch; 4]>, u64) {
+    pub(crate) fn finish_line_only(mut self) -> (SmallVec<[LayerMatch<'a>; 4]>, u64) {
         let before = self.0.len();
         self.0
             .retain(|hit| hit.area_rule.is_none() && hit.matched.geom_expect == GeomExpect::Line);
@@ -261,7 +287,7 @@ impl Hits {
 }
 
 /// Apply the boundary label attributes and zoom policy that depend on area.
-fn finish_boundary_label(matched: &mut LayerMatch, level: AdminLevel, area_m2: f64) {
+fn finish_boundary_label(matched: &mut LayerMatch<'_>, level: AdminLevel, area_m2: f64) {
     let hectares = area_m2 / 10_000.0;
     matched.attrs.push(attr_float(FloatKey::WayArea, hectares));
 
@@ -278,8 +304,8 @@ fn finish_boundary_label(matched: &mut LayerMatch, level: AdminLevel, area_m2: f
 
 /// Test matches built by hand carry no pending rule.
 #[cfg(test)]
-impl FromIterator<LayerMatch> for Hits {
-    fn from_iter<I: IntoIterator<Item = LayerMatch>>(iter: I) -> Self {
+impl<'a> FromIterator<LayerMatch<'a>> for Hits<'a> {
+    fn from_iter<I: IntoIterator<Item = LayerMatch<'a>>>(iter: I) -> Self {
         let mut hits = Self::new();
         for matched in iter {
             hits.push(matched);
@@ -288,7 +314,7 @@ impl FromIterator<LayerMatch> for Hits {
     }
 }
 
-impl Hits {
+impl<'a> Hits<'a> {
     #[cfg(test)]
     pub(super) fn check_matches(&self, geom_type: OsmGeomType) {
         for hit in &self.0 {
@@ -299,7 +325,7 @@ impl Hits {
     /// The matches as matched, with pending rules dropped: what the profile
     /// decided before any measurement.
     #[cfg(test)]
-    pub(crate) fn into_provisional(self) -> SmallVec<[LayerMatch; 4]> {
+    pub(crate) fn into_provisional(self) -> SmallVec<[LayerMatch<'a>; 4]> {
         self.0.into_iter().map(|hit| hit.matched).collect()
     }
 }
@@ -318,7 +344,7 @@ pub(crate) enum RankError {
 }
 
 #[cfg(test)]
-fn check_declared_keys(matched: &LayerMatch) {
+fn check_declared_keys(matched: &LayerMatch<'_>) {
     for attr in &matched.attrs {
         assert!(
             matched.layer.allowed_keys().contains(&attr.key()),
@@ -331,7 +357,7 @@ fn check_declared_keys(matched: &LayerMatch) {
 
 /// Profile invariants every match holds, asserted on every test match.
 #[cfg(test)]
-fn check_match(matched: &LayerMatch, geom_type: OsmGeomType) {
+fn check_match(matched: &LayerMatch<'_>, geom_type: OsmGeomType) {
     let name = matched.layer.name();
     assert!(
         matched.layer.accepts(geom_type),

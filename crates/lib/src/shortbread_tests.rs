@@ -10,13 +10,14 @@ struct TestMatch {
     min_zoom: u8,
     geom_expect: GeomExpect,
     paint_rank: u16,
-    attrs: Vec<(&'static str, AttrValue, u8)>,
+    attrs: Vec<(&'static str, AttrValue<'static>, u8)>,
 }
 
 /// The profile's matches before any measurement (no relation metadata,
 /// pending area rules dropped). Shadows the crate function for this module.
 fn match_element(tags: &Tags<'_>, geom_type: OsmGeomType) -> Vec<TestMatch> {
     super::match_element(tags, geom_type, None)
+        .into_owned()
         .into_provisional()
         .into_iter()
         .map(|m| TestMatch {
@@ -1169,7 +1170,7 @@ fn spec_zoom(value: &serde_yaml::Value) -> Option<u8> {
     Some(zoom)
 }
 
-fn yaml_to_attr_value(value: &serde_yaml::Value) -> AttrValue {
+fn yaml_to_attr_value(value: &serde_yaml::Value) -> AttrValue<'_> {
     use serde_yaml::Value;
     match value {
         Value::Bool(value) => AttrValue::Bool(*value),

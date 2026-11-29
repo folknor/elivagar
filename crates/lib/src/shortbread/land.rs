@@ -130,7 +130,7 @@ impl LandKind {
     }
 }
 
-fn land_layer_match(kind: LandKind, geom_expect: GeomExpect) -> LayerMatch {
+fn land_layer_match<'a>(kind: LandKind, geom_expect: GeomExpect) -> LayerMatch<'a> {
     LayerMatch {
         layer: Layer::Land,
         min_zoom: kind.min_zoom(),
@@ -140,7 +140,7 @@ fn land_layer_match(kind: LandKind, geom_expect: GeomExpect) -> LayerMatch {
     }
 }
 
-pub(super) fn match_land(tags: &Tags<'_>, geom: OsmGeomType, out: &mut Hits) {
+pub(super) fn match_land<'a>(tags: &Tags<'a>, geom: OsmGeomType, out: &mut Hits<'a>) {
     if matches!(geom, OsmGeomType::ClosedWay | OsmGeomType::MultiPolygon)
         && let Some(kind) = land_match(tags)
     {
@@ -293,7 +293,7 @@ pub(super) const SITES: &[KindRow] = kind_rows![
 // Buildings
 // ---------------------------------------------------------------------------
 
-pub(super) fn match_buildings(tags: &Tags<'_>, out: &mut Hits) {
+pub(super) fn match_buildings<'a>(tags: &Tags<'a>, out: &mut Hits<'a>) {
     if let Some(v) = tags.get(k!("building"))
         && v != "no"
     {
@@ -336,7 +336,7 @@ fn is_poi_element(tags: &Tags<'_>) -> bool {
     crate::pois::would_match_poi(tags)
 }
 
-pub(super) fn match_addresses(tags: &Tags<'_>, geom: OsmGeomType, out: &mut Hits) {
+pub(super) fn match_addresses<'a>(tags: &Tags<'a>, geom: OsmGeomType, out: &mut Hits<'a>) {
     if is_poi_element(tags) {
         return;
     }

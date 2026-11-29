@@ -34,7 +34,7 @@ pub(super) struct PreparedRelation {
     pub(super) osm_id: u64,
     /// Matched while the tags are borrowed, finished once the assembled
     /// geometry can be measured.
-    pub(super) matches: Hits,
+    pub(super) matches: Hits<'static>,
     pub(super) member_ways: Vec<MemberWay>,
 }
 
@@ -45,7 +45,7 @@ pub(super) struct PreparedRelation {
 /// that assembles it.
 pub(super) struct RelationJob {
     osm_id: u64,
-    matches: Hits,
+    matches: Hits<'static>,
     /// Way members in member order, duplicates included.
     members: Vec<(MemberRole, WayId)>,
 }
@@ -69,7 +69,8 @@ pub(super) fn relation_tags<'a>(
 /// of the tail's `par_bridge`. Returns None if the relation is not a
 /// multipolygon/boundary or has no way members. Invalid tags and member
 /// roles fail even for relations that do not match. Tag matching runs here
-/// while PBF borrows are alive, so no tag is cloned to an owned String.
+/// while PBF borrows are alive, so only the matched attribute strings of a
+/// queued relation are copied.
 #[hotpath::measure]
 pub(super) fn relation_job(
     rel: &pbfhogg::Relation<'_>,
@@ -81,7 +82,8 @@ pub(super) fn relation_job(
         PipelineError::input(format!("invalid member role on PBF relation {}", rel.id()))
             .with_cause(error)
     };
-    // Match while PBF borrows are alive; copy only relevant attribute values.
+    // Match while PBF borrows are alive; the matches own their strings only
+    // once the relation is known to queue.
     let Some(matches) = shortbread::area_relation_matches(&tag_helper) else {
         for member in rel.members() {
             member.role().map_err(bad_role)?;
@@ -112,7 +114,7 @@ pub(super) fn relation_job(
     #[allow(clippy::cast_sign_loss)]
     Ok(Some(RelationJob {
         osm_id: rel.id() as u64,
-        matches,
+        matches: matches.into_owned(),
         members,
     }))
 }

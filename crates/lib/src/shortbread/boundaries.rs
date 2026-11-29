@@ -61,7 +61,10 @@ fn boundary_level(tags: &Tags<'_>) -> Option<AdminLevel> {
     AdminLevel::parse(tags.get(k!("admin_level"))?)
 }
 
-pub(crate) fn boundary_line(tags: &Tags<'_>, relation: Option<BoundaryMeta>) -> Option<LayerMatch> {
+pub(crate) fn boundary_line<'a>(
+    tags: &Tags<'a>,
+    relation: Option<BoundaryMeta>,
+) -> Option<LayerMatch<'a>> {
     let mut meta = relation.unwrap_or_default();
     meta.fold_relation(BoundaryMeta {
         min_admin_level: boundary_level(tags),
@@ -70,7 +73,7 @@ pub(crate) fn boundary_line(tags: &Tags<'_>, relation: Option<BoundaryMeta>) -> 
     line_for(tags, meta)
 }
 
-fn line_for(tags: &Tags<'_>, meta: BoundaryMeta) -> Option<LayerMatch> {
+fn line_for<'a>(tags: &Tags<'a>, meta: BoundaryMeta) -> Option<LayerMatch<'a>> {
     let level = meta.min_admin_level?;
     Some(LayerMatch {
         layer: Layer::Boundaries,
@@ -97,11 +100,11 @@ fn line_for(tags: &Tags<'_>, meta: BoundaryMeta) -> Option<LayerMatch> {
 /// read as a line on its own account: only its parent relations' levels and
 /// dispute flag draw it, while edge properties such as `maritime` still come
 /// from the way.
-pub(super) fn match_boundaries_line(
-    tags: &Tags<'_>,
+pub(super) fn match_boundaries_line<'a>(
+    tags: &Tags<'a>,
     relation: Option<BoundaryMeta>,
     own_line: bool,
-    out: &mut Hits,
+    out: &mut Hits<'a>,
 ) {
     let matched = if own_line {
         boundary_line(tags, relation)
@@ -113,7 +116,7 @@ pub(super) fn match_boundaries_line(
     }
 }
 
-pub(super) fn match_boundary_labels(tags: &Tags<'_>, out: &mut Hits) {
+pub(super) fn match_boundary_labels<'a>(tags: &Tags<'a>, out: &mut Hits<'a>) {
     if let Some(admin_level) = boundary_level(tags) {
         let mut attrs = smallvec![attr_int(IntKey::AdminLevel, i64::from(admin_level as u8))];
         attrs.extend(name_attrs(tags));

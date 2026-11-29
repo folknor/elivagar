@@ -298,8 +298,14 @@ impl ValueTag {
 /// The buffer is cleared and filled with bytes that `append_feature` and
 /// `encode_feature` append after the geometry.
 #[hotpath::measure]
-pub(crate) fn encode_attrs_bytes(buf: &mut Vec<u8>, attrs: &[shortbread::Attr], zoom: u8) {
+pub(crate) fn encode_attrs_bytes(buf: &mut Vec<u8>, attrs: &[shortbread::Attr<'_>], zoom: u8) {
     buf.clear();
+    append_attrs_bytes(buf, attrs, zoom);
+}
+
+/// [`encode_attrs_bytes`] appending to `buf` instead of replacing it.
+pub(crate) fn append_attrs_bytes(buf: &mut Vec<u8>, attrs: &[shortbread::Attr<'_>], zoom: u8) {
+    let start = buf.len();
     buf.push(0);
     let mut encoded_count = 0_u8;
     for attr in attrs {
@@ -334,7 +340,7 @@ pub(crate) fn encode_attrs_bytes(buf: &mut Vec<u8>, attrs: &[shortbread::Attr], 
         }
         encoded_count += 1;
     }
-    buf[0] = encoded_count;
+    buf[start] = encoded_count;
 }
 
 /// Encode one feature record with pre-encoded attribute bytes into an owned
@@ -749,9 +755,9 @@ mod tests {
     use std::borrow::Cow;
     use std::collections::BTreeMap;
 
-    type TestAttr = (&'static str, AttrValue, u8);
+    type TestAttr = (&'static str, AttrValue<'static>, u8);
 
-    fn schema_attrs(attrs: &[TestAttr]) -> Vec<shortbread::Attr> {
+    fn schema_attrs(attrs: &[TestAttr]) -> Vec<shortbread::Attr<'static>> {
         attrs
             .iter()
             .map(|(key, value, zoom)| shortbread::Attr::for_test(key, value.clone(), *zoom))

@@ -8,11 +8,14 @@ use smallvec::{SmallVec, smallvec};
 
 pub(super) type TagRow<T> = (Key, &'static str, T);
 pub(super) type KindRow = TagRow<(KindId, Option<u8>)>;
-type MatchAttrs = SmallVec<[Attr; 8]>;
+type MatchAttrs<'a> = SmallVec<[Attr<'a>; 8]>;
 /// Tags, the geometry type that selected the layer set, whether the element
 /// is a way whose first and last refs are one node (see `match_way`), and
 /// the boundary relations' fold onto a member way.
-type ElementMatcher = fn(&Tags<'_>, OsmGeomType, bool, Option<boundaries::BoundaryMeta>, &mut Hits);
+type ElementMatcher =
+    for<'a> fn(&Tags<'a>, OsmGeomType, bool, Option<boundaries::BoundaryMeta>, &mut Hits<'a>);
+/// Appends attributes borrowed from the element's tags.
+type AttrsFn = for<'a> fn(&Tags<'a>, &mut MatchAttrs<'a>);
 
 macro_rules! kind_rows {
     ($(($key:literal, $value:literal, $kind:path $(, $zoom:literal)?)),+ $(,)?) => {
@@ -25,20 +28,20 @@ pub(super) use kind_rows;
 
 pub(super) enum Matcher {
     Rows(TagMatcher),
-    Tags(fn(&Tags<'_>, &mut Hits)),
+    Tags(for<'a> fn(&Tags<'a>, &mut Hits<'a>)),
     Element(ElementMatcher),
     External,
 }
 
 impl Matcher {
-    pub(super) fn emit(
+    pub(super) fn emit<'a>(
         &self,
         layer: Layer,
-        tags: &Tags<'_>,
+        tags: &Tags<'a>,
         geom: OsmGeomType,
         source_closed: bool,
         boundary: Option<boundaries::BoundaryMeta>,
-        out: &mut Hits,
+        out: &mut Hits<'a>,
     ) {
         match self {
             Self::Rows(matcher) => matcher.emit(layer, tags, geom, out),
@@ -62,7 +65,7 @@ pub(super) struct TagMatcher {
     any_value: bool,
     require_name: bool,
     way_area: bool,
-    attrs: Option<fn(&Tags<'_>, &mut MatchAttrs)>,
+    attrs: Option<AttrsFn>,
 }
 
 impl TagMatcher {
@@ -95,12 +98,12 @@ impl TagMatcher {
         self
     }
 
-    pub(super) const fn with_attrs(mut self, attrs: fn(&Tags<'_>, &mut MatchAttrs)) -> Self {
+    pub(super) const fn with_attrs(mut self, attrs: AttrsFn) -> Self {
         self.attrs = Some(attrs);
         self
     }
 
-    fn emit(&self, layer: Layer, tags: &Tags<'_>, geom: OsmGeomType, out: &mut Hits) {
+    fn emit<'a>(&self, layer: Layer, tags: &Tags<'a>, geom: OsmGeomType, out: &mut Hits<'a>) {
         if self.require_name && !has_name(tags) {
             return;
         }

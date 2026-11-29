@@ -71,7 +71,7 @@ pub(super) const PIERS: &[KindRow] = kind_rows![
     ("man_made", "groyne", PierKind::Groyne),
 ];
 
-pub(super) fn append_flags(tags: &Tags<'_>, attrs: &mut SmallVec<[Attr; 8]>) {
+pub(super) fn append_flags<'a>(tags: &Tags<'a>, attrs: &mut SmallVec<[Attr<'a>; 8]>) {
     if is_tunnel(tags) {
         attrs.push(attr_bool(BoolKey::Tunnel, true));
     }

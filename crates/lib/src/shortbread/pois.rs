@@ -32,7 +32,7 @@ pub(crate) fn would_match_poi(tags: &Tags<'_>) -> bool {
     poi_category(tags).is_some()
 }
 
-pub(super) fn match_pois(tags: &Tags<'_>, geom: OsmGeomType, out: &mut Hits) {
+pub(super) fn match_pois<'a>(tags: &Tags<'a>, geom: OsmGeomType, out: &mut Hits<'a>) {
     if let Some(category) = poi_category(tags) {
         let mut attrs = category_attrs(category, tags);
         attrs.extend(pois_common_attrs(tags));
@@ -50,7 +50,7 @@ pub(super) fn match_pois(tags: &Tags<'_>, geom: OsmGeomType, out: &mut Hits) {
 // Common attrs
 // ---------------------------------------------------------------------------
 
-fn pois_common_attrs(tags: &Tags<'_>) -> SmallVec<[Attr; 8]> {
+fn pois_common_attrs<'a>(tags: &Tags<'a>) -> SmallVec<[Attr<'a>; 8]> {
     let mut attrs = SmallVec::new();
     attrs.extend(name_attrs(tags));
     if let Some(v) = tags.get(k!("addr:housename")) {
@@ -135,7 +135,7 @@ fn listed<'a>(tags: &Tags<'a>, key: Key, allowed: &[&str]) -> Option<&'a str> {
 }
 
 /// The category attribute, then the attributes the category adds.
-fn category_attrs(category: PoiCategory<'_>, tags: &Tags<'_>) -> SmallVec<[Attr; 8]> {
+fn category_attrs<'a>(category: PoiCategory<'a>, tags: &Tags<'a>) -> SmallVec<[Attr<'a>; 8]> {
     match category {
         PoiCategory::Amenity(v) => {
             let mut attrs = smallvec![attr_dyn(StrKey::Amenity, v)];
@@ -180,7 +180,7 @@ fn category_attrs(category: PoiCategory<'_>, tags: &Tags<'_>) -> SmallVec<[Attr;
     }
 }
 
-fn with_ele(natural: Attr, tags: &Tags<'_>) -> SmallVec<[Attr; 8]> {
+fn with_ele<'a>(natural: Attr<'a>, tags: &Tags<'a>) -> SmallVec<[Attr<'a>; 8]> {
     let mut attrs = smallvec![natural];
     if let Some(ele) = tags.get(k!("ele"))
         && let Some(meters) = parse_ele_meters(ele)
@@ -190,7 +190,11 @@ fn with_ele(natural: Attr, tags: &Tags<'_>) -> SmallVec<[Attr; 8]> {
     attrs
 }
 
-fn poi_amenity_special_attrs(tags: &Tags<'_>, amenity: &str, attrs: &mut SmallVec<[Attr; 8]>) {
+fn poi_amenity_special_attrs<'a>(
+    tags: &Tags<'a>,
+    amenity: &str,
+    attrs: &mut SmallVec<[Attr<'a>; 8]>,
+) {
     match amenity {
         "restaurant" | "fast_food" | "pub" | "bar" | "cafe" => {
             if let Some(v) = tags.get(k!("cuisine")) {

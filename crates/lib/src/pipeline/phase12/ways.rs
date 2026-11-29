@@ -857,10 +857,10 @@ mod boundary_synthesis_tests {
     use smallvec::SmallVec;
 
     /// The boundaries matches the way pipeline gets for way 42 under `meta`.
-    fn synthesize(
-        way_tags: &[(&str, &str)],
+    fn synthesize<'a>(
+        way_tags: &'a [(&'a str, &'a str)],
         meta: &BoundaryWayMeta,
-    ) -> SmallVec<[shortbread::LayerMatch; 4]> {
+    ) -> SmallVec<[shortbread::LayerMatch<'a>; 4]> {
         let mut matches = shortbread::match_element(
             &Tags::new(way_tags),
             OsmGeomType::OpenWay,

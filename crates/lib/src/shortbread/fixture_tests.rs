@@ -101,7 +101,7 @@ fn layer_matches(
     geom: OsmGeomType,
     case: &[Tag<'_>],
     area_m2: f64,
-) -> Vec<LayerMatch> {
+) -> Vec<LayerMatch<'static>> {
     let mut tags: Vec<_> = case
         .iter()
         .map(|(key, value)| (*key, value.as_ref()))
@@ -110,6 +110,7 @@ fn layer_matches(
         tags.push(("name", "Fixture label"));
     }
     match_element(&Tags::new(&tags), geom, None)
+        .into_owned()
         .finish(|| area_m2)
         .into_iter()
         .filter(|hit| hit.layer == layer)
@@ -121,7 +122,7 @@ fn require_layer_match(
     geom: OsmGeomType,
     case: &[Tag<'_>],
     area_m2: f64,
-) -> LayerMatch {
+) -> LayerMatch<'static> {
     let [hit] = layer_matches(layer, geom, case, area_m2)
         .try_into()
         .unwrap_or_else(|hits: Vec<_>| {

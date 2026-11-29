@@ -6,7 +6,7 @@ use crate::test_support::{decode_to_layer, merc_as_e7};
 
 /// The finished boundary_labels match of a closed administrative way with
 /// the given admin level and area.
-fn finished_boundary_label(admin_level: &str, area_m2: f64) -> LayerMatch {
+fn finished_boundary_label(admin_level: &str, area_m2: f64) -> LayerMatch<'static> {
     let pairs = [
         ("boundary", "administrative"),
         ("admin_level", admin_level),
@@ -17,6 +17,7 @@ fn finished_boundary_label(admin_level: &str, area_m2: f64) -> LayerMatch {
         shortbread::OsmGeomType::ClosedWay,
         None,
     )
+    .into_owned()
     .finish(|| area_m2)
     .into_iter()
     .find(|m| m.layer == Layer::BoundaryLabels)
@@ -254,7 +255,8 @@ fn relation_boundary_area_subtracts_holes_before_selecting_label_zoom() {
         let relation = PreparedRelation {
             osm_id: 42,
             matches: shortbread::area_relation_matches(&shortbread::Tags::new(&tags))
-                .expect("boundary matches"),
+                .expect("boundary matches")
+                .into_owned(),
             member_ways,
         };
         let mut sink = RecordSink::new();
