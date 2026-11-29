@@ -762,6 +762,12 @@ pub(crate) fn match_way(
 // Shared tag predicates
 // ---------------------------------------------------------------------------
 
+/// The Shortbread 1.0 tunnel rule, which every tunnel-carrying layer shares:
+/// `tunnel` yes or building_passage, or `covered=yes`, false otherwise. The
+/// authors' Tilemaker profile (`toTunnelBool`) also accepts
+/// `tunnel=culvert`; that is a departure from the published text, which is
+/// exhaustive here and leaves no gap for the profile to break a tie in, so
+/// culvert is deliberately not a tunnel.
 fn is_tunnel(tags: &Tags<'_>) -> bool {
     tags.has_any("tunnel", &["yes", "building_passage"]) || tags.has_value("covered", "yes")
 }

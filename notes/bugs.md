@@ -46,15 +46,6 @@ spec-exact baseline with named opt-in extensions, or the current list
 declared as the profile. The spec harness pins parking as the one example
 that exercises it.
 
-## BUG-079 - `tunnel=culvert` is not a tunnel
-
-`is_tunnel` (`shortbread/mod.rs`) accepts `tunnel` yes and
-building_passage and `covered=yes`. The Shortbread authors' Tilemaker
-profile `toTunnelBool` (`research/shortbread-tilemaker/process.lua`) also
-accepts `tunnel=culvert`. It feeds the streets and street_labels `tunnel`
-attribute and the street z-order, which puts a tunnel one layer step down.
-Unverified against the Shortbread 1.0 text, which is not vendored.
-
 ---
 
 # Emission and lines
