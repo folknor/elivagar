@@ -1144,7 +1144,10 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
     let active_ocean_artifact = match std::mem::replace(&mut config.ocean, ResolvedOcean::None) {
         ResolvedOcean::Artifact { artifact, .. } => {
             let tiles = artifact.into_tiles(ocean_band)?;
-            eprintln!("  Ocean artifact active: {} runs", tiles.run_count());
+            eprintln!(
+                "  Ocean artifact active: {} runs retained",
+                tiles.run_count()
+            );
             Some(std::sync::Arc::new(tiles))
         }
         ResolvedOcean::None | ResolvedOcean::Computed { .. } => None,

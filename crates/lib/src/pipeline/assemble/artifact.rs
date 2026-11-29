@@ -3,34 +3,31 @@
 //! extraction of that layer field. Ownership itself is `OceanBand`'s.
 
 use crate::archive::{BlobRef, TileRun};
-use crate::ocean::band::TileRect;
 use crate::shortbread::Layer;
-use crate::tiling::{MAX_ZOOM, TileId, ZOOM_COUNT, zoom_ids};
+use crate::tiling::{MAX_ZOOM, TileId, zoom_ids};
 
 use super::super::PipelineError;
 use super::{EncodedTile, PartitionItem};
 
+/// Gap planning here asks the run vector afresh for every gap between two
+/// encoded tiles: two binary searches bounding the candidate runs, then one
+/// over the copy ranges per candidate run and zoom it touches. A monotone per-task cursor over runs pre-intersected with
+/// the copy ranges would replace those with a forward walk; it was weighed
+/// on 2026-11-29 and not built, because on denmark locations
+/// (artifact-active) planning never reached the hotpath top 40, and the run
+/// vector it searches holds only the runs meeting the extract's artifact
+/// ranges (`OceanArtifact::into_tiles`). Reopen if a profile shows
+/// `plan_artifact_items` or `artifact_run_copy_items` costing real time.
 pub(super) struct ArtifactPartitionCtx<'a> {
     pub(super) ocean: &'a crate::ocean::OceanTiles,
     band_empty: bool,
-    copy_ranges_by_zoom: Vec<Vec<(u64, u64)>>,
 }
 
 impl<'a> ArtifactPartitionCtx<'a> {
     pub(super) fn new(ocean: &'a crate::ocean::OceanTiles) -> Result<Self, PipelineError> {
-        let band = ocean.band();
-        let band_empty = band.is_empty();
-        let mut copy_ranges_by_zoom = Vec::new();
-        if !band_empty {
-            copy_ranges_by_zoom.reserve(ZOOM_COUNT);
-            for z in 0..=MAX_ZOOM {
-                copy_ranges_by_zoom.push(artifact_copy_ranges(band, z)?);
-            }
-        }
         Ok(Self {
             ocean,
-            band_empty,
-            copy_ranges_by_zoom,
+            band_empty: ocean.band().is_empty(),
         })
     }
 
@@ -91,14 +88,14 @@ pub(super) fn artifact_run_copy_items(
 
         // `OceanBand::computed_owns` is the complement of one axis-aligned
         // interior tile rectangle for each zoom (`artifact_tile_rect`). Those
-        // rectangles are converted once into Hilbert ID ranges in
-        // `ArtifactPartitionCtx`; intersecting them with this source run
-        // avoids decoding every tile ID in long artifact runs.
+        // rectangles are converted once into Hilbert ID ranges by
+        // `OceanTiles`; intersecting them with this source run avoids
+        // decoding every tile ID in long artifact runs.
         while cursor < run_end {
             let z = artifact_tile(cursor)?.zoom();
             let zoom_end = zoom_ids(z).1;
             let sub_end = run_end.min(zoom_end);
-            let ranges = &artifact.copy_ranges_by_zoom[z as usize];
+            let ranges = artifact.ocean.copy_ranges(z);
             let first = ranges.partition_point(|range| range.1 <= cursor);
             for &(range_start, range_end) in &ranges[first..] {
                 if range_start >= sub_end {
@@ -148,77 +145,6 @@ fn append_artifact_run_copy(
             .map_err(|_| PipelineError::internal("artifact split run length exceeds u32"))?,
         blob,
     });
-    Ok(())
-}
-
-/// Hilbert id ranges of the tiles the artifact owns at one zoom: the band's
-/// artifact rectangle, merged into maximal spans.
-fn artifact_copy_ranges(
-    band: &crate::ocean::OceanBand,
-    z: u8,
-) -> Result<Vec<(u64, u64)>, PipelineError> {
-    let side = 1_u32 << z;
-    let Some(rect) = band.artifact_tile_rect(z) else {
-        return Ok(Vec::new());
-    };
-
-    let mut ranges = Vec::new();
-    collect_hilbert_rect_ranges(z, rect, 0, 0, side, &mut ranges)?;
-    ranges.sort_unstable_by_key(|range| range.0);
-
-    // Adjacent quadtree cells form one contiguous Hilbert interval. Merge
-    // them so every emitted RunCopy remains a maximal span within its zoom.
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-    for (start, end) in ranges {
-        if let Some(last) = merged.last_mut()
-            && start <= last.1
-        {
-            last.1 = last.1.max(end);
-        } else {
-            merged.push((start, end));
-        }
-    }
-    Ok(merged)
-}
-
-fn collect_hilbert_rect_ranges(
-    z: u8,
-    rect: TileRect,
-    x: u32,
-    y: u32,
-    side: u32,
-    ranges: &mut Vec<(u64, u64)>,
-) -> Result<(), PipelineError> {
-    let end_x = x + side;
-    let end_y = y + side;
-    if end_x <= rect.min_x || x >= rect.max_x || end_y <= rect.min_y || y >= rect.max_y {
-        return Ok(());
-    }
-    if rect.min_x <= x && rect.min_y <= y && rect.max_x >= end_x && rect.max_y >= end_y {
-        let last_x = end_x - 1;
-        let last_y = end_y - 1;
-        let start = [
-            TileId::from_coord(z, x, y)?,
-            TileId::from_coord(z, last_x, y)?,
-            TileId::from_coord(z, x, last_y)?,
-            TileId::from_coord(z, last_x, last_y)?,
-        ]
-        .into_iter()
-        .min()
-        .expect("four tile corners")
-        .raw();
-        let length = u64::from(side) * u64::from(side);
-        ranges.push((start, start + length));
-        return Ok(());
-    }
-    if side == 1 {
-        return Ok(());
-    }
-
-    let half = side / 2;
-    for (child_x, child_y) in [(x, y), (x + half, y), (x + half, y + half), (x, y + half)] {
-        collect_hilbert_rect_ranges(z, rect, child_x, child_y, half, ranges)?;
-    }
     Ok(())
 }
 

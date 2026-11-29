@@ -352,6 +352,26 @@ impl<S: Source> Archive<S> {
     /// end inside its interval - the predecessor lookup a PMTiles client
     /// performs relies on both. Blobs must lie inside the tile data section.
     pub fn read_all_runs(&self) -> Result<TileRuns, DecodeError> {
+        self.read_runs_where(|_, _| true)
+    }
+
+    /// The runs of a directory walk pruned by `keep(start, end)`, a
+    /// predicate over half-open id intervals.
+    ///
+    /// Every directory the walk decodes is validated in full, as in
+    /// [`read_all_runs`](Self::read_all_runs), and every leaf pointer in it
+    /// is checked against the leaf section; a leaf is read only when `keep`
+    /// accepts its routing interval, and a run is retained only when `keep`
+    /// accepts the run's own ids. Under PMTiles routing a leaf holds no run
+    /// outside its interval, so a predicate that accepts every interval
+    /// meeting some id set retains every run meeting that set, whole. Leaves
+    /// that are never read are never validated: a defect inside one goes
+    /// unreported, which is sound only for a caller that will never address
+    /// an id there.
+    pub(crate) fn read_runs_where(
+        &self,
+        keep: impl Fn(u64, u64) -> bool,
+    ) -> Result<TileRuns, DecodeError> {
         self.require_internal_supported()?;
         let root = self.header.root_dir;
         let raw = self
@@ -359,7 +379,7 @@ impl<S: Source> Archive<S> {
             .bytes(root.offset, root.length, "root directory")?;
         let entries = decode_directory(&self.internal_decompress(raw, "root directory")?)?;
         let mut runs = Vec::new();
-        self.collect_runs(&entries, 0, ARCHIVE_ID_END, 1, &mut runs)?;
+        self.collect_runs(&entries, 0, ARCHIVE_ID_END, 1, &keep, &mut runs)?;
         TileRuns::from_unsorted(runs)
     }
 
@@ -369,6 +389,7 @@ impl<S: Source> Archive<S> {
         lo: u64,
         hi: u64,
         level: u8,
+        keep: &impl Fn(u64, u64) -> bool,
         runs: &mut Vec<TileRun>,
     ) -> Result<(), DecodeError> {
         for (index, entry) in entries.iter().enumerate() {
@@ -382,7 +403,10 @@ impl<S: Source> Archive<S> {
             let start = TileId::new(entry.tile_id)
                 .ok_or_else(|| invalid("directory id beyond the last addressable tile"))?;
             let Some(run_length) = NonZeroU32::new(entry.run_length) else {
-                self.descend(entry, upper, level, runs)?;
+                self.check_pointer(entry, level)?;
+                if keep(entry.tile_id, upper) {
+                    self.descend(entry, upper, level, keep, runs)?;
+                }
                 continue;
             };
             let blob = BlobRef {
@@ -400,18 +424,15 @@ impl<S: Source> Archive<S> {
                 )));
             }
             self.check_blob(blob)?;
-            runs.push(run);
+            if keep(entry.tile_id, run.end()) {
+                runs.push(run);
+            }
         }
         Ok(())
     }
 
-    fn descend(
-        &self,
-        pointer: &WireEntry,
-        hi: u64,
-        level: u8,
-        runs: &mut Vec<TileRun>,
-    ) -> Result<(), DecodeError> {
+    /// The checks a leaf pointer owes whether or not its leaf is read.
+    fn check_pointer(&self, pointer: &WireEntry, level: u8) -> Result<(), DecodeError> {
         if level >= MAX_DIRECTORY_LEVELS {
             return Err(DecodeError::new(
                 DecodeErrorKind::Unsupported,
@@ -422,6 +443,28 @@ impl<S: Source> Archive<S> {
         if pointer.length == 0 {
             return Err(invalid("zero-length leaf directory pointer"));
         }
+        let section = self.header.leaf_dirs;
+        let inside = pointer
+            .offset
+            .checked_add(u64::from(pointer.length))
+            .is_some_and(|end| end <= section.length);
+        if !inside {
+            return Err(invalid(format!(
+                "leaf directory at {}+{} lies outside its {} byte section",
+                pointer.offset, pointer.length, section.length
+            )));
+        }
+        Ok(())
+    }
+
+    fn descend(
+        &self,
+        pointer: &WireEntry,
+        hi: u64,
+        level: u8,
+        keep: &impl Fn(u64, u64) -> bool,
+        runs: &mut Vec<TileRun>,
+    ) -> Result<(), DecodeError> {
         let raw = self.in_section(
             self.header.leaf_dirs,
             pointer.offset,
@@ -439,7 +482,7 @@ impl<S: Source> Archive<S> {
             }
             None => return Err(invalid("empty leaf directory")),
         }
-        self.collect_runs(&entries, pointer.tile_id, hi, level + 1, runs)
+        self.collect_runs(&entries, pointer.tile_id, hi, level + 1, keep, runs)
     }
 
     fn check_blob(&self, blob: BlobRef) -> Result<(), DecodeError> {
@@ -587,6 +630,34 @@ mod tests {
         // Zero-length pointer.
         let empty = archive_with(&[entry(10, 0, 0, 0)], &leaf, 12);
         assert!(runs_of(&empty).is_err());
+    }
+
+    #[test]
+    fn a_pruned_walk_skips_unwanted_leaves_but_checks_their_pointers() {
+        let pruned = |bytes: &[u8], keep: &dyn Fn(u64, u64) -> bool| {
+            let dir = tempfile::tempdir()?;
+            let path = dir.path().join("a.pmtiles");
+            std::fs::write(&path, bytes)?;
+            Archive::open(&path)?.read_runs_where(keep)
+        };
+        let leaf = encode_directory(&[entry(10, 0, 4, 2), entry(14, 4, 4, 1)]).expect("test value");
+        let len = leaf.len() as u32;
+        let ok = archive_with(&[entry(10, 0, len, 0), entry(20, 8, 4, 1)], &leaf, 12);
+        // Only the root run is wanted, and runs come back whole.
+        let only_root = pruned(&ok, &|start, end| start < 21 && 20 < end).expect("test value");
+        assert_eq!(only_root.as_slice().len(), 1);
+        assert_eq!(only_root.as_slice()[0].start().raw(), 20);
+        // A wanted id inside the leaf's first run keeps that run, whole.
+        let in_leaf = pruned(&ok, &|start, end| start < 12 && 11 < end).expect("test value");
+        assert_eq!(in_leaf.as_slice().len(), 1);
+        assert_eq!(in_leaf.as_slice()[0].end(), 12);
+        // A misnamed leaf that is never read is not refused...
+        let misnamed = archive_with(&[entry(9, 0, len, 0), entry(20, 8, 4, 1)], &leaf, 12);
+        assert!(pruned(&misnamed, &|start, _| start >= 20).is_ok());
+        assert!(pruned(&misnamed, &|_, _| true).is_err());
+        // ...but its pointer is checked against the leaf section regardless.
+        let outside = archive_with(&[entry(10, 1, len, 0), entry(20, 8, 4, 1)], &leaf, 12);
+        assert!(pruned(&outside, &|start, _| start >= 20).is_err());
     }
 
     #[test]

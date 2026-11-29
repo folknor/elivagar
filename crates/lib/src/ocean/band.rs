@@ -198,6 +198,79 @@ impl OceanBand {
             OceanPass::High => self.high.artifact_tile_rect(z, side),
         }
     }
+
+    /// Hilbert id ranges of the tiles the artifact owns at `z`: the
+    /// [`artifact_tile_rect`](Self::artifact_tile_rect), merged into maximal
+    /// sorted spans.
+    pub(crate) fn artifact_id_ranges(
+        &self,
+        z: u8,
+    ) -> Result<Vec<(u64, u64)>, crate::pipeline::PipelineError> {
+        let side = 1_u32 << z;
+        let Some(rect) = self.artifact_tile_rect(z) else {
+            return Ok(Vec::new());
+        };
+
+        let mut ranges = Vec::new();
+        collect_hilbert_rect_ranges(z, rect, 0, 0, side, &mut ranges)?;
+        ranges.sort_unstable_by_key(|range| range.0);
+
+        // Adjacent quadtree cells form one contiguous Hilbert interval. Merge
+        // them so every range is a maximal span within its zoom.
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
+        for (start, end) in ranges {
+            if let Some(last) = merged.last_mut()
+                && start <= last.1
+            {
+                last.1 = last.1.max(end);
+            } else {
+                merged.push((start, end));
+            }
+        }
+        Ok(merged)
+    }
+}
+
+fn collect_hilbert_rect_ranges(
+    z: u8,
+    rect: TileRect,
+    x: u32,
+    y: u32,
+    side: u32,
+    ranges: &mut Vec<(u64, u64)>,
+) -> Result<(), crate::pipeline::PipelineError> {
+    use crate::tiling::TileId;
+    let end_x = x + side;
+    let end_y = y + side;
+    if end_x <= rect.min_x || x >= rect.max_x || end_y <= rect.min_y || y >= rect.max_y {
+        return Ok(());
+    }
+    if rect.min_x <= x && rect.min_y <= y && rect.max_x >= end_x && rect.max_y >= end_y {
+        let last_x = end_x - 1;
+        let last_y = end_y - 1;
+        let start = [
+            TileId::from_coord(z, x, y)?,
+            TileId::from_coord(z, last_x, y)?,
+            TileId::from_coord(z, x, last_y)?,
+            TileId::from_coord(z, last_x, last_y)?,
+        ]
+        .into_iter()
+        .min()
+        .expect("four tile corners")
+        .raw();
+        let length = u64::from(side) * u64::from(side);
+        ranges.push((start, start + length));
+        return Ok(());
+    }
+    if side == 1 {
+        return Ok(());
+    }
+
+    let half = side / 2;
+    for (child_x, child_y) in [(x, y), (x + half, y), (x + half, y + half), (x, y + half)] {
+        collect_hilbert_rect_ranges(z, rect, child_x, child_y, half, ranges)?;
+    }
+    Ok(())
 }
 
 fn contained_axis_start(inner_min: i32, cell: i64, buffer: i64, side: u32) -> u32 {

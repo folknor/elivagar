@@ -1541,3 +1541,19 @@ refusals only from 42,217 to 41,963; with the exemption they fall to 846
 artifact-active band. `refused_split_holes` rises (ocean 4,905 to
 10,752) because passes now get further. The world artifact build was not
 re-timed.
+
+## Pruned artifact directory load (2026-11-29, plantasjen, denmark locations)
+
+An artifact-active run used to flatten and sort the whole world artifact
+directory before assembly. It now reads only the leaves routing ids the
+extract takes from the artifact (and those routing past z14), keeping
+195,021 runs, and the assembly schedule falls from 90,319 partitions to
+892, since the dropped artifact-only partitions emitted nothing. Tiles are
+byte-identical (`regress --raw-exact`: 0 differing, 0 missing).
+
+| run | commit | wall (best of 3) | SORT_END to ASSEMBLE_START | live heap at assemble start |
+|---|---|---|---|---|
+| `5af38a3e` | e43c10f (before) | 7596 ms | 338 ms | 582 MB (from `c6d499eb`, same code) |
+| `659ba882` | the landing (after) | 7224 ms | 13 ms | 54 MB |
+
+Assembly itself also dropped 1403 ms to 1343 ms.

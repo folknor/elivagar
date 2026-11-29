@@ -572,29 +572,26 @@ Changes to dedup retention or placement may change archive bytes while
 keeping decoded tiles and determinism. Backlog item 26 (writer sharding,
 faster fingerprint) is half landed and parks the rest.
 
-## PERF-016 - Artifact splice rediscovers runs per gap and rehashes known blobs
+## PERF-016 - Artifact run copies are rehashed at `add_run`
 
-Focused rewrite, medium overall, larger for artifact-heavy archives.
-Reported by the assemble-schedule and encode-write hunters.
+Focused change, unmeasured payoff. Reported by the assemble-schedule and
+encode-write hunters.
 
-`plan_artifact_items` (`assemble/artifact.rs`) runs gap planning between each
-pair of surviving encoded tiles, rediscovering intersecting source runs and
-ownership ranges each time; surviving tiles look up their splice run
-separately; run copies lose source identity at `add_run`, where the same
-source blob can be hashed again for every fragment. Give each tile-range task
-a monotone cursor over artifact runs pre-intersected with ownership intervals
-and merge it with computed outcomes (surviving tile: combined payload; empty
-tile: leave artifact coverage; uncovered interval: run referencing the
-artifact payload identity). Translate `(artifact, BlobRef)` to an output
-payload handle once and reuse it, including past the dedup cap; the first
-encounter can still dedup against computed payloads. OSM survival must be
-decided before artifact fallback; the current code does this correctly. A
-task-local cache of gunzipped splice tiles is possible but not shown to
-matter. The ocean hunter adds that `OceanArtifact::into_tiles` reads every
-world directory run and `read_all_runs` flattens them before `TileRuns` sorts
-them; an extract should keep directory state for its relevant ranges only (if
-whole-directory validation stays part of admission, stream it while retaining
-only relevant runs).
+Run copies lose source identity at `add_run` (`archive/writer.rs`): every
+fragment of one artifact blob runs `dedup_hashes`, probes the index and, on a
+hit, byte-verifies through `TileBlob::matches`, which in streaming mode can
+read earlier output back from the file. Translating `(artifact, BlobRef)` to
+the output offset after its first encounter would skip all of that and keep
+sharing past the dedup cap (the first encounter still dedups against
+computed payloads, so below the cap placement and bytes are unchanged; past
+it the archive shrinks). On denmark locations (artifact-active, 2026-11-29)
+`add_run` was 190792 calls and 106.7 ms in the serial writer, an upper bound
+that includes directory insertion; the writer waited on batches only 122 ms
+of a 1.4 s assemble phase, so it is near the critical path, but the saving
+was not shown. Open questions: how many hits read back from the file, how
+many repeated blobs go unindexed past the cap at planet scale, and the memory
+of an identity map that keeps growing after the content index fills (the
+past-cap sharing description in `reference/cli.md` would change with it).
 
 ## PERF-017 - Brotli builds a fresh encoder per tile
 
@@ -980,7 +977,7 @@ broad queries must be efficient; cropping finished world tiles is not
 equivalent (today's order is quantize, extract clip, low union, tile build,
 simplify, area filter). Moving low union before extract clipping needs
 equivalence evidence; keeping original contributions indexed lets hard cases
-be reproduced. The artifact directory flattening is in PERF-016.
+be reproduced.
 
 ## PERF-031 - Ocean records go through the generic sort
 
@@ -1023,9 +1020,8 @@ whole `.shp` mapping, which stays resident while parsed geometry accumulates.
 An arbitrary mutable file cannot be validated without reading it; skipping the
 last scan needs sources published as trusted immutable generations bound to
 their XXH128 identity, and a metadata cache is not equivalent validation. This
-cost and the artifact directory load sit outside `ocean_ms` (admission precedes
-the ocean section; the directory load is between `SORT_END` and
-`ASSEMBLE_START`), so phase timings omit them. Local step: `read_ring_points`
+cost sits outside `ocean_ms` (admission precedes the ocean section), so phase
+timings omit it. Local step: `read_ring_points`
 (`shapefile.rs`) allocates a fresh 64 KiB buffer per ring; read records or
 bounded windows instead (backlog item 8).
 

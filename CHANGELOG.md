@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- A run with the ocean artifact now reads only the artifact directory
+  leaves that route ids the extract takes from it, plus the leaves whose
+  routing reaches past z14, and retains only the runs meeting those
+  ids, instead of loading and sorting the whole world directory before
+  assembly. Every directory read is still validated, so the z0-z14
+  refusal is unchanged; a defect inside a leaf the run never reads is no longer
+  refused by that run (`elivagar verify` checks the whole artifact). The
+  `Ocean artifact active` line now counts the retained runs. Archive
+  bytes are unchanged.
 - `PmtilesWriter::new_streaming` no longer takes a `tmp_dir`: leaf
   directories are now compressed on a background thread while tiles
   arrive, so the raw directory-entry spill file (`dir_entries.bin`, about

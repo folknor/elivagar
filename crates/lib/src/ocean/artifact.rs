@@ -243,14 +243,44 @@ impl OceanArtifact {
     }
 
     /// Read the directory and bind it to the extract's band for assembly.
+    ///
+    /// Only the runs meeting the ids the artifact owns under `band` are
+    /// retained, whole, and only the leaves routing such ids (or routing
+    /// past z14, below) are read:
+    /// assembly addresses the artifact nowhere else (`splice_run` and the
+    /// run copies both stay inside these ranges). For an extract this skips
+    /// almost all of the world directory, which on denmark was 341 ms of
+    /// single-threaded load and about 540 MB of live runs before assembly
+    /// could start. Every directory read is still validated in full, and
+    /// leaves routing ids past z14 are always read, so the z0-z14 contract
+    /// is refused for every band; a defect inside a leaf the run never reads
+    /// is left to `elivagar verify` of the artifact. A world band keeps
+    /// every run.
     pub(crate) fn into_tiles(self, band: OceanBand) -> Result<OceanTiles, PipelineError> {
-        let runs = self
-            .view
-            .read_all_runs()
-            .map_err(|e| artifact_read(ArtifactRefusal::Directory, e))?;
         // Exclusive end: the first id past the top zoom is outside the
         // artifact contract.
         let profile_end = crate::tiling::PROFILE_ID_END;
+        let band_empty = band.is_empty();
+        let mut copy_ranges = Vec::new();
+        if !band_empty {
+            copy_ranges.reserve(crate::tiling::ZOOM_COUNT);
+            for z in 0..=crate::tiling::MAX_ZOOM {
+                copy_ranges.push(band.artifact_id_ranges(z)?);
+            }
+        }
+        // Zoom id ranges are disjoint and ascending, so the concatenation is
+        // sorted and non-overlapping.
+        let wanted: Vec<(u64, u64)> = copy_ranges.iter().flatten().copied().collect();
+        let meets_wanted = |start: u64, end: u64| {
+            let first = wanted.partition_point(|range| range.1 <= start);
+            wanted.get(first).is_some_and(|range| range.0 < end)
+        };
+        let runs = self
+            .view
+            .read_runs_where(|start, end| {
+                band_empty || end > profile_end || meets_wanted(start, end)
+            })
+            .map_err(|e| artifact_read(ArtifactRefusal::Directory, e))?;
         if runs.as_slice().iter().any(|run| run.end() > profile_end) {
             return Err(PipelineError::artifact_refused(
                 ArtifactRefusal::Directory,
@@ -261,6 +291,7 @@ impl OceanArtifact {
             view: self.view,
             runs,
             band,
+            copy_ranges,
             key: self.key,
         })
     }
@@ -270,8 +301,13 @@ impl OceanArtifact {
 /// band that decides which of its tiles this run serves.
 pub(crate) struct OceanTiles {
     view: ArchiveView,
+    /// The directory runs meeting `copy_ranges` (every run for a world
+    /// band), whole.
     runs: TileRuns,
     band: OceanBand,
+    /// Per zoom, the sorted Hilbert id ranges the artifact owns under
+    /// `band`; empty when the band is empty and the artifact owns all.
+    copy_ranges: Vec<Vec<(u64, u64)>>,
     key: OceanArtifactKey,
 }
 
@@ -286,6 +322,14 @@ impl OceanTiles {
         &self.band
     }
 
+    /// The artifact-owned id ranges at `z` for a non-empty band.
+    pub(crate) fn copy_ranges(&self, z: u8) -> &[(u64, u64)] {
+        self.copy_ranges
+            .get(usize::from(z))
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Runs retained for this band, not the artifact's total.
     pub(crate) fn run_count(&self) -> usize {
         self.runs.len()
     }
@@ -439,13 +483,24 @@ mod tests {
                 )
                 .expect("add directory run");
             writer.write_to(&path).expect("write artifact");
-            let result = OceanArtifact::admit(&path, 6, || Ok(key.clone()))
-                .and_then(|artifact| artifact.into_tiles(OceanBand::for_bounds(&world)));
-            if accepted {
-                assert!(result.is_ok(), "last z14 tile must be admitted");
-            } else {
-                let error = result.err().expect("z15 run must be refused");
-                assert_eq!(error.artifact_refusal(), Some(&ArtifactRefusal::Directory));
+            // A regional band retains only runs meeting its artifact ranges,
+            // which a run at the end of z14 does not: the contract must
+            // still be refused there.
+            let regional = MercBbox {
+                min_x: 0.31,
+                min_y: 0.28,
+                max_x: 0.62,
+                max_y: 0.71,
+            };
+            for bounds in [world, regional] {
+                let result = OceanArtifact::admit(&path, 6, || Ok(key.clone()))
+                    .and_then(|artifact| artifact.into_tiles(OceanBand::for_bounds(&bounds)));
+                if accepted {
+                    assert!(result.is_ok(), "last z14 tile must be admitted");
+                } else {
+                    let error = result.err().expect("z15 run must be refused");
+                    assert_eq!(error.artifact_refusal(), Some(&ArtifactRefusal::Directory));
+                }
             }
         }
     }
