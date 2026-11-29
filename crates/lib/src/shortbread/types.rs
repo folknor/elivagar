@@ -180,7 +180,8 @@ impl Hits {
     }
 
     /// Apply a closed way's own `area` tag, the rule Planetiler's OSM reader
-    /// applies: a closed way is both a line and an area unless `area=yes`
+    /// applies. Closed means the first and last refs are one node, whether
+    /// or not the way has the points to be a ring: a closed way is both a line and an area unless `area=yes`
     /// forbids the line reading or `area=no` forbids the area reading
     /// (fills and every point placed from the area). The boundaries layer is
     /// left alone here because its matcher applies the rule itself: a

@@ -468,9 +468,10 @@ define_layers! {
         polygon_min_area = Standard,
         accepts = [OpenWay, ClosedWay], polygon_point = None,
         fields = [AdminLevel, Maritime, Disputed],
-        matcher = Matcher::Element(|tags, geom, boundary, out| {
-            // The same first-occurrence lookup `match_element` applies.
-            let own_line = !(geom == OsmGeomType::ClosedWay && tags.get("area") == Some("yes"));
+        matcher = Matcher::Element(|tags, _, source_closed, boundary, out| {
+            // The same first-occurrence lookup `match_way` applies, keyed to
+            // source closure rather than ring-ness, as there.
+            let own_line = !(source_closed && tags.get("area") == Some("yes"));
             boundaries::match_boundaries_line(tags, boundary, own_line, out);
         }),
         paint_order = PaintOrder::Unordered,
@@ -499,7 +500,7 @@ define_layers! {
         polygon_min_area = Standard,
         accepts = [OpenWay, ClosedWay, MultiPolygon], polygon_point = None,
         fields = [Kind],
-        matcher = Matcher::Element(|tags, geom, _, out| land::match_land(tags, geom, out)),
+        matcher = Matcher::Element(|tags, geom, _, _, out| land::match_land(tags, geom, out)),
         paint_order = PaintOrder::Attributes(land::recover_paint_rank),
         descending_by = None;
     Sites, "sites",
@@ -526,7 +527,7 @@ define_layers! {
         polygon_min_area = Standard,
         accepts = [Node, ClosedWay, MultiPolygon], polygon_point = Some(PolygonPointStrategy::CentroidIfConvex),
         fields = [Housename, Housenumber],
-        matcher = Matcher::Element(|tags, geom, _, out| land::match_addresses(tags, geom, out)),
+        matcher = Matcher::Element(|tags, geom, _, _, out| land::match_addresses(tags, geom, out)),
         paint_order = PaintOrder::Unordered,
         descending_by = None;
     Streets, "streets",
@@ -624,7 +625,7 @@ define_layers! {
         polygon_min_area = Standard,
         accepts = [Node, ClosedWay, MultiPolygon], polygon_point = Some(PolygonPointStrategy::PointOnSurface),
         fields = [Name, NameEn, NameDe, Housename, Housenumber, Amenity, Highway, Office, Leisure, ManMade, Tourism, Cuisine, Vending, Religion, Denomination, Sport, TowerType, Information, Shop, Emergency, Historic, Natural, Ele, Atm, RecyclingGlassBottles, RecyclingPaper, RecyclingClothes, RecyclingScrapMetal],
-        matcher = Matcher::Element(|tags, geom, _, out| pois::match_pois(tags, geom, out)),
+        matcher = Matcher::Element(|tags, geom, _, _, out| pois::match_pois(tags, geom, out)),
         paint_order = PaintOrder::Unordered,
         descending_by = None;
     Ocean, "ocean",
@@ -693,21 +694,49 @@ fn layers_for_geometry(geom_type: OsmGeomType) -> &'static [Layer] {
 /// `boundary` is what the element's parent boundary relations fold onto a
 /// member way (`None` for nodes, relations and unrelated ways); the
 /// boundaries layer resolves it with the way's own tags.
-#[hotpath::measure]
 pub(crate) fn match_element(
     tags: &Tags<'_>,
     geom_type: OsmGeomType,
     boundary: Option<boundaries::BoundaryMeta>,
 ) -> Hits {
+    match_way(
+        tags,
+        geom_type,
+        geom_type == OsmGeomType::ClosedWay,
+        boundary,
+    )
+}
+
+/// [`match_element`] with source closure stated apart from the geometry
+/// type. `geom_type` selects the layer set: `ClosedWay` only for a ring with
+/// the four points a fill needs. `source_closed` says the element is a way
+/// whose first and last refs are one node, which is what decides whether its
+/// own `area` tag is read, as Planetiler's OSM reader does (`canBeLine` is
+/// false for any id-closed way tagged `area=yes`, whatever its point count).
+/// A 2 or 3 point out-and-back way, or a ring shortened by missing refs, is
+/// therefore matched with the open-way layers and still loses its lines to
+/// `area=yes`. Every open-way layer draws a line, so `area=no` removes
+/// nothing there.
+#[hotpath::measure]
+pub(crate) fn match_way(
+    tags: &Tags<'_>,
+    geom_type: OsmGeomType,
+    source_closed: bool,
+    boundary: Option<boundaries::BoundaryMeta>,
+) -> Hits {
+    debug_assert!(
+        geom_type != OsmGeomType::ClosedWay || source_closed,
+        "a ring is source-closed"
+    );
     let mut out = Hits::new();
     for &layer in layers_for_geometry(geom_type) {
         let spec = layer.spec();
         spec.matcher
-            .emit(layer, tags, geom_type, boundary, &mut out);
+            .emit(layer, tags, geom_type, source_closed, boundary, &mut out);
     }
     // Relations take their area reading from their type; only a way's own
     // `area` tag picks between its line and area readings.
-    if geom_type == OsmGeomType::ClosedWay {
+    if source_closed {
         out.apply_closed_way_area_tag(tags.get("area"));
     }
     #[cfg(test)]

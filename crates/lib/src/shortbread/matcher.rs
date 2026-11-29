@@ -9,7 +9,10 @@ use smallvec::{SmallVec, smallvec};
 type TagRow<T> = (&'static str, &'static str, T);
 pub(super) type KindRow = TagRow<(KindId, Option<u8>)>;
 type MatchAttrs = SmallVec<[Attr; 8]>;
-type ElementMatcher = fn(&Tags<'_>, OsmGeomType, Option<boundaries::BoundaryMeta>, &mut Hits);
+/// Tags, the geometry type that selected the layer set, whether the element
+/// is a way whose first and last refs are one node (see `match_way`), and
+/// the boundary relations' fold onto a member way.
+type ElementMatcher = fn(&Tags<'_>, OsmGeomType, bool, Option<boundaries::BoundaryMeta>, &mut Hits);
 
 macro_rules! kind_rows {
     ($(($key:literal, $value:literal, $kind:path $(, $zoom:literal)?)),+ $(,)?) => {
@@ -33,13 +36,14 @@ impl Matcher {
         layer: Layer,
         tags: &Tags<'_>,
         geom: OsmGeomType,
+        source_closed: bool,
         boundary: Option<boundaries::BoundaryMeta>,
         out: &mut Hits,
     ) {
         match self {
             Self::Rows(matcher) => matcher.emit(layer, tags, geom, out),
             Self::Tags(matcher) => matcher(tags, out),
-            Self::Element(matcher) => matcher(tags, geom, boundary, out),
+            Self::Element(matcher) => matcher(tags, geom, source_closed, boundary, out),
             Self::External => unreachable!("external layers do not accept OSM geometry"),
         }
     }

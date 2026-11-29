@@ -2088,32 +2088,35 @@ fn an_area_yes_boundary_member_keeps_only_its_relation_line() {
         ("area", "yes"),
         ("maritime", "yes"),
     ]);
-    let lines = |meta| {
-        super::match_element(&own, OsmGeomType::ClosedWay, meta)
-            .into_provisional()
-            .into_iter()
-            .filter(|m| m.layer == Layer::Boundaries)
-            .collect::<Vec<_>>()
-    };
-    assert!(lines(None).is_empty(), "area=yes forbids its own line");
-    let state = BoundaryMeta {
-        min_admin_level: Some(AdminLevel::State),
-        disputed: false,
-    };
-    let found = lines(Some(state));
-    assert_eq!(found.len(), 1, "one relation line");
-    let line = &found[0];
-    assert_eq!(line.min_zoom, 7, "the relation level, not the way's own");
-    assert!(
-        line.attrs
-            .iter()
-            .any(|a| a.key() == AttrKey::AdminLevel && a.value() == &AttrValue::Int(4))
-    );
-    assert!(
-        line.attrs
-            .iter()
-            .any(|a| a.key() == AttrKey::Maritime && a.value() == &AttrValue::Bool(true))
-    );
+    // A ring, and a source-closed way too short to be one, alike.
+    for geom in [OsmGeomType::ClosedWay, OsmGeomType::OpenWay] {
+        let lines = |meta| {
+            super::match_way(&own, geom, true, meta)
+                .into_provisional()
+                .into_iter()
+                .filter(|m| m.layer == Layer::Boundaries)
+                .collect::<Vec<_>>()
+        };
+        assert!(lines(None).is_empty(), "area=yes forbids its own line");
+        let state = BoundaryMeta {
+            min_admin_level: Some(AdminLevel::State),
+            disputed: false,
+        };
+        let found = lines(Some(state));
+        assert_eq!(found.len(), 1, "one relation line");
+        let line = &found[0];
+        assert_eq!(line.min_zoom, 7, "the relation level, not the way's own");
+        assert!(
+            line.attrs
+                .iter()
+                .any(|a| a.key() == AttrKey::AdminLevel && a.value() == &AttrValue::Int(4))
+        );
+        assert!(
+            line.attrs
+                .iter()
+                .any(|a| a.key() == AttrKey::Maritime && a.value() == &AttrValue::Bool(true))
+        );
+    }
 }
 
 #[test]

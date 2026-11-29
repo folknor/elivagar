@@ -81,7 +81,11 @@ const COMPLETION_FILE: &str = "chunks_complete.json";
 /// v18: `water_lines` records carry the OSM `layer` tag as their sort-key
 /// paint rank. Older chunks hold rank 0 for every waterway and would
 /// silently drop that order on resume.
-pub(super) const CHECKPOINT_VERSION: u32 = 18;
+///
+/// v19: a way whose first and last refs are one node reads its own `area`
+/// tag even when it has too few points to be a ring, so `area=yes` drops
+/// its lines. Older chunks still hold those lines.
+pub(super) const CHECKPOINT_VERSION: u32 = 19;
 
 /// What produced the PBF chunks, and what phase12 derived from the input.
 ///

@@ -46,19 +46,6 @@ spec-exact baseline with named opt-in extensions, or the current list
 declared as the profile. The spec harness pins parking as the one example
 that exercises it.
 
-## BUG-076 - area=yes still draws the line of an identity-closed way too short to be a ring
-
-`pipeline/phase12/ways.rs` reads a way as `ClosedWay` only when its source
-endpoints are one node, both resolve, and at least four points remain. An
-identity-closed way with fewer points (a 2 or 3 ref out-and-back, or a
-longer ring shortened below four by missing refs) is matched as `OpenWay`,
-so `Hits::apply_closed_way_area_tag` never runs and `area=yes` keeps its own
-line. Planetiler separates source closure from polygon eligibility:
-`canBeLine` is false there for any id-closed way with `area=yes`. Fixing it
-needs a source-closure input beside `OsmGeomType`, threaded to both the
-area-tag rule in `match_element` and the boundaries matcher's `own_line`
-check (which must keep a boundary relation's line on such a member).
-
 ## BUG-078 - Street z-order ignores the OSM layer tag
 
 Shortbread 1.0 orders `streets` and `street_polygons` by a z-order

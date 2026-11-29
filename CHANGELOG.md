@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- A way whose first and last refs are one node now reads its own
+  `area=yes` even when it has too few points to be a ring - a 2 or 3
+  point out-and-back, or a ring shortened by missing refs - so it draws
+  no line, as in Planetiler. A boundary relation member of that shape
+  keeps the relation's line only. A `--skip-to` resume refuses
+  checkpoints from earlier builds.
+
 - `water_lines` features are now ordered by their OSM `layer` tag,
   lowest first, as Shortbread 1.0 specifies. A missing or non-integer
   value counts as 0, and values clamp to -128 through 127. Lines on

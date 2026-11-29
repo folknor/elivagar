@@ -312,6 +312,17 @@ fn closure_is_node_identity_not_coinciding_coordinates() {
 }
 
 #[test]
+fn area_yes_drops_the_line_of_a_closed_way_too_short_to_be_a_ring() {
+    // Endpoints are one node but fewer than four points remain: no fill, and
+    // area=yes still forbids the line, as Planetiler's `canBeLine` does. Node
+    // 99 does not exist, so the last case is a ring shortened by a missing ref.
+    for refs in [&[1, 2, 1][..], &[1, 2, 99, 1]] {
+        let layers = area_yes_plaza_layers(refs);
+        assert!(layers.is_empty(), "{refs:?}: {layers:?}");
+    }
+}
+
+#[test]
 fn injected_pins_wrong_length_bitmap_fails_run() {
     // A 3-ref way needs ceil(3/8) = 1 bitmap byte; a 2-byte field 20 is corrupt
     // enrichment, caught in the decode worker as a PipelineError (mirrors the

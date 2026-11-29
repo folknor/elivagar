@@ -615,6 +615,12 @@ fn process_planned_way_into(
     // measured as `ClosedWay`, when it also has the four points a ring needs.
     // A shorter identity-closed way stays an open match whose line still
     // simplifies as a cycle.
+    //
+    // Reading the way's own `area` tag follows source closure alone, the
+    // first and last refs being one node (Planetiler's `isClosed`), so a
+    // way too short to be a ring, or whose endpoints did not resolve, still
+    // loses its lines to `area=yes`.
+    let source_closed = plan.node_refs.len() > 1 && plan.node_refs.first() == plan.node_refs.last();
     let line_closed = match (
         plan.node_refs.first(),
         plan.node_refs.last(),
@@ -637,8 +643,19 @@ fn process_planned_way_into(
     } else {
         OsmGeomType::OpenWay
     };
-    let probe = if is_closed { closed_probe } else { open_probe };
-    let hits = probe.unwrap_or_else(|| shortbread::match_element(&tag_helper, geom_type, boundary));
+    // The tag-only probes match a ring and a source-open way; a source-closed
+    // way that is no ring is neither and matches here. The open probe stays a
+    // sound admission filter for it: with no boundary metadata the area tag
+    // only removes open-way hits.
+    let probe = if is_closed {
+        closed_probe
+    } else if source_closed {
+        None
+    } else {
+        open_probe
+    };
+    let hits = probe
+        .unwrap_or_else(|| shortbread::match_way(&tag_helper, geom_type, source_closed, boundary));
 
     if hits.is_empty() {
         return Ok(0);

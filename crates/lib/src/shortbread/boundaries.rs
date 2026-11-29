@@ -92,7 +92,8 @@ fn line_for(tags: &Tags<'_>, meta: BoundaryMeta) -> Option<LayerMatch> {
 /// boundary relations folded onto it, resolved together with its own tags,
 /// so a member way with no admin tags of its own still matches.
 ///
-/// `own_line` is false for a closed way tagged `area=yes`, which may not be
+/// `own_line` is false for a way tagged `area=yes` whose first and last
+/// refs are one node, however few points it has, which may not be
 /// read as a line on its own account: only its parent relations' levels and
 /// dispute flag draw it, while edge properties such as `maritime` still come
 /// from the way.
