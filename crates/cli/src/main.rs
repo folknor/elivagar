@@ -144,10 +144,6 @@ struct RunArgs {
     #[arg(long, value_parser = parse_byte_size_min_1m)]
     way_budget: Option<ByteBudget>,
 
-    /// Tile assembly batch budget (e.g. 32M). Minimum 1M.
-    #[arg(long, value_parser = parse_byte_size_min_1m)]
-    assemble_budget: Option<ByteBudget>,
-
     /// Entry cap for the PMTiles payload dedup map. Default 1000000 when omitted.
     /// Explicit zero is rejected; omit this flag to use the default.
     /// Tile content is identical under any cap; past it duplicate payloads
@@ -559,7 +555,6 @@ fn run(args: RunArgs) {
         allow_unsafe_flat_index: args.allow_unsafe_flat_index,
         threads,
         way_inflight_budget: args.way_budget,
-        assemble_batch_budget: args.assemble_budget,
         dedup_cap: args.dedup_cap,
         sort_chunk_size: args.sort_budget,
         locations_on_ways: args.locations_on_ways,

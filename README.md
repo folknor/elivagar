@@ -49,7 +49,6 @@ elivagar run <input.osm.pbf> -o <output.pmtiles> [options]
 | `--locations-on-ways` | PBF has node coordinates embedded in ways |
 | `--sort-budget size` | Sort chunk memory budget (default: 1G, min: 64M). Accepts `256M`, `1G`, or raw bytes |
 | `--way-budget size` | In-flight way processing budget (default: 128M standard / 4G with `--locations-on-ways`, min: 1M). Charged in raw block plus plan bytes; the primary control is a count ceiling of `max(threads, 8)` blocks in flight, and this budget is a safety net against individually huge blocks |
-| `--assemble-budget size` | Tile assembly batch budget (default: 32M, min: 1M) |
 | `--tile-format mvt\|mlt` | Tile payload format (default: `mvt`). `mlt` requires a build with the `mlt` cargo feature; see [MLT output](#mlt-output) |
 | `--tile-compression gzip\|brotli` | Tile compression algorithm (default: `gzip`, MVT only) |
 | `--compress-sort-chunks lz4\|snappy` | Compress sort chunk files (off by default). Reduces disk I/O at the cost of CPU |
@@ -106,9 +105,9 @@ var, never both.
 
 | Variable | Description |
 |----------|-------------|
-| `ELIVAGAR_ASSEMBLE_WORKERS` | Assemble worker cap (default 8). Encode CPU saturates near 8; 12 measured worse. |
+| `ELIVAGAR_ASSEMBLE_WORKERS` | Assemble worker cap below `--threads` (default none). Each worker reads and encodes its own slots. |
 | `ELIVAGAR_ASSEMBLE_PARK_BUDGET` | Bytes of encoded-but-unwritten tiles workers may run ahead of the writer (default 2 GiB). The RAM ceiling on assemble. |
-| `ELIVAGAR_ASSEMBLE_SPLIT_TARGET` | Record-byte target for hot-partition splitting (default 64 MiB). Partitions over 2x this split into contiguous tile-range pieces so one dense block cannot stall the writer. |
+| `ELIVAGAR_ASSEMBLE_SPLIT_TARGET` | Record-byte target for hot-partition splitting (default 16 MiB). Partitions over 2x this split into contiguous tile-range pieces so one dense block cannot stall the writer. |
 | `ELIVAGAR_REL_BLOCKS_CAP` | Relation-block buffer cap in bytes. Past it the tail re-reads relation blobs instead of holding them. |
 | `ELIVAGAR_LAYER_STATS=1` | Per-layer per-zoom sort-stats firehose (~800 counters), emitted at end of run. Per-layer totals are always emitted. |
 

@@ -339,7 +339,6 @@ missing node refs, like an unresolved ref on the raw path.
 | `--sort-budget <SIZE>` | 1G | flush threshold per sort spill buffer, in payload bytes plus record sizes. Min 64M. Lower values reduce buffering and produce more chunks to merge |
 | `--way-budget <SIZE>` | 128M, or 4G under `--locations-on-ways` | in-flight way processing, in raw bytes (decompressed block size plus measured plan bytes). Min 1M. The count ceiling (`threads.max(8)` blocks in flight) is the primary admission control; this budget is a safety net against individually huge blocks and never binds on normal input, whatever the blob packing. See the constant's comment in `crates/lib/src/resources.rs` |
 | `--dedup-cap <N>` | 1000000 when omitted; 0 is rejected | positive entry cap for the PMTiles payload dedup map. Tile content is identical under any cap; past it duplicate payloads are stored instead of referenced, costing archive bytes, and the map costs a few tens of bytes per entry of RAM (the `pmtiles_dedup_bytes_est` counter reports the estimate). Deliberately outside the provenance contract, like the budgets: it cannot change what a consumer decodes |
-| `--assemble-budget <SIZE>` | 32M | tile assembly batch. Min 1M |
 
 With `--sort-budget` set to `B`, one spill buffer fills while producers sort
 and write detached buffers. If `N` producers can append concurrently and the
@@ -739,9 +738,9 @@ was tunable from any shell and recorded nowhere.
 
 | var | effect |
 |---|---|
-| `ELIVAGAR_ASSEMBLE_WORKERS` | positive decimal integer; assemble worker cap, default 8. Measured on NA locations: 4 workers left the writer idle 68% of assemble; 8 cut assemble 186.4 to 160.7s; 12 was WORSE at 176.1s and +3 GB RSS - encode CPU saturates near 8 |
+| `ELIVAGAR_ASSEMBLE_WORKERS` | positive decimal integer; assemble worker cap below `--threads`, default none. Each worker reads and encodes one slot at a time, so this is all of assemble's parallelism, merge included |
 | `ELIVAGAR_ASSEMBLE_PARK_BUDGET` | positive decimal integer; bytes of encoded-but-unwritten tiles workers may run ahead of the writer, default 2 GiB. The RAM ceiling on assemble, and the term the planet ledger's 6-9 GB assemble estimate is derived from |
-| `ELIVAGAR_ASSEMBLE_SPLIT_TARGET` | positive decimal integer; piece size in record bytes for hot-partition splitting, default 64 MiB; a partition over twice this splits into contiguous tile-range pieces read by independent workers (H8b - one dense z14-block partition otherwise puts hundreds of encoded MB behind one ordered slot). Output is byte-identical split or unsplit; set a tiny value to force splits on a small extract for that gate |
+| `ELIVAGAR_ASSEMBLE_SPLIT_TARGET` | positive decimal integer; piece size in record bytes for hot-partition splitting, default 16 MiB; a partition over twice this splits into contiguous tile-range pieces read by independent workers (H8b - one dense z14-block partition otherwise puts hundreds of encoded MB behind one ordered slot). Output is byte-identical split or unsplit; set a tiny value to force splits on a small extract for that gate |
 | `ELIVAGAR_REL_BLOCKS_CAP` | non-negative decimal integer; relation-block buffer cap in bytes. Past it the tail re-reads relation blobs instead of holding them; zero forces the spill path |
 | `ELIVAGAR_LAYER_STATS=1` | per-layer per-zoom sort-stats firehose. Counters are emitted at end of run, but collection adds per-record work (ocean included), so leave it unset for timing runs. The per-layer totals are always emitted |
 | `BROKKR_MARKER_FIFO` | set by brokkr. Phase markers and counters go here, stamped in boot-clock microseconds since process start (Linux only); unset means every counter in `crates/lib/src/telemetry/` is a silent no-op. A successful run ends with `sidecar_fifo_dropped_lines`, the lines it could not deliver |

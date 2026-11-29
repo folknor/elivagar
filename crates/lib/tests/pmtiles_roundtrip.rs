@@ -546,7 +546,6 @@ fn test_full_pipeline() {
         allow_unsafe_flat_index: false,
         threads: elivagar::resources::default_threads(),
         way_inflight_budget: None,
-        assemble_batch_budget: None,
         dedup_cap: None,
         sort_chunk_size: None,
         locations_on_ways: false,

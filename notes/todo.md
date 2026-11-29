@@ -17,20 +17,11 @@ rather than a fix.
 Open after the 2026-11-16 planet round (measurements in the "Planet
 assemble and close" section of reference/performance.md).
 
-- Assemble averages about 17.6 of 24 cores. Merge readers are not the
-  limit (12 instead of 8 moved wall 9:18 -> 9:15), and the ordered
-  writer's ~1M voluntary context switches say it still waits on batches.
-  Candidates, in order:
-  - Persistent encoder workers instead of one spawned thread per
-    partition (about 117K on the planet). Needs a new completion and error
-    protocol: today a partition's thread ending is its completion signal,
-    and its join carries its error.
-  - How encoded batches reach the ordered writer: a slow partition holds
-    every later one behind it, since the writer emits in tile-id order.
-- Assemble peak anon rose 7.9 -> 9.2 GB with `4c73021` (three recycled
-  slabs per worker plus per-source record buffers). Check whether slab
-  count or capacity can be capped without giving back the fault savings;
-  persistent workers may make the buffers per-worker for free.
+- Re-measure planet assemble since workers read and encode their own
+  slots (one worker per thread, no encoder threads, no raw batch slabs).
+  The 2026-11-16 round saw about 17.6 of 24 cores with the writer waiting
+  on batches; whether that, and the 9.2 GB assemble peak anon, survive the
+  new shape is unmeasured.
 
 # Leftovers from moving the elivagar tooling out of brokkr
 

@@ -16,7 +16,7 @@ local KEYS = {
     ocean = true, compression_level = true, tile_format = true,
     tile_compression = true, compress_sort_chunks = true, in_memory = true,
     threads = true, sort_budget = true, way_budget = true,
-    assemble_budget = true, dedup_cap = true, fanout_cap_default = true,
+    dedup_cap = true, fanout_cap_default = true,
     fanout_caps = true, polygon_simplify_factor = true,
     allow_unsafe_flat_index = true,
 }
@@ -191,8 +191,6 @@ function M.flags(name, block, entry, data)
     if sort then push("--sort-budget", int_text(sort)) end
     local way = budget(name, "way_budget", block.way_budget, MIB)
     if way then push("--way-budget", int_text(way)) end
-    local assemble = budget(name, "assemble_budget", block.assemble_budget, MIB)
-    if assemble then push("--assemble-budget", int_text(assemble)) end
     if block.dedup_cap ~= nil then
         push("--dedup-cap", int_text(unsigned(name, "dedup_cap", block.dedup_cap, nil)))
     end

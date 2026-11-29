@@ -439,14 +439,34 @@ Refused from the original redesign: blocks cut at arbitrary record
 boundaries with first/last tile bounds. Sources then share no seek points,
 so a cut needs a mid-block stop by decoded key, which leaves no single
 validation owner for a block's records; shared bucket edges are the cut
-points instead, and the 32-piece ceiling stays.
+points instead. (The piece ceiling later rose to 128 when assemble
+workers began encoding their own slots serially.)
 
 Residue, unmeasured: the merge loop (loser tree, cached comparison
 prefixes, winner-run draining, a direct single-source path), 16-byte arena
 descriptors (page-local u32 offset and length together), radix sort for
-large spill batches, and block-level decode tasks through shared handles,
-which belong with merge-into-tile fusion (PERF-014). No host tilegen block
-sets `compress_sort_chunks`, so the compressed path has no bench cell.
+large spill batches, and block-level decode tasks through shared handles.
+No host tilegen block sets `compress_sort_chunks`, so the compressed path
+has no bench cell.
+
+Piece planning edge cases (found while splitting finer): `choose_bucket_cuts`
+snaps each byte quantile to the edge AFTER the bucket that crosses it and
+drops a cut at the range end, so a partition with 1% of its bytes early and
+99% in its final bucket stays unsplit, and a single heavy early bucket can
+yield a record-empty tail piece (correct, it still owns its artifact range,
+but it is a wasted slot). Considering the edge before a heavy bucket too
+would fix both. And z14 buckets hold four Hilbert ids, so four expensive
+z14 tiles in one bucket are indivisible; one-tile buckets would need a
+directory format change.
+
+Merge reads miss the page cache at germany scale: germany locations assemble
+read about 14 GB from the device at about 1 to 1.5 GB/s, and the same binary
+measured 11.3 s and 8.1 s assemble on back-to-back single runs (`cdce2757`,
+`fd752341`, assemble reader total 118 s against 50 s), so cache state, not
+code, set the cell. Every merge source refills through a synchronous 256 KiB
+read; a `POSIX_FADV_WILLNEED` hint on each reader's extent was tried once and
+not kept, unmeasured against that noise. Needs a cache-controlled germany
+cell before any read-ahead design is judged.
 
 ## PERF-047 - MLT runs compute the whole ocean because the artifact is MVT-only
 
@@ -476,37 +496,6 @@ that reason).
 ---
 
 # Assembly and output
-
-## PERF-014 - Assemble hands records across reader/encoder pairs in whole-batch barriers
-
-Rewrite; the assemble-schedule hunter's highest conviction.
-
-Each partition worker runs one serial merge reader that fills a `RawBatch`,
-hands it to a newly spawned encoder thread through a three-batch recycling
-pool, and the encoder runs parallel tile work but publishes nothing until the
-whole batch finishes (`read_encode_partition`, `encode_tile_batch_mvt`). Merge
-concurrency is tied to the partition-worker count (eight by default),
-independent of encode parallelism; every record is copied from the merge's
-head buffer into the slab (`next_into`) and later rebuilt into owned geometry
-and attributes; one expensive tile delays its whole batch. Defaults allow 24
-circulating raw batches, nominally about 768 MiB of batch budgets before merge
-buffers, encode state and output (an illustration, not a measured RSS).
-
-Redesign. A persistent pool over cost-balanced contiguous tile ranges
-(PERF-012 supplies the boundaries): a worker owns its merge cursors, consumes
-records straight into the current tile's builders via a borrowed
-consume-before-advance merge operation, encodes and compresses the tile and
-publishes it through small output chunks with range-completion markers. Empty
-tiles still advance completion because they decide where artifact fallback
-applies. Deletes `RawBatch` slabs and feature-reference tables, reader-encoder
-transfers, encoder thread spawn and join per partition, and the batch
-barrier.
-
-Risks. More concurrent cursors multiply descriptors, decompression state and
-256 KiB buffers; needs bounded block residency and shared file access. A
-single enormous tile is indivisible at tile level; independent layer
-preparation is the escape hatch; geometry merging within a layer still needs
-its full input.
 
 ## PERF-015 - The ordered writer thread deduplicates and writes every payload
 

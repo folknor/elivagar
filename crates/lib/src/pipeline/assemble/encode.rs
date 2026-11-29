@@ -14,8 +14,10 @@ use smallvec::SmallVec;
 #[cfg(test)]
 use super::super::TilePayloadFormat;
 use super::super::{PipelineError, TileCompression, TileContract, compression_level_for_zoom};
+#[cfg(test)]
+use super::RawBatch;
 use super::artifact::ArtifactPartitionCtx;
-use super::{EncodedTile, LAYER_COUNT, PendingTile, RawBatch};
+use super::{EncodedTile, LAYER_COUNT, PendingTile};
 
 /// Brotli's I/O buffer size, independent of the tile coordinate grid.
 const BROTLI_BUFFER_BYTES: usize = 4096;
@@ -35,30 +37,44 @@ pub(in crate::pipeline) fn encode_tile_batch(
     )
 }
 
-/// Encode + compress a batch of tiles in parallel using rayon. With an
-/// artifact, every surviving tile the artifact owns takes its ocean layer
-/// before compression.
-#[hotpath::measure]
+/// Encode + compress a batch of tiles one after another, as a worker does
+/// across its slot. With an artifact, every surviving tile the artifact
+/// owns takes its ocean layer before compression.
+#[cfg(test)]
 pub(super) fn encode_partition_batch(
     batch: &RawBatch,
     contract: TileContract,
     artifact: Option<&ArtifactPartitionCtx<'_>>,
 ) -> Result<Vec<EncodedTile>, PipelineError> {
-    match contract {
-        TileContract::Mvt { compression, level } => {
-            // The artifact stores MVT + gzip payloads and its run copies are
-            // written verbatim beside these tiles, so any other contract
-            // would mix payload encodings in one archive. Run admission
-            // refuses that combination; this refuses it at the encoder too,
-            // before any work and for an empty batch alike.
-            if artifact.is_some() && compression != TileCompression::Gzip {
-                return Err(artifact_contract_error());
-            }
-            encode_tile_batch_mvt(batch, level, compression, artifact)
+    check_contract(contract, artifact)?;
+    let mut out = Vec::new();
+    for i in 0..batch.len() {
+        if let Some(tile) = encode_pending_tile(&batch.tile(i), contract, artifact)? {
+            out.push(tile);
         }
+    }
+    Ok(out)
+}
+
+/// Refuse a contract the encoder cannot serve, before any work and for an
+/// empty slot alike. The artifact stores MVT + gzip payloads and its run
+/// copies are written verbatim beside encoded tiles, so any other contract
+/// would mix payload encodings in one archive. Run admission refuses that
+/// combination; this refuses it at the encoder too.
+pub(super) fn check_contract(
+    contract: TileContract,
+    artifact: Option<&ArtifactPartitionCtx<'_>>,
+) -> Result<(), PipelineError> {
+    match contract {
+        TileContract::Mvt { compression, .. }
+            if artifact.is_some() && compression != TileCompression::Gzip =>
+        {
+            Err(artifact_contract_error())
+        }
+        TileContract::Mvt { .. } => Ok(()),
         TileContract::Mlt if artifact.is_some() => Err(artifact_contract_error()),
         #[cfg(feature = "mlt")]
-        TileContract::Mlt => encode_tile_batch_mlt(batch),
+        TileContract::Mlt => Ok(()),
         // Unreachable: run planning refuses MLT without the feature before
         // any work, so reaching this is a program fault. It still fails
         // rather than silently writing MVT under an MLT tile contract.
@@ -69,39 +85,28 @@ pub(super) fn encode_partition_batch(
     }
 }
 
-fn artifact_contract_error() -> PipelineError {
-    PipelineError::internal("the ocean artifact serves only MVT + gzip tiles")
+/// Encode + compress one pending tile under a contract `check_contract`
+/// admitted; `None` when every layer came out empty.
+pub(super) fn encode_pending_tile(
+    tile: &PendingTile<'_>,
+    contract: TileContract,
+    artifact: Option<&ArtifactPartitionCtx<'_>>,
+) -> Result<Option<EncodedTile>, PipelineError> {
+    match contract {
+        TileContract::Mvt { compression, level } => {
+            encode_tile_mvt(tile, level, compression, artifact)
+        }
+        #[cfg(feature = "mlt")]
+        TileContract::Mlt => encode_tile_mlt(tile),
+        #[cfg(not(feature = "mlt"))]
+        TileContract::Mlt => Err(PipelineError::internal(
+            "tile format mlt requires a build with the `mlt` cargo feature",
+        )),
+    }
 }
 
-/// Encode + compress a batch of MVT tiles in parallel using rayon.
-#[hotpath::measure]
-fn encode_tile_batch_mvt(
-    batch: &RawBatch,
-    compression_level: u32,
-    tile_compression: TileCompression,
-    artifact: Option<&ArtifactPartitionCtx<'_>>,
-) -> Result<Vec<EncodedTile>, PipelineError> {
-    use rayon::prelude::*;
-
-    let results: Vec<Result<Option<EncodedTile>, PipelineError>> = (0..batch.len())
-        .into_par_iter()
-        .map(|i| {
-            encode_tile_mvt(
-                &batch.tile(i),
-                compression_level,
-                tile_compression,
-                artifact,
-            )
-        })
-        .collect();
-
-    let mut out = Vec::with_capacity(results.len());
-    for result in results {
-        if let Some(tile) = result? {
-            out.push(tile);
-        }
-    }
-    Ok(out)
+fn artifact_contract_error() -> PipelineError {
+    PipelineError::internal("the ocean artifact serves only MVT + gzip tiles")
 }
 
 /// One MVT tile. Survival is settled on the OSM content alone, before any
@@ -285,41 +290,23 @@ fn non_empty_layers_in_tile_order<'a, 'r>(
         .collect()
 }
 
-/// Encode a batch of tiles as MLT via `mlt_core`. Uncompressed payloads: the
-/// MLT tile contract carries `TileDataCompression::None`.
+/// Encode one tile as MLT via `mlt_core`. Uncompressed payloads: the MLT
+/// tile contract carries `TileDataCompression::None`.
 #[cfg(feature = "mlt")]
-#[hotpath::measure]
-fn encode_tile_batch_mlt(batch: &RawBatch) -> Result<Vec<EncodedTile>, PipelineError> {
-    use rayon::prelude::*;
-
-    let results: Vec<Result<Option<EncodedTile>, PipelineError>> = (0..batch.len())
-        .into_par_iter()
-        .map(|i| {
-            let tile = batch.tile(i);
-            let layers = compile_tile(&tile)?;
-            let non_empty = non_empty_layers_in_tile_order(&layers);
-            if non_empty.is_empty() {
-                return Ok(None);
-            }
-            let encoded = mlt::encode_tile(&non_empty).map_err(|err| {
-                let (z, x, y) = tile.tile_id.coord();
-                PipelineError::failed(format!("mlt encode failed for tile {z}/{x}/{y}"))
-                    .with_cause(err)
-            })?;
-            Ok(Some(EncodedTile {
-                tile_id: tile.tile_id,
-                compressed: encoded,
-            }))
-        })
-        .collect();
-
-    let mut out = Vec::new();
-    for item in results {
-        if let Some(tile) = item? {
-            out.push(tile);
-        }
+fn encode_tile_mlt(tile: &PendingTile<'_>) -> Result<Option<EncodedTile>, PipelineError> {
+    let layers = compile_tile(tile)?;
+    let non_empty = non_empty_layers_in_tile_order(&layers);
+    if non_empty.is_empty() {
+        return Ok(None);
     }
-    Ok(out)
+    let encoded = mlt::encode_tile(&non_empty).map_err(|err| {
+        let (z, x, y) = tile.tile_id.coord();
+        PipelineError::failed(format!("mlt encode failed for tile {z}/{x}/{y}")).with_cause(err)
+    })?;
+    Ok(Some(EncodedTile {
+        tile_id: tile.tile_id,
+        compressed: encoded,
+    }))
 }
 
 #[cfg(test)]

@@ -104,7 +104,6 @@ pub fn ocean_build(
     let resources = crate::resources::Resources::resolve_request(&ResourceRequest {
         threads,
         way_inflight: None,
-        assemble_batch: None,
         sort_chunk: None,
         dedup_cap: None,
     })?;

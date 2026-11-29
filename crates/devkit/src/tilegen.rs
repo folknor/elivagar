@@ -178,13 +178,6 @@ where
     deserialize_budget(deserializer, "way_budget", STREAM_BUDGET_MIN_BYTES)
 }
 
-fn deserialize_assemble_budget<'de, D>(deserializer: D) -> Result<Option<ByteSize>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    deserialize_budget(deserializer, "assemble_budget", STREAM_BUDGET_MIN_BYTES)
-}
-
 fn deserialize_budget<'de, D>(
     deserializer: D,
     name: &str,
@@ -310,8 +303,6 @@ pub struct TilegenConfig {
     pub sort_budget: Option<ByteSize>,
     #[serde(default, deserialize_with = "deserialize_way_budget")]
     pub way_budget: Option<ByteSize>,
-    #[serde(default, deserialize_with = "deserialize_assemble_budget")]
-    pub assemble_budget: Option<ByteSize>,
     /// Entry cap for the PMTiles payload dedup map. Plain integer, no size
     /// suffix. Absent = elivagar's default.
     pub dedup_cap: Option<u64>,
@@ -569,10 +560,6 @@ fn push_configured(
     }
     if let Some(s) = &tg.way_budget {
         args.push("--way-budget".into());
-        args.push(s.to_string());
-    }
-    if let Some(s) = &tg.assemble_budget {
-        args.push("--assemble-budget".into());
         args.push(s.to_string());
     }
     if let Some(n) = tg.dedup_cap {

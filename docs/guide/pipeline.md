@@ -45,20 +45,17 @@ is deferred into assemble and happens per partition, in parallel.
 
 ## assemble - encode and write
 
-Parallel per-partition readers stream merged records into a rayon encode
-stage, which builds MVT layers, compresses, and hands tiles to the PMTiles
-writer under a byte-budgeted claim window.
+One worker per thread claims a partition at a time, merges its records tile
+by tile, builds and compresses each tile itself, and hands small chunks of
+finished tiles to the PMTiles writer under a byte-budgeted claim window.
 
 Hot partitions split further: any partition over twice the split target breaks
 into contiguous tile-range pieces with boundaries picked at byte quantiles
 from the bucket directories every sort chunk carries, each its own worker
 job. Without that, one dense metropolitan z14
 block sits behind a single slot and starves the writer while the claim window
-never binds.
-
-Each worker also overlaps its own reading and encoding - the merge reader
-pulls the next batch while the current one encodes, rather than idling through
-it.
+never binds. Because one worker both reads and encodes its job, pieces are kept
+small.
 
 ## Resuming
 

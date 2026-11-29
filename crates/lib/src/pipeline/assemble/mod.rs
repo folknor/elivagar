@@ -2,7 +2,8 @@
 //! encoding, artifact ocean serving, and the ordered PMTiles write.
 //!
 //! - `schedule` owns the partition union, hot-partition pieces, the claim
-//!   budget, each partition's reader/encoder pair and the ordered writer.
+//!   budget, the workers that read and encode one slot each at a time, and
+//!   the ordered writer.
 //!   Completed batches hold their charges from send through write. Writer
 //!   exit and worker panic wake waiting claimers before the threads join.
 //! - `encode` turns a batch of pending tiles into compressed payloads,
@@ -31,13 +32,11 @@ use super::TilegenConfig;
 use super::stats::TileSizeDiagnostics;
 use super::{PbfInput, PipelineError};
 
-/// One raw batch of tiles read from a partition, stored flat: tile slots
-/// index a feature table, features index one payload slab. The merge reader
-/// appends each payload straight into the slab (`next_into`), so reading a
-/// batch allocates nothing per record or per tile, and the batch's storage
-/// is recycled to its reader once encoded. The per-record boxes and per-tile
-/// Vecs this replaced were about 2.5 billion allocations at planet, each
-/// made on a reader thread and freed on its encoder.
+/// Raw tiles read from a partition, stored flat: tile slots index a feature
+/// table, features index one payload slab. The merge reader appends each
+/// payload straight into the slab (`next_into`), so reading allocates
+/// nothing per record or per tile. An assemble worker holds one tile here
+/// at a time and recycles the storage for the next; tests build several.
 #[derive(Default)]
 pub(in crate::pipeline) struct RawBatch {
     tiles: Vec<TileSlot>,
@@ -76,23 +75,24 @@ fn batch_index(value: usize, what: &str) -> Result<u32, PipelineError> {
 }
 
 impl RawBatch {
+    #[cfg(test)]
     pub(in crate::pipeline) fn len(&self) -> usize {
         self.tiles.len()
     }
 
-    pub(in crate::pipeline) fn is_empty(&self) -> bool {
-        self.tiles.is_empty()
-    }
-
     /// Empty the batch, keeping its storage for the next one. Storage grown
-    /// past `keep_bytes` by an outsized tile is released, so one fat tile
-    /// does not pin its size in every recycled batch.
+    /// past `keep_bytes` by an outsized tile is released, the feature table
+    /// included, so one fat tile does not pin its size in the worker.
     pub(in crate::pipeline) fn recycle(&mut self, keep_bytes: usize) {
         self.tiles.clear();
         self.features.clear();
         self.bytes.clear();
         if self.bytes.capacity() > keep_bytes.saturating_mul(2) {
             self.bytes.shrink_to(keep_bytes);
+        }
+        let keep_features = keep_bytes / std::mem::size_of::<FeatureRef>();
+        if self.features.capacity() > keep_features.saturating_mul(2) {
+            self.features.shrink_to(keep_features);
         }
     }
 
@@ -221,16 +221,16 @@ pub(super) struct AssembleReport {
     pub(super) features_read: u64,
     pub(super) tiles_written: u64,
     pub(super) unique_tiles: u64,
-    max_batch_bytes: usize,
+    max_tile_bytes: usize,
     dedup_stats: DedupStats,
     tile_size_diag: TileSizeDiagnostics,
 }
 
 impl AssembleReport {
-    /// Emit the largest reader batch's accounted byte size, payload dedup
+    /// Emit the largest tile's raw record bytes, payload dedup
     /// outcomes from [`DedupStats`], and tile size diagnostics.
     pub(super) fn emit_diagnostics(&self) {
-        emit_counter_usize("max_assemble_batch_bytes", self.max_batch_bytes);
+        emit_counter_usize("max_assemble_tile_bytes", self.max_tile_bytes);
         let dedup = &self.dedup_stats;
         emit_counter_u64("dedup_candidates", dedup.candidates);
         emit_counter_u64("dedup_tiles_reused", dedup.tiles_reused);
@@ -509,7 +509,7 @@ pub(in crate::pipeline) fn phase_assemble_with_ocean(
         features_read,
         mut pmtiles,
         tally,
-        max_batch_bytes,
+        max_tile_bytes,
         reader_ns,
         reader_total_ns,
         partition_workers,
@@ -589,7 +589,7 @@ pub(in crate::pipeline) fn phase_assemble_with_ocean(
         features_read,
         tiles_written: tally.tiles_written,
         unique_tiles,
-        max_batch_bytes,
+        max_tile_bytes,
         dedup_stats,
         tile_size_diag: tally.size_diag,
     })

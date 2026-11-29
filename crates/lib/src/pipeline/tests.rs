@@ -6,10 +6,6 @@ fn resources_resolve_defaults_and_refuse_budgets_below_minimum() {
     use crate::resources::{ByteBudget, Resources};
     let defaults = test_resources(&TilegenConfig::for_test());
     assert_eq!(defaults.sort_chunk, crate::resources::DEFAULT_SORT_BUDGET);
-    assert_eq!(
-        defaults.assemble_batch,
-        crate::resources::DEFAULT_ASSEMBLE_BUDGET
-    );
     assert_eq!(defaults.dedup_cap, crate::archive::DEFAULT_DEDUP_CAP);
     assert_eq!(
         defaults.way_admission(false).budget,
@@ -38,11 +34,6 @@ fn resources_resolve_defaults_and_refuse_budgets_below_minimum() {
         ..TilegenConfig::for_test()
     };
     assert!(Resources::resolve(&tiny_way).is_err());
-    let tiny_assemble = TilegenConfig {
-        assemble_batch_budget: ByteBudget::new(1),
-        ..TilegenConfig::for_test()
-    };
-    assert!(Resources::resolve(&tiny_assemble).is_err());
 }
 
 #[test]

@@ -38,7 +38,6 @@ fn checkpoint_json(pbf_hash: &str) -> serde_json::Value {
         allow_unsafe_flat_index: false,
         threads: std::num::NonZeroUsize::MIN,
         way_inflight_budget: None,
-        assemble_batch_budget: None,
         dedup_cap: None,
         sort_chunk_size: None,
         locations_on_ways: false,

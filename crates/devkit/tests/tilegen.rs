@@ -75,7 +75,6 @@ fn full_block_golden_argv() {
         threads = 8\n\
         sort_budget = \"256M\"\n\
         way_budget = \"1048576\"\n\
-        assemble_budget = \"2g\"\n\
         dedup_cap = 1000\n\
         fanout_cap_default = 64\n\
         fanout_caps = { water = 2, landuse = 1 }\n\
@@ -125,8 +124,6 @@ fn full_block_golden_argv() {
         "268435456".into(),
         "--way-budget".into(),
         "1048576".into(),
-        "--assemble-budget".into(),
-        "2147483648".into(),
         "--dedup-cap".into(),
         "1000".into(),
         "--fanout-cap-default".into(),
@@ -266,9 +263,9 @@ fn block_value_refusals() {
             "way_budget must be at least 1048576",
         ),
         (
-            "tg-r-asm-min",
-            "assemble_budget = \"0\"",
-            "assemble_budget must be at least",
+            "tg-r-asm-retired",
+            "assemble_budget = \"32M\"",
+            "unknown field `assemble_budget`",
         ),
         (
             "tg-r-size",

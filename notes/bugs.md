@@ -70,20 +70,6 @@ amended), which also once overwrote a parent's archive (23da8f9, since
 rebuilt). Whether the devkit should refuse or mark a dirty build's slot is
 part of the same decision.
 
-## BUG-082 - The performance guide still expects lz4 sort chunks to win at planet scale
-
-`docs/guide/performance.md` ("`--compress-sort-chunks lz4`" paragraph) says
-lz4 costs about 2% of wall and that at planet scale "the trade is expected
-to invert". The planet A/B on a fast NVMe host (bygg, 2026-08-07,
-uncompressed `ac2cf674` against lz4 `bf2fdfe2`) measured lz4 12.7% slower,
-assemble 224.5 to 284.1 s, and assemble peak RSS 24.5 GB against 6.7 GB.
-The 2% figure is the North America pricing. `docs/guide/install.md` and
-`reference/cli.md` were already reworded to say lz4 is for when scratch
-disk, not time, is the constraint; this guide page now contradicts them.
-The fix is a rewording to match. The sort chunk directory landing changed
-the compressed read path (bounded readers, sub-frame piece replay), so the
-planet number may have moved too, but it has not been re-measured.
-
 ---
 
 # Emission and lines

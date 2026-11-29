@@ -200,11 +200,6 @@ pub struct TilegenConfig {
     /// Safety net against individually huge blocks; the count ceiling
     /// (`threads.max(8)`) is the primary admission control.
     pub way_inflight_budget: Option<crate::resources::ByteBudget>,
-    /// Byte budget for assemble tile batches, at least
-    /// [`crate::resources::MIN_BUDGET`] (`None` = 32 MB).
-    /// Controls memory during tile assembly. Dense urban tiles at z14 can
-    /// make fixed-count batches very large.
-    pub assemble_batch_budget: Option<crate::resources::ByteBudget>,
     /// Entry cap for the PMTiles payload dedup map (`None` = 1M).
     /// Tile content is identical under any cap; past it, duplicate payloads
     /// are stored instead of referenced, costing archive bytes. The map costs
@@ -267,7 +262,6 @@ impl TilegenConfig {
             allow_unsafe_flat_index: false,
             threads: std::num::NonZeroUsize::MIN,
             way_inflight_budget: None,
-            assemble_batch_budget: None,
             dedup_cap: None,
             sort_chunk_size: None,
             locations_on_ways: false,

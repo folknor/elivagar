@@ -65,7 +65,7 @@ test("every key lands in the producer's order and spelling", function()
     local r = invoke({
         compression_level = 9, allow_unsafe_flat_index = true, tile_format = "mvt",
         tile_compression = "gzip", compress_sort_chunks = "lz4", in_memory = true,
-        threads = 8, sort_budget = "256M", way_budget = "1G", assemble_budget = "1048576",
+        threads = 8, sort_budget = "256M", way_budget = "1G",
         dedup_cap = 1000, fanout_cap_default = 4, fanout_caps = { water = 2, land = 3 },
         polygon_simplify_factor = 1.5, ocean = { "z0-z14:/abs/water.shp" },
     }, nil, nil, { locations_on_ways = true, force_sorted = true })
@@ -73,7 +73,7 @@ test("every key lands in the producer's order and spelling", function()
     assert(after(r.calls[1], 7) == "--compression-level 9 --force-sorted --locations-on-ways"
         .. " --allow-unsafe-flat-index --tile-format mvt --tile-compression gzip"
         .. " --compress-sort-chunks lz4 --in-memory -j 8 --sort-budget 268435456"
-        .. " --way-budget 1073741824 --assemble-budget 1048576 --dedup-cap 1000"
+        .. " --way-budget 1073741824 --dedup-cap 1000"
         .. " --fanout-cap-default 4 --fanout-cap land=3,water=2"
         .. " --polygon-simplify-factor 1.5 --ocean z0-z14:/abs/water.shp", words(r.calls[1]))
 end)

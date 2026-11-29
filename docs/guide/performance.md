@@ -63,14 +63,12 @@ so real memory is bounded by that count regardless of the byte budget - which
 is why raising it cost about 1.1 GB of peak anonymous memory and nothing in
 peak RSS.
 
-**`--compress-sort-chunks lz4`.** Costs about 2% of wall in compression CPU
-and cuts scratch I/O by roughly 2.6x. On extracts where sort data fits in page
-cache it is overhead without benefit; at planet scale, where merge reads
-overflow the cache, the trade is expected to invert.
+**`--compress-sort-chunks lz4`.** Use this when scratch disk space is limited.
+Compression reduces scratch space and disk I/O at a CPU cost. In a planet
+build on fast NVMe storage, lz4 took longer than leaving chunks uncompressed.
 
-**`--sort-budget`, `--assemble-budget`.** Memory ceilings rather than speed
-knobs. Lowering the sort budget cuts phase12 memory at the cost of more merge
-chunks.
+**`--sort-budget`.** A memory ceiling rather than a speed knob. Lowering it
+cuts phase12 memory at the cost of more merge chunks.
 
 ## What is not worth tuning
 

@@ -615,7 +615,7 @@ mod tests {
                 batch_index: 0,
                 is_last: true,
                 features_read: 0,
-                max_batch_bytes: 0,
+                max_tile_bytes: 0,
                 reader_ns: 0,
             },
             &pending,

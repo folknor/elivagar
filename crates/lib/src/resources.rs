@@ -47,13 +47,11 @@ const MIB: usize = 1024 * 1024;
 
 /// Smallest accepted sort chunk budget.
 pub const MIN_SORT_BUDGET: usize = 64 * MIB;
-/// Smallest accepted way in-flight and assemble batch budget.
+/// Smallest accepted way in-flight budget.
 pub const MIN_BUDGET: usize = MIB;
 
 /// Default per-chunk sort buffer.
 pub const DEFAULT_SORT_BUDGET: usize = 1 << 30;
-/// Default assemble batch budget.
-pub const DEFAULT_ASSEMBLE_BUDGET: usize = 32 * MIB;
 /// Default way in-flight budget on the node-store path, in raw bytes.
 pub const DEFAULT_WAY_BUDGET: usize = 128 * MIB;
 /// Default way in-flight budget for locations-on-ways input, in RAW bytes:
@@ -84,12 +82,17 @@ pub const DEFAULT_WAY_BUDGET_LOCATIONS: usize = 4 * 1024 * MIB;
 /// inputs hold several GB of relation blocks - an input-scaled stock the
 /// 30 GB RAM ledger cannot absorb).
 const REL_BLOCKS_BUFFER_CAP: usize = 1024 * MIB;
-/// Assembly worker ceiling. Measured on NA locations (2026-07-09): 4 workers
-/// left the writer idle 68% of assemble; 8 workers cut assemble 186.4 ->
-/// 173.0s under the old count window and 160.7s with the byte-budgeted claim
-/// window; 12 was WORSE (176.1s, +3 GB RSS) - encode CPU saturates around 8.
-const ASSEMBLE_WORKER_CAP: usize = 8;
-const ASSEMBLE_SPLIT_TARGET: u64 = 64 * MIB as u64;
+/// Assembly worker ceiling: none below `--threads` by default. Each worker
+/// reads AND encodes its slot, so the worker count is the whole of
+/// assemble's parallelism, merge included. The cap of 8 this replaced dated
+/// from a reader/encoder split whose encode ran on the shared rayon pool;
+/// there it saturated near 8, and the 8 serial merge readers it left became
+/// the bottleneck (germany locations 2026-11-29: the writer waited 11.6 s
+/// of a 13.7 s assemble while readers never waited on their encoders).
+const ASSEMBLE_WORKER_CAP: usize = usize::MAX;
+/// Hot-partition piece size. Small, because a slot is read and encoded
+/// serially by one worker, so its size bounds the tail.
+const ASSEMBLE_SPLIT_TARGET: u64 = 16 * MIB as u64;
 const ASSEMBLE_PARK_BUDGET: usize = 2 * 1024 * MIB;
 
 /// The CLI's thread default: logical CPUs, or 4 when that cannot be read.
@@ -166,7 +169,6 @@ pub(crate) struct WayAdmission {
 pub(crate) struct ResourceRequest {
     pub(crate) threads: NonZeroUsize,
     pub(crate) way_inflight: Option<ByteBudget>,
-    pub(crate) assemble_batch: Option<ByteBudget>,
     pub(crate) sort_chunk: Option<ByteBudget>,
     pub(crate) dedup_cap: Option<NonZeroUsize>,
 }
@@ -177,7 +179,6 @@ pub(crate) struct Resources {
     pub(crate) threads: usize,
     pub(crate) sort_chunk: usize,
     way_budget: Option<usize>,
-    pub(crate) assemble_batch: usize,
     pub(crate) dedup_cap: usize,
     /// pbfhogg decode workers.
     pub(crate) decode_threads: usize,
@@ -201,7 +202,6 @@ impl Resources {
         Self::resolve_request(&ResourceRequest {
             threads: config.threads,
             way_inflight: config.way_inflight_budget,
-            assemble_batch: config.assemble_batch_budget,
             sort_chunk: config.sort_chunk_size,
             dedup_cap: config.dedup_cap,
         })
@@ -225,12 +225,6 @@ impl Resources {
                 DEFAULT_SORT_BUDGET,
             )?,
             way_budget,
-            assemble_batch: budget(
-                "assemble batch budget",
-                config.assemble_batch,
-                MIN_BUDGET,
-                DEFAULT_ASSEMBLE_BUDGET,
-            )?,
             dedup_cap: config
                 .dedup_cap
                 .map_or(crate::archive::DEFAULT_DEDUP_CAP, NonZeroUsize::get),
@@ -288,11 +282,13 @@ impl Resources {
     pub(crate) fn emit(&self) {
         emit_counter_usize("res_threads", self.threads);
         emit_counter_usize("res_sort_chunk_bytes", self.sort_chunk);
-        emit_counter_usize("res_assemble_batch_bytes", self.assemble_batch);
         emit_counter_usize("res_dedup_cap", self.dedup_cap);
         emit_counter_usize("res_decode_threads", self.decode_threads);
         emit_counter_usize("res_rel_blocks_buffer_cap", self.rel_blocks_buffer_cap);
-        emit_counter_usize("res_assemble_worker_cap", self.assemble_worker_cap);
+        emit_counter_usize(
+            "res_assemble_worker_cap",
+            self.assemble_worker_cap.min(self.threads),
+        );
         emit_counter_usize(
             "res_assemble_split_target",
             usize::try_from(self.assemble_split_target).unwrap_or(usize::MAX),

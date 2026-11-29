@@ -1,6 +1,7 @@
 //! Partition scheduling: the union of sort partitions and artifact-only
-//! ranges, hot-partition pieces, the claim budget, each partition's reader
-//! and encoder pair, and the ordered writer that drains them.
+//! ranges, hot-partition pieces, the claim budget, the workers that each
+//! read and encode one slot at a time, and the ordered writer that drains
+//! them.
 
 use std::sync::{Condvar, Mutex, PoisonError, mpsc};
 
@@ -8,13 +9,16 @@ use crate::archive::PmtilesWriter;
 use crate::shortbread::Layer;
 use crate::sort::{self, FeatureOrder};
 use crate::telemetry::{WAIT, wait_span};
+#[cfg(test)]
 use crate::tiling::TileId;
 
 use super::super::{PipelineError, TileContract};
 use super::artifact::{
     ArtifactCursor, ArtifactPartitionCtx, artifact_run_copy_items, plan_artifact_items,
 };
+#[cfg(test)]
 use super::encode::encode_partition_batch;
+use super::encode::{check_contract, encode_pending_tile};
 use super::report::{RunCopy, RunCopyCoalescer, WriteTally};
 use super::{EncodedTile, PartitionItem, RawBatch};
 
@@ -50,7 +54,9 @@ fn record_layer(key: sort::SortKey) -> Result<Layer, PipelineError> {
     })
 }
 
-const MAX_PIECES: u64 = 32;
+/// A slot is read and encoded serially by one worker, so a hot partition
+/// splits finely enough that no slot holds a large share of the run.
+const MAX_PIECES: u64 = 128;
 
 /// Choose piece cut points as bucket indices: byte quantiles snapped to
 /// bucket edges. A bucket is never split, so the fattest achievable piece is
@@ -133,7 +139,7 @@ pub(super) struct AssembleCore {
     pub(super) features_read: u64,
     pub(super) pmtiles: PmtilesWriter,
     pub(super) tally: WriteTally,
-    pub(super) max_batch_bytes: usize,
+    pub(super) max_tile_bytes: usize,
     pub(super) reader_ns: u64,
     pub(super) reader_total_ns: u64,
     pub(super) partition_workers: usize,
@@ -145,17 +151,19 @@ pub(super) struct PartitionBatch {
     batch_index: usize,
     is_last: bool,
     features_read: u64,
-    max_batch_bytes: usize,
+    /// The largest tile's raw record bytes in this chunk.
+    max_tile_bytes: usize,
     reader_ns: u64,
     pub(super) items: Vec<PartitionItem>,
 }
 
+#[cfg(test)]
 pub(super) struct PartitionBatchMeta {
     pub(super) order: usize,
     pub(super) batch_index: usize,
     pub(super) is_last: bool,
     pub(super) features_read: u64,
-    pub(super) max_batch_bytes: usize,
+    pub(super) max_tile_bytes: usize,
     pub(super) reader_ns: u64,
 }
 
@@ -357,7 +365,7 @@ pub(super) fn phase_assemble_partitions(
             features_read: 0,
             pmtiles,
             tally: WriteTally::default(),
-            max_batch_bytes: 0,
+            max_tile_bytes: 0,
             reader_ns: 0,
             reader_total_ns: 0,
             partition_workers: 0,
@@ -369,18 +377,18 @@ pub(super) fn phase_assemble_partitions(
     // The ordered writer may have to wait for the earliest unfinished
     // partition while later batches hold the budget. That partition can
     // always start, and every admitted partition can finish sending. This
-    // makes the budget a soft limit, with up to all active workers' output
-    // still to arrive when claims pause.
+    // makes the budget a soft limit: while parked bytes are over it, the
+    // excess is bounded by the remaining output of the slots already
+    // admitted when it was crossed, at most one slot per worker.
     let claims = ClaimGate::new(park_budget);
     let claims = &claims;
     let (tx, rx) = mpsc::channel::<PartitionResult<'_>>();
 
-    let assemble_budget = resources.assemble_batch;
     let artifact_ctx = ocean.map(ArtifactPartitionCtx::new).transpose()?;
 
     let mut features_read: u64 = 0;
     let mut tally = WriteTally::default();
-    let mut max_batch_bytes: usize = 0;
+    let mut max_tile_bytes: usize = 0;
     let mut reader_max_ns: u64 = 0;
     let mut reader_total_ns: u64 = 0;
     let mut current_partition_encoded: usize = 0;
@@ -398,24 +406,23 @@ pub(super) fn phase_assemble_partitions(
                 // A panic can leave a batch missing. Wake parked workers so
                 // they drop their senders and the writer sees the channel close.
                 let _stop_on_unwind = StopClaimsOnUnwind(claims);
-                // The worker's raw batches, recycled across its partitions.
-                let mut pool = BatchPool::default();
+                // The worker's one-tile buffer, recycled across its slots.
+                let mut tile = RawBatch::default();
                 while let Some(order) = claims.claim(partition_count) {
                     let result = match &union_ref[order] {
                         UnionPartition::Sort(partition) => {
                             sort::SortPartitionReader::<FeatureOrder>::open(partition, compression)
                                 .map_err(PipelineError::from)
                                 .and_then(|reader| {
-                                    read_encode_partition(
+                                    assemble_slot(
                                         order,
                                         reader,
                                         sort::partition_tile_range(partition.index),
                                         contract,
-                                        assemble_budget,
                                         artifact_ctx,
                                         &tx,
                                         claims,
-                                        &mut pool,
+                                        &mut tile,
                                     )
                                 })
                         }
@@ -427,16 +434,15 @@ pub(super) fn phase_assemble_partitions(
                             )
                             .map_err(PipelineError::from)
                             .and_then(|reader| {
-                                read_encode_partition(
+                                assemble_slot(
                                     order,
                                     reader,
                                     (piece.start_tile, piece.end_tile),
                                     contract,
-                                    assemble_budget,
                                     artifact_ctx,
                                     &tx,
                                     claims,
-                                    &mut pool,
+                                    &mut tile,
                                 )
                             })
                         }
@@ -456,7 +462,7 @@ pub(super) fn phase_assemble_partitions(
                                         batch_index: 0,
                                         is_last: true,
                                         features_read: 0,
-                                        max_batch_bytes: 0,
+                                        max_tile_bytes: 0,
                                         reader_ns: 0,
                                         items,
                                     },
@@ -500,6 +506,15 @@ pub(super) fn phase_assemble_partitions(
                 }
                 let batch_order = batch.order;
                 let batch_index = batch.batch_index;
+                // A batch at or behind the write position was already
+                // drained or belongs to a retired slot: parking it would
+                // hide a protocol fault until the end of the run.
+                if (batch_order, batch_index) < (next_write, next_batch) {
+                    return Err(PipelineError::internal(format!(
+                        "assemble partition batch {batch_index} for partition {batch_order} \
+                         arrived after the writer passed it"
+                    )));
+                }
                 let state = pending.entry(batch_order).or_default();
                 if state.batches.insert(batch_index, charged).is_some() {
                     return Err(PipelineError::internal(format!(
@@ -520,7 +535,7 @@ pub(super) fn phase_assemble_partitions(
                         .expect("ready batch exists");
                     let batch_is_last = batch.is_last;
                     features_read += batch.features_read;
-                    max_batch_bytes = max_batch_bytes.max(batch.max_batch_bytes);
+                    max_tile_bytes = max_tile_bytes.max(batch.max_tile_bytes);
                     reader_total_ns += batch.reader_ns;
                     current_partition_reader_ns += batch.reader_ns;
                     for item in batch.items {
@@ -606,7 +621,7 @@ pub(super) fn phase_assemble_partitions(
         features_read,
         pmtiles,
         tally,
-        max_batch_bytes,
+        max_tile_bytes,
         reader_ns: reader_max_ns,
         reader_total_ns,
         partition_workers: worker_count,
@@ -614,204 +629,145 @@ pub(super) fn phase_assemble_partitions(
     })
 }
 
-/// One raw batch handed from a partition's merge reader to its encoder
-/// thread: the batch metadata and the pending tiles. The encoder's
-/// `ArtifactCursor` holds the range end that artifact gap filling runs to
-/// once `meta.is_last` arrives.
-type RawPartitionBatch = (PartitionBatchMeta, RawBatch);
+/// Encoded payload bytes a worker gathers before handing a chunk to the
+/// writer. Small, so the head slot's tiles reach the writer while the slot
+/// is still being read; the park budget, not this, bounds queued output.
+const CHUNK_ENCODED_BYTES: usize = 1 << 20;
+/// Encoded tiles per chunk. Artifact run copies planned between them ride
+/// along uncounted: each is a fixed-size descriptor, charged when sent.
+const CHUNK_ITEMS: usize = 4096;
+/// Raw tile storage a worker keeps between tiles. One fat tile does not pin
+/// its size in the worker for the rest of the run.
+const TILE_KEEP_BYTES: usize = 4 << 20;
 
-/// Raw batches a partition worker reuses across its partitions. A worker
-/// circulates at most `TOKENS` of them: one being filled by the reader, one
-/// queued on the capacity-one channel, one being encoded - the overlap the
-/// reader/encoder split exists for. Encoded batches come back on a channel
-/// that never blocks, so neither side can wait on the other while holding a
-/// token the other needs: when the reader finds none free, every token it
-/// does not hold is queued, encoding, or already on its way back.
-#[derive(Default)]
-struct BatchPool {
-    free: Vec<RawBatch>,
-    created: usize,
-}
-
-impl BatchPool {
-    const TOKENS: usize = 3;
-}
-
-/// Take a batch: a free one, one the encoder has returned, a new one while
-/// the worker holds fewer than `TOKENS`, or else wait for a return. `None`
-/// when the encoder has stopped; its error surfaces at the join.
-fn acquire_batch(
-    pool: &mut BatchPool,
-    returned: &std::sync::mpsc::Receiver<RawBatch>,
-) -> Option<RawBatch> {
-    if let Some(batch) = pool.free.pop() {
-        return Some(batch);
-    }
-    if let Ok(batch) = returned.try_recv() {
-        return Some(batch);
-    }
-    if pool.created < BatchPool::TOKENS {
-        pool.created += 1;
-        return Some(RawBatch::default());
-    }
-    let _wait = wait_span(&WAIT.assemble_encode_backpressure);
-    returned.recv().ok()
-}
-
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
-fn read_encode_partition<'a>(
+/// One order slot, read and encoded on the worker that claimed it.
+///
+/// The worker owns the slot's merge cursors and, tile by tile, drains the
+/// tile's records into its one-tile buffer (the single copy: the layer
+/// model borrows every record of the tile at once, while each merge source
+/// holds only its current record), encodes and compresses it, and gathers
+/// the result into a small chunk. A chunk is planned against the artifact
+/// and sent once it reaches `CHUNK_ENCODED_BYTES` or `CHUNK_ITEMS`; the
+/// final chunk goes after the merge reports end of input and closes the
+/// slot's artifact range, so a slot always ends with exactly one `is_last`
+/// message, even when every tile encoded to nothing. There is no encoder
+/// thread and no rayon here: parallelism is the worker count, which is
+/// what lets merge concurrency scale with cores. The trade is that the
+/// tiles of one slot no longer encode concurrently with its reads, which is
+/// why hot partitions split into small pieces.
+///
+/// On an error the unsent chunk is dropped and the run fails; earlier
+/// chunks may already be written to the partial file, which `write_to`
+/// never publishes.
+#[allow(clippy::too_many_arguments)]
+fn assemble_slot<'a>(
     order: usize,
     mut reader: sort::SortPartitionReader<FeatureOrder>,
     tile_range: (u64, u64),
     contract: TileContract,
-    assemble_budget: usize,
     artifact: Option<&ArtifactPartitionCtx<'_>>,
     tx: &mpsc::Sender<PartitionResult<'a>>,
     claims: &'a ClaimGate,
-    pool: &mut BatchPool,
+    tile: &mut RawBatch,
 ) -> Result<(), PipelineError> {
-    const BATCH_SIZE: usize = 4096;
-
+    check_contract(contract, artifact)?;
     // For a whole partition this is its tile range; for a piece, the piece's
     // sub-range - artifact gap filling covers exactly this span, so pieces
     // of one partition tile-partition its artifact coverage too.
-    let (range_start, partition_end) = tile_range;
+    let mut artifact_cursor = ArtifactCursor {
+        next: tile_range.0,
+        end: tile_range.1,
+    };
+    let mut chunk = SlotChunk::default();
+    let mut batch_index = 0usize;
+    loop {
+        let read_started = std::time::Instant::now();
+        let Some(first) = reader.peek_key() else {
+            add_reader_elapsed(&mut chunk.reader_ns, read_started);
+            break;
+        };
+        let tile_id = first.tile();
+        tile.recycle(TILE_KEEP_BYTES);
+        tile.begin_tile(tile_id)?;
+        let mut tile_bytes = 0usize;
+        while let Some(key) = reader.peek_key().filter(|key| key.tile() == tile_id) {
+            let layer = record_layer(key)?;
+            let (_, range) = reader
+                .next_into(tile.bytes_mut())?
+                .ok_or_else(|| PipelineError::internal("sort merge lost a peeked record"))?;
+            tile_bytes += 32 + range.len();
+            tile.push_feature_range(layer, key.rank(), range)?;
+            chunk.features_read += 1;
+        }
+        add_reader_elapsed(&mut chunk.reader_ns, read_started);
+        chunk.max_tile_bytes = chunk.max_tile_bytes.max(32 + tile_bytes);
 
-    // Read/encode overlap (H8): the worker thread stays the serial merge
-    // reader; a scoped encoder thread runs the rayon encode (which appends
-    // the artifact ocean) + artifact planning + send. sync_channel(1) lets
-    // the reader pull batch N+1 while batch N encodes - previously the
-    // reader sat idle through every encode. RAM bound: one extra raw batch
-    // (assemble_budget, 32 MB default) in flight per worker. Batch order
-    // within the partition is preserved by channel FIFO; the artifact
-    // cursor lives on the encoder thread where batches stay sequential.
-    // Error cascade: an encoder error drops batch_rx, the reader's send
-    // fails and it stops; a reader error drops batch_tx and the encoder
-    // drains out - either error surfaces after the join.
-    std::thread::scope(|scope| -> Result<(), PipelineError> {
-        let (batch_tx, batch_rx) = std::sync::mpsc::sync_channel::<RawPartitionBatch>(1);
-        // Unbounded: returning a batch never blocks the encoder (see
-        // BatchPool); it holds at most the worker's token count.
-        let (return_tx, return_rx) = std::sync::mpsc::channel::<RawBatch>();
-        let writer_tx = tx.clone();
-        let encoder = scope.spawn(move || -> Result<(), PipelineError> {
-            let mut artifact_cursor = ArtifactCursor {
-                next: range_start,
-                end: partition_end,
-            };
-            while let Ok((meta, mut batch)) = batch_rx.recv() {
-                let output = encode_partition_output(
-                    contract,
-                    &meta,
-                    &batch,
-                    artifact,
-                    &mut artifact_cursor,
-                )?;
-                send_partition_batch(&writer_tx, claims, output)?;
-                batch.recycle(assemble_budget);
-                drop(return_tx.send(batch)); // reader gone: the batch drops
-            }
-            Ok(())
-        });
-
-        let read_result: Result<(), PipelineError> = (|| {
-            let Some(mut batch) = acquire_batch(pool, &return_rx) else {
-                return Ok(());
-            };
-            let mut batch_features_read: u64 = 0;
-            // The open tile, if any. Every opened tile holds at least the
-            // record that opened it.
-            let mut current: Option<TileId> = None;
-            let mut current_tile_bytes: usize = 0;
-            let mut batch_bytes: usize = 0;
-            let mut batch_index = 0usize;
-            let mut read_started = std::time::Instant::now();
-
-            loop {
-                // Peek first: a record that opens a new tile must land in
-                // the batch that tile goes to, which is decided only once
-                // the open tile is closed below.
-                let Some(key) = reader.peek_key() else {
-                    if current.is_some() {
-                        batch_bytes += 32 + current_tile_bytes;
-                    }
-                    let mut reader_ns = 0;
-                    add_reader_elapsed(&mut reader_ns, read_started);
-                    let meta = PartitionBatchMeta {
-                        order,
-                        batch_index,
-                        is_last: true,
-                        features_read: batch_features_read,
-                        max_batch_bytes: if batch.is_empty() { 0 } else { batch_bytes },
-                        reader_ns,
-                    };
-                    let send_result = {
-                        let _wait = wait_span(&WAIT.assemble_encode_backpressure);
-                        batch_tx.send((meta, batch))
-                    };
-                    drop(send_result); // encoder may have exited on error
-                    break;
-                };
-
-                let tile_id = key.tile();
-                let layer = record_layer(key)?;
-                if current != Some(tile_id) {
-                    if current.is_some() {
-                        batch_bytes += 32 + current_tile_bytes;
-                        if batch.len() >= BATCH_SIZE || batch_bytes >= assemble_budget {
-                            let mut reader_ns = 0;
-                            add_reader_elapsed(&mut reader_ns, read_started);
-                            let meta = PartitionBatchMeta {
-                                order,
-                                batch_index,
-                                is_last: false,
-                                features_read: batch_features_read,
-                                max_batch_bytes: batch_bytes,
-                                reader_ns,
-                            };
-                            let send_result = {
-                                let _wait = wait_span(&WAIT.assemble_encode_backpressure);
-                                batch_tx.send((meta, batch))
-                            };
-                            if send_result.is_err() {
-                                // Encoder exited on error; its error surfaces
-                                // at the join below.
-                                return Ok(());
-                            }
-                            let Some(next) = acquire_batch(pool, &return_rx) else {
-                                return Ok(());
-                            };
-                            batch = next;
-                            batch_index += 1;
-                            batch_features_read = 0;
-                            batch_bytes = 0;
-                            read_started = std::time::Instant::now();
-                        }
-                    }
-                    batch.begin_tile(tile_id)?;
-                    current = Some(tile_id);
-                    current_tile_bytes = 0;
-                }
-                let (_, range) = reader
-                    .next_into(batch.bytes_mut())?
-                    .ok_or_else(|| PipelineError::internal("sort merge lost a peeked record"))?;
-                let data_len = range.len();
-                batch.push_feature_range(layer, key.rank(), range)?;
-                batch_features_read += 1;
-                current_tile_bytes += 32 + data_len;
-            }
-            Ok(())
-        })();
-
-        drop(batch_tx);
-        let encode_result = encoder.join().expect("assemble partition encoder panicked");
-        // The encoder is gone, so every batch it returned is in the channel.
-        pool.free.extend(return_rx.try_iter());
-        read_result?;
-        encode_result
-    })
+        if let Some(encoded) = encode_pending_tile(&tile.tile(0), contract, artifact)? {
+            chunk.encoded_bytes += encoded.compressed.len();
+            chunk.tiles.push(encoded);
+        }
+        if chunk.encoded_bytes >= CHUNK_ENCODED_BYTES || chunk.tiles.len() >= CHUNK_ITEMS {
+            let batch = chunk.take(order, batch_index, false, artifact, &mut artifact_cursor)?;
+            send_partition_batch(tx, claims, batch)?;
+            batch_index += 1;
+        }
+    }
+    // End of input is confirmed: the final chunk closes the slot.
+    let batch = chunk.take(order, batch_index, true, artifact, &mut artifact_cursor)?;
+    send_partition_batch(tx, claims, batch)
 }
 
+/// The output a worker has gathered for its slot since the last send.
+#[derive(Default)]
+struct SlotChunk {
+    tiles: Vec<EncodedTile>,
+    encoded_bytes: usize,
+    features_read: u64,
+    max_tile_bytes: usize,
+    reader_ns: u64,
+}
+
+impl SlotChunk {
+    /// Plan the gathered tiles against the artifact and empty the chunk.
+    fn take(
+        &mut self,
+        order: usize,
+        batch_index: usize,
+        is_last: bool,
+        artifact: Option<&ArtifactPartitionCtx<'_>>,
+        cursor: &mut ArtifactCursor,
+    ) -> Result<PartitionBatch, PipelineError> {
+        let chunk = std::mem::take(self);
+        let items = plan_items(chunk.tiles, artifact, cursor, is_last)?;
+        Ok(PartitionBatch {
+            order,
+            batch_index,
+            is_last,
+            features_read: chunk.features_read,
+            max_tile_bytes: chunk.max_tile_bytes,
+            reader_ns: chunk.reader_ns,
+            items,
+        })
+    }
+}
+
+fn plan_items(
+    encoded_tiles: Vec<EncodedTile>,
+    artifact: Option<&ArtifactPartitionCtx<'_>>,
+    artifact_cursor: &mut ArtifactCursor,
+    is_last: bool,
+) -> Result<Vec<PartitionItem>, PipelineError> {
+    if let Some(artifact) = artifact {
+        plan_artifact_items(artifact, artifact_cursor, encoded_tiles, is_last)
+    } else {
+        Ok(encoded_tiles
+            .into_iter()
+            .map(PartitionItem::Encoded)
+            .collect())
+    }
+}
+
+#[cfg(test)]
 fn encode_partition_output(
     contract: TileContract,
     meta: &PartitionBatchMeta,
@@ -819,25 +775,14 @@ fn encode_partition_output(
     artifact: Option<&ArtifactPartitionCtx<'_>>,
     artifact_cursor: &mut ArtifactCursor,
 ) -> Result<PartitionBatch, PipelineError> {
-    let encoded_tiles = if pending_tiles.is_empty() {
-        Vec::new()
-    } else {
-        encode_partition_batch(pending_tiles, contract, artifact)?
-    };
-    let items = if let Some(artifact) = artifact {
-        plan_artifact_items(artifact, artifact_cursor, encoded_tiles, meta.is_last)?
-    } else {
-        encoded_tiles
-            .into_iter()
-            .map(PartitionItem::Encoded)
-            .collect()
-    };
+    let encoded_tiles = encode_partition_batch(pending_tiles, contract, artifact)?;
+    let items = plan_items(encoded_tiles, artifact, artifact_cursor, meta.is_last)?;
     Ok(PartitionBatch {
         order: meta.order,
         batch_index: meta.batch_index,
         is_last: meta.is_last,
         features_read: meta.features_read,
-        max_batch_bytes: meta.max_batch_bytes,
+        max_tile_bytes: meta.max_tile_bytes,
         reader_ns: meta.reader_ns,
         items,
     })
@@ -936,7 +881,7 @@ mod tests {
                 batch_index: 0,
                 is_last: true,
                 features_read: 0,
-                max_batch_bytes: 0,
+                max_tile_bytes: 0,
                 reader_ns: 0,
                 items,
             },
@@ -1072,16 +1017,15 @@ mod tests {
             compression: super::super::super::TileCompression::Gzip,
             level: 6,
         };
-        let error = read_encode_partition(
+        let error = assemble_slot(
             0,
             source,
             sort::partition_tile_range(partition.index),
             contract,
-            1 << 20,
             None,
             &tx,
             &claims,
-            &mut BatchPool::default(),
+            &mut RawBatch::default(),
         )
         .expect_err("assembly refuses the forged layer byte");
         assert!(

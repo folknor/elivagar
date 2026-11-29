@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Tile assembly runs one worker per thread, each reading and encoding
+  its own partition or piece tile by tile and handing small chunks of
+  finished tiles to the writer; the per-partition encoder threads, the
+  rayon encode of whole raw batches and the batch slabs are gone. The
+  `--assemble-budget` flag, the devkit and bench `assemble_budget`
+  tilegen key and `TilegenConfig::assemble_batch_budget` are removed: an
+  old block now fails as an unknown key. `ELIVAGAR_ASSEMBLE_WORKERS`
+  defaults to no cap below `--threads` instead of 8, and
+  `ELIVAGAR_ASSEMBLE_SPLIT_TARGET` defaults to 16 MiB instead of 64.
+  The sidecar counter `max_assemble_batch_bytes` becomes
+  `max_assemble_tile_bytes`, `res_assemble_batch_bytes` is gone, and the
+  unused assemble wait categories were dropped. Archive bytes are
+  unchanged.
 - Artifact ocean run copies reach the archive writer as maximal
   contiguous same-payload runs within a zoom, whatever partition, hot
   partition piece or batch edges cut them. Past the dedup cap a cut

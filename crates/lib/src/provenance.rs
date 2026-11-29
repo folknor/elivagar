@@ -415,7 +415,6 @@ impl ContractConfig {
             in_memory: _,
             threads: _,
             way_inflight_budget: _,
-            assemble_batch_budget: _,
             dedup_cap: _,
             sort_chunk_size: _,
             compress_sort_chunks: _,
