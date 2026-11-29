@@ -28,9 +28,8 @@ fn member_role(role: &str) -> MemberRole {
     }
 }
 
-/// A relation with geometry resolved from way_index, ready for parallel processing.
-/// Matches are resolved eagerly in `prepare_relation` while PBF borrows are alive,
-/// avoiding cloning all relation tags to owned Strings.
+/// A relation with geometry resolved from way_index, ready for assembly.
+/// Its matches were taken in `relation_job` while PBF borrows were alive.
 pub(super) struct PreparedRelation {
     pub(super) osm_id: u64,
     /// Matched while the tags are borrowed, finished once the assembled
@@ -39,17 +38,16 @@ pub(super) struct PreparedRelation {
     pub(super) member_ways: Vec<MemberWay>,
 }
 
-/// Estimate bytes for the inline relation, match allocations, and member geometry.
-fn estimate_prepared_rel_bytes(r: &PreparedRelation) -> usize {
-    std::mem::size_of::<PreparedRelation>()
-        + r.matches.heap_bytes()
-        + r.member_ways
-            .iter()
-            .map(|mw| {
-                std::mem::size_of::<MemberWay>()
-                    + mw.coords.capacity() * std::mem::size_of::<crate::node_index::LatLonE7>()
-            })
-            .sum::<usize>()
+/// A matched relation as the block walk leaves it: tags matched and every
+/// member role validated while the block is borrowed, member ways named but
+/// not yet resolved. Owns no geometry, so a whole block of these is cheap to
+/// queue; the way-index reads and coordinate copies happen on the worker
+/// that assembles it.
+pub(super) struct RelationJob {
+    osm_id: u64,
+    matches: Hits,
+    /// Way members in member order, duplicates included.
+    members: Vec<(MemberRole, WayId)>,
 }
 
 /// A relation's tags, all resolved before any matching. Up to 16 pairs stay
@@ -67,18 +65,16 @@ pub(super) fn relation_tags<'a>(
         })
 }
 
-/// Resolve relation geometry from way_index (serial I/O). Returns None if
-/// the relation is not a multipolygon/boundary or has no resolvable member ways.
-/// Invalid tags and member roles fail even for relations that do not match.
-/// Way-index reads distinguish corruption from missing references.
-/// Tag matching runs here while PBF borrows are alive, eliminating the need to
-/// clone all relation tags to owned Strings.
+/// The block-borrowing half of relation preparation, run on the serial side
+/// of the tail's `par_bridge`. Returns None if the relation is not a
+/// multipolygon/boundary or has no way members. Invalid tags and member
+/// roles fail even for relations that do not match. Tag matching runs here
+/// while PBF borrows are alive, so no tag is cloned to an owned String.
 #[hotpath::measure]
-pub(super) fn prepare_relation(
+pub(super) fn relation_job(
     rel: &pbfhogg::Relation<'_>,
-    way_index: &WayIndexReader,
     missing_ref_stats: &MissingRefStatsAtomic,
-) -> Result<Option<PreparedRelation>, PipelineError> {
+) -> Result<Option<RelationJob>, PipelineError> {
     let tags = relation_tags(rel)?;
     let tag_helper = Tags(&tags);
     let bad_role = |error| {
@@ -93,37 +89,11 @@ pub(super) fn prepare_relation(
         return Ok(None);
     };
 
-    let mut member_ways: Vec<MemberWay> = Vec::new();
-    let mut had_missing_way_ref = false;
-
+    let mut members = Vec::new();
     for member in rel.members() {
         let role = member.role().map_err(bad_role)?;
         match member.id {
-            MemberId::Way(way_id) => {
-                let role = member_role(role);
-                let way_id = WayId::new(way_id);
-                let coords_e7 = way_index.get(way_id).map_err(|error| {
-                    PipelineError::io(
-                        format!(
-                            "failed to read member way {} for relation {}",
-                            way_id.as_i64(),
-                            rel.id()
-                        ),
-                        error,
-                    )
-                })?;
-                if let Some(way) = coords_e7 {
-                    member_ways.push(MemberWay {
-                        role,
-                        first_ref: way.first_ref,
-                        last_ref: way.last_ref,
-                        coords: way.coords,
-                    });
-                } else {
-                    had_missing_way_ref = true;
-                    missing_ref_stats.record_relation_missing_way_ref();
-                }
-            }
+            MemberId::Way(way_id) => members.push((member_role(role), WayId::new(way_id))),
             MemberId::Relation(_) => {
                 missing_ref_stats.record_relation_non_way_member();
                 missing_ref_stats.record_relation_nested_member();
@@ -136,18 +106,69 @@ pub(super) fn prepare_relation(
             }
         }
     }
+    if members.is_empty() {
+        return Ok(None);
+    }
+    #[allow(clippy::cast_sign_loss)]
+    Ok(Some(RelationJob {
+        osm_id: rel.id() as u64,
+        matches,
+        members,
+    }))
+}
+
+/// The worker half: resolve a job's member ways through the way index.
+/// Missing ways drop out of the member sequence, which otherwise keeps its
+/// order. Returns None when no member resolved. `charge` is called with the
+/// bytes of every member allocation as it lands, so the caller's in-flight
+/// estimate covers a relation still being resolved.
+#[hotpath::measure]
+fn resolve_relation(
+    job: RelationJob,
+    way_index: &WayIndexReader,
+    missing_ref_stats: &MissingRefStatsAtomic,
+    mut charge: impl FnMut(usize),
+) -> Result<Option<PreparedRelation>, PipelineError> {
+    let mut member_ways: Vec<MemberWay> = Vec::with_capacity(job.members.len());
+    charge(
+        std::mem::size_of::<PreparedRelation>()
+            + job.matches.heap_bytes()
+            + member_ways.capacity() * std::mem::size_of::<MemberWay>(),
+    );
+    let mut had_missing_way_ref = false;
+    for (role, way_id) in job.members {
+        let way = way_index.get(way_id).map_err(|error| {
+            PipelineError::io(
+                format!(
+                    "failed to read member way {} for relation {}",
+                    way_id.as_i64(),
+                    job.osm_id
+                ),
+                error,
+            )
+        })?;
+        if let Some(way) = way {
+            charge(way.coords.capacity() * std::mem::size_of::<crate::node_index::LatLonE7>());
+            member_ways.push(MemberWay {
+                role,
+                first_ref: way.first_ref,
+                last_ref: way.last_ref,
+                coords: way.coords,
+            });
+        } else {
+            had_missing_way_ref = true;
+            missing_ref_stats.record_relation_missing_way_ref();
+        }
+    }
     if had_missing_way_ref {
         missing_ref_stats.record_relation_with_missing_way_refs();
     }
-
     if member_ways.is_empty() {
         return Ok(None);
     }
-
-    #[allow(clippy::cast_sign_loss)]
     Ok(Some(PreparedRelation {
-        osm_id: rel.id() as u64,
-        matches,
+        osm_id: job.osm_id,
+        matches: job.matches,
         member_ways,
     }))
 }
@@ -292,15 +313,16 @@ pub(super) struct RelationTail {
 
 /// Process a stream of relation blocks: prepare + emit, streaming outputs to
 /// chunk files. One parallel pass over every relation with a single barrier at
-/// the end. `par_bridge` pulls from the preparing iterator under its internal
-/// lock, so block decode + `prepare_relation`'s way_index reads (cheap,
-/// serial) interleave with relation processing on the worker threads instead
-/// of alternating with it; per-batch flush barriers previously idled most of
-/// the pool on each batch's slowest relation (giant coastal multipolygons:
-/// P99 is ~100x P50). Blocks are consumed one at a time (prepared eagerly per
-/// block, then dropped), so the source can be the in-RAM buffer or a filtered
-/// PBF re-read without holding more than one block plus each worker's single
-/// in-flight prepared relation.
+/// the end; per-batch flush barriers previously idled most of the pool on
+/// each batch's slowest relation (giant coastal multipolygons: P99 is ~100x
+/// P50). `par_bridge` pulls from the block iterator under its internal lock,
+/// so only what needs the block borrow runs there: block decode, tag
+/// matching and role validation, turning each block into owned
+/// `RelationJob`s that name their member ways. Way-index reads, coordinate
+/// copies and assembly run on the workers, so neither a huge relation's
+/// member lookups nor a page fault in the way index stalls the bridge. The
+/// source can be the in-RAM buffer or a filtered PBF re-read, holding one
+/// block's geometry-free jobs plus each worker's one relation's geometry.
 #[hotpath::measure]
 // too_many_lines is visible only without the hotpath feature, whose measure
 // macro re-wraps the body.
@@ -353,19 +375,18 @@ pub(super) fn process_relation_blocks(
                     return Vec::new().into_iter();
                 }
             };
-            // Prepare eagerly per block: PreparedRelation owns its data, so
-            // the block can drop as soon as its relations are extracted. One
-            // block's prepared set (~MBs) is the peak the producer side holds.
-            let prepared: Vec<(PreparedRelation, usize)> = block
+            // Jobs own their data, so the block drops as soon as its
+            // relations are walked. They carry no geometry, so a block's
+            // worth of them is small.
+            let jobs: Vec<RelationJob> = block
                 .elements()
                 .filter_map(|element| {
                     let pbfhogg::Element::Relation(rel) = element else {
                         return None;
                     };
                     rel_count.fetch_add(1, Ordering::Relaxed);
-                    let prepared = match prepare_relation(&rel, way_index, missing_ref_stats) {
-                        Ok(Some(prepared)) => prepared,
-                        Ok(None) => return None,
+                    match relation_job(&rel, missing_ref_stats) {
+                        Ok(job) => job,
                         Err(error) => {
                             let mut slot = preparation_error
                                 .lock()
@@ -373,21 +394,42 @@ pub(super) fn process_relation_blocks(
                             if slot.is_none() {
                                 *slot = Some(error);
                             }
-                            return None;
+                            None
                         }
-                    };
-                    let bytes = estimate_prepared_rel_bytes(&prepared);
-                    let now_inflight = inflight_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
-                    max_inflight_bytes.fetch_max(now_inflight, Ordering::Relaxed);
-                    Some((prepared, bytes))
+                    }
                 })
                 .collect();
-            prepared.into_iter()
+            jobs.into_iter()
         })
         .par_bridge()
         .fold(
             || RelAcc::new(spill, flush_threshold),
-            |mut acc, (rel, rel_bytes)| {
+            |mut acc, job| {
+                // Live resolved geometry, charged as each member lands and
+                // released once the relation is done or has failed.
+                let mut rel_bytes = 0usize;
+                let resolved = resolve_relation(job, way_index, missing_ref_stats, |bytes| {
+                    rel_bytes += bytes;
+                    let now = inflight_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+                    max_inflight_bytes.fetch_max(now, Ordering::Relaxed);
+                });
+                let rel = match resolved {
+                    Ok(Some(rel)) => rel,
+                    Ok(None) => {
+                        inflight_bytes.fetch_sub(rel_bytes, Ordering::Relaxed);
+                        return acc;
+                    }
+                    Err(error) => {
+                        let mut slot = preparation_error
+                            .lock()
+                            .expect("relation preparation error lock");
+                        if slot.is_none() {
+                            *slot = Some(error);
+                        }
+                        inflight_bytes.fetch_sub(rel_bytes, Ordering::Relaxed);
+                        return acc;
+                    }
+                };
                 let mut records = acc.sink.feature();
                 if let Err(error) = process_prepared_relation_into(
                     rel,
@@ -555,13 +597,7 @@ mod source_error_tests {
         let Some(pbfhogg::Element::Relation(rel)) = block.elements().next() else {
             panic!("expected a relation");
         };
-        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir");
-        let way_index = crate::way_index::WayIndexWriter::create(dir.path())
-            .expect("way writer")
-            .finish_writing()
-            .expect("empty way reader");
-        let Err(error) = prepare_relation(&rel, &way_index, &MissingRefStatsAtomic::default())
-        else {
+        let Err(error) = relation_job(&rel, &MissingRefStatsAtomic::default()) else {
             panic!("malformed role must fail the relation");
         };
         assert_eq!(error.kind(), crate::ErrorKind::InputRefused);

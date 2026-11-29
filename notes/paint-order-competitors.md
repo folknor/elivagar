@@ -1,14 +1,17 @@
 # Within-layer feature ordering: how planetiler, tilemaker, and tippecanoe do it
 
-Status 2026-08-07: the survey served its purpose - elivagar's paint-order
-key landed (`src/shortbread/paint_order.rs`, part of the chunk-independent
-total record order). Kept as don't-redo research on the vendored
-competitor sources; nothing here is a work item.
+Elivagar packs a 16-bit paint rank into its global sort key after the tile
+and layer, then breaks ties by logical payload order. `LandKind::paint_rank`
+and `StreetClass::paint_rank` own the land and street ranks. Streets sort
+by elevation first: clamp the OSM `layer` tag to -128..127, then add one for
+bridges or subtract one for tunnels (bridges take precedence). Within an
+elevation, class sorts first, with links below their parent class. The
+Shortbread matcher ranks `water_lines` by the clamped OSM `layer` tag.
 
-Survey of the three vendored competitor tile generators, focused on the
-questions behind elivagar's upcoming paint-order key: what they sort by,
-where in the code, whether the order is physical or attribute-based, how they
-stay deterministic under parallelism, and what they learned the hard way.
+This survey records what the three vendored competitor tile generators sort
+by, where they sort it, whether the order is physical or attribute-based,
+how they stay deterministic under parallelism, and what they learned the
+hard way.
 All pointers are into `research/planetiler/`, `research/tilemaker/`,
 `research/tippecanoe/`.
 
@@ -232,7 +235,11 @@ same way in the end: a total order with an explicit tiebreak that does not
 depend on thread scheduling - planetiler via payload bytes, tilemaker via
 attributes+objectID, tippecanoe via a carried sequence number.
 
-## What elivagar should do
+## Original recommendations for elivagar (superseded)
+
+This section records the pre-implementation proposal. Its one-byte rank,
+class-first street ordering without the OSM `layer` tag, and raw payload
+byte comparison are superseded by the implementation described above.
 
 **Copy planetiler's architecture.** Put the paint priority inside the global
 sort key so within-layer order falls out of the existing partitioned

@@ -34,20 +34,6 @@ with that decision in the consolidations file, now drained and deleted.
 
 Reported by every hunt.
 
-## STR-047 - The paint-order competitor survey describes a key that no longer exists
-
-`notes/paint-order-competitors.md` opens with a status line saying the
-paint-order key landed in `src/shortbread/paint_order.rs`. That file was
-dissolved when land and street kinds became typed (the rank now lives in the
-`paint_rank` methods in `crates/lib/src/shortbread/land.rs` and `streets.rs`),
-and the path predates the workspace split. The survey also records that
-elivagar adopted neither elevation-major order nor the OSM `layer` tag;
-streets now order elevation first by the clamped `layer` tag, then bridge or
-tunnel, then class, then link, and water_lines order by the `layer` tag.
-Proposed: reword the status line to name the owners without hard-coding
-paths that drift, and mark the adoption notes as superseded, or delete the
-survey if it no longer earns its place.
-
 ---
 
 # Follow-ups from relation assembly

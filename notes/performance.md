@@ -124,25 +124,6 @@ unlimited cache of 16-byte projected points. The design hunt's sorter
 consolidation in `notes/structural.md` covers the offset sort from the other
 direction.
 
-## PERF-003 - Relation preparation runs on the serial side of `par_bridge`
-
-Local change (the medium step short of PERF-001/002). Reported by the
-node-way-resolution, relations and shortbread-matching hunters.
-
-`process_relation_blocks` (`pipeline/relations.rs`) `flat_map`s every matching
-relation in a block through `prepare_relation` before yielding to
-`par_bridge`, so member lookup, coordinate decode, allocation, projection and
-tag matching all run under the bridge's pull lock. One huge relation
-monopolizes preparation, and one block can expand into a large amount of
-prepared geometry before any assembly starts. Yield lightweight jobs or
-block-owned relation references and resolve geometry on the workers. Leaves
-deferred processing, repeated member decode and the last-relation straggler in
-place. The relations hunter adds that the tail's wall time is bounded below by
-serial preparation, total work over workers, and its slowest indivisible
-relation; this fixes the first, PERF-028 the third. Backlog item 18 landed a
-streamed relation tail; the hunters read the current code as still preparing
-on the iterator side.
-
 ## PERF-004 - The raw node store has one owner, and lookups decode whole chunks
 
 Rewrite. Reported by the phase12-actors and node-way-resolution hunters.
@@ -692,7 +673,8 @@ output. pbfhogg already exposes `raw_tags()` for all element kinds and
 `string_table_entry`. Classify an id lazily when it is used in a relevant
 role; keep caches block- or worker-local. The strongest form runs on decode
 workers (PERF-008) so the raw-node owner and relation producer stop matching
-(PERF-004, PERF-003), and way processing gets classification facts before
+(PERF-004; tag matching and role validation are what remains on the
+relation tail's serial `par_bridge` side), and way processing gets classification facts before
 geometry work instead of probing closed then open matching and matching again
 (`process_planned_way_into`). Dense-node tags are walked at validation, again
 to locate slices and again through the iterator; removing all three needs a
