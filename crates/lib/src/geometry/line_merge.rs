@@ -1,4 +1,4 @@
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 
 use super::overlay::IntPoint;
 
@@ -33,8 +33,8 @@ pub(crate) fn merge_line_parts(
             .then(a.ends.start_on_bound.cmp(&b.ends.start_on_bound))
             .then(a.ends.end_on_bound.cmp(&b.ends.end_on_bound))
     });
-    let mut segments = std::mem::take(&mut buf.segments);
-    segments.clear();
+    buf.coords.clear();
+    buf.spans.clear();
     for part in ordered {
         let to_point = |(x, y)| IntPoint::new(x, y);
         if part.ends.start_on_bound {
@@ -43,19 +43,15 @@ pub(crate) fn merge_line_parts(
         if part.ends.end_on_bound {
             protected.insert(to_point(part.points.get(part.points.len() - 1)));
         }
-        segments.push(part.points.iter().map(to_point).collect());
+        let start = buf.coords.len();
+        buf.coords.extend(part.points.iter().map(to_point));
+        buf.spans.push(Span::new(start, part.points.len()));
     }
     #[cfg(debug_assertions)]
-    let input = segments.clone();
-    merge_ordered_segments(&mut segments, &protected, buf);
+    let input = buf.retained();
+    merge_ordered_segments(&protected, buf);
     out.clear();
-    for line in &buf.merged {
-        let ends = LineEnds {
-            start_on_bound: protected.contains(&line[0]),
-            end_on_bound: protected.contains(&line[line.len() - 1]),
-        };
-        out.push_line(line.iter().map(|point| (point.x, point.y)), ends);
-    }
+    emit_chains(buf, &protected, out);
     #[cfg(debug_assertions)]
     {
         let decoded: Vec<_> = out
@@ -63,10 +59,13 @@ pub(crate) fn merge_line_parts(
             .parts()
             .map(|(_, points)| points.iter().map(|(x, y)| IntPoint::new(x, y)).collect())
             .collect();
+        // Reconstruction runs against the emitted output itself: valid parts
+        // carry no consecutive duplicates, so `push_line` writes each witness
+        // chain unchanged.
         if let Err(violation) = check_merge(
             &input,
-            &segments,
-            &buf.merged,
+            &buf.retained(),
+            &decoded,
             &decoded,
             &buf.witness,
             &buf.chain_ends,
@@ -75,40 +74,149 @@ pub(crate) fn merge_line_parts(
             panic!("line merge invariant violated: {violation}");
         }
     }
-    buf.segments = segments;
     buf.protected = protected;
 }
 
-/// Which end of a segment participates at an endpoint.
+/// Write every witness chain into `out`, reading the constituent spans in
+/// their recorded orientation straight from the slab.
+fn emit_chains(buf: &LineMergeBuffers, protected: &FxHashSet<IntPoint>, out: &mut TileGeomBuf) {
+    let mut begin = 0;
+    for &end in &buf.chain_ends {
+        let parts = &buf.witness[begin..end];
+        let (first, first_rev) = parts[0];
+        let (last, last_rev) = parts[parts.len() - 1];
+        let ends = LineEnds {
+            start_on_bound: protected.contains(&buf.terminal(first, first_rev)),
+            end_on_bound: protected.contains(&buf.terminal(last, !last_rev)),
+        };
+        let points = parts
+            .iter()
+            .enumerate()
+            .flat_map(|(n, &(idx, reversed))| buf.oriented(idx, reversed).skip(usize::from(n > 0)));
+        out.push_line(points.map(|point| (point.x, point.y)), ends);
+        begin = end;
+    }
+}
+
+/// A retained segment: a range of [`LineMergeBuffers::coords`].
 #[derive(Clone, Copy)]
-struct SegEnd {
-    seg_idx: usize,
+struct Span {
+    start: u32,
+    len: u32,
+}
+
+impl Span {
+    fn new(start: usize, len: usize) -> Self {
+        Self {
+            start: u32::try_from(start).expect("line merge slab fits in u32"),
+            len: u32::try_from(len).expect("line merge segment fits in u32"),
+        }
+    }
+
+    fn len(self) -> usize {
+        self.len as usize
+    }
+
+    fn range(self) -> std::ops::Range<usize> {
+        self.start as usize..(self.start + self.len) as usize
+    }
+}
+
+/// One segment end in the endpoint graph. Records sort by
+/// `(point, seg, is_back)`; each carries its coordinate group's first record
+/// and size, and whether that coordinate is protected.
+#[derive(Clone, Copy)]
+struct EndRec {
+    point: IntPoint,
+    seg: u32,
     is_back: bool,
+    protected: bool,
+    group_start: u32,
+    group_len: u32,
 }
 
 /// Working buffers and output of [`merge_line_parts`].
 ///
 /// `witness` records, for every output chain in order, the retained segments
 /// it concatenates as `(segment index, traversed reversed)`; `chain_ends[k]`
-/// is the exclusive end of chain `k` in `witness`. It is what lets the
-/// invariant checker see which joins the merger made, rather than inferring
-/// them from output shape, which cannot tell a join from a coincidence.
+/// is the exclusive end of chain `k` in `witness`. The witness is the
+/// merger's output representation - chains are written into the tile
+/// geometry from it - and it is also what lets the invariant checker see
+/// which joins the merger made, rather than inferring them from output
+/// shape, which cannot tell a join from a coincidence.
+///
+/// Segments live in one coordinate slab (`coords`) addressed by `spans`;
+/// deduplication compacts `spans`, and oversized pieces are sub-spans
+/// appended to it, so no segment is ever copied.
 #[derive(Default)]
 pub(crate) struct LineMergeBuffers {
-    pub(crate) merged: Vec<Vec<IntPoint>>,
     pub(crate) witness: Vec<(usize, bool)>,
     pub(crate) chain_ends: Vec<usize>,
+    coords: Vec<IntPoint>,
+    spans: Vec<Span>,
+    order: Vec<u32>,
+    canon_rev: Vec<bool>,
+    ends: Vec<EndRec>,
+    slots: Vec<u32>,
     visited: Vec<bool>,
-    starts: Vec<(i32, i32, usize, bool)>,
-    chain: Vec<IntPoint>,
-    segments: Vec<Vec<IntPoint>>,
     protected: FxHashSet<IntPoint>,
+}
+
+impl LineMergeBuffers {
+    fn points(&self, idx: usize) -> &[IntPoint] {
+        &self.coords[self.spans[idx].range()]
+    }
+
+    /// Segment `idx` read forward, or backward when `reversed`.
+    fn oriented(&self, idx: usize, reversed: bool) -> impl Iterator<Item = IntPoint> + '_ {
+        let points = self.points(idx);
+        let last = points.len() - 1;
+        (0..points.len()).map(move |k| points[if reversed { last - k } else { k }])
+    }
+
+    /// First point of segment `idx`, or its last when `back`.
+    fn terminal(&self, idx: usize, back: bool) -> IntPoint {
+        let points = self.points(idx);
+        if back {
+            points[points.len() - 1]
+        } else {
+            points[0]
+        }
+    }
+
+    /// The retained segments as owned lines, for the checker and tests.
+    #[cfg(any(test, debug_assertions))]
+    pub(crate) fn retained(&self) -> Vec<Vec<IntPoint>> {
+        (0..self.spans.len())
+            .map(|idx| self.points(idx).to_vec())
+            .collect()
+    }
+
+    /// The chains the witness describes, as owned lines.
+    #[cfg(test)]
+    pub(crate) fn merged(&self) -> Vec<Vec<IntPoint>> {
+        let mut begin = 0;
+        self.chain_ends
+            .iter()
+            .map(|&end| {
+                let parts = &self.witness[begin..end];
+                begin = end;
+                parts
+                    .iter()
+                    .enumerate()
+                    .flat_map(|(n, &(idx, reversed))| {
+                        self.oriented(idx, reversed).skip(usize::from(n > 0))
+                    })
+                    .collect()
+            })
+            .collect()
+    }
 }
 
 /// Merge connected line segments through degree-2 nodes.
 ///
-/// `segments` is deduplicated in place and oversized retained segments are
-/// split. The witness indexes into the resulting segments.
+/// `buf.spans` is deduplicated in place and oversized retained segments are
+/// split into appended sub-spans. The witness indexes into the resulting spans.
 ///
 /// Pass 1: build chains starting from degree != 2 endpoints (dead ends,
 /// junctions) and from every protected endpoint (one any input part flags
@@ -116,21 +224,17 @@ pub(crate) struct LineMergeBuffers {
 /// start or end there but never continue through it.
 /// Pass 2: collect remaining unvisited segments, including pure cycles.
 /// Traversal order is deterministic (sorted start points and candidate indices).
-fn merge_ordered_segments(
-    segments: &mut Vec<Vec<IntPoint>>,
-    protected: &FxHashSet<IntPoint>,
-    buf: &mut LineMergeBuffers,
-) {
-    buf.merged.clear();
+fn merge_ordered_segments(protected: &FxHashSet<IntPoint>, buf: &mut LineMergeBuffers) {
     buf.witness.clear();
     buf.chain_ends.clear();
-    dedup_parallel_segments(segments);
-    if segments.len() < 2 {
-        if let Some(segment) = segments.first() {
-            if segment.len() > MAX_LINE_VERTICES {
-                emit_oversized_segment(segments, buf, 0, false);
+    dedup_parallel_segments(buf);
+    if buf.spans.len() < 2 {
+        // A lone survivor keeps its supplied direction; graph traversal
+        // could enter it from the back.
+        if let Some(span) = buf.spans.first() {
+            if span.len() > MAX_LINE_VERTICES {
+                emit_oversized_segment(buf, 0, false);
             } else {
-                buf.merged.push(segment.clone());
                 buf.witness.push((0, false));
                 buf.chain_ends.push(buf.witness.len());
             }
@@ -138,21 +242,56 @@ fn merge_ordered_segments(
         return;
     }
 
-    let segment_count = segments.len();
+    let segment_count = buf.spans.len();
 
-    // Build endpoint graph
-    let mut endpoints: FxHashMap<IntPoint, Vec<SegEnd>> = FxHashMap::default();
-    for (i, seg) in segments.iter().enumerate() {
-        let front = seg[0];
-        let back = seg[seg.len() - 1];
-        endpoints.entry(front).or_default().push(SegEnd {
-            seg_idx: i,
-            is_back: false,
-        });
-        endpoints.entry(back).or_default().push(SegEnd {
-            seg_idx: i,
-            is_back: true,
-        });
+    // Endpoint graph: every segment end, sorted by (point, seg, is_back), so
+    // each coordinate's incidences are one contiguous group. Built before
+    // any oversized split, so cut points never join.
+    buf.ends.clear();
+    for (i, span) in buf.spans.iter().enumerate() {
+        let seg = u32::try_from(i).expect("line merge segment count fits in u32");
+        let range = span.range();
+        for (point, is_back) in [
+            (buf.coords[range.start], false),
+            (buf.coords[range.end - 1], true),
+        ] {
+            buf.ends.push(EndRec {
+                point,
+                seg,
+                is_back,
+                protected: false,
+                group_start: 0,
+                group_len: 0,
+            });
+        }
+    }
+    buf.ends.sort_unstable_by(|a, b| {
+        a.point
+            .cmp(&b.point)
+            .then(a.seg.cmp(&b.seg))
+            .then(a.is_back.cmp(&b.is_back))
+    });
+    buf.slots.clear();
+    buf.slots.resize(2 * segment_count, 0);
+    let mut group = 0;
+    while group < buf.ends.len() {
+        let point = buf.ends[group].point;
+        let mut next = group + 1;
+        while next < buf.ends.len() && buf.ends[next].point == point {
+            next += 1;
+        }
+        let is_protected = protected.contains(&point);
+        let group_start = u32::try_from(group).expect("line merge end count fits in u32");
+        let group_len = u32::try_from(next - group).expect("line merge degree fits in u32");
+        for k in group..next {
+            let end = &mut buf.ends[k];
+            end.protected = is_protected;
+            end.group_start = group_start;
+            end.group_len = group_len;
+            buf.slots[2 * end.seg as usize + usize::from(end.is_back)] =
+                u32::try_from(k).expect("line merge end count fits in u32");
+        }
+        group = next;
     }
 
     buf.visited.clear();
@@ -162,30 +301,17 @@ fn merge_ordered_segments(
     // boundary endpoints. A boundary endpoint of degree 2 must be a start
     // too: otherwise a chain passing it could only be picked up in pass 2,
     // which would lose the valid interior joins on either side of it.
-    // Sort starts for deterministic output.
-    buf.starts.clear();
-    for (&point, ends) in &endpoints {
-        if ends.len() != 2 || protected.contains(&point) {
-            for &se in ends {
-                buf.starts.push((point.x, point.y, se.seg_idx, se.is_back));
-            }
-        }
-    }
-    buf.starts.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then(a.1.cmp(&b.1))
-            .then(a.2.cmp(&b.2))
-            .then(a.3.cmp(&b.3))
-    });
-
-    let starts = std::mem::take(&mut buf.starts);
-    for &(_, _, seg_idx, is_back) in &starts {
-        if buf.visited[seg_idx] {
+    // The sorted end records are the starts in deterministic order.
+    for k in 0..buf.ends.len() {
+        let end = buf.ends[k];
+        if end.group_len == 2 && !end.protected {
             continue;
         }
-        build_chain(segments, &endpoints, protected, buf, seg_idx, is_back);
+        if buf.visited[end.seg as usize] {
+            continue;
+        }
+        build_chain(buf, end.seg as usize, end.is_back);
     }
-    buf.starts = starts;
 
     // Pass 2: all unvisited original segments, in index order. Pieces appended
     // while splitting oversized segments have already been emitted.
@@ -193,26 +319,44 @@ fn merge_ordered_segments(
         if buf.visited[i] {
             continue;
         }
-        build_chain(segments, &endpoints, protected, buf, i, false);
+        build_chain(buf, i, false);
     }
 }
 
 /// Remove coordinate-identical segments before endpoint graph construction.
 /// A segment and its reverse describe the same line, so canonicalize on the
 /// lexicographically smaller orientation. Input is sorted, so the first
-/// retained direction is the least one actually supplied.
-fn dedup_parallel_segments(segments: &mut Vec<Vec<IntPoint>>) {
-    let mut seen: FxHashSet<Vec<IntPoint>> = FxHashSet::default();
-    segments.retain(|segment| {
-        let mut reversed = segment.clone();
-        reversed.reverse();
-        let key = if segment <= &reversed {
-            segment.clone()
-        } else {
-            reversed
-        };
-        seen.insert(key)
-    });
+/// retained direction is the least one actually supplied: indices sort by
+/// canonical form with the index as tiebreak, the first of each equal run
+/// survives, and survivors keep their original relative order.
+fn dedup_parallel_segments(buf: &mut LineMergeBuffers) {
+    let count = buf.spans.len();
+    if count < 2 {
+        return;
+    }
+    buf.canon_rev.clear();
+    for idx in 0..count {
+        let points = buf.points(idx);
+        let reversed_is_less = points.iter().rev().cmp(points.iter()).is_lt();
+        buf.canon_rev.push(reversed_is_less);
+    }
+    let mut order = std::mem::take(&mut buf.order);
+    order.clear();
+    order.extend(0..u32::try_from(count).expect("line merge segment count fits in u32"));
+    let mut keep = std::mem::take(&mut buf.visited);
+    keep.clear();
+    keep.resize(count, false);
+    let this = &*buf;
+    let canonical = |idx: u32| this.oriented(idx as usize, this.canon_rev[idx as usize]);
+    order.sort_unstable_by(|&a, &b| canonical(a).cmp(canonical(b)).then(a.cmp(&b)));
+    for (n, &idx) in order.iter().enumerate() {
+        keep[idx as usize] = n == 0 || canonical(order[n - 1]).ne(canonical(idx));
+    }
+    let mut kept = keep.iter();
+    buf.spans
+        .retain(|_| *kept.next().expect("one keep flag per segment"));
+    buf.order = order;
+    buf.visited = keep;
 }
 
 pub(crate) fn segment_piece_ranges(len: usize) -> impl Iterator<Item = std::ops::Range<usize>> {
@@ -223,34 +367,27 @@ pub(crate) fn segment_piece_ranges(len: usize) -> impl Iterator<Item = std::ops:
         .map(move |start| start..(start + MAX_LINE_VERTICES).min(len))
 }
 
+#[cfg(any(test, debug_assertions))]
 fn segment_pieces(segment: &[IntPoint]) -> impl Iterator<Item = &[IntPoint]> {
     segment_piece_ranges(segment.len()).map(move |range| &segment[range])
 }
 
 /// Emit pieces directly so the cut points never participate in endpoint joins.
 /// Keep the first piece at the original index and append the rest for the witness.
-fn emit_oversized_segment(
-    segments: &mut Vec<Vec<IntPoint>>,
-    buf: &mut LineMergeBuffers,
-    index: usize,
-    reversed: bool,
-) {
-    let segment = std::mem::take(&mut segments[index]);
-    let mut pieces = segment_pieces(&segment);
-    segments[index] = pieces
-        .next()
-        .expect("oversized segment has a first piece")
-        .to_vec();
-    let first_extra = segments.len();
-    segments.extend(pieces.map(<[IntPoint]>::to_vec));
+/// Pieces are sub-spans of the segment's slab range, cut in its retained
+/// direction.
+fn emit_oversized_segment(buf: &mut LineMergeBuffers, index: usize, reversed: bool) {
+    let span = buf.spans[index];
+    let base = span.start as usize;
+    let mut pieces = segment_piece_ranges(span.len());
+    let first = pieces.next().expect("oversized segment has a first piece");
+    buf.spans[index] = Span::new(base + first.start, first.len());
+    let first_extra = buf.spans.len();
+    buf.spans
+        .extend(pieces.map(|piece| Span::new(base + piece.start, piece.len())));
 
-    let indices = std::iter::once(index).chain(first_extra..segments.len());
+    let indices = std::iter::once(index).chain(first_extra..buf.spans.len());
     let emit = |piece_index: usize| {
-        let mut piece = segments[piece_index].clone();
-        if reversed {
-            piece.reverse();
-        }
-        buf.merged.push(piece);
         buf.witness.push((piece_index, reversed));
         buf.chain_ends.push(buf.witness.len());
     };
@@ -263,110 +400,81 @@ fn emit_oversized_segment(
 
 /// Build one chain starting from `start_seg` entered at `entering_back`.
 /// Walks through degree-2 nodes, respecting the vertex cap and never
-/// continuing through a clip boundary point. Emits the chain into
-/// `buf.merged` and its constituents into the witness.
-fn build_chain(
-    segments: &mut Vec<Vec<IntPoint>>,
-    endpoints: &FxHashMap<IntPoint, Vec<SegEnd>>,
-    protected: &FxHashSet<IntPoint>,
-    buf: &mut LineMergeBuffers,
-    start_seg: usize,
-    entering_back: bool,
-) {
-    if segments[start_seg].len() > MAX_LINE_VERTICES {
+/// continuing through a clip boundary point. Records the chain's
+/// constituents in the witness; nothing is copied until emission.
+fn build_chain(buf: &mut LineMergeBuffers, start_seg: usize, entering_back: bool) {
+    if buf.spans[start_seg].len() > MAX_LINE_VERTICES {
         buf.visited[start_seg] = true;
-        emit_oversized_segment(segments, buf, start_seg, entering_back);
+        emit_oversized_segment(buf, start_seg, entering_back);
         return;
     }
 
-    let chain = &mut buf.chain;
-    let visited = &mut buf.visited;
-    chain.clear();
     let chain_start = buf.witness.len();
+    let mut chain_len = 0;
     let mut current_seg = start_seg;
     let mut entering_back = entering_back;
 
     loop {
-        if visited[current_seg] {
+        if buf.visited[current_seg] {
             break;
         }
 
-        let seg = &segments[current_seg];
+        let seg_len = buf.spans[current_seg].len();
 
         // Count the shared vertex to preserve the existing chain breaks.
-        if seg.len() > MAX_LINE_VERTICES - chain.len() {
+        if seg_len > MAX_LINE_VERTICES - chain_len {
             // Don't mark as visited - will be picked up as a new chain start.
             break;
         }
 
-        visited[current_seg] = true;
+        buf.visited[current_seg] = true;
         buf.witness.push((current_seg, entering_back));
+        chain_len += if chain_len == 0 { seg_len } else { seg_len - 1 };
 
-        // Append segment points (possibly reversed).
-        if entering_back {
-            if chain.is_empty() {
-                chain.extend(seg.iter().rev());
-            } else {
-                chain.extend(seg.iter().rev().skip(1));
-            }
-        } else if chain.is_empty() {
-            chain.extend_from_slice(seg);
-        } else {
-            chain.extend_from_slice(&seg[1..]);
-        }
-
-        // Find exit point.
-        let exit_point = if entering_back {
-            seg[0]
-        } else {
-            seg[seg.len() - 1]
-        };
+        // The end we leave through: the back unless entered from the back.
+        let exit_slot = buf.slots[2 * current_seg + usize::from(!entering_back)] as usize;
+        let exit = buf.ends[exit_slot];
 
         // A clip boundary point ends the chain whatever its degree: a line
         // meeting another there was cut by the clipper, not connected.
-        if protected.contains(&exit_point) {
+        if exit.protected {
             break;
         }
-
-        // Look for next segment at exit point.
-        let Some(ends) = endpoints.get(&exit_point) else {
-            break;
-        };
-        if ends.len() != 2 {
+        if exit.group_len != 2 {
             // Junction or dead end - stop chaining.
             break;
         }
 
-        // Find the other SegEnd (not the one we arrived through).
-        // Our exit SegEnd: (current_seg, is_back = !entering_back).
-        let our_exit_is_back = !entering_back;
-        let other = ends
-            .iter()
-            .find(|e| !(e.seg_idx == current_seg && e.is_back == our_exit_is_back));
-        let Some(&next) = other else {
-            // Self-loop: both ends of same segment at same point.
-            break;
+        // The other incidence of the pair, not the one we arrived through.
+        let group_start = exit.group_start as usize;
+        let other = if exit_slot == group_start {
+            group_start + 1
+        } else {
+            group_start
         };
+        let next = buf.ends[other];
 
-        // If the "other" is still the same segment (both ends at same point,
-        // but different is_back), it's a closed self-loop - stop.
-        if next.seg_idx == current_seg {
+        // Both ends of the same segment at one point: a closed self-loop.
+        if next.seg as usize == current_seg {
             break;
         }
 
-        // The upfront dedup makes this unreachable for current inputs, but keep
-        // the traversal guard so a future multi-pass merger cannot append a
-        // duplicate segment as an out-and-back continuation.
-        if segments[next.seg_idx] == *seg || segments[next.seg_idx].iter().rev().eq(seg.iter()) {
-            break;
-        }
+        // The upfront dedup guarantees an unvisited neighbour is never a
+        // duplicate of this segment, so an out-and-back continuation is
+        // impossible. A visited one ends the walk on the next iteration; it
+        // may be an oversized segment already cut down to its first piece.
+        debug_assert!(
+            buf.visited[next.seg as usize] || {
+                let (a, b) = (buf.points(current_seg), buf.points(next.seg as usize));
+                a != b && !a.iter().rev().eq(b.iter())
+            }
+        );
 
-        current_seg = next.seg_idx;
+        current_seg = next.seg as usize;
         entering_back = next.is_back;
     }
 
-    if chain.len() >= 2 {
-        buf.merged.push(std::mem::take(chain));
+    if chain_len >= 2 {
         buf.chain_ends.push(buf.witness.len());
     } else {
         buf.witness.truncate(chain_start);
@@ -557,11 +665,20 @@ pub(crate) fn check_merge(
 }
 
 // Fixtures written before typed endpoints exercise the same traversal.
+/// Leaves the retained segments in `segments`, as the checker reads them.
 #[cfg(test)]
 fn merge_line_segments(segments: &mut Vec<Vec<IntPoint>>, buf: &mut LineMergeBuffers) {
     let protected = fixture_protected(segments);
     segments.sort_unstable();
-    merge_ordered_segments(segments, &protected, buf);
+    buf.coords.clear();
+    buf.spans.clear();
+    for segment in segments.iter() {
+        let start = buf.coords.len();
+        buf.coords.extend_from_slice(segment);
+        buf.spans.push(Span::new(start, segment.len()));
+    }
+    merge_ordered_segments(&protected, buf);
+    *segments = buf.retained();
 }
 
 #[cfg(test)]
@@ -616,10 +733,10 @@ mod violation_tests {
         ];
         let mut buf = LineMergeBuffers::default();
         merge_line_segments(&mut input.to_vec(), &mut buf);
-        let expected = buf.merged.clone();
+        let expected = buf.merged().clone();
         permutations(&mut input, 0, &mut |lines| {
             merge_line_segments(&mut lines.to_vec(), &mut buf);
-            assert_eq!(buf.merged, expected);
+            assert_eq!(buf.merged(), expected);
         });
     }
 
@@ -630,7 +747,7 @@ mod violation_tests {
         let mut segments = vec![reversed, line.clone()];
         let mut buf = LineMergeBuffers::default();
         merge_line_segments(&mut segments, &mut buf);
-        assert_eq!(buf.merged, vec![line]);
+        assert_eq!(buf.merged(), vec![line]);
     }
 
     #[test]
@@ -644,8 +761,8 @@ mod violation_tests {
         check_merge(
             &input,
             &segments,
-            &buf.merged,
-            &buf.merged,
+            &buf.merged(),
+            &buf.merged(),
             &buf.witness,
             &buf.chain_ends,
             &fixture_protected(&input),
@@ -663,7 +780,7 @@ mod violation_tests {
         merge_line_segments(&mut segments, &mut buf);
 
         assert_eq!(
-            buf.merged,
+            buf.merged(),
             vec![
                 line[..MAX_LINE_VERTICES].to_vec(),
                 line[MAX_LINE_VERTICES - 1..].to_vec(),
@@ -672,8 +789,8 @@ mod violation_tests {
         check_merge(
             &input,
             &segments,
-            &buf.merged,
-            &buf.merged,
+            &buf.merged(),
+            &buf.merged(),
             &buf.witness,
             &buf.chain_ends,
             &fixture_protected(&input),
@@ -696,14 +813,14 @@ mod violation_tests {
         merge_line_segments(&mut segments, &mut buf);
 
         assert_eq!(
-            buf.merged,
+            buf.merged(),
             vec![line[..4].to_vec(), line[3..].to_vec(), vec![a, line[3], b]]
         );
         check_merge(
             &input,
             &segments,
-            &buf.merged,
-            &buf.merged,
+            &buf.merged(),
+            &buf.merged(),
             &buf.witness,
             &buf.chain_ends,
             &fixture_protected(&input),
@@ -720,7 +837,7 @@ mod violation_tests {
         merge_line_segments(&mut segments, &mut buf);
 
         assert_eq!(
-            buf.merged,
+            buf.merged(),
             vec![line[..=join].to_vec(), vec![line[join + 1], line[join]]]
         );
     }
@@ -866,14 +983,14 @@ mod violation_tests {
         check_merge(
             &input,
             &retained,
-            &buffers.merged,
-            &buffers.merged,
+            &buffers.merged(),
+            &buffers.merged(),
             &buffers.witness,
             &buffers.chain_ends,
             &fixture_protected(&input),
         )
         .expect("merger output passes its own checker");
-        into_coordinates(buffers.merged)
+        into_coordinates(buffers.merged())
     }
 
     /// Norway z13/4319/2421, boundaries: two distinct admin-4 ways, decoded from
@@ -978,8 +1095,8 @@ mod violation_tests {
         check_merge(
             &input,
             &retained,
-            &buffers.merged,
-            &buffers.merged,
+            &buffers.merged(),
+            &buffers.merged(),
             &buffers.witness,
             &buffers.chain_ends,
             &fixture_protected(&input),

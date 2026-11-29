@@ -964,7 +964,10 @@ mod shell_tests {
     fn touching_or_nested_holes_are_not_disjoint() {
         let [a, _] = interlocked();
         let touching = pts(&[(40, 15), (60, 15), (60, 30), (40, 30)]);
-        let clips = [region(std::slice::from_ref(&a)).polygon, region(&[touching]).polygon];
+        let clips = [
+            region(std::slice::from_ref(&a)).polygon,
+            region(&[touching]).polygon,
+        ];
         assert!(!disjoint_clips(&clips));
         let corner = pts(&[(40, 20), (60, 20), (60, 30)]);
         let clips = [region(&[a]).polygon, region(&[corner]).polygon];

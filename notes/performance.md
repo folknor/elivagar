@@ -780,24 +780,6 @@ boundaries. Antimeridian copies, closed-line start rules, coincident
 vertices, closing duplicates and narrowed zoom windows need identical
 treatment. Backlog item 25 parks line DP cost on older profiles.
 
-## PERF-024 - The line merger allocates per segment and per endpoint
-
-Medium-value subsystem rewrite, natural part of the encoder rewrite.
-Reported by the line-kernels hunter.
-
-`dedup_parallel_segments` (`line_merge.rs`) allocates a reversed copy of
-every segment and sometimes a forward copy, keeping full coordinate vectors
-as hash keys; endpoint construction allocates a `Vec<SegEnd>` per endpoint;
-decoding clears a `Vec<Vec<IntPoint>>`, dropping inner allocations; chain
-output allocates again. Use a flat coordinate slab with segment ranges and
-orientation flags, hash canonical oriented spans without reversed copies
-(exact compare on collision), store endpoint degree and first two incidences
-inline (higher degree stops traversal), and traverse spans straight into
-output. The degree-2 traversal itself is right. Merging must stay tile-local
-and after quantization. The witness checker is compiled out of release, but
-witness and chain-boundary records are still populated in release; compiling
-that bookkeeping out is a smaller local win.
-
 ---
 
 # The polygon engine
