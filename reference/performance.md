@@ -473,6 +473,10 @@ coastal-multipolygon cost is not proven on denmark alone.
   directory leaves to the bounded compressor queue. It includes the cost of
   sends that complete immediately. `pmtiles_write_wait_ns` covers archive
   finalization in `write_to`, including any leaf sends made there.
+- `assemble_writer_tail_ns` is wall time from the latest assemble worker's
+  exit from its claim loop to the end of the ordered drain. It shows a
+  writer that lags its producers once every slot is claimed, when the
+  claim-window wait can no longer show it.
 - With pbfhogg 0.5, its ordered reader could write `pipeline_decode_tasks`,
   `pipeline_reorder_high_water`, and `pipeline_*_wait_ns` into Elivagar's
   FIFO. Those decode waits appear alongside Elivagar's in `--stalls` on
@@ -1390,6 +1394,48 @@ latency, by aggregate device bandwidth, or by their own serial work. A
 bounded next-extent prefetch or asynchronous reads test the first;
 compressed chunks, at their phase12 and decode cost, are the direct lever
 on the second.
+
+## The ordered writer is off the critical path (2026-12-02, bygg 32 threads, planet locations)
+
+One thread drains assemble output in Hilbert order: it dedups each
+payload (one XXH3-128 pass, then a byte comparison against the write
+buffer or a positional read-back before any reuse), assigns offsets and
+writes. Two designs to take work off it were refused here.
+
+`assemble_writer_tail_ns` is the instrument added for the question the
+stall counters cannot answer: wall time from the latest assemble worker's
+exit from its claim loop to the end of the ordered drain, final coalesced
+run included, `write_to` timed separately. Once every slot is claimed the
+park budget throttles nothing, so a writer that lagged its producers at the
+end of the phase would not show in the claim-window wait.
+
+| run | assemble | writer tail | `assemble_partition_batch` wait | claim-window wait, summed |
+|---|---|---|---|---|
+| `66df9ebe` (ebc8732, dirty) | 109.7 s | - | 62.6 s | 0.025 s |
+| `a5dd9362` (e6c569c plus the counter, dirty) | 113.2 s | 0.13 s | 62.6 s | 0.011 s |
+
+The writer is blocked in `recv` for more than half the phase, workers
+almost never wait on it, and it finishes 0.13 s after the last worker
+timestamps its claim-loop exit. `pmtiles_write` (the final `write_to`) is 0.31 s.
+
+- Planner plus positional I/O workers (offsets assigned in order, payloads
+  written out of order, as pbfhogg's parallel writer does): refused. With
+  claim backpressure near zero, the exposed tail is the writer time it
+  could plainly remove. It would also have to retain candidate bytes, or
+  wait for the earlier write to land, before the dedup byte comparison,
+  which today checks the write buffer or reads earlier output back from the
+  file. Reopen on a material writer tail
+  or claim-window wait attributable to payload I/O, or on output writes
+  shown to slow the merge reads.
+- A bounded cache of final uncompressed tile bytes in front of
+  compression, which would let a repeated computed tile skip compression
+  without touching placement: refused as unpriced. The planet dedup count
+  (218M reused of 270M addressed tiles) mixes in artifact run copies, which
+  arrive compressed and never reach the compressor, so it says nothing
+  about the hit rate among computed tiles, and nothing else measures that
+  rate. Reopen on evidence
+  of expensive, nearby computed duplicates in the slots that delay
+  publication.
 
 ## Ring role typing (2026-11-27, plantasjen, denmark locations)
 

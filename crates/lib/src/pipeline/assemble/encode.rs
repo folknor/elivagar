@@ -154,6 +154,15 @@ fn encode_tile_mvt(
     }
 
     // Per-zoom compression: boost low zooms, speed up high zooms.
+    //
+    // No cache of final uncompressed bytes sits in front of this: a bounded
+    // cache keyed by these bytes plus the effective level and codec could
+    // let a repeated computed tile skip compression without touching
+    // placement, but its hit rate among computed tiles was never shown: the
+    // archive's dedup counts mix in artifact run copies, which never reach
+    // this point. Reopen on evidence of expensive, nearby computed
+    // duplicates in slots that delay publication (reference/performance.md,
+    // "The ordered writer is off the critical path").
     let level = compression_level_for_zoom(z, compression_level);
     let compressed = match tile_compression {
         TileCompression::Gzip => crate::archive::gzip_compress(&mvt_buf, level)?,

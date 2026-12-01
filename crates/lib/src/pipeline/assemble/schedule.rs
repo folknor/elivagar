@@ -477,6 +477,17 @@ pub(super) fn phase_assemble_partitions(
     let mut reader_total_ns: u64 = 0;
     let mut current_partition_encoded: usize = 0;
     let mut max_partition_encoded: usize = 0;
+    // `assemble_writer_tail_ns`: wall time from the latest worker's exit
+    // from its claim loop to the end of the ordered drain, final coalesced
+    // run included (`write_to` is timed separately). Once every slot is
+    // claimed the park budget has nothing left to throttle, so a writer
+    // lagging its producers at the end of the phase is exposed here rather
+    // than in the claim-window wait. See reference/performance.md, "The
+    // ordered writer is off the critical path".
+    let phase_started = std::time::Instant::now();
+    let last_worker_exit_ns = std::sync::atomic::AtomicU64::new(0);
+    let last_worker_exit_ns = &last_worker_exit_ns;
+    let mut writer_end_ns: u64 = 0;
 
     let scope_result: Result<(), PipelineError> = std::thread::scope(|s| {
         let mut pending = BTreeMap::<usize, PendingPartitionBatches<'_>>::new();
@@ -564,6 +575,10 @@ pub(super) fn phase_assemble_partitions(
                         break;
                     }
                 }
+                last_worker_exit_ns.fetch_max(
+                    elapsed_ns(phase_started),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
             });
         }
         drop(tx);
@@ -690,6 +705,7 @@ pub(super) fn phase_assemble_partitions(
             if let Some(run) = runs.take() {
                 write_run(&mut tally, &mut pmtiles, ocean, run)?;
             }
+            writer_end_ns = elapsed_ns(phase_started);
             Ok(())
         })();
 
@@ -699,12 +715,16 @@ pub(super) fn phase_assemble_partitions(
         writer_result
     });
     scope_result?;
+    // The scope has joined every worker, so the maximum is final.
+    let writer_tail_ns = writer_end_ns
+        .saturating_sub(last_worker_exit_ns.load(std::sync::atomic::Ordering::Relaxed));
 
     let state = claims.progress.lock().map_err(|_| {
         PipelineError::internal("assemble write progress lock poisoned".to_string())
     })?;
     crate::telemetry::emit_counter_usize("assemble_parked_bytes_hwm", state.max_parked_bytes);
     crate::telemetry::emit_counter_usize("assemble_partition_encoded_max", max_partition_encoded);
+    crate::telemetry::emit_counter_u64("assemble_writer_tail_ns", writer_tail_ns);
 
     Ok(AssembleCore {
         features_read,
@@ -924,6 +944,11 @@ fn send_partition_batch<'a>(
     let charge = claims.charge(batch_storage_bytes(&batch));
     tx.send(Ok(ChargedPartitionBatch { batch, charge }))
         .map_err(|_| PipelineError::failed("assemble partition receiver stopped"))
+}
+
+#[allow(clippy::cast_possible_truncation)]
+fn elapsed_ns(since: std::time::Instant) -> u64 {
+    since.elapsed().as_nanos() as u64
 }
 
 #[inline]

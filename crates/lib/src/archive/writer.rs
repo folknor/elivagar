@@ -31,9 +31,24 @@
 //!
 //! Leaf directories are encoded and compressed on a dedicated thread while
 //! tiles arrive, and held in memory (tens of MB at planet scale), so close
-//! only compresses the tail leaf. Raw entries are never spilled to disk. The fixed 16,384
-//! data offset also keeps the data section 4 KiB-aligned for O_DIRECT
-//! serving.
+//! only compresses the tail leaf. Raw entries are never spilled to disk.
+//! The fixed 16,384 data offset also keeps the data section 4 KiB-aligned
+//! for O_DIRECT serving.
+//!
+//! # One ordered caller, by measurement
+//!
+//! Dedup, offset assignment and payload writes all run on the one thread
+//! that feeds tiles in Hilbert order. A planner that assigns offsets in
+//! order while I/O workers write positionally out of order was considered
+//! and refused: at planet scale the assemble writer idles more than half
+//! the phase waiting for its next in-order batch, assemble workers almost
+//! never wait for it, and it finishes a fraction of a second after the last
+//! worker leaves its claim loop (reference/performance.md, "The ordered
+//! writer is off the critical path"). Positional writes would also have to
+//! keep candidate bytes, or wait for earlier writes to land, before the
+//! byte comparison that guards every dedup reuse. Reopen on a material
+//! `assemble_writer_tail_ns` or claim-window wait attributable to payload
+//! I/O, or on output writes shown to slow the merge reads.
 //!
 //! # Example
 //!

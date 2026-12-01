@@ -211,68 +211,9 @@ more records under the spill budget and so change spill count and fan-in,
 against a prior page-ownership experiment that grew memory and slowed
 spills (`sort/write.rs`); radix sort for large spill batches.
 
-## PERF-047 - MLT runs compute the whole ocean because the artifact is MVT-only
-
-Medium-large; architecture. Found while measuring full fills.
-
-The ocean artifact admission requires MVT, gzip and z0-z14
-(`pipeline/mod.rs`, `reference/cli.md`), so every MLT block computes ocean
-from the shapefiles; on denmark that is 1.12M full-fill records of 1.42M
-ocean records and an 8.5 s ocean phase against 1.75 s artifact-active
-(`9044f94f` versus `b37f7f4b`, see PERF-031). Derive an uncompressed MLT ocean
-companion from the admitted MVT artifact: transcode each distinct payload
-once, keep its Hilbert run coverage, key it to the source artifact
-generation and the MLT encoding contract. MLT runs then reuse the existing
-ownership split: compute the band, copy native runs into ocean-only gaps and
-splice the cached ocean layer into mixed tiles (`mlt.rs` already concatenates
-independently encoded layers). Gate: decoded MLT parity with direct encoding
-of the same world ocean layer (ids, order, multiplicity, geometry), then the
-artifact/band ownership contract; a whole-extract comparison against
-shapefile-only output conflates the format change with the cached-interior
-versus computed difference. Unmeasured wall-time gain.
-
-Needs an owner decision before anyone builds it: it adds a second artifact
-format to maintain for an output (MLT) that no client has consumed and no
-standing gate covers (`crates/lib/Cargo.toml` keeps `mlt` off by default for
-that reason).
-
 ---
 
 # Assembly and output
-
-## PERF-015 - The ordered writer thread deduplicates and writes every payload
-
-Rewrite, unmeasured payoff. Narrowed: the two SipHash passes per payload are
-now one XXH3-128 inside the writer, the dedup index holds one inline entry
-per key with a rare overflow map, and computed tiles reach the writer by
-Hilbert id without a coordinate round trip. Dedup decisions and placement
-are unchanged. Carrying the digest from the encode workers was refused:
-XXH3 makes the writer-side hash negligible, and carrying it would grow
-every queued batch item. Measured at 1e05b8a against ebe9a32, denmark
-locations tilegen bench, best of 3: assemble 1394 to 1310 ms (-6.1%), run
-end 7.27 to 7.18 s (`eff9164d` parent, `3be29387` landing); archive layout
-and `--raw-exact` tile blobs identical.
-
-Residue, two designs, neither yet shown to pay. Both keep Hilbert placement
-and the direct-to-final-data-section layout.
-
-- Planner plus positional I/O workers (pbfhogg `parallel_writer` style):
-  workers publish descriptors, a planner resolves first-seen dedup and
-  assigns offsets in order, I/O workers pwrite out of order. Byte
-  verification reads earlier output back from the file, so the planner
-  would have to retain candidate bytes or wait for write completion. Needs
-  a profile showing the write itself on the critical path; none does.
-- Bounded compression cache before compression: exact final uncompressed
-  bytes keyed with the effective compression settings, returning the bytes
-  independent encoding would, so it picks only which worker compresses and
-  never placement; the ordered writer still applies compressed-byte dedup
-  and its cap. Pays only if duplicate computed tiles cost real compression
-  CPU within the cache window; artifact runs already arrive compressed.
-
-Measure first: hash calls and bytes scanned for computed tiles versus
-artifact runs, and time and file read-back in `TileBlob::matches`; no
-counter reports these. Artifact run rehashing is PERF-016. Backlog item 26
-parks writer sharding.
 
 ## PERF-016 - Artifact run copies are rehashed at `add_run`
 

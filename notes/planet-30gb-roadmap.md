@@ -783,9 +783,10 @@ pathological features.
   encoder). Wall win UNPRICED - and all stored baselines are
   plantasjen's, so pricing on bygg needs its own baseline leg first.
 - (c) Workers pwrite tile payloads at final offsets: the in-place
-  writer layout landed the single-write property (finalize is
-  rename-only); central offset assignment with worker pwrite remains
-  the further idea if the writer-drain tail ever shows up again.
+  writer layout landed the single-write property (no end-of-run
+  payload copy); central offset assignment with worker pwrite was
+  refused on planet evidence, with its reopen signals, in
+  reference/performance.md "The ordered writer is off the critical path".
 
 ### H9: Planet measurement is its own workstream
 

@@ -354,11 +354,25 @@ change.
   dominated by phase12 items), though those readings predate unpinned lines
   simplifying below z13. Parked.
 - **Item 26 (PMTiles writer sharding + faster dedup fingerprint)**: half
-  landed - the in-place writer (`bc71cf1`) made finalize rename-only and
-  deleted the serial tail; central offset assignment with worker pwrite
-  remains only if the writer-drain tail returns (roadmap H8c). The dedup
+  landed - the in-place writer (`bc71cf1`) writes payloads straight into
+  the final data section, which removed the end-of-run payload copy; central offset assignment with worker pwrite
+  was refused on planet evidence (reference/performance.md, "The ordered
+  writer is off the critical path", which states the reopen signals). The dedup
   half is now the H3 pricing item (the 1M cap's output-byte cost at
   planet), not a perf item.
+- **MLT ocean companion artifact**: moved here from the performance
+  findings as a widening, not a defect. The ocean artifact admits only MVT,
+  gzip, z0-z14, so every MLT run computes ocean from the shapefiles (denmark
+  8.5 s ocean phase, 1.12M of 1.42M ocean records full fills, against 1.75 s
+  artifact-active; cells `9044f94f`, `b37f7f4b`). The proposal: derive an
+  uncompressed MLT companion from the admitted MVT artifact, each distinct
+  payload transcoded once with its Hilbert run coverage, keyed to the source
+  generation and the MLT encoding contract, then splice it as the MVT path
+  does (`mlt.rs` already concatenates independently encoded layers). Gate
+  would be decoded MLT parity with direct encoding of the same world ocean
+  layer, then the band ownership contract. Parked: it adds a second artifact
+  format for an output no client consumes and no standing gate covers
+  (`mlt` stays off by default). Needs an owner decision to build.
 
 ---
 
