@@ -59,8 +59,8 @@ debugging workflow.
 For an output-neutral landing:
 
 ```
-brokkr run --with elivagar elivagar-devkit -- tilegen --dataset denmark --variant locations
-brokkr run elivagar-corpus -- check --dataset denmark --variant locations
+brokkr run tilegen --dataset denmark --variant locations
+brokkr run corpus check --dataset denmark --variant locations
 ```
 
 (The gate is `elivagar-corpus`, the `crates/corpus` workspace member linking
@@ -97,7 +97,7 @@ A rotation is one commit, and the commit IS the bless:
 2. Adjudicate: use the changed-leaf names, the corpus SVG diffs, and
    tier-3 overlays against the previous commit's archive to decide the
    change is intended.
-3. `brokkr run elivagar-corpus -- bless --dataset denmark --variant
+3. `brokkr run corpus bless --dataset denmark --variant
    locations --rotate` -
    rewrites contract.json, digest, leaves, and re-renders the manifest
    SVGs in the same command. Without `--rotate`, bless refuses to
@@ -256,7 +256,7 @@ is visible, never silent. Style edits are digest-neutral rotations:
 re-render via `corpus render-manifest`, commit.
 
 The classifyRings port is kept honest by a differential oracle:
-`brokkr run elivagar-corpus -- rings --file <archive> -o <dump>` must
+`brokkr run corpus rings --file <archive> -o <dump>` must
 byte-match the output of `scripts/validate/ring-grouping-oracle.mjs`, an
 independent Node implementation over the pmtiles and vector-tile
 libraries. Both dumps follow PMTiles tile ID order, then MVT layer and
@@ -281,7 +281,7 @@ false-negative trap). Per the AGENTS.md oracle discipline they were
 calibrated in both directions before rotation, and the instrument is
 committed so recalibration is a command away:
 
-`brokkr run elivagar-corpus -- mutate <in> -o <out> --op
+`brokkr run corpus mutate <in> -o <out> --op
 drop-tile|nudge-geometry|layer-version|regzip [--tile z/x/y]` produces
 same-contract calibrands: the first three make a single-tile known-bad
 (splitting shared directory runs so only the named tile changes), and
@@ -373,7 +373,7 @@ classification. Conversion into `std::io::Error` retains the typed cause for
 adapters. Directory encoding and writer configuration keep their I/O surface.
 
 
-The command surface is `brokkr run elivagar-corpus -- check|bless|render|
+The command surface is `brokkr run corpus check|bless|render|
 render-manifest|rings|mutate|regress|compare-tiles` (regress is two-archive
 with a required comparand), with the resolution front end
 (`--dataset`/`--variant`/`--commit`/`--file` over

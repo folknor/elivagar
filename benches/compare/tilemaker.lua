@@ -7,7 +7,7 @@
 --
 -- The pinned tilemaker build, the pinned shortbread-tilemaker checkout, the
 -- EPSG:4326 ocean and the config with absolute shapefile paths are
--- installed once by `brokkr run elivagar-tools -- tilemaker`
+-- installed once by `brokkr run tools tilemaker`
 -- (crates/tools/src/tilemaker.rs, which holds the pins). The preflight
 -- refuses when any is absent; each run records the two pinned commits from
 -- the install markers.
@@ -20,10 +20,10 @@
 -- accident of a `data` data dir. The installer refuses a config whose
 -- shapefiles do not exist.
 --
---   brokkr run elivagar-tools -- tilemaker
+--   brokkr run tools tilemaker
 --   brokkr bench tilemaker --dataset denmark
 
-local INSTALL = "brokkr run elivagar-tools -- tilemaker"
+local INSTALL = "brokkr run tools tilemaker"
 
 local function install()
     local data = config().host.data

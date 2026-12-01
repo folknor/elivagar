@@ -19,7 +19,7 @@ A prose rule already said not to compare across dataset variants.
 
 On 2026-07-14 the same thing happened again. A denmark archive blessed from a
 `--variant locations` build was compared against a default-variant (raw) build.
-The two-archive regress diff (today `brokkr run elivagar-corpus -- regress`)
+The two-archive regress diff (today `brokkr run corpus regress`)
 reported 363,620 structural moves across every layer, which
 was read as a code regression and investigated as one, at length, in the wrong
 subsystem. The two builds were both correct.
@@ -394,7 +394,7 @@ than assuming comparability.
 Recorded here so they are not rediscovered as bugs:
 
 - **Enforcement landed for the standing gate only.** `brokkr run
-  elivagar-corpus -- check` (the in-tree corpus crate, decoding this block
+  corpus check` (the in-tree corpus crate, decoding this block
   through the path-linked library crate) compares the committed `contract.json`
   against this block before reading content and refuses with the differing
   field named, including the calibrated stale-artifact mismatch at

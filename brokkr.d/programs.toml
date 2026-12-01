@@ -1,0 +1,99 @@
+# Named programs: `brokkr run NAME ARGS...` (see `brokkr man run programs` and
+# `brokkr man config program`). Every token after the name reaches the
+# program verbatim, so there is no `--` and brokkr's own options go before
+# the name. Each elivagar-devkit subcommand is its own program, its name
+# the fixed leading argument, so devkit's global flags (`--dry-run`,
+# `--host`) follow the name. A program owns its peers: `tilegen` and
+# `ocean-build` always build and hand over elivagar, so no invocation spells
+# `--with`. Keep another entry beside `tilegen`: brokkr reads a `[program]`
+# table holding nothing but a `tilegen` entry as a legacy host table.
+#
+# The Node oracles are command programs: they run from the project root
+# under brokkr's global lock, with a run log and history, so a sweep over a
+# full archive cannot compete with a build or bench on this host. Install
+# their dependencies first with pnpm from scripts/validate/.
+
+[program.tilegen]
+bin = "elivagar-devkit"
+args = ["tilegen"]
+with = ["elivagar"]
+
+[program.ocean-build]
+bin = "elivagar-devkit"
+args = ["ocean-build"]
+with = ["elivagar"]
+
+[program.archive]
+bin = "elivagar-devkit"
+args = ["archive"]
+
+[program.list]
+bin = "elivagar-devkit"
+args = ["list"]
+
+[program.clean]
+bin = "elivagar-devkit"
+args = ["clean"]
+
+[program.corpus]
+bin = "elivagar-corpus"
+
+[program.datasets]
+bin = "elivagar-datasets"
+
+[program.tools]
+bin = "elivagar-tools"
+
+[program.earcut-oracle]
+command = ["node", "scripts/validate/earcut-oracle.mjs"]
+
+[program.ring-cap-census]
+command = ["node", "scripts/validate/ring-cap-census.mjs"]
+
+[program.boundary-line-oracle]
+command = ["node", "scripts/validate/boundary-line-oracle.mjs"]
+
+[program.line-edge-diff]
+command = ["node", "scripts/validate/line-edge-diff.mjs"]
+
+[program.ring-grouping-oracle]
+command = ["node", "scripts/validate/ring-grouping-oracle.mjs"]
+
+[program.feature-probe]
+command = ["node", "scripts/validate/feature-probe.mjs"]
+
+[program.winding-probe]
+command = ["node", "scripts/validate/winding-probe.mjs"]
+
+[program.layer-census]
+command = ["node", "scripts/validate/layer-census.mjs"]
+
+[program.zoom-overlay]
+command = ["node", "scripts/validate/zoom-overlay.mjs"]
+
+[program.validate]
+command = ["node", "scripts/validate/validate.mjs"]
+
+[program.roundtrip]
+command = ["node", "scripts/validate/roundtrip.mjs"]
+
+[program.line-probe]
+command = ["node", "scripts/validate/line-probe.mjs"]
+
+[program.seam-probe]
+command = ["node", "scripts/validate/seam-probe.mjs"]
+
+[program.line-hausdorff]
+command = ["node", "scripts/validate/line-hausdorff.mjs"]
+
+[program.svg-roi]
+command = ["node", "scripts/validate/svg-roi.mjs"]
+
+[program.tile-feature-diff]
+command = ["node", "scripts/validate/tile-feature-diff.mjs"]
+
+[program.overlay-diff]
+command = ["node", "scripts/validate/overlay-diff.mjs"]
+
+[program.overlay-rank]
+command = ["node", "scripts/validate/overlay-rank.mjs"]

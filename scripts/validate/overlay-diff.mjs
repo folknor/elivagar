@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// ADVISORY comparison of `brokkr run elivagar-corpus -- regress --overlay` SVGs.
+// ADVISORY comparison of `brokkr run corpus regress --overlay` SVGs.
 // Usage: node overlay-diff.mjs [--rings] <overlay.svg | overlay-dir>...
 //
 // Pair structural_moved polygon and line paths by side and order within

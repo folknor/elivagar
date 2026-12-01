@@ -114,7 +114,7 @@ test("planetiler without its JDK is refused at preflight with the install comman
         calls = {},
     }
     assert(r.stage == "preflight" and r.outcome == "refused", r.stage .. " " .. r.outcome)
-    assert(r.reason:find("elivagar-tools -- planetiler", 1, true), r.reason)
+    assert(r.reason:find("brokkr run tools planetiler", 1, true), r.reason)
     assert(r.preflight_calls[1].program == DATA .. "/jdk/bin/java", tostring(r.preflight_calls[1].program))
 end)
 
@@ -175,5 +175,5 @@ test("tilemaker without its resolved config is refused at preflight", function()
     local r = tilemaker { preflight_calls = { {}, { exit = 1 } }, calls = {} }
     assert(r.stage == "preflight" and r.outcome == "refused", r.stage .. " " .. r.outcome)
     assert(r.reason:find("shortbread-tilemaker-config.json", 1, true), r.reason)
-    assert(r.reason:find("elivagar-tools -- tilemaker", 1, true), r.reason)
+    assert(r.reason:find("brokkr run tools tilemaker", 1, true), r.reason)
 end)

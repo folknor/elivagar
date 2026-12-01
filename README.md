@@ -269,7 +269,7 @@ re-run them before quoting a ratio. These numbers came from the retired typed
 with `brokkr bench tilegen --dataset D` (runs land in brokkr's bench store,
 read with `brokkr results`; per-phase detail via `brokkr sidecar`), and the
 competitors with `brokkr bench planetiler` and `brokkr bench tilemaker` after
-installing their pinned toolchains with `brokkr run elivagar-tools --
+installing their pinned toolchains with `brokkr run tools
 planetiler|tilemaker`.
 
 ### Sort chunk compression

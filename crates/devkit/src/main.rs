@@ -6,14 +6,16 @@
 //! `BROKKR_WITH_EXE`, which starts elivagar with cargo's environment for it
 //! and passes arguments through. devkit only executes that path: the
 //! archive is named from its own provenance, so nothing here needs the raw
-//! binary (`BROKKR_WITH_ARTIFACT`):
+//! binary (`BROKKR_WITH_ARTIFACT`). Each subcommand is a brokkr program of
+//! its own name (`brokkr.d/programs.toml`), and the two that need elivagar
+//! declare it as their peer:
 //!
 //! ```text
-//! brokkr run --with elivagar elivagar-devkit -- tilegen --dataset denmark --variant locations
-//! brokkr run --with elivagar elivagar-devkit -- ocean-build
-//! brokkr run elivagar-devkit -- archive --dataset denmark --variant locations
-//! brokkr run elivagar-devkit -- list [--dataset D] [--variant V]
-//! brokkr run elivagar-devkit -- clean [--dry-run] [--archives --keep N]
+//! brokkr run tilegen --dataset denmark --variant locations
+//! brokkr run ocean-build
+//! brokkr run archive --dataset denmark --variant locations
+//! brokkr run list [--dataset D] [--variant V]
+//! brokkr run clean [--dry-run] [--archives --keep N]
 //! ```
 //!
 //! tilegen names the admitted archive by the commit its provenance says
@@ -46,8 +48,8 @@ struct Cli {
     #[arg(long, global = true)]
     host: Option<String>,
 
-    /// elivagar executable or launcher (otherwise BROKKR_WITH_EXE, set by `brokkr run
-    /// --with elivagar`). Never builds one.
+    /// elivagar executable or launcher (otherwise BROKKR_WITH_EXE, set by the
+    /// `brokkr run tilegen` and `ocean-build` programs). Never builds one.
     #[arg(long, global = true)]
     elivagar: Option<PathBuf>,
 
@@ -181,7 +183,8 @@ fn elivagar_exe(cli: &Cli) -> Result<PathBuf, DevError> {
         .or_else(|| std::env::var_os("BROKKR_WITH_EXE").map(PathBuf::from))
         .ok_or_else(|| {
             DevError::Config(
-                "supply --elivagar PATH or BROKKR_WITH_EXE (brokkr run --with elivagar)".into(),
+                "supply --elivagar PATH or BROKKR_WITH_EXE (run it as brokkr run tilegen or ocean-build)"
+                    .into(),
             )
         })
 }

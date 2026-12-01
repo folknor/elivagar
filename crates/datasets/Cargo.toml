@@ -8,7 +8,7 @@ repository.workspace = true
 description = "Acquire the ocean and Natural Earth shapefiles elivagar's dev hosts feed tilegen"
 publish = false
 
-# Run as `brokkr run elivagar-datasets -- download-ocean` (or
+# Run as `brokkr run datasets download-ocean` (or
 # `download-natural-earth`): brokkr holds the machine lock for the whole run.
 # Links no elivagar; transfers go through curl, extraction through unzip.
 # `download <region>` fetches a Geofabrik PBF, derives the indexed and

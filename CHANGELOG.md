@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Dev tools and oracles are brokkr named programs in
+  `brokkr.d/programs.toml`: `brokkr run tilegen`, `ocean-build`,
+  `archive`, `list` and `clean` replace `brokkr run --with elivagar
+  elivagar-devkit -- ...`, with devkit's `--dry-run` now after the name;
+  `corpus`, `datasets` and `tools` replace the `elivagar-*` bin
+  spellings; and every Node oracle runs as `brokkr run <script-name>`
+  under the global lock.
+- Devkit selects its host as brokkr does: the `uname` nodename instead of
+  `/proc/sys/kernel/hostname`, reserved top-level sections never taken as
+  a legacy host table, and a host declared both as `[host.<name>]` and
+  `[<name>]` refused instead of the explicit table winning. brokkr's host
+  selection and data-path conformance fixtures run against it.
+
 - Tile assembly runs one worker per thread, each reading and encoding
   its own partition or piece tile by tile and handing small chunks of
   finished tiles to the writer; the per-partition encoder threads, the

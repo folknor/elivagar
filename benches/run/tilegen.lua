@@ -9,7 +9,7 @@
 -- scratch directory, always given explicitly, so no run shares
 -- data/tilegen_tmp with another elivagar process and nothing outlives the
 -- iteration. The archive is never read: checking output is the corpus
--- gate's, `brokkr run elivagar-corpus -- check`.
+-- gate's, `brokkr run corpus check`.
 --
 -- The result is the elivagar child's wall (measured = true), launch to
 -- reap, which is what typed --bench reported.

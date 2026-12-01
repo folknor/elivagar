@@ -14,7 +14,7 @@ a permission denial - use `print` as the workaround there.
 Devkit `tilegen` prunes `data/tilegen/` to the newest
 `TILEGEN_RETENTION` (5) archives per dataset and variant, by mtime. Before a
 build, check that it won't evict an archive you still need: `brokkr run
-elivagar-devkit -- list` marks the next to go, and a tilegen `--dry-run`
+list` marks the next to go, and a tilegen `--dry-run`
 names what it would evict.
 
 ### Communication rules

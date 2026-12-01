@@ -1,6 +1,6 @@
 //! Acquire the inputs elivagar's dev hosts feed tilegen.
 //!
-//! Run as `brokkr run elivagar-datasets -- download-ocean`,
+//! Run as `brokkr run datasets download-ocean`,
 //! `-- download-natural-earth`, `-- download <region>` or
 //! `-- register <dataset> <variant> <file>`. brokkr holds the machine lock
 //! for the whole run; this program never calls brokkr. The shapefile

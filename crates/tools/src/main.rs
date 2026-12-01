@@ -2,10 +2,10 @@
 //! comparison benches run, and the inputs only they need.
 //!
 //! ```text
-//! brokkr run elivagar-tools -- planetiler    # pinned JDK + Planetiler jar
-//! brokkr run elivagar-tools -- tilemaker     # pinned tilemaker build + shortbread config,
+//! brokkr run tools planetiler    # pinned JDK + Planetiler jar
+//! brokkr run tools tilemaker     # pinned tilemaker build + shortbread config,
 //!                                            # EPSG:4326 ocean, resolved config
-//! brokkr run elivagar-tools -- ocean-4326    # the EPSG:4326 ocean alone
+//! brokkr run tools ocean-4326    # the EPSG:4326 ocean alone
 //! ```
 //!
 //! Ported from brokkr's `src/tools.rs` and the 4326 half of its elivagar

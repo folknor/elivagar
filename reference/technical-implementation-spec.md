@@ -26,19 +26,19 @@ Specifications are saved to the ./notes folder.
    the change can break: `brokkr check` (clippy + full test suite, including
    the Shortbread spec cases) for anything touching tag matching or
    encoding semantics; `elivagar verify <output>.pmtiles` on a fresh
-   `brokkr run --with elivagar elivagar-devkit -- tilegen --dataset
+   `brokkr run tilegen --dataset
    denmark` build for anything touching geometry,
    clipping, or the MVT/PMTiles container (zero errors is the bar);
    targeted tile inspection (`elivagar svg` / `elivagar diag` /
    `elivagar-corpus compare-tiles`) for named regression tiles when the
-   change aims at a specific visual defect; `brokkr run elivagar-corpus --
+   change aims at a specific visual defect; `brokkr run corpus
    check --dataset denmark --variant locations` on a fresh
-   `brokkr run --with elivagar elivagar-devkit -- tilegen --dataset denmark
+   `brokkr run tilegen --dataset denmark
    --variant locations` build for output-
    neutral changes (exit 0 is digest equality over every tile; exit 2 is a
    contract refusal, not a verdict; exit 3 is baseline trouble, also not a
    verdict); intended output changes adjudicate the named leaves and land
-   with `brokkr run elivagar-corpus -- bless --rotate` in the same commit;
+   with `brokkr run corpus bless --rotate` in the same commit;
    explicit-tolerance geometry landings gate on the explicit two-archive
    `elivagar-corpus regress` with `--tol N --max-moved M`, with the tolerance, move
    budget, and displacement-percentile criteria stated in the spec;

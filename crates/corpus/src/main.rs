@@ -3,7 +3,7 @@
 //!
 //! Ported from brokkr (`src/elivagar/`), where these ran as `brokkr
 //! pmtiles-corpus <sub>`, `brokkr regress` and `brokkr compare-tiles`. Invoke
-//! as `brokkr run elivagar-corpus -- <sub> ...` from the repo root. The
+//! as `brokkr run corpus <sub> ...` from the repo root. The
 //! subcommands and flags keep brokkr's spellings, and the gate reads and
 //! writes the committed baseline (`corpus/<dataset>/`, `corpus/style.toml`)
 //! byte for byte as brokkr did.
@@ -145,7 +145,7 @@ enum Command {
         archive: CorpusArchiveArgs,
         /// Output path for the mutated archive. Default: a calibrand under
         /// data/corpus-calibrands/ that a routine
-        /// `brokkr run elivagar-devkit -- clean` clears.
+        /// `brokkr run clean` clears.
         #[arg(short = 'o', long)]
         output: Option<PathBuf>,
         /// Mutation to apply

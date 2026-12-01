@@ -37,7 +37,7 @@ Invoked as `brokkr` from the project root (reads `./brokkr.toml` for project det
 - `brokkr sidecar <UUID> --durations` - phase duration table from markers
 - `brokkr sidecar --compare <A> <B>` - phase-aligned sidecar comparison
 - `brokkr sidecar dirty` - inspect last failed/dirty run
-- `brokkr clean` - reclaims free launch leases (a script-bench iteration's directory under `<scratch>/bench-iterations/` included, unless still borrowed), wipes and recreates the host scratch dir (`data/scratch`) through the reservation gate so a live bench iteration keeps it, and removes stale sidecar FIFOs and brokkr run-artefact trees. Never touches `.brokkr/results.db`, `.brokkr/sidecar.db` or the bench store. `--dry-run` lists without deleting. Elivagar's own leftovers (`data/tilegen_tmp`, `data/corpus-calibrands`, stale corpus-sort spill dirs whose owner pid is gone) and archive pruning belong to `elivagar-devkit clean` (below)
+- `brokkr clean` - reclaims free launch leases (a script-bench iteration's directory under `<scratch>/bench-iterations/` included, unless still borrowed), wipes and recreates the host scratch dir (`data/scratch`) through the reservation gate so a live bench iteration keeps it, and removes stale sidecar FIFOs and brokkr run-artefact trees. Never touches `.brokkr/results.db`, `.brokkr/sidecar.db` or the bench store. `--dry-run` lists without deleting. Elivagar's own leftovers (`data/tilegen_tmp`, `data/corpus-calibrands`, stale corpus-sort spill dirs whose owner pid is gone) and archive pruning belong to `elivagar-devkit clean`, run as `brokkr run clean` (below)
 - `brokkr bench [NAME]` - run a registered script bench (see Elivagar commands); bare, it lists the benches
 - `brokkr history [--command CMD] [--project P] [--failed] [--since DATE] [--slow MS] [-n N] [--all]` - query global command history (stored in `$XDG_DATA_HOME/brokkr/history.db`). Every brokkr invocation is recorded with timing, exit status, project, and git context. Works from any directory.
 
@@ -61,8 +61,14 @@ workspace and brokkr only builds and launches it via `brokkr run`:
   `data/tilegen/<dataset>-<variant>-<commit>.pmtiles`. tilegen names the
   archive from the commit recorded in the archive's own provenance, not the
   live HEAD, so `brokkr run --with-commit` builds land under their own name;
-  its dry run shows that slot as COMMIT. A global `--dry-run` goes before the
-  subcommand (for `clean` it lists and removes nothing).
+  its dry run shows that slot as COMMIT. Each subcommand is its own brokkr
+  program (`brokkr run tilegen`, `ocean-build`, `archive`, `list`, `clean`);
+  `tilegen` and `ocean-build` build elivagar as their declared peer. Devkit's
+  `--dry-run` and `--host` follow the program name (for `clean`, `--dry-run`
+  lists and removes nothing). It resolves hosts and data paths by brokkr's
+  rules, held to them by brokkr's vendored conformance fixtures in
+  `crates/devkit/tests/fixtures/brokkr-host/`: one host declared both as
+  `[host.<name>]` and `[<name>]` is refused.
 - `crates/datasets` - `elivagar-datasets`: downloads and dataset
   registration. `download <region>` (an alias such as `denmark` or a
   Geofabrik path such as `europe/france`) fetches the extract, reads its
@@ -84,43 +90,43 @@ workspace and brokkr only builds and launches it via `brokkr run`:
 
 ```
 # In-tree tools (plain runs, nothing measured or stored in results.db)
-brokkr run --with elivagar elivagar-devkit -- [--dry-run] tilegen
+brokkr run tilegen [--dry-run]
            [--dataset D] [--variant V] [--tilegen BLOCK]
            [--skip-to ocean|sort|assemble]
-brokkr run --with elivagar elivagar-devkit -- [--dry-run] ocean-build
-brokkr run elivagar-devkit -- archive [--dataset D] [--variant V]
+brokkr run ocean-build [--dry-run]
+brokkr run archive [--dataset D] [--variant V]
            [--commit H | --file P]       # prints the resolved archive path
-brokkr run elivagar-devkit -- list [--dataset D] [--variant V]
+brokkr run list [--dataset D] [--variant V]
                                          # the store, marking evict-next
-brokkr run elivagar-devkit -- [--dry-run] clean [--archives [--keep N]]
+brokkr run clean [--dry-run] [--archives [--keep N]]
 # Corpus, regress, stats, compare (corpus dir defaults to corpus/<dataset>;
 # resolver --variant defaults to raw)
-brokkr run elivagar-corpus -- check|bless|render|render-manifest|rings|mutate
+brokkr run corpus check|bless|render|render-manifest|rings|mutate
            [--dataset D] [--variant V] [--commit H | --file P]
            [--corpus DIR] [...]
-brokkr run elivagar-corpus -- regress [--dataset D] [--variant V]
+brokkr run corpus regress [--dataset D] [--variant V]
            [--commit H | --file P]
            (--against PATH | --against-commit H) [--against-variant V]
            [--raw-exact | --tol N --max-moved M ...] [--json]
-brokkr run elivagar-corpus -- stats [--dataset D] [--variant V]
+brokkr run corpus stats [--dataset D] [--variant V]
            [--commit H | --file P]       # per-zoom tiles, distinct payloads, sizes
-brokkr run elivagar-corpus -- compare-tiles <file_a> <file_b> [--sample N]
+brokkr run corpus compare-tiles <file_a> <file_b> [--sample N]
 # Archive inspection on an explicit path (get one from devkit archive)
 brokkr run elivagar -- inspect|diag|svg|verify <path> [...]
 # verify --unique-payloads checks each distinct payload once while still
 # accounting for every addressed tile - the only tractable way to verify
 # the run-heavy world ocean artifact. --geometry-stats adds ocean stats.
 # Datasets and downloads
-brokkr run elivagar-datasets -- download <region> [--no-derive]
-brokkr run elivagar-datasets -- register <dataset> <variant> <file>
-brokkr run elivagar-datasets -- download-ocean
-brokkr run elivagar-datasets -- download-natural-earth
+brokkr run datasets download <region> [--no-derive]
+brokkr run datasets register <dataset> <variant> <file>
+brokkr run datasets download-ocean
+brokkr run datasets download-natural-earth
 # Competitor toolchains, for brokkr bench planetiler / tilemaker
-brokkr run elivagar-tools -- planetiler|tilemaker|ocean-4326
+brokkr run tools planetiler|tilemaker|ocean-4326
 # THE standing output gate: fresh denmark locations build + corpus digest
 # check against the committed corpus/denmark/ baseline:
-#   brokkr run --with elivagar elivagar-devkit -- tilegen --dataset denmark --variant locations
-#   brokkr run elivagar-corpus -- check --dataset denmark --variant locations
+#   brokkr run tilegen --dataset denmark --variant locations
+#   brokkr run corpus check --dataset denmark --variant locations
 ```
 
 Measured runs are brokkr script benches: registered in
@@ -236,7 +242,7 @@ param that prints the child's captured output.
 
 ## Scripts
 
-Use `brokkr` for builds and benches, `crates/` for gate and devkit tooling, and run the Node oracles from `scripts/validate/` with dependencies installed by pnpm from its own lockfile.
+Use `brokkr` for builds and benches, `crates/` for gate and devkit tooling, and the Node oracles in `scripts/validate/` with dependencies installed by pnpm from its own lockfile. Every oracle is a brokkr program named after its script, so it runs under the global lock: `brokkr run earcut-oracle <file.pmtiles> all`, never `node scripts/validate/...`. Programs live in `brokkr.d/programs.toml`; everything after the program name reaches it verbatim, with no `--`.
 
 Each script's header comment is its manual: output format, calibration
 history, known limitations.
@@ -249,7 +255,7 @@ history, known limitations.
 - `winding-probe.mjs <file.pmtiles> <z> <x> <y> [layer]` - ADVISORY. Per-ring winding in one tile.
 - `layer-census.mjs <file.pmtiles> <z> <x> <y> [layer]` - ADVISORY. Layers, geometry types and attribute values in one tile.
 - `zoom-overlay.mjs <file.pmtiles> <z> <x> <y> <detailZ> [layer] [-o out.svg]` - ADVISORY. Low-zoom fill against higher-zoom outline.
-- `ring-grouping-oracle.mjs <file.pmtiles> -o <out.txt>` - GATE for the corpus classifyRings port: its dump must byte-match `brokkr run elivagar-corpus -- rings --file <archive> -o <dump>` over a full denmark archive whenever ring-grouping code is touched (reference/corpus.md).
+- `ring-grouping-oracle.mjs <file.pmtiles> -o <out.txt>` - GATE for the corpus classifyRings port: its dump must byte-match `brokkr run corpus rings --file <archive> -o <dump>` over a full denmark archive whenever ring-grouping code is touched (reference/corpus.md).
 - `validate.mjs` / `roundtrip.mjs` - ADVISORY. vtvalidate structure checks and decode/re-encode round-trip; `roundtrip.mjs` is currently broken against the pinned `pbf` package (see its header).
 - `line-probe.mjs <file.pmtiles> <z> <x> <y> <featIdx> <subIdx>` - ADVISORY. One boundary sub-line's vertices and spur apexes.
 - `seam-probe.mjs <file.pmtiles> <z> <x> <y> [layer|all] [tolPx]` - ADVISORY. Exact versus near-miss shared edges between rings.
@@ -419,13 +425,13 @@ Renders tiles from a PMTiles archive as SVG. Supports single tiles or NxM grids 
 **`reference/corpus.md` is the full methodology** - rotation adjudication,
 contract semantics, digest modes, calibration discipline, limitations. The
 terse version: for an output-neutral landing, build fresh and check -
-`brokkr run --with elivagar elivagar-devkit -- tilegen --dataset denmark
---variant locations`, then `brokkr run elivagar-corpus -- check --dataset
+`brokkr run tilegen --dataset denmark
+--variant locations`, then `brokkr run corpus check --dataset
 denmark --variant locations`.
 Exit 0 passes; exit 1 names changed tiles; exit 2 is a contract refusal,
 never a verdict; exit 3 is baseline trouble (damaged or stale baseline),
 never a verdict on the archive. An intended output change rotates the
-baseline with `brokkr run elivagar-corpus -- bless --dataset denmark
+baseline with `brokkr run corpus bless --dataset denmark
 --variant locations --rotate` inside the landing commit, adjudicated on the
 corpus git diff. A landing with an explicit geometry tolerance gates on
 `elivagar-corpus regress` with `--tol N --max-moved M` (the move budget is
@@ -451,7 +457,7 @@ a wrong variant fails loudly at resolution, before the archive opens.
 
 ### `elivagar-corpus regress` - the two-archive semantic diff
 
-Spelled `brokkr run elivagar-corpus -- regress ...`. This takes two explicit
+Spelled `brokkr run corpus regress ...`. This takes two explicit
 archives, with no registry. It is the attribution
 instrument (`--overlay` renders per-tile diff SVGs), not the standing gate; the
 natural comparand source is
@@ -534,7 +540,7 @@ runs, conflicting hotpath feature flags) - the three modes go one at a time.
 
 - `data/tilegen_tmp/` - elivagar's default `--tmp-dir`: sort chunks for plain runs, wiped by every full run (inside gitignored `data/`)
 - `data/scratch/` - the host's brokkr scratch; bench iterations live under it, each with its own `--tmp-dir`
-- Ocean shapefile not included - fetch with `brokkr run elivagar-datasets -- download-ocean`, pass via `--ocean` flag
+- Ocean shapefile not included - fetch with `brokkr run datasets download-ocean`, pass via `--ocean` flag
 
 ## Document folders
 

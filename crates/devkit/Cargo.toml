@@ -25,6 +25,8 @@ toml = "1.1.3"
 serde = { version = "1", features = ["derive"] }
 # The registered XXH128 dataset pins.
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
+# uname, the hostname source brokkr itself uses.
+libc = "0.2"
 
 [lints]
 workspace = true

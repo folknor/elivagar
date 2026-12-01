@@ -2,7 +2,8 @@
 # `[cargo_env]`). The include list points to the rest of the project config.
 # `brokkr.d/checks.toml` defines check and test sweeps, `brokkr.d/lints.toml`
 # defines text lints and script checks, and `brokkr.d/benches.toml` registers
-# script benches. Each `brokkr.d/hosts/<host>.toml` holds that host's paths,
+# script benches, `brokkr.d/programs.toml` names the `brokkr run` programs.
+# Each `brokkr.d/hosts/<host>.toml` holds that host's paths,
 # drives, tilegen blocks and datasets.
 
 project = "elivagar"
@@ -11,6 +12,7 @@ include = [
     "brokkr.d/checks.toml",
     "brokkr.d/lints.toml",
     "brokkr.d/benches.toml",
+    "brokkr.d/programs.toml",
     "brokkr.d/hosts/plantasjen.toml",
     "brokkr.d/hosts/bygg.toml",
     "brokkr.d/hosts/dm6.toml",

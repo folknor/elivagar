@@ -704,7 +704,7 @@ denmark cost is about 2.2 s. The committed corpus baseline supersedes the
 07-15 re-bless-pending-user-decision thread. (Spelled `elivagar corpus
 check` until the 2026-07-24 corpus redesign, then `brokkr pmtiles-corpus
 check` while the gate was native brokkr code; the standing spelling is now
-`brokkr run elivagar-corpus -- check`, the in-tree `crates/corpus` binary.)
+`brokkr run corpus check`, the in-tree `crates/corpus` binary.)
 
 ## Low-zoom ocean union (2026-07-19, OCEAN_POLICY_VERSION v3, denmark locations)
 

@@ -127,8 +127,8 @@ impl ArchiveStore {
         let path = self.path_for(&key);
         if !path.exists() {
             return Err(DevError::Config(format!(
-                "no {} build for {}; run `brokkr run --with elivagar --with-commit {} \
-                 elivagar-devkit -- tilegen --dataset {} --variant {}` first (looked for {})",
+                "no {} build for {}; run `brokkr run --with-commit {} \
+                 tilegen --dataset {} --variant {}` first (looked for {})",
                 key.variant,
                 key.commit,
                 key.commit,
@@ -367,7 +367,7 @@ impl ArchiveStore {
 /// archive's own provenance (`elivagar.build.elivagar.commit`).
 ///
 /// This, not the live checkout's HEAD, is what an admitted archive is named
-/// by: `brokkr run --with elivagar --with-commit X` runs a binary built from
+/// by: `brokkr run --with-commit X` runs a binary built from
 /// X while HEAD names something else, and naming its output by HEAD would
 /// file X's tiles under the wrong revision. Every way of not knowing - no
 /// readable metadata, no contract, no build block, the `unknown` stamp a

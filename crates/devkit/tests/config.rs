@@ -4,7 +4,7 @@ mod common;
 
 use common::{scratch, write};
 use elivagar_devkit::DevError;
-use elivagar_devkit::config::load_from;
+use elivagar_devkit::config::{HostSelection, load_from};
 
 fn config_err(result: Result<elivagar_devkit::config::Paths, DevError>) -> String {
     match result {
@@ -55,14 +55,156 @@ fn legacy_host_table_sets_paths() {
 }
 
 #[test]
-fn host_dot_table_wins_over_legacy_spelling() {
+fn both_host_spellings_are_refused() {
     let root = scratch("config-host-dot");
     write(
         &root.join("brokkr.toml"),
         "[box]\ndata = \"legacy\"\n[host.box]\ndata = \"modern\"\n",
     );
-    let paths = load_from(&root.join("brokkr.toml"), Some("box")).expect("load");
-    assert_eq!(paths.data_dir, root.join("modern"));
+    let message = config_err(load_from(&root.join("brokkr.toml"), Some("box")));
+    assert!(message.contains("keep one spelling"), "{message}");
+}
+
+#[test]
+fn named_programs_are_not_a_host() {
+    let root = scratch("config-program");
+    write(
+        &root.join("brokkr.toml"),
+        "[program.devkit]\nbin = \"elivagar-devkit\"\n",
+    );
+    let paths = load_from(&root.join("brokkr.toml"), Some("program")).expect("load");
+    assert_eq!(paths.selection, HostSelection::NoSections);
+}
+
+// brokkr's host conformance fixtures, vendored verbatim from its
+// src/host/fixtures/ with their README. Refresh them when brokkr changes them.
+
+#[derive(serde::Deserialize)]
+struct Cases<T> {
+    case: Vec<T>,
+}
+
+#[derive(serde::Deserialize)]
+struct SelectionCase {
+    name: String,
+    hostname: String,
+    config: String,
+    expected: SelectionExpected,
+}
+
+#[derive(serde::Deserialize)]
+struct SelectionExpected {
+    selection: String,
+    #[serde(default)]
+    section: Vec<String>,
+    data: Option<String>,
+    #[serde(default)]
+    configured: Vec<String>,
+}
+
+#[test]
+fn brokkr_host_selection_conformance() {
+    let cases: Cases<SelectionCase> =
+        toml::from_str(include_str!("fixtures/brokkr-host/selection.toml")).expect("fixture");
+    for case in cases.case {
+        let root = scratch(&format!("conformance-selection-{}", case.name));
+        write(&root.join("brokkr.toml"), &case.config);
+        let result = load_from(&root.join("brokkr.toml"), Some(&case.hostname));
+        let expected = &case.expected;
+        let name = &case.name;
+        if expected.selection == "duplicate" {
+            let message = config_err(result);
+            assert!(message.contains("keep one spelling"), "{name}: {message}");
+            continue;
+        }
+        let paths = result.unwrap_or_else(|e| panic!("{name}: {e}"));
+        match expected.selection.as_str() {
+            "matched" => {
+                assert_eq!(
+                    paths.selection,
+                    HostSelection::Matched {
+                        section: expected.section.clone()
+                    },
+                    "{name}"
+                );
+                let data = expected.data.as_deref().expect("matched data");
+                assert_eq!(paths.data_dir, root.join(data), "{name}");
+            }
+            "no_sections" => {
+                assert_eq!(paths.selection, HostSelection::NoSections, "{name}");
+                assert_eq!(paths.data_dir, root.join("data"), "{name}");
+            }
+            "unmatched" => {
+                assert_eq!(
+                    paths.selection,
+                    HostSelection::Unmatched {
+                        configured: expected.configured.clone()
+                    },
+                    "{name}"
+                );
+                assert_eq!(paths.data_dir, root.join("data"), "{name}");
+            }
+            other => panic!("{name}: unknown selection {other}"),
+        }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct PathCase {
+    name: String,
+    hostname: String,
+    config: String,
+    paths: PathTriple,
+    filesystem: Option<Filesystem>,
+}
+
+#[derive(serde::Deserialize)]
+struct PathTriple {
+    data: String,
+    scratch: String,
+    output: String,
+}
+
+#[derive(serde::Deserialize)]
+struct Filesystem {
+    directories: Vec<String>,
+    link: String,
+    target: String,
+    physical: PathTriple,
+}
+
+#[test]
+fn brokkr_data_paths_conformance() {
+    let cases: Cases<PathCase> =
+        toml::from_str(include_str!("fixtures/brokkr-host/data-paths.toml")).expect("fixture");
+    for case in cases.case {
+        let name = &case.name;
+        let root = scratch(&format!("conformance-paths-{name}"));
+        write(&root.join("brokkr.toml"), &case.config);
+        if let Some(fs) = &case.filesystem {
+            for dir in &fs.directories {
+                std::fs::create_dir_all(root.join(dir)).expect("fixture dir");
+            }
+            std::os::unix::fs::symlink(&fs.target, root.join(&fs.link)).expect("fixture link");
+        }
+        let paths = load_from(&root.join("brokkr.toml"), Some(&case.hostname))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let got = [&paths.data_dir, &paths.scratch_dir, &paths.output_dir];
+        let want = [&case.paths.data, &case.paths.scratch, &case.paths.output];
+        for (got, want) in got.iter().zip(want) {
+            assert_eq!(**got, root.join(want), "{name}: spelling");
+        }
+        if let Some(fs) = &case.filesystem {
+            let physical = [&fs.physical.data, &fs.physical.scratch, &fs.physical.output];
+            for (got, want) in got.iter().zip(physical) {
+                assert_eq!(
+                    std::fs::canonicalize(got).expect("lookup"),
+                    root.join(want),
+                    "{name}: physical"
+                );
+            }
+        }
+    }
 }
 
 #[test]

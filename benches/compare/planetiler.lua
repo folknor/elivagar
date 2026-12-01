@@ -6,7 +6,7 @@
 -- the two producers' output.
 --
 -- The runtime is the pinned Temurin JDK and Planetiler release jar under the
--- host's data dir, installed once by `brokkr run elivagar-tools --
+-- host's data dir, installed once by `brokkr run tools
 -- planetiler` (crates/tools/src/planetiler.rs, which holds the pins). The
 -- preflight refuses when it is absent; each run records the release lines
 -- of the two install markers. Nothing is compiled, which is what typed
@@ -26,7 +26,7 @@
 -- Heap: max(2 x the PBF's decimal megabytes, 2048) MiB, typed planetiler's
 -- policy, recorded as heap_mb. Output and --tmpdir are iteration paths.
 --
---   brokkr run elivagar-tools -- planetiler
+--   brokkr run tools planetiler
 --   brokkr bench planetiler --dataset denmark
 --   brokkr bench --iterations 1 planetiler --dataset germany --variant raw
 
@@ -34,7 +34,7 @@ local tilegen = require("tilegen")
 
 local MIN_HEAP_MB = 2048
 local HEAP_PER_FILE_MB = 2
-local INSTALL = "brokkr run elivagar-tools -- planetiler"
+local INSTALL = "brokkr run tools planetiler"
 
 local function runtime()
     local data = config().host.data
@@ -83,7 +83,7 @@ function preflight(params, keys)
         { rt.jdk_marker, "no JDK install marker at " .. rt.jdk_marker .. "\nFix: " .. INSTALL },
         { rt.jar_marker, "no Planetiler install marker at " .. rt.jar_marker .. "\nFix: " .. INSTALL },
         { ocean_shapefile(params, keys), "the ocean shapefile is missing\n"
-            .. "Fix: brokkr run elivagar-datasets -- download-ocean" },
+            .. "Fix: brokkr run datasets download-ocean" },
     }
     for _, check in ipairs(checks) do
         local r = binary_with({ program = "test" }, "-f", check[1])

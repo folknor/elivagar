@@ -206,8 +206,8 @@ fn archive_prints_the_resolved_path() {
     assert!(!output.status.success(), "{out}");
     assert!(out.contains("no locations build"), "{out}");
     assert!(
-        out.contains("brokkr run --with elivagar --with-commit")
-            && out.contains("elivagar-devkit -- tilegen --dataset dk --variant locations"),
+        out.contains("brokkr run --with-commit")
+            && out.contains(" tilegen --dataset dk --variant locations"),
         "{out}"
     );
     assert!(!out.contains("brokkr tilegen"), "{out}");

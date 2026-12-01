@@ -5,7 +5,7 @@
 //! own `get-shapefiles.sh` does.
 //!
 //! The simplified 3857 source is the one tilegen reads
-//! (`brokkr run elivagar-datasets -- download-ocean` fetches it). It is downloaded
+//! (`brokkr run datasets download-ocean` fetches it). It is downloaded
 //! here only when absent, into the same directory under the same
 //! completeness marker, so the two never hold different releases side by
 //! side. There is no content pin: osmdata regenerates these archives daily

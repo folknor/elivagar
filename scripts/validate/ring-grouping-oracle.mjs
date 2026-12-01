@@ -11,7 +11,7 @@
 // arguments exit 2.
 //
 // For changes to corpus ring grouping, compare the full Denmark dump with
-// `brokkr run elivagar-corpus -- rings --file <archive> -o <dump>`. The
+// `brokkr run corpus rings --file <archive> -o <dump>`. The
 // differential gate is byte equality checked by cmp. This script only writes
 // its dump. The 2026-07-15 comparison matched in the earlier sorted order.
 // The 2026-11-28 comparison, the first in tile ID order, matched byte for

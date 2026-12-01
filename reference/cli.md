@@ -8,8 +8,8 @@ Note that most work in this repo does not invoke `elivagar` with hand-written
 flags. Measured runs go through the `tilegen` script bench (`brokkr bench
 [--hotpath|--alloc] tilegen ...`, registered in `brokkr.d/benches.toml`),
 which records results that a raw invocation does not; plain dataset builds go
-through the in-tree devkit (`brokkr run --with elivagar elivagar-devkit --
-tilegen ...`). Both expand the host's tilegen block into the same flags; the
+through the in-tree devkit (`brokkr run tilegen ...`, a brokkr program that
+builds elivagar as its peer). Both expand the host's tilegen block into the same flags; the
 bench differs only in writing its archive and `--tmp-dir` inside its
 iteration directory under the host scratch. Archive
 inspection is the binary itself on a path
@@ -433,7 +433,7 @@ over z0-14.
 Rotating the artifact is an output-changing event. The corpus contract records
 the artifact key, so the next `elivagar-corpus check` refuses with the
 key mismatch named until the corpus is re-blessed (`brokkr run
-elivagar-corpus -- bless --rotate`) from a build carrying the new artifact - and that rotation
+corpus bless --rotate`) from a build carrying the new artifact - and that rotation
 commit is the review.
 
 `OCEAN_POLICY_VERSION` (`crates/lib/src/ocean/policy.rs`) is the code half of the artifact key:
@@ -501,7 +501,7 @@ it replaces.
 
 Header, tile statistics, section layout, provenance, and metadata (layer list
 with zoom ranges) for a PMTiles archive. In-session spelling: `brokkr run
-elivagar -- inspect <FILE>`; `brokkr run elivagar-devkit -- archive
+elivagar -- inspect <FILE>`; `brokkr run archive
 [--dataset D] [--variant V] [--commit H]` prints the stored archive path to
 hand it. The same pairing serves `diag`, `svg` and `verify`.
 
@@ -638,7 +638,7 @@ subcommands. They are the separate `elivagar-corpus` binary in
 `crates/corpus`, which links the library by path and decodes archives
 in-process: the canonical semantic tile hash, the digest fold, the contract
 gating policy, the canonical SVG render core, the calibration instruments,
-and every baseline verdict. The spelling is `brokkr run elivagar-corpus --
+and every baseline verdict. The spelling is `brokkr run corpus
 check|bless|render|render-manifest|rings|mutate|regress|stats|compare-tiles ...`.
 `stats` prints per-zoom tile counts, distinct payloads and payload sizes
 (exit 0, or 4 if unreadable). `--file` conflicts with `--commit` and
@@ -657,7 +657,7 @@ Plain dataset builds and the ocean artifact build likewise have an in-tree
 driver, `elivagar-devkit` in `crates/devkit`, which reads brokkr.toml and its
 `brokkr.d/` includes and owns the durable archive store
 `data/tilegen/<dataset>-<variant>-<commit>.pmtiles`:
-`brokkr run --with elivagar elivagar-devkit -- [--dry-run] tilegen|ocean-build ...`.
+`brokkr run tilegen [--dry-run]|ocean-build ...`.
 tilegen names the archive from the commit recorded in the archive's
 provenance, so a `--with-commit` build lands under its own commit; the dry
 run shows that slot as COMMIT. `tilegen --tilegen BLOCK` picks a host
