@@ -24,8 +24,8 @@ use crate::resources::{Resources, WayAdmission};
 use crate::sort::{FeatureOrder, SortWriter, SpillCoalescer};
 use crate::telemetry::{BUSY, WAIT, wait_span};
 use crate::way_index::WayIndexWriter;
+use pbfhogg::PrimitiveBlock;
 use pbfhogg::read::input::InputFile;
-use pbfhogg::{BlobFilter, PrimitiveBlock};
 use rustc_hash::FxHashSet;
 
 use super::relations::process_relation_blocks;
@@ -33,7 +33,7 @@ use super::stats::{FanoutStats, MissingRefStatsAtomic, Phase12Stats};
 use super::{PbfInput, PipelineError, RunPlan, SORT_CHUNKS_DIR};
 use crate::tiling::ZoomRange;
 use extent::CoordinateExtent;
-use input::{BlockKind, FrameRange, InjectedMembers, UnorderedBlockSource, WayBlock, WayMembers};
+use input::{BlockKind, BlockSource, FrameRange, InjectedMembers, WayBlock, WayMembers};
 use nodes::{NodeOutcome, NodeWorkers};
 use plans::MemberSource;
 pub(super) use plans::PinSource;
@@ -71,7 +71,19 @@ enum StoredNodes {
 /// The buffer is byte-capped: this stock is input-scaled (planet holds
 /// several GB of decompressed relation blocks). Past the cap everything
 /// buffered is dropped and buffering never resumes; the tail then gets the
-/// relations back through `replay`.
+/// relations back by replaying their frames (`replay`).
+///
+/// The tail runs after the way phase, behind the finished way index.
+/// Starting relations as their member ways land (dependency-scheduled
+/// geometry publication) was weighed against a baseline and not built: on
+/// the Norway locations bench of 2026-11-29 the process held about 23 of 24
+/// cores through the way phase and through the whole 16 s tail, which ended
+/// without a straggler, and the pool dipped for 0.1 to 0.2 s at this
+/// barrier. Overlap alone could win back no more than that dip there. What
+/// such a design would also remove - the way-index encode, offset sort and
+/// per-occurrence decode - is CPU that run did not attribute, beside a tail
+/// dominated by multipolygon assembly. A profile that idles the pool here,
+/// or attributes real tail time to member lookup, reopens it.
 struct RelationBuffer {
     cap: usize,
     blocks: Vec<PrimitiveBlock>,
@@ -79,20 +91,9 @@ struct RelationBuffer {
     /// those seen after the cap tripped.
     bytes: usize,
     spilled: bool,
-    replay: RelationReplay,
-}
-
-/// How the tail recovers relation blocks once the buffer has spilled.
-enum RelationReplay {
-    /// The locations pass records every relation frame's byte range, from
-    /// the first relation block on - the buffered prefix included, since
-    /// the cap drops it too - and the tail reads exactly those frames
-    /// (`replay`).
-    Frames(Vec<FrameRange>),
-    /// The ordered pass has no frame ranges: the tail re-reads the input
-    /// through `BlobFilter::only_relations`, which skip-reads only on an
-    /// input whose blobs carry index metadata.
-    Rescan,
+    /// Every relation frame's byte range, from the first relation block on -
+    /// the buffered prefix included, since the cap drops it too.
+    frames: Vec<FrameRange>,
 }
 
 impl RelationBuffer {
@@ -101,15 +102,12 @@ impl RelationBuffer {
         block: PrimitiveBlock,
         range: Option<FrameRange>,
     ) -> Result<(), PipelineError> {
-        match (&mut self.replay, range) {
-            (RelationReplay::Frames(frames), Some(range)) => frames.push(range),
-            (RelationReplay::Rescan, None) => {}
-            _ => {
-                return Err(PipelineError::internal(
-                    "relation block frame range does not match the replay mode",
-                ));
-            }
-        }
+        let Some(range) = range else {
+            return Err(PipelineError::internal(
+                "relation block without its frame range",
+            ));
+        };
+        self.frames.push(range);
         self.bytes += block.decompressed_size();
         if self.spilled {
             return Ok(());
@@ -132,14 +130,14 @@ impl RelationBuffer {
 /// relation block, so a frame-range bookkeeping defect is refused instead of
 /// silently feeding the tail something else or dropping relations.
 struct RelationReplaySource {
-    source: Option<UnorderedBlockSource>,
+    source: Option<BlockSource>,
 }
 
 impl Iterator for RelationReplaySource {
     type Item = Result<PrimitiveBlock, PipelineError>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let source = self.source.as_ref()?;
+        let source = self.source.as_mut()?;
         match source.recv() {
             Some(Ok(decoded)) if decoded.kind == Some(BlockKind::Relations) => {
                 Some(Ok(decoded.block))
@@ -553,41 +551,30 @@ pub(super) fn phase_read_and_process(
             blocks: Vec::new(),
             bytes: 0,
             spilled: false,
-            replay: if locations_on_ways {
-                RelationReplay::Frames(Vec::new())
-            } else {
-                RelationReplay::Rescan
-            },
+            frames: Vec::new(),
         },
     };
 
-    if locations_on_ways {
-        // Elivagar-owned bounded read: see UnorderedBlockSource. Everything
-        // downstream of this loop is order-free in locations mode.
-        let source = UnorderedBlockSource::spawn(
+    // Elivagar-owned bounded read (see BlockSource), recording frame ranges
+    // for relation replay. Everything downstream of this loop is order-free
+    // in locations mode; the raw path's node store needs file order.
+    drop(reader);
+    let mut source = if locations_on_ways {
+        BlockSource::spawn(
             pbf,
             pbf_size,
             decode_threads,
             injected.members,
             injected.pins,
-        )?;
-        drop(reader);
-        while let Some(item) = source.recv() {
-            let decoded = item?;
-            router.route(decoded.block, decoded.kind, decoded.members, decoded.range)?;
-        }
-        source.finish();
+        )?
     } else {
-        let blocks = reader
-            .into_blocks_pipelined()
-            .map_err(|e| PipelineError::failed("PBF pipeline start failed").with_cause(e))?;
-        for block_result in blocks {
-            let block =
-                block_result.map_err(|e| PipelineError::failed("PBF read failed").with_cause(e))?;
-            let kind = input::routed_kind(&block)?;
-            router.route(block, kind, None, None)?;
-        }
+        BlockSource::spawn_ordered(pbf, pbf_size, decode_threads)?
+    };
+    while let Some(item) = source.recv() {
+        let decoded = item?;
+        router.route(decoded.block, decoded.kind, decoded.members, decoded.range)?;
     }
+    source.finish();
 
     let Routed {
         way_index,
@@ -611,15 +598,11 @@ pub(super) fn phase_read_and_process(
     eprintln!("  Way index finalized, processing relations...");
 
     let relation_blocks_buffered = relations.blocks.len();
-    // Relation source: the in-RAM buffer; when the buffer cap tripped, the
-    // recorded relation frames (locations pass) or a filtered PBF re-read
-    // (ordered pass).
-    let replay_frames = match &mut relations.replay {
-        RelationReplay::Frames(frames) if relations.spilled => Some(std::mem::take(frames)),
-        _ => None,
-    };
+    // Relation source: the in-RAM buffer, or the recorded relation frames
+    // when the buffer cap tripped.
     let rel_blocks_source: Box<dyn Iterator<Item = Result<PrimitiveBlock, PipelineError>> + Send> =
-        if let Some(frames) = replay_frames {
+        if relations.spilled {
+            let frames = std::mem::take(&mut relations.frames);
             let file = InputFile::open(&pbf.pin).map_err(|e| {
                 PipelineError::failed("relation replay: failed to open PBF").with_cause(e)
             })?;
@@ -627,24 +610,8 @@ pub(super) fn phase_read_and_process(
             crate::telemetry::emit_counter_u64("relation_replay_bytes", runs.total_bytes());
             crate::telemetry::emit_counter_usize("relation_replay_runs", runs.run_count());
             Box::new(RelationReplaySource {
-                source: Some(UnorderedBlockSource::spawn_replay(runs, decode_threads)),
+                source: Some(BlockSource::spawn_replay(runs, decode_threads)),
             })
-        } else if relations.spilled {
-            let reader = pbf
-                .reader()
-                .map_err(|e| {
-                    PipelineError::failed("relation re-read: failed to open PBF").with_cause(e)
-                })?
-                .with_blob_filter(BlobFilter::only_relations())
-                .decode_threads(decode_threads);
-            let blocks = reader.into_blocks_pipelined().map_err(|e| {
-                PipelineError::failed("relation re-read: PBF pipeline start failed").with_cause(e)
-            })?;
-            Box::new(blocks.map(|r| {
-                r.map_err(|error| {
-                    PipelineError::failed("relation re-read: PBF read failed").with_cause(error)
-                })
-            }))
         } else {
             Box::new(std::mem::take(&mut relations.blocks).into_iter().map(Ok))
         };

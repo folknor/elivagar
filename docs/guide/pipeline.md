@@ -92,7 +92,7 @@ and use the storage shown below:
 |---|---|
 | Sort chunk buffer | `--sort-budget`, default 1G |
 | In-flight way blocks | `--way-budget`, and a hard count ceiling of `max(threads, 8)` blocks |
-| Relation blocks | capped, spills to a filtered re-read past it |
+| Relation blocks | capped, replays the recorded relation frames past it |
 | Way index | memory-mapped, disk-backed |
 | Encoded-but-unwritten tiles | the assemble claim window, default 2 GiB |
 | Tile dedup map | capped at 1M entries |

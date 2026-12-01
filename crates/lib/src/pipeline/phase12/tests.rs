@@ -3,7 +3,7 @@ use crate::pipeline::{ErrorKind, TilegenConfig};
 use crate::sort::{self, FeatureOrder};
 use crate::test_support::{
     WayBlockShape, way_members_payload, write_injected_members_pbf, write_injected_way_pins_pbf,
-    write_reshaped_way_block_pbf, write_synthetic_pbf,
+    write_reshaped_way_block_pbf, write_synthetic_pbf, write_unindexed_synthetic_pbf,
 };
 use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
 use pbfhogg::writer::Compression as PbfCompression;
@@ -15,6 +15,186 @@ fn process_fixture(
     let plan = RunPlan::resolve(config).expect("resolve fixture plan");
     let input = PbfInput::open(&plan.pbf_path)?;
     phase_read_and_process(&plan, &plan.resources, &input)
+}
+
+/// Two closed squares of different sizes, ways 3 and 4, each the only outer
+/// of its own forest multipolygon in its own relation block. The relation
+/// blocks differ only in ids of equal varint length, so the relation stream
+/// has two frames of equal decoded size, while the two relations emit
+/// different records: replaying one twice and the other never changes the
+/// output. Raw input carries the nodes in a node block and no blob index
+/// metadata; locations input carries coordinates on the ways.
+fn write_two_relation_frames_pbf(path: &std::path::Path, locations: bool) {
+    let square = |way: i64| -> ([i64; 5], [(i32, i32); 5]) {
+        let base = way * 10;
+        #[allow(clippy::cast_possible_truncation)]
+        let lon = 100_000_000 + (way as i32) * 10_000;
+        #[allow(clippy::cast_possible_truncation)]
+        let side = (way as i32) * 500;
+        (
+            [base, base + 1, base + 2, base + 3, base],
+            [
+                (590_000_000, lon),
+                (590_000_000, lon + side),
+                (590_000_000 + side, lon + side),
+                (590_000_000 + side, lon),
+                (590_000_000, lon),
+            ],
+        )
+    };
+    let mut nodes = BlockBuilder::new();
+    let mut ways = BlockBuilder::new();
+    for way in [3, 4] {
+        let (refs, coords) = square(way);
+        if locations {
+            ways.add_way_with_locations(way, [], &refs, &coords, None);
+        } else {
+            for (node, (lat, lon)) in refs.iter().zip(coords).take(4) {
+                nodes.add_node(*node, lat, lon, [], None);
+            }
+            ways.add_way(way, [], &refs, None);
+        }
+    }
+    let relation = |id: i64, way: i64| {
+        let mut block = BlockBuilder::new();
+        block.add_relation(
+            id,
+            [("type", "multipolygon"), ("landuse", "forest")],
+            &[pbfhogg::block_builder::MemberData {
+                id: pbfhogg::MemberId::Way(way),
+                role: "outer",
+            }],
+            None,
+        );
+        block
+    };
+    if locations {
+        let header = HeaderBuilder::new().optional_feature("LocationsOnWays");
+        let blocks = [ways, relation(100, 3), relation(101, 4)];
+        write_synthetic_pbf(path, PbfCompression::None, header, blocks);
+    } else {
+        let blocks = [nodes, ways, relation(100, 3), relation(101, 4)];
+        write_unindexed_synthetic_pbf(path, HeaderBuilder::new(), blocks);
+    }
+}
+
+/// Run phase12 over the two-frame fixture with the relation buffer capped
+/// at `cap` bytes (`None`: the default cap, which holds both frames).
+fn relation_cap_fixture(locations: bool, cap: Option<usize>) -> Phase12Stats {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("test directory");
+    let config = TilegenConfig {
+        pbf_path: dir.path().join("relations.osm.pbf"),
+        tmp_dir: dir.path().join("tmp"),
+        force_sorted: !locations,
+        ..TilegenConfig::for_test()
+    };
+    write_two_relation_frames_pbf(&config.pbf_path, locations);
+    let mut plan = RunPlan::resolve(&config).expect("resolve fixture plan");
+    if let Some(cap) = cap {
+        plan.resources.rel_blocks_buffer_cap = cap;
+    }
+    let input = PbfInput::open(&plan.pbf_path).expect("open fixture");
+    phase_read_and_process(&plan, &plan.resources, &input)
+        .map(|(_, _, stats)| stats)
+        .expect("phase12 succeeds")
+}
+
+/// A spilled relation buffer replays the recorded frames on both input
+/// shapes and loses nothing: neither the prefix it held and dropped when the
+/// cap tripped (cap of one frame) nor anything when it never buffered (cap
+/// zero).
+fn assert_spilled_relations_replay(locations: bool) {
+    let held = relation_cap_fixture(locations, None);
+    assert!(!held.relation_blocks_spilled);
+    assert_eq!(held.relation_blocks_buffered, 2);
+    assert_eq!(held.rel_count, 2);
+    assert_eq!(held.missing_refs.missing_relation_way_refs, 0);
+    assert!(held.sort_records > 0);
+    // Both frames decode to the same size, so this cap holds the first and
+    // trips on the second.
+    assert_eq!(held.relation_blocks_bytes % 2, 0);
+    let one_frame = held.relation_blocks_bytes / 2;
+    for cap in [one_frame, 0] {
+        let spilled = relation_cap_fixture(locations, Some(cap));
+        assert!(spilled.relation_blocks_spilled, "cap {cap} must spill");
+        assert_eq!(spilled.relation_blocks_buffered, 0);
+        assert_eq!(spilled.rel_count, 2, "cap {cap}");
+        assert_eq!(spilled.missing_refs.missing_relation_way_refs, 0);
+        assert_eq!(spilled.sort_records, held.sort_records, "cap {cap}");
+        assert_eq!(spilled.sort_record_bytes, held.sort_record_bytes);
+    }
+}
+
+/// Forty one-node blocks, five times the ordered source's credit window at
+/// one decode thread.
+fn ordered_source_fixture(dir: &std::path::Path) -> PbfInput {
+    let path = dir.join("many-blocks.osm.pbf");
+    let blocks = (1..=40).map(|id| {
+        let mut block = BlockBuilder::new();
+        block.add_node(id, 550_000_000, 100_000_000, [], None);
+        block
+    });
+    write_synthetic_pbf(&path, PbfCompression::None, HeaderBuilder::new(), blocks);
+    PbfInput::open(&path).expect("open fixture")
+}
+
+fn first_node_id(block: &PrimitiveBlock) -> i64 {
+    match block.elements().next() {
+        Some(pbfhogg::Element::DenseNode(node)) => node.id(),
+        Some(pbfhogg::Element::Node(node)) => node.id(),
+        _ => panic!("expected a node block"),
+    }
+}
+
+/// Three decoders over forty blobs make out-of-order completions likely;
+/// the reorder is what this checks, though nothing forces one.
+#[test]
+fn the_ordered_source_delivers_file_order_with_ranges() {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("test directory");
+    let input = ordered_source_fixture(dir.path());
+    let len = input.pin.metadata().expect("stat fixture").len();
+    let mut source = BlockSource::spawn_ordered(&input, len, 3).expect("spawn source");
+    let mut ids = Vec::new();
+    let mut previous_end = None;
+    while let Some(item) = source.recv() {
+        let decoded = item.expect("decoded block");
+        let range = decoded.range.expect("main pass records frame ranges");
+        // Data frames follow the header frame back to back.
+        if let Some(end) = previous_end {
+            assert_eq!(range.start, end, "frames are adjacent in file order");
+        }
+        previous_end = Some(range.end);
+        ids.push(first_node_id(&decoded.block));
+    }
+    source.finish();
+    assert_eq!(ids, (1..=40).collect::<Vec<_>>());
+    assert_eq!(previous_end, Some(len));
+}
+
+/// A smoke test: the sleep makes a parked reader likely, not certain.
+#[test]
+fn an_ordered_source_dropped_mid_stream_shuts_down() {
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("test directory");
+    let input = ordered_source_fixture(dir.path());
+    let len = input.pin.metadata().expect("stat fixture").len();
+    let mut source = BlockSource::spawn_ordered(&input, len, 1).expect("spawn source");
+    let first = source.recv().expect("a block").expect("decoded block");
+    assert_eq!(first_node_id(&first.block), 1);
+    // Let the reader fill the window and park on a credit, then drop the
+    // source as an error return would: the drop must close the window and
+    // join the reader rather than hang.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    drop(source);
+}
+
+#[test]
+fn spilled_relations_replay_their_frames_on_locations_input() {
+    assert_spilled_relations_replay(true);
+}
+
+#[test]
+fn spilled_relations_replay_their_frames_on_raw_input() {
+    assert_spilled_relations_replay(false);
 }
 
 #[allow(clippy::unwrap_in_result)]

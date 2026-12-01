@@ -64,6 +64,8 @@
   (`brokkr.d/programs.toml`).
 - Devkit selects hosts by brokkr's rules and refuses a host declared in
   both spellings.
+- Past `ELIVAGAR_REL_BLOCKS_CAP`, raw input replays only its relation
+  frames instead of re-reading the whole PBF.
 
 ## 0.2.0 - 2026-11-15
 

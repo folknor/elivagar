@@ -1,5 +1,6 @@
-//! Relation replay: read back exactly the relation frames the main
-//! locations pass saw, instead of re-reading the whole input.
+//! Relation replay: read back exactly the relation frames the main pass
+//! saw, instead of re-reading the whole input. Both main passes, locations
+//! and raw, record the frames.
 //!
 //! Relation blocks are buffered until the read ends (the tail needs the
 //! finished way index, and locations-mode files can carry way blocks after

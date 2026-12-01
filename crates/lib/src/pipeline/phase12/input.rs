@@ -1,6 +1,6 @@
 //! What phase12 learns from the input before routing: header-declared
 //! enrichments, the coordinate source, the node store, and the bounded
-//! unordered block source used in locations mode.
+//! block source both main passes and the relation replay read through.
 
 use crate::node_index::NodeStore;
 use crate::telemetry::{WAIT, wait_span};
@@ -58,9 +58,10 @@ pub(super) enum BlockKind {
 ///   walks every element anyway and refuses one of another kind (the node
 ///   workers and `run_way_task`), at no extra cost;
 /// - a relation or `Mixed` label is walked here. Relation blocks are a small
-///   share of any extract, and their consumer cannot refuse foreign elements
-///   because the spilled relation re-read legitimately sees unindexed node
-///   and way blobs.
+///   share of any extract, and their consumer, the relation tail, reads
+///   relations only and would pass over a foreign element silently. The
+///   replay of spilled relation frames classifies again and refuses a frame
+///   that no longer decodes as relations.
 ///
 /// A block found to hold several kinds is refused input. This is
 /// conservative where a label hides the true kind - an empty dense-node
@@ -285,42 +286,125 @@ pub(super) fn create_node_store(
     })
 }
 
-/// Bounded, UNORDERED pipelined block source for the locations-on-ways read.
+/// Bounded pipelined block source: one reader thread, a decode pool, and
+/// delivery either as decodes complete (`spawn`, `spawn_replay`) or in file
+/// order (`spawn_ordered`).
 ///
 /// pbfhogg's `into_blocks_pipelined` bounds its decode window with permits
 /// that stay with each item through reordering and delivery to the bounded
 /// iterator queue. File-order delivery still holds completed blocks behind
 /// a slow earlier decode. The iterator also adds a handoff from the reorder
-/// thread to the caller. This source sends completed blocks directly from
-/// decode workers to the caller and records frame ranges for relation replay.
+/// thread to the caller, and its blocks do not carry the byte range of
+/// their frame. This source records frame ranges on both main passes, so the
+/// relation tail replays exactly the relation frames on every input shape:
+/// on an input without blob index data, a filtered re-read would decode
+/// every node and way blob again, and it would decide which blobs hold
+/// relations from index metadata the main pass never trusted.
 ///
 /// Locations mode consumes every block order-free - there is no node store,
 /// the external sort erases way emission order, and relation blocks are
-/// buffered or replayed. The two bounded channels, the decode workers, and
-/// the reader's frame lookahead bound the source's in-flight block count
-/// independently of file size. Backpressure propagates to the reader thread.
+/// buffered or replayed - so blocks go out as decodes complete. The two
+/// bounded channels, the decode workers, and the reader's frame lookahead
+/// bound the source's in-flight block count independently of file size.
+/// Backpressure propagates to the reader thread.
 ///
-/// The raw path (node store, order-dependent) stays on pbfhogg's ordered
-/// reader.
+/// The raw path needs file order (the node store seals at the first way
+/// block and its sorted variant needs ascending ids), so `spawn_ordered`
+/// numbers every data blob and the consumer reorders. A credit window bounds
+/// that: the reader takes a credit before sending a blob, the credit rides
+/// through decode, the decoded channel and the reorder map, and comes back
+/// only when the consumer takes the block. The decoded channel holds every
+/// credited result plus the reader's one terminal error, so the block the
+/// consumer waits for can always be published even while the consumer is
+/// stalled downstream.
 ///
-/// Shutting the source down drops the receiver first - which unblocks every
-/// sender - and then joins the reader and decode threads: explicitly via
-/// `finish` on success, or on drop after an error return, so a failed run
-/// has stopped reading before it returns.
-pub(super) struct UnorderedBlockSource {
-    rx: Option<std::sync::mpsc::Receiver<DecodedBlock>>,
+/// Shutting the source down closes the credit window and drops the receiver
+/// first - which unblocks the reader and every sender - and then joins the
+/// reader and decode threads: explicitly via `finish` on success, or on drop
+/// after an error return, so a failed run has stopped reading before it
+/// returns.
+pub(super) struct BlockSource {
+    rx: Option<std::sync::mpsc::Receiver<Sequenced>>,
+    order: Option<FileOrder>,
     reader_handle: Option<std::thread::JoinHandle<()>>,
     decode_handles: Vec<std::thread::JoinHandle<()>>,
 }
 
-/// A blob handed to a decode worker, with the byte range its whole frame
-/// occupies in the input when the source tracks ranges.
-type RawBlob = (pbfhogg::Blob, Option<FrameRange>);
+/// A decoded block or a failure, with the data blob's position in the
+/// stream. A reader failure takes the position after the last blob sent.
+type Sequenced = (u64, DecodedBlock);
 
-impl UnorderedBlockSource {
-    /// The main locations-mode read: every decoded block carries the byte
-    /// range of its frame, so the relation tail can replay exactly the
-    /// relation frames instead of re-reading the file.
+/// A blob handed to a decode worker: its stream position, and the byte range
+/// its whole frame occupies in the input when the source tracks ranges.
+type RawBlob = (u64, pbfhogg::Blob, Option<FrameRange>);
+
+/// The consumer side of file-order delivery.
+struct FileOrder {
+    credits: std::sync::Arc<Credits>,
+    next: u64,
+    early: std::collections::BTreeMap<u64, DecodedBlock>,
+}
+
+/// What a main pass knows about its input: the file length that closes the
+/// last frame's range, and the path decode errors are located in.
+struct MainPass {
+    len: u64,
+    path: std::sync::Arc<std::path::Path>,
+}
+
+impl MainPass {
+    fn of(input: &PbfInput, len: u64) -> Self {
+        Self {
+            len,
+            path: std::sync::Arc::from(input.pin.path()),
+        }
+    }
+}
+
+/// The reorder window's credit count.
+struct Credits {
+    /// Free credits, and whether the window is closed.
+    state: std::sync::Mutex<(usize, bool)>,
+    freed: std::sync::Condvar,
+}
+
+impl Credits {
+    fn new(window: usize) -> Self {
+        Self {
+            state: std::sync::Mutex::new((window, false)),
+            freed: std::sync::Condvar::new(),
+        }
+    }
+
+    /// Take a credit, waiting for one; false once the window is closed.
+    fn acquire(&self) -> bool {
+        let mut state = self.state.lock().expect("credit lock");
+        loop {
+            if state.1 {
+                return false;
+            }
+            if state.0 > 0 {
+                state.0 -= 1;
+                return true;
+            }
+            state = self.freed.wait(state).expect("credit lock");
+        }
+    }
+
+    fn release(&self) {
+        self.state.lock().expect("credit lock").0 += 1;
+        self.freed.notify_one();
+    }
+
+    fn close(&self) {
+        self.state.lock().expect("credit lock").1 = true;
+        self.freed.notify_all();
+    }
+}
+
+impl BlockSource {
+    /// The main locations-mode read, unordered: every decoded block carries
+    /// the byte range of its frame.
     pub(super) fn spawn(
         input: &PbfInput,
         file_len: u64,
@@ -333,10 +417,31 @@ impl UnorderedBlockSource {
         reader.set_parse_waymembers(injected_members);
         Ok(Self::spawn_reader(
             reader,
-            Some(file_len),
+            Some(MainPass::of(input, file_len)),
             decode_threads,
+            false,
             injected_members,
             injected_pins,
+        ))
+    }
+
+    /// The main raw-mode read: blocks in file order, each carrying the byte
+    /// range of its frame. Injected enrichments require locations on ways,
+    /// so neither is parsed here.
+    pub(super) fn spawn_ordered(
+        input: &PbfInput,
+        file_len: u64,
+        decode_threads: usize,
+    ) -> Result<Self, PipelineError> {
+        let reader = pbfhogg::BlobReader::open_with(&input.pin, false, &input.host)
+            .map_err(|e| PipelineError::failed("failed to open PBF").with_cause(e))?;
+        Ok(Self::spawn_reader(
+            reader,
+            Some(MainPass::of(input, file_len)),
+            decode_threads,
+            true,
+            false,
+            false,
         ))
     }
 
@@ -347,36 +452,62 @@ impl UnorderedBlockSource {
             super::replay::READ_BUFFER_BYTES,
             runs,
         ));
-        Self::spawn_reader(reader, None, decode_threads, false, false)
+        Self::spawn_reader(reader, None, decode_threads, false, false, false)
     }
 
-    /// Reader thread plus decode pool over any blob stream. With `file_len`
+    /// Reader thread plus decode pool over any blob stream. On a main pass
     /// the reader holds one blob back so the next blob's offset closes its
     /// frame range; every blob the reader yields - header and unknown blobs
     /// included - delimits a frame, so ranges are recorded before the
     /// OsmData filter discards the others.
+    ///
+    /// Error precedence: every blob handed to the decode pool keeps its
+    /// stream position, so its decode error, or a refusal the consumer
+    /// raises on its block, outranks anything later. The one exception is
+    /// the blob held back for its range: when reading the next frame fails,
+    /// that blob is dropped undecoded and the read error takes its position.
+    /// The run fails on a true cause either way, and delivering the held
+    /// blob would need a range the reader never learned.
+    #[allow(clippy::too_many_lines)]
     fn spawn_reader<R: std::io::Read + Send + 'static>(
         reader: pbfhogg::BlobReader<R>,
-        file_len: Option<u64>,
+        main: Option<MainPass>,
         decode_threads: usize,
+        ordered: bool,
         injected_members: bool,
         injected_pins: bool,
     ) -> Self {
+        let file_len = main.as_ref().map(|main| main.len);
+        // Decode errors name their file and blob only on a main pass: replay
+        // offsets count bytes of the replayed runs, not of the input.
+        let locate = main.map(|main| main.path);
         let raw_cap = (decode_threads * 2).max(8);
-        let decoded_cap = (decode_threads * 2).max(8);
+        // Ordered: every credited result plus the reader's terminal error.
+        let decoded_cap = if ordered { raw_cap + 1 } else { raw_cap };
+        let credits = ordered.then(|| std::sync::Arc::new(Credits::new(raw_cap)));
         let (raw_tx, raw_rx) = std::sync::mpsc::sync_channel::<RawBlob>(raw_cap);
         let raw_rx = std::sync::Arc::new(std::sync::Mutex::new(raw_rx));
-        let (decoded_tx, decoded_rx) = std::sync::mpsc::sync_channel::<DecodedBlock>(decoded_cap);
+        let (decoded_tx, decoded_rx) = std::sync::mpsc::sync_channel::<Sequenced>(decoded_cap);
 
         let reader_err_tx = decoded_tx.clone();
+        let reader_credits = credits.clone();
         let reader_handle = std::thread::spawn(move || {
-            let fail = |error: PipelineError| drop(reader_err_tx.send(Err(error)));
+            // The next data blob's stream position; a failure takes it.
+            let seq = std::cell::Cell::new(0u64);
+            let fail = |error: PipelineError| drop(reader_err_tx.send((seq.get(), Err(error))));
             let send = |blob: pbfhogg::Blob, range: Option<FrameRange>| -> bool {
                 if !matches!(blob.get_type(), pbfhogg::BlobType::OsmData) {
                     return true;
                 }
+                if let Some(credits) = &reader_credits
+                    && !credits.acquire()
+                {
+                    return false; // consumer gone, stop
+                }
                 let _wait = wait_span(&WAIT.read_raw_send);
-                raw_tx.send((blob, range)).is_ok() // false: consumer gone, stop
+                let sent = raw_tx.send((seq.get(), blob, range)).is_ok(); // false: consumer gone
+                seq.set(seq.get() + 1);
+                sent
             };
             let mut pending: Option<(pbfhogg::Blob, u64)> = None;
             for blob_result in reader {
@@ -428,19 +559,27 @@ impl UnorderedBlockSource {
         for _ in 0..decode_threads {
             let rx = std::sync::Arc::clone(&raw_rx);
             let tx = decoded_tx.clone();
+            let locate = locate.clone();
             decode_handles.push(std::thread::spawn(move || {
                 loop {
                     let blob = {
                         let guard = rx.lock().expect("raw blob channel lock");
                         guard.recv()
                     };
-                    let Ok((blob, range)) = blob else {
+                    let Ok((seq, blob, range)) = blob else {
                         break; // reader done and channel drained
                     };
-                    let item = decode_blob(&blob, injected_members, injected_pins)
-                        .map(|decoded| Decoded { range, ..decoded });
+                    // Where panics unwind (tests, debug builds), a panic
+                    // becomes this position's error: an ordered consumer
+                    // would otherwise wait for it while the reader waits for
+                    // the credit it holds. The release profile aborts.
+                    let item = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        decode_blob(&blob, locate.as_ref(), injected_members, injected_pins)
+                    }))
+                    .unwrap_or_else(|_| Err(PipelineError::internal("PBF decode worker panicked")))
+                    .map(|decoded| Decoded { range, ..decoded });
                     let _wait = wait_span(&WAIT.read_decoded_send);
-                    if tx.send(item).is_err() {
+                    if tx.send((seq, item)).is_err() {
                         break; // consumer gone
                     }
                 }
@@ -450,21 +589,54 @@ impl UnorderedBlockSource {
 
         Self {
             rx: Some(decoded_rx),
+            order: credits.map(|credits| FileOrder {
+                credits,
+                next: 0,
+                early: std::collections::BTreeMap::new(),
+            }),
             reader_handle: Some(reader_handle),
             decode_handles,
         }
     }
 
-    /// Next decoded block, or `None` once every sender is done.
-    pub(super) fn recv(&self) -> Option<DecodedBlock> {
+    /// Next decoded block, or `None` once every sender is done. An ordered
+    /// source delivers by stream position; a stream that ends with a later
+    /// position received but an earlier one missing (a decode worker died)
+    /// is refused rather than read as a clean end.
+    pub(super) fn recv(&mut self) -> Option<DecodedBlock> {
         let _wait = wait_span(&WAIT.read_decoded_recv);
-        self.rx.as_ref()?.recv().ok()
+        let rx = self.rx.as_ref()?;
+        let Some(order) = &mut self.order else {
+            return rx.recv().ok().map(|(_, item)| item);
+        };
+        loop {
+            if let Some(item) = order.early.remove(&order.next) {
+                order.next += 1;
+                order.credits.release();
+                return Some(item);
+            }
+            match rx.recv() {
+                Ok((seq, item)) => {
+                    order.early.insert(seq, item);
+                }
+                Err(_) if order.early.is_empty() => return None,
+                Err(_) => {
+                    order.early.clear();
+                    return Some(Err(PipelineError::internal(
+                        "PBF source ended with a gap in block order",
+                    )));
+                }
+            }
+        }
     }
 }
 
-impl UnorderedBlockSource {
+impl BlockSource {
     /// Stop the source and join its threads; true if any of them panicked.
     fn shut_down(&mut self) -> bool {
+        if let Some(order) = &self.order {
+            order.credits.close();
+        }
         drop(self.rx.take());
         let mut panicked = self
             .reader_handle
@@ -482,7 +654,7 @@ impl UnorderedBlockSource {
     }
 }
 
-impl Drop for UnorderedBlockSource {
+impl Drop for BlockSource {
     /// Error-path cleanup: quiesce without panicking, so the run's first
     /// error is the one returned.
     fn drop(&mut self) {
@@ -491,11 +663,20 @@ impl Drop for UnorderedBlockSource {
     }
 }
 
-fn decode_blob(blob: &pbfhogg::Blob, injected_members: bool, injected_pins: bool) -> DecodedBlock {
+fn decode_blob(
+    blob: &pbfhogg::Blob,
+    locate: Option<&std::sync::Arc<std::path::Path>>,
+    injected_members: bool,
+    injected_pins: bool,
+) -> DecodedBlock {
     let members = blob.way_members().zip(blob.way_member_count());
-    let block = blob
-        .to_primitiveblock()
-        .map_err(|e| PipelineError::failed("PBF decode failed").with_cause(e))?;
+    let block = blob.to_primitiveblock().map_err(|e| {
+        let e = match locate {
+            Some(path) => blob.locate_error(Some(path), e),
+            None => e,
+        };
+        PipelineError::failed("PBF decode failed").with_cause(e)
+    })?;
     // The same classification routes the block, so the bitmap is validated
     // for exactly the blocks the way tasks receive.
     let kind = routed_kind(&block)?;

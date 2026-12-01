@@ -530,9 +530,20 @@ impl WayIndexWriter {
     }
 
     /// Call after all ways have been written. Sorts offset entries by way_id on disk
-    /// via external merge sort, then mmaps both sorted offsets and compressed data
-    /// for zero-heap-allocation reads during relation processing.
-    /// Returns InvalidData if an ID has more than one offset entry.
+    /// via external merge sort, then mmaps both sorted offsets and compressed data,
+    /// so a lookup is a binary search plus the decode of one way into a fresh
+    /// coordinate vector. Returns InvalidData if an ID has more than one offset
+    /// entry.
+    ///
+    /// Replacing the serial drain and this sort with per-worker segments, or
+    /// with geometry published to relations as ways land, was weighed and
+    /// not built. On the Norway locations bench of 2026-11-29 the drain
+    /// worked on its own thread (2.5 s, with 70 ms of send waits in the way
+    /// tasks), and this sort and the populate fell inside a 0.1 to 0.2 s
+    /// pool dip at the barrier before a tail running at full pool width.
+    /// Norway takes the single-chunk sort (up to 16M ways); the multi-chunk
+    /// merge a planet run takes has not been timed on its own, and is the
+    /// place to look if that barrier ever shows idle at planet.
     pub fn finish_writing(mut self) -> io::Result<WayIndexReader> {
         self.offsets_writer.flush()?;
         self.data_writer.flush()?;

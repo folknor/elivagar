@@ -323,7 +323,7 @@ pub(super) struct RelationTail {
 /// `RelationJob`s that name their member ways. Way-index reads, coordinate
 /// copies and assembly run on the workers, so neither a huge relation's
 /// member lookups nor a page fault in the way index stalls the bridge. The
-/// source can be the in-RAM buffer or a filtered PBF re-read, holding one
+/// source can be the in-RAM buffer or the frame replay, holding one
 /// block's geometry-free jobs plus each worker's one relation's geometry.
 #[hotpath::measure]
 // too_many_lines is visible only without the hotpath feature, whose measure
@@ -647,7 +647,7 @@ mod source_error_tests {
         )
         .expect("sort writer");
         let spill = sort::SpillCoalescer::<FeatureOrder>::new(writer.chunk_sink(), 1024);
-        let source_error = PipelineError::failed("relation re-read: PBF read failed")
+        let source_error = PipelineError::failed("PBF read failed")
             .with_cause(std::io::Error::from_raw_os_error(5));
         let result = process_relation_blocks(
             std::iter::once(Err(source_error)),

@@ -78,7 +78,7 @@ pub const DEFAULT_WAY_BUDGET: usize = 128 * MIB;
 pub const DEFAULT_WAY_BUDGET_LOCATIONS: usize = 4 * 1024 * MIB;
 
 /// Relation blocks buffer at most this many decompressed bytes in RAM; past
-/// the cap the tail re-reads relation blobs from the PBF instead (planet-scale
+/// the cap the tail replays the recorded relation frames instead (planet-scale
 /// inputs hold several GB of relation blocks - an input-scaled stock the
 /// 30 GB RAM ledger cannot absorb).
 const REL_BLOCKS_BUFFER_CAP: usize = 1024 * MIB;
@@ -182,8 +182,8 @@ pub(crate) struct Resources {
     pub(crate) dedup_cap: usize,
     /// pbfhogg decode workers.
     pub(crate) decode_threads: usize,
-    /// `ELIVAGAR_REL_BLOCKS_CAP`: debug hook; zero forces the spilled path
-    /// (frame replay in locations mode, the filtered re-read otherwise).
+    /// `ELIVAGAR_REL_BLOCKS_CAP`: debug hook; zero forces the spilled path,
+    /// the replay of the recorded relation frames.
     pub(crate) rel_blocks_buffer_cap: usize,
     /// `ELIVAGAR_ASSEMBLE_WORKERS`.
     assemble_worker_cap: usize,

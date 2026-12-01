@@ -29,10 +29,33 @@ pub(crate) fn write_synthetic_pbf(
     std::fs::write(path, synthetic_pbf(compression, header, blocks)).expect("write synthetic PBF");
 }
 
+/// As `write_synthetic_pbf`, but no data blob carries pbfhogg's index or
+/// tag metadata, as in a PBF from a third-party writer.
+pub(crate) fn write_unindexed_synthetic_pbf(
+    path: &Path,
+    header: HeaderBuilder<'_>,
+    blocks: impl IntoIterator<Item = BlockBuilder>,
+) {
+    std::fs::write(
+        path,
+        synthetic_pbf_with(PbfCompression::None, header, blocks, false),
+    )
+    .expect("write synthetic PBF");
+}
+
 fn synthetic_pbf(
     compression: PbfCompression,
     header: HeaderBuilder<'_>,
     blocks: impl IntoIterator<Item = BlockBuilder>,
+) -> Vec<u8> {
+    synthetic_pbf_with(compression, header, blocks, true)
+}
+
+fn synthetic_pbf_with(
+    compression: PbfCompression,
+    header: HeaderBuilder<'_>,
+    blocks: impl IntoIterator<Item = BlockBuilder>,
+    indexed: bool,
 ) -> Vec<u8> {
     let mut bytes = Vec::new();
     let mut writer = PbfWriter::new(&mut bytes, compression);
@@ -40,14 +63,16 @@ fn synthetic_pbf(
         .write_header(&header.build().expect("build PBF header"))
         .expect("write PBF header");
     for mut block in blocks {
-        writer
-            .write_primitive_block(
-                block
-                    .take()
-                    .expect("build PBF block")
-                    .expect("nonempty block"),
-            )
-            .expect("write PBF block");
+        let block = block
+            .take()
+            .expect("build PBF block")
+            .expect("nonempty block");
+        if indexed {
+            writer.write_primitive_block(block)
+        } else {
+            writer.write_primitive_block_no_indexdata(block)
+        }
+        .expect("write PBF block");
     }
     writer.flush().expect("flush PBF");
     drop(writer);

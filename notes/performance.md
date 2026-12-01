@@ -32,98 +32,6 @@ where they apply.
 
 # Ingest: phase12, nodes, ways, relations
 
-## PERF-001 - Relations are discovered, discarded and rediscovered
-
-Rewrite. Reported by the phase12-actors, relations, shortbread-matching and
-node-way-resolution hunters.
-
-Mechanism. Every run starts a relation prepass (`phase12/prepass.rs`) that
-reads relation tags, runs full matching, walks members and folds boundary
-metadata, then keeps only a needed-way set and boundary metadata and throws
-the matched jobs away. `BlobFilter::only_relations()` runs inside pbfhogg's
-decode tasks after `BlobReader` has read and allocated the whole blob body, so
-indexed input still pays a second compressed-body read and unindexed input a
-second decompression and block build of every data blob. The main pass then
-decodes relations again and buffers decompressed relation blocks; past the
-buffer cap it discards that prefix and recovers it through replay, which on
-raw unindexed input revisits every data blob. `prepare_relation` then matches
-tags again. The background provenance hash is another full input read. Under
-relation-scan membership the prepass builds a full `superset_ways` hash set
-only for a count (under injected membership it builds no member sets).
-
-Redesign. Make the first relation visit produce the execution plan: compact
-owned jobs with relation id, matched attributes, pending area policy, member
-ids, roles and original occurrence order, member-way requirements and boundary
-contributions; spill a compact representation if needed instead of retaining
-whole PBF blocks. For indexed input, schedule relation bodies first alongside
-node work using pbfhogg's header walker, split kind schedules and worker-local
-positional decode, then process node and way bodies without revisiting
-relations. Extend pbfhogg's validator projections (relation projections today
-keep member-array locations but not roles or tags) so jobs come out of
-validation without another element walk. The prepass reductions (needed-way
-union, min admin level, disputed-parent OR) do not need file order; shard them
-by way id instead of one serial hash-map merge. `par_map_reduce` is not a
-substitute: it ignores `BlobFilter`.
-
-Payoff. Removes complete passes and repeated interpretation, not just
-synchronization; on unindexed input the prepass duplicates work across the
-whole extract.
-
-Risks and limits. Unindexed input cannot learn relation membership from frame
-headers; abolishing the prepass there means keeping an external partitioned
-way representation for later membership and boundary joins, which can grow
-intermediate geometry substantially. The phase12 hunter would benchmark that
-design against the relation-first indexed one rather than assume single-pass
-wins. The relations hunter would keep a complete metadata pass, because
-boundary metadata applies to relations outside the multipolygon/boundary type
-gate and can make an untagged way emit a boundary, and must be complete before
-member ways emit. Preserve member order, duplicate occurrences, missing-way
-handling and block-local pin semantics.
-
-## PERF-002 - Member-way geometry goes through a serial drain, a global offset sort and a barrier
-
-Rewrite. Reported by the phase12-actors, node-way-resolution and relations
-hunters; the node-way hunter ranks it highest across both input shapes.
-
-Mechanism. A relation member's coordinates are resolved into a new E7 vector,
-cloned into `way_puts` (`phase12/ways.rs`), sent to one drain thread,
-delta-varint encoded with a 16-byte offset entry (`way_index.rs`), and after
-every way task finishes `finish_writing` serially sorts the offsets, writes
-another file and maps and populates both. Then, per relation-member occurrence,
-the reader binary-searches, allocates and decodes an E7 vector, and allocates
-and projects a Mercator vector. No relation can start until the last way task
-and the finalization are done, even when its own members were ready long
-before. Shared ways are decoded and projected once per relation occurrence.
-Way admission tickets cover block and plan bytes and release on result send,
-so member-coordinate clones queued in results are not charged.
-
-Redesign. Retain the dependency plan from PERF-001: dense handles for distinct
-required ways and an inverse table from way handle to consuming relations.
-Way workers resolve member geometry once and publish an immutable span under
-its handle into worker-owned slabs (bounded resident bytes, sequential spill,
-cold slabs compressible at coarse granularity; compression and spill stay
-parallel producer work). A relation runs when its last dependency publishes;
-only relations with unresolved members wait for the way-input seal to
-establish absence. Release geometry after its last consumer. The relations
-hunter: deduplicate geometry storage and lookup, not member occurrences. The
-assembler should accept oriented span references rather than owned
-owned member coordinate vectors. A partitioned directory of per-task
-segments replaces the single offset file; tiny per-task files would trade
-serialization for fragmentation.
-
-Payoff. Removes a whole write-sort-read cycle and two serial ownership
-points, overlaps relations with ways, and stops re-decoding shared ways.
-
-Risks. Retention must be bounded explicitly (a giant relation can pin early
-geometry until late); spilling must let producers continue while consumers
-hold earlier slabs; readiness accounting and missing-member completion need
-one bounded dependency scheduler, not workers parked waiting on each other;
-published geometry stays in original wrapped coordinates and consumers must
-not unwrap shared storage in place; do not replace compressed storage with an
-unlimited cache of 16-byte projected points. The design hunt's sorter
-consolidation in `notes/structural.md` covers the offset sort from the other
-direction.
-
 ## PERF-004 - The raw node store has one owner, and lookups decode whole chunks
 
 Rewrite. Reported by the phase12-actors and node-way-resolution hunters.
@@ -177,7 +85,7 @@ Sorted node ids do not make way references arrive in node order, so random
 access dominates when the index leaves cache. Invert resolution: read ways,
 emit (node id, destination occurrence) requests, partition by node-id range,
 join against sorted nodes, partition results back into bounded way batches
-that feed emission and PERF-002 publication. Unreferenced nodes need no store
+that feed emission and the way index. Unreferenced nodes need no store
 (all nodes still contribute to extent and tagged-node emission). pbfhogg's
 external ALTW join already implements requests, merge resolution,
 destination-slot permutation and consumption before all payloads finish;
@@ -252,8 +160,10 @@ that later fails validation.
 
 ## PERF-008 - Decoded blocks cross fixed pools instead of one scheduler
 
-Rewrite of the execution model; its wall-time payoff depends on PERF-001,
-002 and 004. Reported by the phase12-actors, sort and shortbread-matching
+Rewrite of the execution model; its wall-time payoff depends on PERF-004.
+Phase12 on Norway locations already runs at about 23 of 24 cores through the
+way phase and the relation tail, so the case rests on freed capacity, not idle
+cores. Reported by the phase12-actors, sort and shortbread-matching
 hunters.
 
 Locations input crosses a raw channel, a decode pool (`threads / 3`), a
@@ -268,9 +178,9 @@ kinds.
 Redesign. Queue compressed work or frame descriptors; a worker decompresses,
 validates, plans, processes and publishes before releasing the block; ready
 work shares capacity; dependencies are pending work items, not parked
-workers. Admission follows retained ownership through completion (today a
-way ticket does not cover queued `way_puts`, emission scratch or coalescer
-buffers being written). pbfhogg already shows fused transforms on decode
+workers. Admission follows retained ownership through completion (a way
+ticket now covers queued `way_puts` until the drain consumes them, but not
+emission scratch or coalescer buffers being written). pbfhogg already shows fused transforms on decode
 workers, worker-resident bounded decode and reduction, and
 `parallel_classify_accumulate`/`parallel_project_accumulate`; its fused ordered
 reader would still serialize consumption, and element-level `par_map_reduce`
@@ -948,5 +858,5 @@ adjudication.
 Local, unmeasured. The way path now reuses a block-scoped scratch like the
 node worker. `relation_tags` (`pipeline/relations.rs`) collects into a
 `SmallVec` with 16 inline slots, so only relations with more tags allocate,
-once in the prepass and again in `prepare_relation`. How often that happens
+once in the prepass and again in `relation_job`. How often that happens
 is unmeasured; thread a reused buffer through only if a profile shows it.

@@ -7,6 +7,20 @@
 //! reads the finished way index, the prepass feeds the plans that build it.
 //! It runs even when membership is injected, because boundary metadata comes
 //! only from here.
+//!
+//! The relations it reads are read again by the main pass, and folding the
+//! two into one relation-first plan (jobs kept from here, relation bodies
+//! scheduled ahead of nodes) was weighed and not built: the prepass runs on
+//! its own thread beside the node phase, and on the denmark raw and Norway
+//! locations benches of 2026-11-29 it had finished before the first way
+//! block (`prepass_join_wait_ns` 640 ns and 1.6 us). On that raw run the
+//! node phase used 1.5 to 4 of 24 cores behind its single store-owning
+//! worker, so the prepass's duplicate decode of every blob ran in idle
+//! capacity; its cost in contention there was not measured. Its
+//! `BlobFilter` trusts blob index metadata to skip non-relation bodies;
+//! that is pbfhogg's index contract, and the relation tail no longer
+//! depends on it, since spilled relations replay the frames the main pass
+//! classified by body.
 
 use rustc_hash::FxHashSet;
 
