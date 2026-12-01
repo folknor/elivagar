@@ -34,6 +34,32 @@ with that decision in the consolidations file, now drained and deleted.
 
 Reported by every hunt.
 
+## No test builds a multi-threaded ocean artifact twice and compares
+
+Filed by the spar accountant from the ocean-corpus scout's report.
+AGENTS.md states two builds of one commit are byte-identical on any host,
+and the ocean path leans on it: the corpus contract identifies the artifact
+by key alone. The only ocean build test,
+`synthetic_ocean_archive_matches_policy_golden`, runs one thread on a
+fixture its own header says exercises neither snapping nor full fills.
+Thread-count independence of `ocean_build` (parallel descent accumulators
+flushing in scheduling order, then the sort) is asserted only by comments
+in `ocean/emit.rs` and was verified by hand once, by comparing a bygg and a
+plantasjen world artifact by xxh128. A small multi-threaded fixture built
+at two thread counts and compared byte for byte would pin it.
+
+## Two notes documents describe phase12 shapes that no longer exist
+
+Filed by the spar accountant from the relation-plan and node-store scouts'
+reports. `notes/website-architecture.md` "Way index" describes 12-byte
+entries carrying a count and packed E7 pairs, and relation batches of 1024
+resolved on the main thread; the index now stores zigzag endpoint refs and
+delta varints behind an externally sorted offset file, and relations
+resolve on Rayon workers. `notes/planet-30gb-roadmap.md` H1 says the raw
+path stays on pbfhogg's ordered reader for the sorted node store; raw input
+now reads through elivagar's own ordered block source and builds the store
+on a worker pool. Either correct both or retire the sections.
+
 ---
 
 # Follow-ups from relation assembly

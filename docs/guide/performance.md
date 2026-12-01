@@ -50,7 +50,8 @@ For context and not as a claim: planetiler's published table lists 2h38m on a
 
 **`--way-budget`.** The one setting with a factor-of-two on it at planet
 scale, and a good illustration of why input properties matter. The current
-admission charge is decompressed block bytes plus measured plan bytes.
+admission charge is decompressed block bytes, plus the pin set and relation
+member coordinates each running task retains.
 The earlier multiplier-based charge amplified differences in blob packing:
 extracts packed about 8,000 ways per blob while the planet packed roughly 66,500.
 At the old 768 MB default, a planet blob cost several hundred MB of budget, so

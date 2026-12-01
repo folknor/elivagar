@@ -138,7 +138,7 @@ struct RunArgs {
     #[arg(long, value_parser = parse_byte_size_min_64m)]
     sort_budget: Option<ByteBudget>,
 
-    /// In-flight way processing budget in raw block+plan bytes. Minimum 1M.
+    /// In-flight way processing budget in raw bytes: decompressed block size plus each task's pin set and queued member coordinates. Minimum 1M.
     /// Safety net only; the count ceiling (max(threads, 8)) is the primary control.
     /// Default when omitted: 128M (standard) or 4G (`--locations-on-ways`).
     #[arg(long, value_parser = parse_byte_size_min_1m)]

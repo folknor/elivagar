@@ -27,9 +27,7 @@ use super::super::relations::SpillRecordSink;
 use super::super::stats::{FanoutStats, MissingRefStatsAtomic};
 use super::extent::CoordinateExtent;
 use super::input::{BlockKind, WayBlock, WayMembers, foreign_element_error};
-use super::plans::{
-    BlockPins, MembersForBlock, PinSource, WayPlan, block_pins, fill_mask_from_pin_bitmap,
-};
+use super::plans::{BlockPins, MembersForBlock, PinSource, block_pins, fill_mask_from_pin_bitmap};
 
 /// Per-task accumulator flush threshold. Small, because a flush is a memcpy
 /// into the spill coalescer, not a chunk-file write.
@@ -201,7 +199,8 @@ impl Drop for WayDispatch {
 /// The way-phase admission control: a count ceiling (primary) and a raw-byte
 /// budget (safety net against individually huge blocks; see the default's
 /// comment in `crate::resources`). Only the dispatcher waits for capacity.
-/// The task adds plan bytes without waiting and the drain releases the
+/// The task adds its pin set and queued member coordinates without waiting,
+/// so in-flight bytes can overshoot the budget, and the drain releases the
 /// ticket after consuming the result. Discarding work also drops its ticket.
 struct Admission {
     inflight: std::sync::Mutex<(usize, usize)>,
@@ -331,13 +330,12 @@ fn run_way_task(
         WayMembers::Injected(members) => MembersForBlock::Bitmap(members.bitmap()),
         WayMembers::Plan(needed_ways) => MembersForBlock::Set(needed_ways),
     };
-    // One ref scratch for the block: the pin pre-pass and then each way in
-    // turn decode their refs into it.
-    let mut ref_buf: Vec<i64> = Vec::new();
+    let mut acc = WayAcc::new(&cfg.spill, acc_flush_bytes);
     // Summed across rayon workers, not a serial stage: read
-    // phase12_block_pins_ns as thread-time.
+    // phase12_block_pins_ns as thread-time. The pre-pass decodes refs into
+    // the same scratch each way later uses.
     let pins_busy = wait_span(&BUSY.phase12_block_pins);
-    let pins = block_pins(&way_block.block, cfg.pin_source, &mut ref_buf);
+    let pins = block_pins(&way_block.block, cfg.pin_source, &mut acc.refs);
     drop(pins_busy);
     ticket.add(pins.estimate_bytes());
 
@@ -351,7 +349,6 @@ fn run_way_task(
         boundary_way_meta: &cfg.boundary_way_meta,
         locations_on_ways: cfg.locations_on_ways,
     };
-    let mut acc = WayAcc::new(&cfg.spill, acc_flush_bytes);
     // Tag pairs borrow the block, so the scratch is block-scoped: it lives
     // for this task's ways and dies before the block drops.
     let mut tag_buf = Vec::new();
@@ -376,15 +373,8 @@ fn run_way_task(
         let is_member = members.is_member(way_pos, way.id());
         way_pos += 1;
         marked += u64::from(is_member);
-        ref_buf.clear();
-        ref_buf.extend(way.refs());
-        let plan = WayPlan {
-            way_id: WayId::new(way.id()),
-            node_refs: &ref_buf,
-            is_member,
-        };
         let puts_before = acc.way_puts.len();
-        let outcome = match process_planned_way_into(&way, &plan, &ctx, &mut acc, &mut tag_buf) {
+        let outcome = match process_way_into(&way, is_member, &ctx, &mut acc, &mut tag_buf) {
             Ok(outcome) => outcome,
             Err(err) => {
                 cfg.counters.record_failure(err);
@@ -437,7 +427,6 @@ fn run_way_task(
     // sort_writer pushes - measured on germany locations: 12.3 GB of records
     // through one thread, 141s of tasks blocked on way_result_send behind it.
     drop(pins);
-    drop(ref_buf);
     drop(tag_buf);
     drop(way_block);
     let result = acc.finish();
@@ -475,6 +464,12 @@ struct WayAcc<'a> {
     fanout: FanoutStats,
     way_puts: Vec<(WayId, i64, i64, Vec<LatLonE7>)>,
     location_extent: CoordinateExtent,
+    /// Per-way scratch, reused across the block's ways: the way's refs,
+    /// a non-member's resolved coordinates (a member's move into its put
+    /// instead), its DP pin mask and its projected points.
+    refs: Vec<i64>,
+    coords: Vec<LatLonE7>,
+    pin_mask: Vec<bool>,
     merc: Vec<Point>,
     point_emit: PointEmitScratch,
     line_emit: LineEmitScratch,
@@ -488,6 +483,9 @@ impl<'a> WayAcc<'a> {
             fanout: FanoutStats::new(),
             way_puts: Vec::new(),
             location_extent: CoordinateExtent::default(),
+            refs: Vec::new(),
+            coords: Vec::new(),
+            pin_mask: Vec::new(),
             merc: Vec::new(),
             point_emit: PointEmitScratch::new(),
             line_emit: LineEmitScratch::new(),
@@ -540,7 +538,7 @@ fn drain_way_task_result(
     drained.features += result.count;
 }
 
-/// The per-run inputs `process_planned_way_into` reads for every way.
+/// The per-run inputs `process_way_into` reads for every way.
 pub(super) struct WayCtx<'a> {
     pub(super) node_reader: Option<&'a NodeStoreReader>,
     pub(super) window: ZoomRange,
@@ -562,8 +560,10 @@ pub(super) struct WayOutcome {
     pub(super) extent_included: bool,
 }
 
-/// Process one planned way into a task-local accumulator.
+/// Process one way into a task-local accumulator.
 ///
+/// `is_member` says whether the way belongs to a shortbread-matched
+/// multipolygon or boundary relation (injected bitmap or relation plan).
 /// `tag_buf` is the caller's per-block scratch: its pairs borrow the block,
 /// so it cannot outlive it, but it spares each tagged way its own
 /// allocation whenever its tags fit the capacity an earlier way left.
@@ -571,9 +571,9 @@ pub(super) struct WayOutcome {
 // cognitive_complexity is visible only without the hotpath feature, whose
 // measure macro re-wraps the body.
 #[allow(clippy::too_many_lines, clippy::cognitive_complexity)]
-fn process_planned_way_into<'block>(
+fn process_way_into<'block>(
     way: &Way<'block>,
-    plan: &WayPlan<'_>,
+    is_member: bool,
     ctx: &WayCtx<'_>,
     acc: &mut WayAcc<'_>,
     tag_buf: &mut Vec<(&'block str, &'block str)>,
@@ -582,7 +582,7 @@ fn process_planned_way_into<'block>(
         pins_marked: 0,
         extent_included: false,
     };
-    let way_id = plan.way_id.as_i64();
+    let way_id = way.id();
     let boundary_way_meta = ctx.boundary_way_meta;
     // Resolve every tag before matching anything: a bad tag after a valid
     // one fails the way with nothing emitted. A valid prefix may stay in the
@@ -593,9 +593,15 @@ fn process_planned_way_into<'block>(
             PipelineError::input(format!("invalid tags on PBF way {way_id}")).with_cause(e)
         })?);
     }
-    if tag_buf.is_empty() && !plan.is_member && !boundary_way_meta.contains_key(&way_id) {
+    if tag_buf.is_empty() && !is_member && !boundary_way_meta.contains_key(&way_id) {
         return Ok(SKIPPED);
     }
+    // Refs are decoded only for a way that can emit or is a member: the
+    // untagged ways skipped above never need them (block construction has
+    // already validated their arrays, and their extent is read by the walk).
+    acc.refs.clear();
+    acc.refs.extend(way.refs());
+    let node_refs: &[i64] = &acc.refs;
     let tag_helper = Tags::new(tag_buf.as_slice());
     let boundary = boundary_way_meta.get(&way_id).copied();
     // Members are always resolved (a relation reads their geometry back), so the
@@ -609,16 +615,16 @@ fn process_planned_way_into<'block>(
     // a ring (closure is node identity), so it is probed as an open way only.
     // A way refused here never resolves its refs, so the missing-ref
     // counters count only ways that could emit.
-    let source_closed = plan.node_refs.len() > 1 && plan.node_refs.first() == plan.node_refs.last();
+    let source_closed = node_refs.len() > 1 && node_refs.first() == node_refs.last();
     let mut closed_probe = None;
     let mut open_probe = None;
-    if !plan.is_member && boundary.is_none() && !source_closed {
+    if !is_member && boundary.is_none() && !source_closed {
         let open = shortbread::match_element(&tag_helper, OsmGeomType::OpenWay, None);
         if open.is_empty() {
             return Ok(SKIPPED);
         }
         open_probe = Some(open);
-    } else if !plan.is_member && boundary.is_none() {
+    } else if !is_member && boundary.is_none() {
         let closed = shortbread::match_element(&tag_helper, OsmGeomType::ClosedWay, None);
         let possible_feature = if closed.is_empty() {
             let open = shortbread::match_element(&tag_helper, OsmGeomType::OpenWay, None);
@@ -634,88 +640,96 @@ fn process_planned_way_into<'block>(
         }
     }
 
-    // `resolved_node_refs` is positionally aligned with `coords_e7`: the
+    // Coordinates resolve into a fresh vector for a member, which moves into
+    // its way-index put, and into the task's reused scratch otherwise.
+    let mut member_coords: Vec<LatLonE7> = Vec::new();
+    let target: &mut Vec<LatLonE7> = if is_member {
+        &mut member_coords
+    } else {
+        acc.coords.clear();
+        &mut acc.coords
+    };
+    // `resolved_node_refs` is positionally aligned with the coordinates: the
     // refs whose coordinates survived resolution, duplicates included. When
     // every ref resolved (the inline path always, the raw path nearly
-    // always) it is the plan's own slice; the raw path materialises an
+    // always) it is the way's own ref slice; the raw path materialises an
     // owned subsequence only from its first miss.
-    let (coords_e7, resolved_node_refs): (Vec<LatLonE7>, std::borrow::Cow<'_, [i64]>) =
-        if let Some(nr) = ctx.node_reader {
-            let mut resolved: Vec<LatLonE7> = Vec::with_capacity(plan.node_refs.len());
-            let mut resolved_refs: Option<Vec<i64>> = None;
-            for (i, &id) in plan.node_refs.iter().enumerate() {
-                if let Some(coord) = nr.get_coord_id(NodeId::new(id)) {
-                    resolved.push(coord);
-                    if let Some(refs) = resolved_refs.as_mut() {
-                        refs.push(id);
-                    }
-                } else if resolved_refs.is_none() {
-                    resolved_refs = Some(plan.node_refs[..i].to_vec());
+    let resolved_node_refs: std::borrow::Cow<'_, [i64]> = if let Some(nr) = ctx.node_reader {
+        target.reserve(node_refs.len());
+        let mut resolved_refs: Option<Vec<i64>> = None;
+        for (i, &id) in node_refs.iter().enumerate() {
+            if let Some(coord) = nr.get_coord_id(NodeId::new(id)) {
+                target.push(coord);
+                if let Some(refs) = resolved_refs.as_mut() {
+                    refs.push(id);
                 }
+            } else if resolved_refs.is_none() {
+                resolved_refs = Some(node_refs[..i].to_vec());
             }
-            match resolved_refs {
-                None => (resolved, std::borrow::Cow::Borrowed(plan.node_refs)),
-                Some(refs) => {
-                    ctx.missing_ref_stats
-                        .record_way_missing_nodes(plan.node_refs.len() - refs.len());
-                    // A member's coordinates are queued for the way index
-                    // until drained; do not hold capacity for the misses.
-                    resolved.shrink_to_fit();
-                    (resolved, std::borrow::Cow::Owned(refs))
-                }
-            }
-        } else {
-            // The way's one decode of its inline locations: the extent
-            // takes each coordinate here, so the walk does not read them
-            // again (see `WayOutcome::extent_included`).
-            let extent = ctx.locations_on_ways.then_some(&mut acc.location_extent);
-            let coords: Vec<LatLonE7> = match extent {
-                Some(extent) => way
-                    .node_locations()
-                    .map(|loc| {
-                        let (lat, lon) = (loc.decimicro_lat(), loc.decimicro_lon());
-                        extent.include(lat, lon);
-                        LatLonE7::new(lat, lon)
-                    })
-                    .collect(),
-                None => way
-                    .node_locations()
-                    .map(|loc| LatLonE7::new(loc.decimicro_lat(), loc.decimicro_lon()))
-                    .collect(),
-            };
-            // pbfhogg accepts a way with refs and no location arrays at all
-            // (block construction refuses only a partial or mismatched run).
-            // Its geometry is unresolvable, like the raw path's missing refs,
-            // and is counted the same way rather than dropped unseen.
-            if coords.is_empty() && !plan.node_refs.is_empty() {
+        }
+        match resolved_refs {
+            None => std::borrow::Cow::Borrowed(node_refs),
+            Some(refs) => {
                 ctx.missing_ref_stats
-                    .record_way_missing_nodes(plan.node_refs.len());
+                    .record_way_missing_nodes(node_refs.len() - refs.len());
+                // A member's coordinates are queued for the way index
+                // until drained; do not hold capacity for the misses.
+                if is_member {
+                    target.shrink_to_fit();
+                }
+                std::borrow::Cow::Owned(refs)
             }
-            (coords, std::borrow::Cow::Borrowed(plan.node_refs))
-        };
+        }
+    } else {
+        // The way's one decode of its inline locations: the extent takes
+        // each coordinate here, so the walk does not read them again (see
+        // `WayOutcome::extent_included`).
+        let locations = way.node_locations();
+        target.reserve(locations.size_hint().0);
+        if ctx.locations_on_ways {
+            let extent = &mut acc.location_extent;
+            target.extend(locations.map(|loc| {
+                let (lat, lon) = (loc.decimicro_lat(), loc.decimicro_lon());
+                extent.include(lat, lon);
+                LatLonE7::new(lat, lon)
+            }));
+        } else {
+            target.extend(
+                locations.map(|loc| LatLonE7::new(loc.decimicro_lat(), loc.decimicro_lon())),
+            );
+        }
+        // pbfhogg accepts a way with refs and no location arrays at all
+        // (block construction refuses only a partial or mismatched run).
+        // Its geometry is unresolvable, like the raw path's missing refs,
+        // and is counted the same way rather than dropped unseen.
+        if target.is_empty() && !node_refs.is_empty() {
+            ctx.missing_ref_stats
+                .record_way_missing_nodes(node_refs.len());
+        }
+        std::borrow::Cow::Borrowed(node_refs)
+    };
     let skipped = WayOutcome {
         pins_marked: 0,
         extent_included: ctx.node_reader.is_none(),
     };
 
-    if coords_e7.is_empty() {
+    if target.is_empty() {
         return Ok(skipped);
     }
     // A member's coordinates move into its way-index put, whether or not
     // the way emits anything itself, and are read back from there; a
-    // non-member keeps them locally.
-    let local_coords;
-    let coords_e7: &[LatLonE7] = if plan.is_member {
+    // non-member reads them from the scratch.
+    let coords_e7: &[LatLonE7] = if is_member {
+        let len = member_coords.len();
         acc.way_puts.push((
-            plan.way_id,
+            WayId::new(way_id),
             resolved_node_refs[0],
-            resolved_node_refs[coords_e7.len() - 1],
-            coords_e7,
+            resolved_node_refs[len - 1],
+            member_coords,
         ));
         &acc.way_puts.last().expect("way put just pushed").3
     } else {
-        local_coords = coords_e7;
-        &local_coords
+        &acc.coords
     };
 
     // Closure is node identity, as in Planetiler's OSM reader: the way's
@@ -734,13 +748,13 @@ fn process_planned_way_into<'block>(
     // way too short to be a ring, or whose endpoints did not resolve, still
     // loses its lines to `area=yes`.
     let line_closed = match (
-        plan.node_refs.first(),
-        plan.node_refs.last(),
+        node_refs.first(),
+        node_refs.last(),
         resolved_node_refs.first(),
         resolved_node_refs.last(),
     ) {
         (Some(first), Some(last), Some(resolved_first), Some(resolved_last)) => {
-            plan.node_refs.len() >= 2
+            node_refs.len() >= 2
                 && first == last
                 && resolved_first == first
                 && resolved_last == last
@@ -775,7 +789,11 @@ fn process_planned_way_into<'block>(
 
     #[allow(clippy::cast_sign_loss)]
     let osm_id = way_id as u64;
-    let mut preserve_vertex_mask: Vec<bool> = vec![false; coords_e7.len()];
+    // Cleared before the resize, so no bit survives from an earlier way: a
+    // way without a pin bitmap must read all false.
+    acc.pin_mask.clear();
+    acc.pin_mask.resize(coords_e7.len(), false);
+    let preserve_vertex_mask: &mut [bool] = &mut acc.pin_mask;
     match ctx.pins {
         BlockPins::Injected => {
             // Not input-reachable, so a release assert rather than a
@@ -790,14 +808,17 @@ fn process_planned_way_into<'block>(
             // bounds.
             assert_eq!(
                 coords_e7.len(),
-                plan.node_refs.len(),
+                node_refs.len(),
                 "injected shared-node pins coordinates/ref count mismatch for way {}: {} coords, {} refs",
                 way.id(),
                 coords_e7.len(),
-                plan.node_refs.len(),
+                node_refs.len(),
             );
+            // An absent bitmap means no pinned vertex: pbfhogg's injector
+            // writes field 20 only for a way with at least one bit set, so
+            // the all-false mask is the way's pin set, not a gap.
             if let Some(bitmap) = way.shared_node_pins() {
-                fill_mask_from_pin_bitmap(bitmap, &mut preserve_vertex_mask);
+                fill_mask_from_pin_bitmap(bitmap, preserve_vertex_mask);
             }
         }
         // Membership by id in the block's shared set is the per-way rule;
@@ -818,6 +839,10 @@ fn process_planned_way_into<'block>(
         .filter(|&&pinned| pinned)
         .count() as u64;
 
+    // Projection reads the E7 scratch rather than streaming the inline
+    // locations into Mercator: a streaming fold for source-open ways would
+    // be a second implementation of `lift_way`'s seam rule that must agree
+    // with it bit for bit, to save one pass over a reused buffer.
     acc.merc.clear();
     acc.merc.extend(
         coords_e7
@@ -844,7 +869,7 @@ fn process_planned_way_into<'block>(
         let (mut points, mut mask) = (Vec::new(), Vec::new());
         geometry::multipolygon::unroll_winding(
             &acc.merc,
-            &preserve_vertex_mask,
+            preserve_vertex_mask,
             winding,
             line_start_required,
             &mut points,
@@ -873,7 +898,7 @@ fn process_planned_way_into<'block>(
         // A short identity-closed way is lifted open, so a seam crossing can
         // leave its lifted endpoints a world apart; it is then not a cycle.
         let closed = line_closed && crate::emit::line_is_closed(merc);
-        (merc, preserve_vertex_mask.as_slice(), matches, closed)
+        (merc, &*preserve_vertex_mask, matches, closed)
     };
 
     {
@@ -1128,14 +1153,8 @@ mod spill_tests {
             boundary_way_meta: &BoundaryWayMeta::default(),
             locations_on_ways: true,
         };
-        let plan = WayPlan {
-            way_id: WayId::new(7),
-            node_refs: &[1, 2],
-            is_member: true,
-        };
-
-        let outcome = process_planned_way_into(&way, &plan, &ctx, &mut acc, &mut Vec::new())
-            .expect("emit way");
+        let outcome =
+            process_way_into(&way, true, &ctx, &mut acc, &mut Vec::new()).expect("emit way");
         // The one inline decode fed the extent.
         assert!(outcome.extent_included);
         assert_eq!(acc.location_extent.min_lat_e7, 10_000_000);

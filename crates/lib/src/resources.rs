@@ -55,8 +55,9 @@ pub const DEFAULT_SORT_BUDGET: usize = 1 << 30;
 /// Default way in-flight budget on the node-store path, in raw bytes.
 pub const DEFAULT_WAY_BUDGET: usize = 128 * MIB;
 /// Default way in-flight budget for locations-on-ways input, in RAW bytes:
-/// decompressed block size plus, once a task has built its plans, the plans'
-/// measured bytes. The primary admission control is the count ceiling
+/// decompressed block size at admission, then what the running task retains:
+/// its block-local pin set and its queued member coordinates, added without
+/// waiting, so in-flight bytes can overshoot the budget. The primary admission control is the count ceiling
 /// (`threads.max(8)` blocks in flight); this budget is a safety net against
 /// pathologically fat blocks only, and on any input seen so far it never
 /// binds.
@@ -72,7 +73,7 @@ pub const DEFAULT_WAY_BUDGET: usize = 128 * MIB;
 /// workaround: a 500k-element blob would have re-broken it. The 2026-08-07
 /// rework removed the multiplier so the count ceiling rules on any packing;
 /// the budget survives only to bound real memory when blocks are individually
-/// huge. Real in-flight memory is (count x raw block+plan bytes):
+/// huge. Real in-flight memory is (count x raw block bytes, plus what the tasks retain):
 /// planet-shaped 30MB blocks x 32 threads is ~1GB against this 4G net, while
 /// a hypothetical 500k-element blob (~270MB raw) is bounded at ~15 in flight.
 pub const DEFAULT_WAY_BUDGET_LOCATIONS: usize = 4 * 1024 * MIB;

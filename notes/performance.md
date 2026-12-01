@@ -61,28 +61,30 @@ Payoff. Up to about 9.4 s CPU on Norway.
 
 ## PERF-007 - Locations-on-ways blocks are walked and decoded several times
 
-Rewrite of the decoder-to-consumer path (medium value alone, more as the
-ingress to PERF-012). Reported by the phase12-actors,
-node-way-resolution and line-kernels hunters.
+Blocked on pbfhogg (pbfhogg ticket 88, no release exposes the machinery).
+Medium value alone, more as the ingress to the shared emission-packet
+rewrite (PERF-011). Reported by the phase12-actors, node-way-resolution and
+line-kernels hunters.
 
-Residue after the in-elivagar fusion (way tasks now make one walk: refs into
-a per-block scratch, inline locations decoded once with extent folded in,
-skipped ways read for extent alone; decode-time validation is one way-only
-scan that no longer steps through dense node blocks; 755ad26, output
-byte-identical by raw-exact regress against 589959c, denmark locations
-interleaved best-of-3 walls 7377 and 7224 ms parent `e85b4a07` `4461f8d4`
-against 7022 and 7087 ms `d7605231` `c1217db6`, about 3 percent, sign
-consistent, at the noise edge). What remains needs
-pbfhogg's boundary: its block construction already scans every way's ref and
-location arrays, and `decode_blob`'s pin check counts refs a second time;
-processing still builds an E7 vector and a pin mask per way before
-projecting, where only relation members need E7. Ref values are not
-geometry-free under injected pins: closure is node identity (first and last
-ref), and the raw path resolves by id. Redesign: an elivagar-shaped validated
-block result built on pbfhogg's `BlockBuffer::project`, `GroupProjection`,
-`WaySpans` (crate-private in 0.6.0, so a pbfhogg release first), carrying
-validated counts, endpoint ids and coordinate spans, and projecting selected
-geometry straight into its consumer.
+Everything elivagar can do through pbfhogg 0.6.0's public API has landed:
+one walk per way task, inline locations decoded once with extent folded in,
+refs decoded only for ways past the untagged-skip, and the per-way refs,
+non-member E7 coordinates and pin mask held in task-scoped scratch. What
+remains is the duplicate scan across the boundary: block construction
+already counts every way's ref and location arrays, and `decode_blob`'s
+`scan_ways` counts refs again for the pin bitmap length check. Redesign: an
+elivagar-shaped validated block result built on pbfhogg's
+`BlockBuffer::project`, `GroupProjection` and a `WaySpans`-like hook
+(crate-private in 0.6.0; pbfhogg c8a162bb proved the hook shape
+internally), carrying validated counts, endpoint ids and coordinate spans,
+and projecting selected geometry straight into its consumer. Relation
+members must still retain E7 for the way index; emission still reads exact
+E7 for closure and dateline lifting.
+
+Refused: a streaming lift that projects source-open non-member ways
+straight into Mercator without the E7 scratch. It would be a second
+implementation of the seam-lift rule in `lift_way` that must agree with
+it bit for bit, to save one pass over a buffer that is now reused.
 
 Risks. Extent must stay comprehensive (unselected and untagged ways count,
 because locations input can omit untagged nodes) and keep both ordinary and
@@ -132,6 +134,34 @@ unordered source (an unbounded ordered decode window in pbfhogg) is stale;
 pbfhogg's admission permit now survives reorder and consumption, so the
 remaining ordered-reader costs are bounded retention, head-of-line blocking
 and extra handoffs.
+
+## The relation prepass is unmeasured, and on injected input reads every relation blob for boundary metadata alone
+
+Filed by the spar accountant from the relation-plan scout's report.
+Under injected membership (every standing and bench dataset, the
+`-locations-prepass` files) the prepass in `phase12/prepass.rs` still runs a
+full relations-only read through `BlobFilter::only_relations()`, decoding
+every relation blob only to fold boundary-way metadata; the main pass then
+decodes the same blobs again. Its duration goes to stderr only
+("Relation prepass: N.Ns"); no sidecar counter records it, and
+`prepass_join_wait_ns`, near zero because the prepass overlaps the node
+phase, hides its cost. Now that raw node blocks run on a pool, the
+capacity it overlapped is no longer idle (the module doc says the
+contention was never measured). First step: a `*_ns` busy counter for the
+prepass, then a profile deciding whether boundary metadata should come
+from the main pass or a projection.
+
+## `routed_kind` walks every relation block because elivagar is pinned to pbfhogg 0.6.0
+
+Filed by the spar accountant from the relation-plan scout's report.
+pbfhogg shipped `PrimitiveBlock::element_kinds` (its commit 261a3749,
+pbfhogg#66, closed 2026-11-15) so a consumer can learn a block's element
+kinds without walking it; the ticket notes relation blocks are walked
+twice. elivagar still resolves pbfhogg 0.6.0 (`Cargo.lock`), which predates
+it, so `routed_kind` in `phase12/input.rs` walks each relation and
+Mixed-labelled block before the tail walks it again. The fix is here: move
+to a pbfhogg release carrying `element_kinds` and replace the walk, after
+checking the release for other behaviour changes the pipeline relies on.
 
 ## PERF-009 - Producers double as spill workers
 

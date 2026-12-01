@@ -48,7 +48,7 @@ elivagar run <input.osm.pbf> -o <output.pmtiles> [options]
 | `--allow-unsafe-flat-index` | Bypass flat-index safety guardrails (unsafe; may cause severe IO/RSS degradation) |
 | `--locations-on-ways` | PBF has node coordinates embedded in ways |
 | `--sort-budget size` | Sort chunk memory budget (default: 1G, min: 64M). Accepts `256M`, `1G`, or raw bytes |
-| `--way-budget size` | In-flight way processing budget (default: 128M standard / 4G with `--locations-on-ways`, min: 1M). Charged in raw block plus plan bytes; the primary control is a count ceiling of `max(threads, 8)` blocks in flight, and this budget is a safety net against individually huge blocks |
+| `--way-budget size` | In-flight way processing budget (default: 128M standard / 4G with `--locations-on-ways`, min: 1M). Charged in raw block bytes plus each running task's pin set and queued relation-member coordinates; the primary control is a count ceiling of `max(threads, 8)` blocks in flight, and this budget is a safety net against individually huge blocks |
 | `--tile-format mvt\|mlt` | Tile payload format (default: `mvt`). `mlt` requires a build with the `mlt` cargo feature; see [MLT output](#mlt-output) |
 | `--tile-compression gzip\|brotli` | Tile compression algorithm (default: `gzip`, MVT only) |
 | `--compress-sort-chunks lz4\|snappy` | Compress sort chunk files (off by default). Reduces disk I/O at the cost of CPU |

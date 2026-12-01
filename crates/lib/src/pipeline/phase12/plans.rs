@@ -3,7 +3,6 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::way_index::WayId;
 use pbfhogg::PrimitiveBlock;
 
 /// Where membership information is supplied for this run.
@@ -53,21 +52,6 @@ impl MembersForBlock<'_> {
             Self::Set(needed_ways) => needed_ways.contains(&way_id),
         }
     }
-}
-
-/// One way's per-way inputs, built in the way task's single walk over the
-/// block immediately before the way is processed. The refs borrow the
-/// task's scratch, so nothing per way outlives its processing: an earlier
-/// shape built a plan with an owned ref vector for every way of the block
-/// in a separate walk, decoding every inline location there for the extent
-/// and again when the way was processed.
-pub(in crate::pipeline) struct WayPlan<'r> {
-    pub(in crate::pipeline) way_id: WayId,
-    pub(in crate::pipeline) node_refs: &'r [i64],
-    /// Whether this way is a member of a shortbread-matched multipolygon/
-    /// boundary relation, from the bitmap or the relation plan's
-    /// `needed_ways` set.
-    pub(in crate::pipeline) is_member: bool,
 }
 
 /// One block's DP pin input, built with its plans and held for the block.
