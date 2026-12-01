@@ -242,10 +242,10 @@ pub(crate) fn even_odd_segments_into<Sp: SpaceTag>(
 }
 
 #[hotpath::measure]
-pub(crate) fn difference_into<Sp: SpaceTag>(
+pub(crate) fn difference_into<'c, Sp: SpaceTag, C: PolygonView<Sp> + 'c>(
     scratch: &mut IntEmitScratch,
     subject: &impl PolygonView<Sp>,
-    clips: &[impl PolygonView<Sp>],
+    clips: impl IntoIterator<Item = &'c C>,
     out: &mut Vec<Polygon<Sp, Normalized>>,
 ) {
     let mut raw = begin_output(scratch, out);
@@ -254,7 +254,7 @@ pub(crate) fn difference_into<Sp: SpaceTag>(
     for (_, ring) in subject.rings() {
         scratch.overlay.add_contour(ring, ShapeType::Subject);
     }
-    for (_, ring) in clips.iter().flat_map(PolygonView::rings) {
+    for (_, ring) in clips.into_iter().flat_map(PolygonView::rings) {
         scratch.overlay.add_contour(ring, ShapeType::Clip);
     }
     scratch
@@ -263,10 +263,11 @@ pub(crate) fn difference_into<Sp: SpaceTag>(
     finish_output(subject.space(), scratch, raw, Area::ZERO, out);
 }
 
-/// Difference with certified isolated clips. The subject and each clip
-/// have a single contour. Each clip lies strictly inside the subject,
-/// and no two clips touch or nest. No boundary can be split
-/// or shared, so extraction only reverses the clip contours into holes.
+/// Difference with certified isolated clips. Each clip has a single
+/// contour whose closed region lies in the open fill of the subject, and no
+/// two clips touch or nest. The subject may carry holes; a clip touches
+/// none of them and encloses none. No boundary can be split or shared, so
+/// extraction only reverses the clip contours into holes.
 pub(crate) fn difference_disjoint_holes<Sp: SpaceTag>(
     scratch: &mut IntEmitScratch,
     subject: Polygon<Sp, Normalized>,

@@ -32,33 +32,6 @@ where they apply.
 
 # Ingest: phase12, nodes, ways, relations
 
-## PERF-046 - Hole cuts in `compose_outer` run the general Difference
-
-Reported by the host-assignment landing that certified long inner shells.
-
-Mechanism. A per-reason hotpath split of the `compose_outer` Difference
-calls (Norway locations, ce77afb3, dirty tree on 0406771; 50126 calls,
-21.0 s) gave: all holes isolated but two hole bboxes overlap, 17631 calls
-11.3 s (now cut directly once the contours are proven separated); some
-holes isolated and some touching the host, 19547 calls 9.4 s; a single
-touching hole 12160 calls 0.22 s; every hole touching 544 calls; clip or
-outer with holes of its own, 17 calls together.
-
-The separated-bbox lever landed as `disjoint_clips`: Norway locations 28.5 s
-(892f187f, 0406771) to 28.2 s (545d447e), corpus unchanged.
-
-Residue: the mixed bucket. Cutting the isolated holes directly and sending
-only the touching ones to Difference is NOT sound as is: the integer
-overlay rounds and snaps the crossings of a touching hole with the shell,
-which can move a surviving shell edge onto an isolated hole that was clear
-of the input (e.g. host (0,1) (10,0) (10,10) (0,10), touching clip
-[4,8]x[-3,5], isolated triangle (1,2) (2,1) (3,2): the crossing at (4,0.6)
-rounds to (4,1) and the new shell edge runs through (2,1)). A fix needs a
-clearance certificate covering the splitter's rounding, or a proof at the
-splitter itself.
-
-Payoff. Up to about 9.4 s CPU on Norway.
-
 ## PERF-007 - Locations-on-ways blocks are walked and decoded several times
 
 Blocked on pbfhogg (pbfhogg ticket 88, no release exposes the machinery).

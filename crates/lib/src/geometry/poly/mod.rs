@@ -54,7 +54,7 @@ impl IntEmitScratch {
         }
     }
 
-    fn recycle_batch<Sp, St>(&mut self, batch: &mut Vec<polygon::Polygon<Sp, St>>) {
+    pub(crate) fn recycle_batch<Sp, St>(&mut self, batch: &mut Vec<polygon::Polygon<Sp, St>>) {
         let pool = self.overlay.contour_pool();
         for polygon in batch.drain(..) {
             pool.recycle(polygon.into_storage());

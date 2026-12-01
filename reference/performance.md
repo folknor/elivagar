@@ -1406,6 +1406,31 @@ In Norway, the isolated-hole shortcut changed one forest ring's starting
 vertex at z14/8608/4632. Every contour in the tile retained its vertex
 cycle, winding, and attributes.
 
+### Hole cuts after the shortcut
+
+Later work certifies long inner shells too, and widened the direct cut.
+A hole skips the overlay when its host certified it clear of the
+shell, it has no holes of its own, and its contour touches and nests in
+no other hole. Comparing actual edges, not bboxes, settles that last
+condition. When every hole qualifies, the holes are spliced directly.
+When only some do, Difference cuts the rest first. Each deferred hole
+is then certified against the rounded remainder before it is spliced:
+no remainder edge may touch it, no remainder contour may lie inside it,
+and exactly one component's fill must hold it. If any hole fails, the
+whole cut falls back to a single Difference over every hole. The
+certificate is checked on the rounded output because rounding a
+touching hole's crossings with the shell can move a surviving shell
+edge onto a hole that was clear in the input. The input separation
+check keeps contacts that the exact input already has. Debug builds
+compare every splice with Difference on the same subject.
+
+On bygg, Norway locations hotpath runs, `difference_into` took 7.29 s
+over 32524 calls at c130906 (`1fd4ceef60bd492691e42fc18410fd99`). With
+the mixed route it took 3.63 s over the same calls
+(`462fea78c8ab422f99106b58d75637a6`, dirty tree). `assemble` fell from
+43.5 s to 42.1 s of thread time, so the certificates spend about 2.3 s
+of the saving. Denmark locations output was unchanged.
+
 ## Integer line pipeline (plantasjen, locations)
 
 Denmark locations, default artifact-active tilegen block, measured child

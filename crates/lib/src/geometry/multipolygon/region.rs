@@ -312,6 +312,39 @@ impl BoundaryIndex {
         }
         Some(())
     }
+
+    /// Ray parity of a point off every indexed edge: inside an odd number
+    /// of the indexed contours. For the rings of one non-crossing polygon
+    /// that is membership in its fill.
+    fn encloses(&self, p: IntPoint) -> bool {
+        let mut enclosed = false;
+        let point = Rect::new(GRID.space(), p.x, p.y, p.x, p.y);
+        self.query(self.nodes.len() - 1, point, &mut |c, d| {
+            if (c.y > p.y) != (d.y > p.y) {
+                let side = oriented_line(c, d, p, 0);
+                if (d.y > c.y && side > 0) || (d.y < c.y && side < 0) {
+                    enclosed = !enclosed;
+                }
+            }
+            Some(())
+        });
+        enclosed
+    }
+
+    /// Whether any indexed edge touches the segment `c`-`d`, inclusively.
+    fn touches(&self, c: IntPoint, d: IntPoint) -> bool {
+        let edge = Rect::new(
+            GRID.space(),
+            c.x.min(d.x),
+            c.y.min(d.y),
+            c.x.max(d.x),
+            c.y.max(d.y),
+        );
+        self.query(self.nodes.len() - 1, edge, &mut |e, f| {
+            (!contours_touch(c, d, e, f, 0)).then_some(())
+        })
+        .is_none()
+    }
 }
 
 fn boundary_union(a: Bounds, b: Bounds) -> Bounds {
@@ -501,22 +534,8 @@ fn contained_shell(
                 index.query(index.nodes.len() - 1, edge, &mut |c, d| {
                     (!contours_touch(a, b, c, d, shift)).then_some(())
                 })?;
-                if in_box {
-                    let p = IntPoint::new(ax, a.y);
-                    let mut enclosed = false;
-                    let point = Rect::new(GRID.space(), ax, a.y, ax, a.y);
-                    index.query(index.nodes.len() - 1, point, &mut |c, d| {
-                        if (c.y > p.y) != (d.y > p.y) {
-                            let side = oriented_line(c, d, p, 0);
-                            if (d.y > c.y && side > 0) || (d.y < c.y && side < 0) {
-                                enclosed = !enclosed;
-                            }
-                        }
-                        Some(())
-                    });
-                    if enclosed {
-                        return None;
-                    }
+                if in_box && index.encloses(IntPoint::new(ax, a.y)) {
+                    return None;
                 }
             } else {
                 if in_box && crate::geometry::poly::ring::point_in_contour(ax, a.y, ring) {
@@ -655,20 +674,18 @@ fn assignments(
     Ok(hosts)
 }
 
-/// Whether single-contour clips are pairwise separated: no two contours
-/// touch, by `contours_touch`'s inclusive test, and neither of a pair lies
-/// inside the other. Only pairs whose bboxes overlap are examined. Once
-/// contact is excluded, a vertex of one contour is strictly inside or
-/// strictly outside the other, so one vertex in each direction decides
-/// nesting.
+/// Narrows `wanted` to the clips whose outer contour is separated from every
+/// other clip's: no two contours touch, by `contours_touch`'s inclusive
+/// test, and neither of a pair lies inside the other. Only pairs whose
+/// bboxes overlap and that involve a wanted clip are examined. Once contact
+/// is excluded, a vertex of one contour is strictly inside or strictly
+/// outside the other, so one vertex in each direction decides nesting. A
+/// wanted clip inside the void of an unwanted clip's hole counts as nested,
+/// which only refuses.
 ///
 /// Bbox disjointness alone refused 17631 cuts costing 11.3 s on a Norway
 /// locations build at 0406771, about half of compose_outer's Difference.
-/// This proof does not license cutting isolated holes directly while
-/// touching holes go through Difference: the integer overlay rounds and
-/// snaps the crossings of a touching hole with the shell, which can move a
-/// surviving shell edge onto an isolated hole that was clear of the input.
-fn disjoint_clips(clips: &[BasePolygon]) -> bool {
+fn separated_clips(clips: &[BasePolygon], wanted: &mut [bool]) {
     let mut order: Vec<_> = (0..clips.len()).map(|i| (clips[i].bbox(), i)).collect();
     order.sort_unstable_by_key(|(bbox, _)| bbox.min_x());
     let indexes: Vec<OnceCell<BoundaryIndex>> = clips.iter().map(|_| OnceCell::new()).collect();
@@ -677,7 +694,7 @@ fn disjoint_clips(clips: &[BasePolygon]) -> bool {
             .iter()
             .take_while(|(other, _)| other.min_x() <= bbox.max_x())
         {
-            if !overlaps(bbox, other, 0) {
+            if !(wanted[i] || wanted[j]) || !overlaps(bbox, other, 0) {
                 continue;
             }
             let (a, b) = (clips[i].outer(), clips[j].outer());
@@ -690,20 +707,123 @@ fn disjoint_clips(clips: &[BasePolygon]) -> bool {
                     c.x.max(d.x),
                     c.y.max(d.y),
                 );
-                overlaps(edge, other, 0)
-                    && index
-                        .query(index.nodes.len() - 1, edge, &mut |e, f| {
-                            (!contours_touch(c, d, e, f, 0)).then_some(())
-                        })
-                        .is_none()
+                overlaps(edge, other, 0) && index.touches(c, d)
             });
             if touch
                 || crate::geometry::poly::ring::point_in_contour(a[0].x, a[0].y, b)
                 || crate::geometry::poly::ring::point_in_contour(b[0].x, b[0].y, a)
             {
-                return false;
+                wanted[i] = false;
+                wanted[j] = false;
             }
         }
+    }
+}
+
+/// For each deferred clip, the remainder component whose open fill holds
+/// the clip's closed region: no remainder edge touches the clip contour, no
+/// remainder contour lies inside it, and its first vertex is in exactly one
+/// component's fill. `None` when any deferred clip fails. Once boundaries
+/// are disjoint, every contour lies wholly on one side of the other, so one
+/// vertex decides each direction.
+fn deferred_owners(
+    remainder: &[BasePolygon],
+    clips: &[BasePolygon],
+    deferred: &[bool],
+) -> Option<Vec<usize>> {
+    let boxes: Vec<_> = remainder.iter().map(BasePolygon::bbox).collect();
+    let indexes: Vec<OnceCell<BoundaryIndex>> = remainder.iter().map(|_| OnceCell::new()).collect();
+    let mut owners = Vec::new();
+    for (clip, _) in clips.iter().zip(deferred).filter(|(_, d)| **d) {
+        let ring = clip.outer();
+        let bbox = clip.bbox();
+        let mut owner = None;
+        for (k, component) in remainder.iter().enumerate() {
+            if !overlaps(boxes[k], bbox, 0) {
+                continue;
+            }
+            let index = indexes[k].get_or_init(|| BoundaryIndex::new(component));
+            let touch = ring
+                .iter()
+                .zip(ring.iter().cycle().skip(1))
+                .any(|(&c, &d)| {
+                    let edge = Rect::new(
+                        GRID.space(),
+                        c.x.min(d.x),
+                        c.y.min(d.y),
+                        c.x.max(d.x),
+                        c.y.max(d.y),
+                    );
+                    overlaps(edge, boxes[k], 0) && index.touches(c, d)
+                });
+            let enclosed = || {
+                component.rings().any(|(_, r)| {
+                    let p = r[0];
+                    p.x >= bbox.min_x()
+                        && p.x <= bbox.max_x()
+                        && p.y >= bbox.min_y()
+                        && p.y <= bbox.max_y()
+                        && crate::geometry::poly::ring::point_in_contour(p.x, p.y, ring)
+                })
+            };
+            if touch || enclosed() {
+                return None;
+            }
+            if index.encloses(ring[0]) {
+                if owner.is_some() {
+                    return None;
+                }
+                owner = Some(k);
+            }
+        }
+        owners.push(owner?);
+    }
+    Some(owners)
+}
+
+/// Cuts the non-deferred clips with Difference, then splices each deferred
+/// clip into the remainder component that certifiably holds it. Returns
+/// false, with `result` empty and `clips` intact, when the certificate
+/// fails.
+///
+/// The deferred clips are separated from the host boundary and from every
+/// other clip in the input, so a contact the exact input has is never
+/// hidden. The certificate is checked on the rounded remainder, so it
+/// covers the edges the overlay moved: rounding the crossings of a
+/// touching hole with the shell can carry a surviving shell edge onto an
+/// isolated hole that was clear of the input. A deferred hole then stays
+/// exact where a one-shot Difference would round around it; edges the
+/// splitter moved and discarded leave no trace on the remainder and are
+/// not consulted.
+fn cut_deferred(
+    scratch: &mut IntEmitScratch,
+    outer: &BasePolygon,
+    clips: &mut Vec<BasePolygon>,
+    deferred: &[bool],
+    result: &mut Vec<BasePolygon>,
+) -> bool {
+    let staged = clips.iter().zip(deferred).filter(|(_, d)| !**d);
+    boolean::difference_into(scratch, outer, staged.map(|(clip, _)| clip), result);
+    let Some(owners) = deferred_owners(result, clips, deferred) else {
+        scratch.recycle_batch(result);
+        return false;
+    };
+    let mut assigned: Vec<Vec<BasePolygon>> = result.iter().map(|_| Vec::new()).collect();
+    let spliced = std::mem::take(clips)
+        .into_iter()
+        .zip(deferred)
+        .filter(|(_, d)| **d)
+        .map(|(clip, _)| clip);
+    for (clip, owner) in spliced.zip(owners) {
+        assigned[owner].push(clip);
+    }
+    let remainder = std::mem::take(result);
+    for (component, holes) in remainder.into_iter().zip(assigned) {
+        result.push(if holes.is_empty() {
+            component
+        } else {
+            boolean::difference_disjoint_holes(scratch, component, holes)
+        });
     }
     true
 }
@@ -836,23 +956,31 @@ fn compose_outer(
         });
         return Ok(());
     }
-    let isolated = outer.polygon.holes().is_empty()
-        && holes
-            .iter()
-            .all(|(clip, _, _, isolated)| *isolated && clip.holes().is_empty());
+    // A hole may skip Difference when its host certified it clear of the
+    // shell, it has no holes of its own, and it is separated from every
+    // other hole. The host must have no holes, which the certificates in
+    // `assignments` do not cover.
+    let plain_host = outer.polygon.holes().is_empty();
+    let mut deferred = Vec::with_capacity(holes.len());
     let mut clips = Vec::with_capacity(holes.len());
     let mut sources = vec![(outer.network, 0)];
-    for (polygon, network, shift, _) in holes {
+    for (polygon, network, shift, isolated) in holes {
+        deferred.push(plain_host && isolated && polygon.holes().is_empty());
         clips.push(polygon);
         sources.push((network, shift));
     }
-    if isolated && disjoint_clips(&clips) {
+    if deferred.contains(&true) {
+        separated_clips(&clips, &mut deferred);
+    }
+    if deferred.iter().all(|&d| d) {
         result.push(boolean::difference_disjoint_holes(
             scratch,
             outer.polygon,
             clips,
         ));
-    } else {
+    } else if !deferred.contains(&true)
+        || !cut_deferred(scratch, &outer.polygon, &mut clips, &deferred, result)
+    {
         boolean::difference_into(scratch, &outer.polygon, &clips, result);
     }
     for polygon in result.drain(..) {
@@ -952,7 +1080,7 @@ mod shell_tests {
         let [a, b] = interlocked();
         let clips = [region(&[a]).polygon, region(&[b]).polygon];
         assert!(overlaps(clips[0].bbox(), clips[1].bbox(), 0));
-        assert!(disjoint_clips(&clips));
+        assert!(separated(&clips));
         // The debug build checks the direct cut against Difference.
         let mut scratch = IntEmitScratch::new();
         let host = region(&[square(0, 100)]).polygon;
@@ -968,20 +1096,161 @@ mod shell_tests {
             region(std::slice::from_ref(&a)).polygon,
             region(&[touching]).polygon,
         ];
-        assert!(!disjoint_clips(&clips));
+        assert!(!separated(&clips));
         let corner = pts(&[(40, 20), (60, 20), (60, 30)]);
         let clips = [region(&[a]).polygon, region(&[corner]).polygon];
-        assert!(!disjoint_clips(&clips));
+        assert!(!separated(&clips));
         let clips = [
             region(&[square(10, 50)]).polygon,
             region(&[square(20, 30)]).polygon,
         ];
-        assert!(!disjoint_clips(&clips));
+        assert!(!separated(&clips));
         let clips = [
             region(&[square(20, 30)]).polygon,
             region(&[square(10, 50)]).polygon,
         ];
-        assert!(!disjoint_clips(&clips));
+        assert!(!separated(&clips));
+    }
+
+    fn separated(clips: &[BasePolygon]) -> bool {
+        let mut wanted = vec![true; clips.len()];
+        separated_clips(clips, &mut wanted);
+        wanted.iter().all(|&w| w)
+    }
+
+    /// Composes `host` minus `holes`, each tagged with its isolated bit.
+    fn compose(host: &[Vec<IntPoint>], holes: Vec<(Vec<IntPoint>, bool)>) -> Vec<BasePolygon> {
+        let mut scratch = IntEmitScratch::new();
+        let holes: Vec<AlignedHole> = holes
+            .into_iter()
+            .map(|(ring, isolated)| (region(&[ring]).polygon, 0, 0, isolated))
+            .collect();
+        let mut result = Vec::new();
+        let mut components = Vec::new();
+        compose_outer(
+            region(host),
+            holes,
+            &[BasePins::default()],
+            &mut scratch,
+            &mut result,
+            &mut components,
+        )
+        .expect("representable");
+        let polygons: Vec<_> = components.into_iter().map(|c| c.polygon).collect();
+        for polygon in &polygons {
+            assert!(boolean::is_nonzero_fixed_point(&mut scratch, polygon));
+        }
+        polygons
+    }
+
+    #[test]
+    fn isolated_holes_beside_a_touching_hole_are_spliced_after_difference() {
+        let notch = pts(&[(400, -100), (600, -100), (600, 300), (400, 300)]);
+        let [a, b] = interlocked();
+        let polygons = compose(
+            &[square(0, 1000)],
+            vec![
+                (a, true),
+                (notch, false),
+                (b, true),
+                (square(700, 800), true),
+            ],
+        );
+        // The debug build checks each splice against Difference on the
+        // rounded remainder.
+        assert_eq!(polygons.len(), 1);
+        assert_eq!(polygons[0].holes().len(), 3);
+    }
+
+    #[test]
+    fn a_shell_edge_rounded_onto_an_isolated_hole_refuses_the_splice() {
+        // The crossing at (4, 0.6) rounds to (4, 1), and the surviving shell
+        // edge from (0, 1) to (4, 1) runs through the triangle's (2, 1).
+        let host = region(&[pts(&[(0, 1), (10, 0), (10, 10), (0, 10)])]).polygon;
+        let clips = vec![
+            region(&[pts(&[(4, -3), (8, -3), (8, 5), (4, 5)])]).polygon,
+            region(&[pts(&[(1, 2), (2, 1), (3, 2)])]).polygon,
+        ];
+        let mut deferred = vec![false, true];
+        separated_clips(&clips, &mut deferred);
+        assert_eq!(deferred, [false, true]);
+        let mut scratch = IntEmitScratch::new();
+        let mut remainder = Vec::new();
+        boolean::difference_into(&mut scratch, &host, &clips[..1], &mut remainder);
+        assert_eq!(deferred_owners(&remainder, &clips, &deferred), None);
+        let mut kept = clips.clone();
+        let mut result = Vec::new();
+        assert!(!cut_deferred(
+            &mut scratch,
+            &host,
+            &mut kept,
+            &deferred,
+            &mut result
+        ));
+        assert!(result.is_empty());
+        assert_eq!(kept.len(), 2);
+    }
+
+    #[test]
+    fn a_hole_touching_another_hole_in_the_input_is_not_deferred() {
+        // The triangle's tip lies on the notch edge. Rounding the notch's
+        // shell crossing could clear it, but the input contact is kept by
+        // routing both holes through Difference.
+        let clips = [
+            region(&[pts(&[(4, -3), (10, -3), (10, 7), (6, 7)])]).polygon,
+            region(&[pts(&[(3, 1), (5, 2), (3, 3)])]).polygon,
+        ];
+        let mut deferred = vec![false, true];
+        separated_clips(&clips, &mut deferred);
+        assert_eq!(deferred, [false, false]);
+    }
+
+    #[test]
+    fn a_hole_enclosing_a_remainder_contour_is_not_owned() {
+        let remainder = [region(&[square(0, 200), square(80, 100)]).polygon];
+        let clips = [region(&[square(60, 120)]).polygon];
+        assert_eq!(deferred_owners(&remainder, &clips, &[true]), None);
+        let clips = [region(&[square(20, 40)]).polygon];
+        assert_eq!(deferred_owners(&remainder, &clips, &[true]), Some(vec![0]));
+        let clips = [region(&[square(85, 95)]).polygon];
+        assert_eq!(deferred_owners(&remainder, &clips, &[true]), None);
+    }
+
+    #[test]
+    fn a_pinched_isolated_hole_splices_like_difference() {
+        // A square with a triangular pocket touching its left edge at one
+        // vertex: the parity shell revisits (300, 500).
+        let pinched =
+            region(&[square(300, 700), pts(&[(300, 500), (400, 400), (400, 600)])]).polygon;
+        let ring = pinched.outer();
+        let mut sorted = ring.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        assert!(sorted.len() < ring.len(), "the shell revisits the pinch");
+        let notch = pts(&[(800, -100), (900, -100), (900, 300), (800, 300)]);
+        let host = region(&[square(0, 1000)]);
+        let mut scratch = IntEmitScratch::new();
+        let holes: Vec<AlignedHole> = vec![
+            (pinched, 0, 0, true),
+            (region(&[notch]).polygon, 0, 0, false),
+        ];
+        let mut result = Vec::new();
+        let mut components = Vec::new();
+        compose_outer(
+            host,
+            holes,
+            &[BasePins::default()],
+            &mut scratch,
+            &mut result,
+            &mut components,
+        )
+        .expect("representable");
+        assert_eq!(components.len(), 1);
+        assert_eq!(components[0].polygon.holes().len(), 1);
+        assert!(boolean::is_nonzero_fixed_point(
+            &mut scratch,
+            &components[0].polygon
+        ));
     }
 
     fn square(lo: i32, hi: i32) -> Vec<IntPoint> {
