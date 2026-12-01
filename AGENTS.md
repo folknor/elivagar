@@ -148,8 +148,10 @@ archives: `regress --raw-exact`. Full methodology: `reference/corpus.md`.
   `inspect`'s provenance first. In provenance, `Input` + `Config` is the
   comparability contract; `Build`, `Effective`, `Resumed` are diagnostic and
   never equality-gated.
-- Two builds of one commit are byte-identical; `regress` canonicalizes only
-  intra-layer feature order, which different commits may legitimately change.
+- Two builds of one commit are byte-identical, on any host: transcendentals
+  go through `geometry/math.rs`, never the host libm. `regress`
+  canonicalizes only intra-layer feature order, which different commits may
+  legitimately change.
 - `elivagar-corpus` is the sole reader and writer of the committed baseline
   (`corpus/`); the `elivagar` binary never reads it.
 

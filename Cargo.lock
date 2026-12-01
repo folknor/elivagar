@@ -420,6 +420,7 @@ dependencies = [
  "hotpath 0.33.1",
  "i_overlay 9.2.1",
  "libc",
+ "libm",
  "lz4_flex",
  "memmap2",
  "mlt-core",

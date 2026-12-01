@@ -5,6 +5,7 @@
 
 pub(crate) mod line;
 pub(crate) mod line_merge;
+pub(crate) mod math;
 pub(crate) mod multipolygon;
 pub(crate) mod overlay;
 pub(crate) mod poly;

@@ -1,6 +1,8 @@
 use std::f64::consts::PI;
 use std::sync::OnceLock;
 
+use super::math;
+
 /// Earth's equatorial circumference in meters.
 pub(super) const EARTH_CIRCUMFERENCE: f64 = 40_075_016.686;
 
@@ -63,13 +65,13 @@ const LAT_E7_RANGE: f64 = (LAT_E7_MAX - LAT_E7_MIN) as f64;
 
 static LAT_LUT: OnceLock<Box<[f64]>> = OnceLock::new();
 
-fn init_lat_lut() -> Box<[f64]> {
+pub(super) fn init_lat_lut() -> Box<[f64]> {
     let mut table = vec![0.0f64; LUT_SIZE];
     let scale = 1.0 / (LUT_SIZE - 1) as f64;
     for (i, entry) in table.iter_mut().enumerate() {
         let lat_e7 = LAT_E7_MIN as f64 + (i as f64 * scale) * LAT_E7_RANGE;
         let lat_rad = lat_e7 * 1e-7 * PI / 180.0;
-        *entry = 0.5 - (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / (2.0 * PI);
+        *entry = 0.5 - math::ln(math::tan(lat_rad) + 1.0 / math::cos(lat_rad)) / (2.0 * PI);
     }
     table.into_boxed_slice()
 }
@@ -83,7 +85,7 @@ pub fn project(lat_deg: f64, lon_deg: f64) -> Point {
     let lat_clamped = lat_deg.clamp(-MAX_LATITUDE, MAX_LATITUDE);
     let x = (lon_deg + 180.0) / 360.0;
     let lat_rad = lat_clamped * PI / 180.0;
-    let y = 0.5 - (lat_rad.tan() + 1.0 / lat_rad.cos()).ln() / (2.0 * PI);
+    let y = 0.5 - math::ln(math::tan(lat_rad) + 1.0 / math::cos(lat_rad)) / (2.0 * PI);
     Point::new(x, y)
 }
 
@@ -129,7 +131,7 @@ pub fn from_epsg3857(x: f64, y: f64) -> Point {
 /// Inverse projection: Mercator y → latitude in degrees.
 #[inline]
 pub fn merc_y_to_lat(y: f64) -> f64 {
-    let lat_rad = (PI * (1.0 - 2.0 * y)).sinh().atan();
+    let lat_rad = math::atan(math::sinh(PI * (1.0 - 2.0 * y)));
     lat_rad * 180.0 / PI
 }
 

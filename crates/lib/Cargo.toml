@@ -27,7 +27,15 @@ memmap2 = "0.9.11"
 # scalar paths. In the locked zlib-rs the SIMD paths compute the same match
 # lengths and CRC as the scalar ones, so gzip bytes do not depend on it.
 flate2 = { version = "1.0", default-features = false, features = ["zlib-rs", "runtime_detection"] }
-brotli = "9.0.0"
+# portable-float routes the encoder's cost-model log2 through brotli's own
+# implementation instead of the host C library, so block splitting, and with
+# it the stored bytes, do not depend on the host's libm.
+brotli = { version = "9.0.0", features = ["portable-float"] }
+# Every transcendental on an output path (projection LUT, inverse
+# projection, ring area) goes through this, never the host C library: glibc
+# releases disagree in the last bit (geometry/math.rs). force-soft-floats
+# keeps it on the generic kernels whatever another crate unifies in.
+libm = { version = "0.2.16", default-features = false, features = ["force-soft-floats"] }
 lz4_flex = "0.14.1"
 snap = "1"
 smallvec = "1.15.2"

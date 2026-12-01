@@ -5,6 +5,7 @@
 
 use std::f64::consts::PI;
 
+use super::math;
 use super::projection::Point;
 
 /// Distance in the integer tile extent coordinate space.
@@ -298,7 +299,7 @@ pub fn area_sq_meters(ring: &[Point]) -> f64 {
     let n = ring.len();
     let c_sq = super::projection::EARTH_CIRCUMFERENCE * super::projection::EARTH_CIRCUMFERENCE;
     let u = |y: f64| PI * (1.0 - 2.0 * y);
-    let reference = u(ring[0].y).tanh();
+    let reference = math::tanh(u(ring[0].y));
     let mut sum = 0.0;
     for i in 0..n {
         let j = (i + 1) % n;
@@ -310,9 +311,9 @@ pub fn area_sq_meters(ring: &[Point]) -> f64 {
         // Half the u span: u_j - u_i = -2 pi (y_j - y_i).
         let d = -PI * (ring[j].y - ring[i].y);
         let mean_tanh = if d == 0.0 {
-            m.tanh()
+            math::tanh(m)
         } else {
-            (m.tanh() * d.tanh()).atanh() / d
+            math::atanh(math::tanh(m) * math::tanh(d)) / d
         };
         sum += dx * (mean_tanh - reference);
     }

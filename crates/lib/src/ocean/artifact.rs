@@ -19,6 +19,14 @@
 //! The committed Denmark corpus contract records the artifact key, so the
 //! gate must use an artifact with that key. A key change makes `corpus check`
 //! refuse comparison until the baseline is re-blessed with `--rotate`.
+//!
+//! A corpus content mismatch with the key matching is not evidence of a
+//! stale or irreproducible artifact. On 2026-12-01 a fresh build on a Zen5,
+//! glibc 2.43 host was byte-identical to a Zen3, glibc 2.44 host's artifact
+//! (the ocean path reads EPSG:3857 and calls no transcendentals), while the
+//! Denmark corpus still failed there. The cause was the host libm in
+//! `way_area` and the projection table, now routed through
+//! `geometry::math`. Diff the decoded tiles before suspecting the artifact.
 
 use super::OceanArtifactKey;
 use super::band::OceanBand;

@@ -95,7 +95,12 @@ const COMPLETION_FILE: &str = "chunks_complete.json";
 /// directories, and compressed sections are runs of framed blocks. Older
 /// chunks (whole-file and unindexed multi-file layouts) are refused by
 /// their chunk magic as well.
-pub(super) const CHECKPOINT_VERSION: u32 = 21;
+///
+/// v22: projection and area math run through the pure-Rust `libm` crate
+/// (`geometry::math`) instead of the host C library. Older chunks hold
+/// projected coordinates, `way_area` bits and area-derived label zooms
+/// computed by whatever libm the producing host had.
+pub(super) const CHECKPOINT_VERSION: u32 = 22;
 
 /// What produced the PBF chunks, and what phase12 derived from the input.
 ///

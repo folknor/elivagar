@@ -63,6 +63,15 @@ measured durations, no environment-order-dependent values. Same-commit builds
 are byte-identical (AGENTS.md) and the corpus digest and contract are
 recomputed from archive content; a per-run value here would break both.
 
+The same holds across hosts: tile content may not depend on the host's C
+library. std's transcendental float methods call it, and glibc releases
+disagree on their last bits (2.43 and 2.44 differ on `tanh` and `sinh`),
+which once made one commit build different `way_area` bits on two machines.
+Every transcendental goes through `geometry::math` over the pure-Rust libm
+crate, clippy's `disallowed-methods` bans the std methods in the library,
+and golden tests pin the projection table, inverse projection and ring area
+bits.
+
 Anything that fails this test does not belong in the archive. It belongs in
 `.brokkr/sidecar.db`, which exists for exactly that class of data.
 

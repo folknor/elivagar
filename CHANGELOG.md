@@ -4,6 +4,12 @@
 
 ### Output changes
 
+- Output no longer depends on the host C library. Projection, inverse
+  projection and ring area call a pure-Rust libm, and brotli costs use
+  its portable floats. Two hosts on different glibc releases built
+  different `way_area` bits from one commit. `way_area` values move in
+  their last digits, some `water_polygons` regroup, and a few POI label
+  points move. Resume checkpoints from older builds are refused.
 - `streets` and `street_polygons` order by Shortbread z-order (`layer`,
   bridge, tunnel, then class); features of different z-order no longer
   merge.

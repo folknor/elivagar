@@ -59,6 +59,9 @@ io_other_error = "deny"
 # HashMap/HashSet seed RandomState per process, so iterating one can reorder
 # output between runs of the same binary on the same input.
 disallowed_types = "deny"
+# Host independence: float methods that call the host C library are listed
+# in clippy.toml; glibc releases disagree on their last bits.
+disallowed_methods = "deny"
 
 [profile.release]
 strip = true

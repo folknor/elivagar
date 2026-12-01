@@ -4,6 +4,10 @@
 //! [PMTiles v3](https://github.com/protomaps/PMTiles) archives with the
 //! [Shortbread](https://shortbread-tiles.org/) schema (26 layers).
 //!
+//! Output depends on the source alone, not on the host C library: every
+//! transcendental goes through `geometry::math`. Test code may use std's
+//! host-libm methods to build fixtures and reference values.
+//!
 //! # Usage
 //!
 //! The primary entry point is [`run()`], which takes a [`TilegenConfig`] and
@@ -64,6 +68,9 @@
 //!   codec used by `mvt` and the feature-gated `mlt` encoder.
 //! - [`inspect`], [`verify`], [`diag`] and [`svg`] expose archive inspection,
 //!   validation, tile diagnostics and previews.
+
+// Fixture shapes and reference formulas in tests may use host libm.
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
 
 extern crate alloc;
 
