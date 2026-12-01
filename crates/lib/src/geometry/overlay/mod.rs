@@ -7,7 +7,8 @@
 //!
 //! Portions of this module are derived from i_overlay and its helper crates,
 //! copyright Nail Sharipov and licensed under MIT OR Apache-2.0. The pristine
-//! reference source is i_overlay 9.2.0 in the Cargo registry.
+//! reference source is the Cargo registry copy of i_overlay at the version
+//! `Cargo.lock` resolves.
 //!
 //! The ocean emission path runs on this engine and its output is cached in
 //! the durable world-ocean artifact. A change that alters result bits must

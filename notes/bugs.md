@@ -121,7 +121,7 @@ ties and incidence changes).
 ## Three ocean-changing rect-clip landings have had no visual check
 
 The human visual check is one of the two standing ocean gates (AGENTS.md
-"Oracle discipline"), and none of the three rect-clip landings that bumped
+"Oracles"), and none of the three rect-clip landings that bumped
 OCEAN_POLICY_VERSION has had it: 868d534 (v12, hole ownership deferred to
 the boolean), 4f4a038 (v13, per-pass snap certificate) and 7514b47 (v14,
 one-sided sweep base). Each rebuilt the world artifact and rotated the

@@ -33,7 +33,8 @@ def main():
     for layer in LAYERS:
         out = qa / f"oracle-{layer}-{suffix}.txt"
         with out.open("w") as f:
-            subprocess.run(["node", "scripts/validate/earcut-oracle.mjs",
+            # The brokkr program runs the oracle under the global lock.
+            subprocess.run(["brokkr", "run", "earcut-oracle",
                             pmtiles, layer, "0.01"], stdout=f, check=True)
         rows, clean = parse(out)
         status = "clean" if clean else "DEVIANT"
