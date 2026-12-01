@@ -53,6 +53,10 @@
 
 ### Other
 
+- A streaming `PmtilesWriter` that fails to read back earlier output
+  while verifying a dedup candidate now returns the error from
+  `add_tile`, `add_tile_id` or `add_run` instead of storing the payload
+  again as if it were new.
 - Sort chunk spills sort on helper threads, at most one fewer than
   `--threads` per phase, and uncompressed chunks are also written from
   them; chunk bytes are unchanged. Denmark phase12

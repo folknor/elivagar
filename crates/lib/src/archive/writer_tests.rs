@@ -1271,6 +1271,46 @@ fn dedup_checks_payload_bytes_before_reusing_an_offset() {
 }
 
 #[test]
+fn a_failed_dedup_read_back_is_an_error_not_a_miss() {
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let path = dir.path().join("truncated.pmtiles");
+    let config = PmtilesConfig::new(
+        0,
+        2,
+        LonLatBbox {
+            west: -180.0,
+            south: -85.0,
+            east: 180.0,
+            north: 85.0,
+        },
+        MapCenter {
+            lon: 0.0,
+            lat: 0.0,
+            zoom: 1,
+        },
+    )
+    .expect("valid archive config");
+    let mut writer = PmtilesWriter::new_streaming(config, &path).expect("create writer");
+    let data = b"flushed-payload";
+    assert!(writer.add_tile(0, 0, 0, data).expect("store payload"));
+    writer.blob.sink.flush().expect("flush payload");
+
+    // Cut the last stored byte from under the writer, so verifying the
+    // indexed candidate reads past the end of the file.
+    let BlobSink::File { writer: file, .. } = &writer.blob.sink else {
+        panic!("streaming writer has a file sink");
+    };
+    let truncated = INIT_SECTION + writer.blob.data_length - 1;
+    file.get_ref().set_len(truncated).expect("truncate output");
+
+    let error = writer
+        .add_run(TileId::at(1, 0, 0), 2, data)
+        .expect_err("a failed read-back must not fall through to a store");
+    assert_eq!(error.kind(), io::ErrorKind::UnexpectedEof);
+    assert_eq!(writer.unique_tile_count(), 1);
+}
+
+#[test]
 fn test_dedup_bucket_collision() {
     let config = PmtilesConfig::new(
         0,

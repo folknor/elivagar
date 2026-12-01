@@ -320,7 +320,7 @@ impl DedupIndex {
                     stats.reject_len_mismatch += 1;
                 } else if candidate_fingerprint != fingerprint {
                     stats.reject_fp_mismatch += 1;
-                } else if blob.matches(offset, data) {
+                } else if blob.matches(offset, data)? {
                     return Ok((key, Some(offset)));
                 }
             }
@@ -800,20 +800,26 @@ struct TileBlob {
 }
 
 impl TileBlob {
-    fn matches(&self, offset: u64, data: &[u8]) -> bool {
+    /// Whether the stored payload at `offset` is exactly `data`.
+    ///
+    /// A candidate outside the stored data, or bytes that differ, is a miss.
+    /// A failed read of already-flushed output is an error, never a miss: a
+    /// swallowed read fault would store the payload again and silently move
+    /// placement away from what successful I/O produces.
+    fn matches(&self, offset: u64, data: &[u8]) -> io::Result<bool> {
         let length = data.len() as u64;
         if offset > self.data_length || length > self.data_length - offset {
-            return false;
+            return Ok(false);
         }
         let offset = INIT_SECTION + offset;
 
         match &self.sink {
-            BlobSink::Memory(cursor) => usize::try_from(offset).is_ok_and(|start| {
+            BlobSink::Memory(cursor) => Ok(usize::try_from(offset).is_ok_and(|start| {
                 cursor
                     .get_ref()
                     .get(start..)
                     .is_some_and(|bytes| bytes.starts_with(data))
-            }),
+            })),
             BlobSink::File { writer, .. } => {
                 // During tile insertion the write buffer holds the tail of the
                 // archive. Check it in place and read any earlier bytes without
@@ -821,30 +827,38 @@ impl TileBlob {
                 let buffered = writer.buffer();
                 let buffered_offset = INIT_SECTION + self.data_length - buffered.len() as u64;
                 if offset >= buffered_offset {
-                    let start = usize::try_from(offset - buffered_offset)
-                        .expect("offset is within the write buffer");
-                    return buffered[start..].starts_with(data);
+                    // Within the write buffer, so it fits `usize`.
+                    let start =
+                        usize::try_from(offset - buffered_offset).map_err(io::Error::other)?;
+                    return Ok(buffered[start..].starts_with(data));
                 }
 
+                // At most `data.len()`, so it fits `usize`.
                 let disk_len = usize::try_from(length.min(buffered_offset - offset))
-                    .expect("disk portion fits within the input slice");
-                buffered.starts_with(&data[disk_len..])
-                    && file_bytes_match(writer.get_ref(), offset, &data[..disk_len])
+                    .map_err(io::Error::other)?;
+                if !buffered.starts_with(&data[disk_len..]) {
+                    return Ok(false);
+                }
+                file_bytes_match(writer.get_ref(), offset, &data[..disk_len])
             }
         }
     }
 }
 
-fn file_bytes_match(file: &File, mut offset: u64, data: &[u8]) -> bool {
+/// Compare `data` against flushed output at `offset`. The range lies wholly
+/// below the write buffer, so every byte was written; a read error,
+/// `UnexpectedEof` included, is a fault and propagates.
+fn file_bytes_match(file: &File, mut offset: u64, data: &[u8]) -> io::Result<bool> {
     let mut buffer = [0; 4096];
     for chunk in data.chunks(buffer.len()) {
         let bytes = &mut buffer[..chunk.len()];
-        if file.read_exact_at(bytes, offset).is_err() || &*bytes != chunk {
-            return false;
+        file.read_exact_at(bytes, offset)?;
+        if &*bytes != chunk {
+            return Ok(false);
         }
         offset += chunk.len() as u64;
     }
-    true
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------
@@ -1054,7 +1068,8 @@ impl PmtilesWriter {
     ///
     /// # Errors
     /// Returns `io::Error` if the coordinates are invalid, the tile ID is not
-    /// increasing, the payload is too large, or a streaming file write fails.
+    /// increasing, the payload is too large, a streaming file write fails, or
+    /// a streaming read-back that verifies a dedup candidate fails.
     #[hotpath::measure]
     pub fn add_tile(&mut self, z: u8, x: u32, y: u32, data: &[u8]) -> io::Result<bool> {
         let tile_id = TileId::from_coord(z, x, y)?;
@@ -1095,10 +1110,24 @@ impl PmtilesWriter {
     /// preserves intra-run sharing even after the global dedup insertion cap.
     /// Tile IDs in this run and all previous calls must be strictly increasing.
     ///
+    /// Every call hashes, probes and byte-verifies its payload, even when the
+    /// caller copies the same ocean artifact blob again. Carrying the source
+    /// blob identity in and mapping it to its output offset was weighed on
+    /// 2026-12-02 and refused: below the cap it changes no byte and only saves
+    /// writer CPU, and the writer is off the critical path (planet writer tail
+    /// 0.13 s of a 113 s assemble, reference/performance.md "The ordered
+    /// writer is off the critical path"); past the cap its byte saving is an
+    /// unmeasured subset of the whole cap cost (777 MB, 1.2 percent of planet
+    /// in 2026-08), while a map over the world artifact holds about 9M
+    /// entries. Reopen on a measured byte count of cap-missed repeat artifact
+    /// copies, summed once per coalesced copy, or a writer on the critical
+    /// path.
+    ///
     /// # Errors
     /// Returns `io::Error` for a zero run, a run reaching past the last
     /// addressable tile id, a non-increasing tile ID, a payload that is too
-    /// large, or a streaming write failure.
+    /// large, a streaming write failure, or a failed streaming read-back that
+    /// verifies a dedup candidate.
     #[hotpath::measure]
     pub fn add_run(&mut self, tile_id: TileId, run_length: u32, data: &[u8]) -> io::Result<bool> {
         self.directory.check()?;

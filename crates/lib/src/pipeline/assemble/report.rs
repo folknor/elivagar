@@ -34,6 +34,9 @@ impl RunCopy {
 /// leave the archive bytes depending on where the split target put piece
 /// edges. The maximal form is unique for a given address-to-blob mapping,
 /// which is what keeps a split archive byte-identical to the unsplit one.
+/// Non-contiguous repeats of one blob still reach the writer as separate
+/// copies and are matched by content, not by `blob`; why the writer does
+/// not key them by source identity is recorded at `PmtilesWriter::add_run`.
 /// Zoom edges stay because the per-zoom tally attributes a run to its
 /// first tile's zoom; a whole zoom fits `u32` addresses, so a merged run
 /// cannot overflow its length.
