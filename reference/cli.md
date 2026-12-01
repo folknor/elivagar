@@ -352,10 +352,21 @@ are active. In raw mode the node workers, `(T / 2).clamp(2, 12)` of them,
 finish before way producers start. The serial sort writer's record buffer stays empty on
 both paths.
 
+A spill stays on the producer that tripped it, which sorts and writes it
+with helper threads borrowed for that spill. Each coalescer lends at most
+`T - 1` helpers across its concurrent spills and a spill never waits for
+one, so a spill that finds none free runs on its producer alone. Chunk
+bytes do not depend on how many helpers a spill got.
+
 Actual memory also includes vector capacity beyond length, producer-side
-buffers, equal-key sort scratch, and per-write partition metadata. Each writer
-uses a 1 MiB file buffer. `--compress-sort-chunks` adds up to 1 MiB of
-serialization staging plus codec buffers per write.
+buffers, equal-key sort scratch per lane, and per-write partition metadata.
+A spill on more than one lane holds a second record-descriptor vector (24
+bytes per record) while it splits records between lanes, plus per-lane
+count tables, and stages its encoded section directories before writing
+them. Each writing lane uses a 1 MiB file buffer; a larger payload is
+written straight from the spill buffer. `--compress-sort-chunks` adds up to 1 MiB of
+serialization staging plus codec buffers per write, and its chunks are
+serialized by one lane after the parallel sort.
 
 Sizes accept `256M`, `1G`, or raw bytes. Values whose scaled size overflows
 the platform byte-size integer are rejected.

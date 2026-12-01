@@ -936,6 +936,7 @@ fn process_ocean(
     data_bounds: &MercBbox,
     band: &OceanBand,
     sort_writer: &mut sort::SortWriter<FeatureOrder>,
+    spill_lanes: usize,
 ) -> Result<Option<OceanReport>, PipelineError> {
     // Only the artifact-served run leaves tiles to someone else.
     let producer_band = matches!(ocean, ResolvedOcean::Artifact { .. }).then_some(band);
@@ -967,6 +968,7 @@ fn process_ocean(
             producer_band,
             plan.pass_hashes(source_key, pass)
                 .map_err(PipelineError::internal)?,
+            spill_lanes,
         )?;
     }
 
@@ -1067,7 +1069,7 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
         // including when there are no ocean inputs.
         let span = start.phase_span(Phase::Ocean, &emit_marker);
         emit_allocator_boundary("ocean_start");
-        let report = process_ocean(ocean, window, &pbf.bounds, &band, writer)?;
+        let report = process_ocean(ocean, window, &pbf.bounds, &band, writer, resources.threads)?;
         drop(span);
         emit_allocator_boundary("ocean_end");
         crate::ocean::emit_ocean_counters();

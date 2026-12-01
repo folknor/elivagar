@@ -729,6 +729,182 @@ pub(super) fn write_partitioned_payload_chunk(
     )
 }
 
+/// `write_partitioned_payload_chunk` for presorted records on `lanes` lanes.
+/// Plain chunks write the data region positionally from every lane and are
+/// byte-identical to the serial writer's; compressed chunks keep the serial
+/// streaming writer, whose frame sizes are only known once encoded.
+pub(super) fn write_partitioned_payload_chunk_lanes(
+    records: &[PayloadRef],
+    payload: &[u8],
+    tmp_dir: &Path,
+    chunk_no: usize,
+    compression: ChunkCompression,
+    order: u8,
+    lanes: usize,
+) -> io::Result<PathBuf> {
+    let source = PayloadSource(records, payload);
+    if lanes <= 1 || compression != ChunkCompression::None {
+        return write_partitioned_records(&source, tmp_dir, chunk_no, compression, order);
+    }
+    let ranges = partition_ranges_by_key(records.len(), |index| records[index].key);
+    let path = if ranges.len() == 1 {
+        chunk_path(tmp_dir, chunk_no, ranges[0].partition)
+    } else {
+        multi_chunk_path(tmp_dir, chunk_no)
+    };
+    write_plain_records_lanes(&source, &ranges, &path, order, lanes)?;
+    Ok(path)
+}
+
+/// The plain layout of `write_records`, planned up front: plain section data
+/// is the records back to back in input order, so every offset follows from
+/// record sizes alone. The file is sized exactly, each lane writes one
+/// contiguous span of the data region, and the caller writes the header,
+/// section table and directories once every lane has reached its span end.
+fn write_plain_records_lanes(
+    source: &PayloadSource<'_>,
+    ranges: &[PartitionRange],
+    path: &Path,
+    order: u8,
+    lanes: usize,
+) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+
+    let _wait = wait_span(&WAIT.sort_chunk_write);
+    chunk_u32(source.len(), "record count")?;
+    for index in 0..source.len() {
+        let (key, data) = source.record(index);
+        let tile = key.tile();
+        if !tile.is_profile() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("sort chunk key for tile {tile} lies beyond the profile"),
+            ));
+        }
+        chunk_u32(data.len(), "payload length")?;
+    }
+    let section_count = chunk_u32(ranges.len(), "section count")?;
+    let data_start = SECTION_TABLE_START + (ranges.len() * SECTION_ENTRY_LEN) as u64;
+    let mut position = data_start;
+    let mut sections = Vec::with_capacity(ranges.len());
+    let mut directories = Vec::with_capacity(ranges.len());
+    for &range in ranges {
+        let runs = bucket_runs(source, range, BucketGeometry::of(range.partition));
+        let data_offset = position;
+        let mut entries = Vec::with_capacity(runs.len());
+        for run in &runs {
+            entries.push(DirectoryEntry {
+                bucket: run.bucket,
+                records: chunk_u32(run.end - run.start, "bucket record count")?,
+                raw_bytes: run.raw_bytes,
+                offset: position,
+                skip_records: 0,
+                skip_bytes: 0,
+            });
+            position += run.raw_bytes;
+        }
+        sections.push(SectionEntry {
+            partition: range.partition,
+            records: chunk_u32(range.end - range.start, "section record count")?,
+            raw_bytes: runs.iter().map(|run| run.raw_bytes).sum(),
+            data_offset,
+            data_end: position,
+            directory_offset: 0,
+            directory_count: chunk_u32(entries.len(), "directory entry count")?,
+        });
+        directories.push(entries);
+    }
+    let data_end = position;
+    let mut tail = Vec::new();
+    for (section, entries) in sections.iter_mut().zip(&directories) {
+        section.directory_offset = position;
+        for entry in entries {
+            tail.extend_from_slice(&entry.encode()?);
+            position += DIRECTORY_ENTRY_LEN as u64;
+        }
+    }
+    let mut head = Vec::with_capacity(16 + sections.len() * SECTION_ENTRY_LEN);
+    head.extend_from_slice(&chunk_magic(ChunkCompression::None, order));
+    head.extend_from_slice(&section_count.to_le_bytes());
+    for section in &sections {
+        head.extend_from_slice(&section.encode()?);
+    }
+
+    let file = File::create(path)?;
+    file.set_len(position)?;
+    write_data_lanes(&file, source, data_start, data_end, lanes)?;
+    file.write_all_at(&head, 0)?;
+    file.write_all_at(&tail, data_end)
+}
+
+/// Write the data region `data_start..data_end` from `lanes` lanes, each a
+/// contiguous span of records of about equal bytes, and check that every
+/// lane ended exactly where the plan put its span's end. A lane stages at
+/// most `LANE_BUFFER` bytes; a record that would not fit is preceded by a
+/// flush, and a payload larger than the buffer is written straight from the
+/// arena.
+fn write_data_lanes(
+    file: &File,
+    source: &PayloadSource<'_>,
+    data_start: u64,
+    data_end: u64,
+    lanes: usize,
+) -> io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    const LANE_BUFFER: usize = 1 << 20;
+
+    let total = data_end - data_start;
+    let mut spans = Vec::with_capacity(lanes);
+    let (mut start, mut start_at, mut written) = (0usize, data_start, 0u64);
+    for index in 0..source.len() {
+        written += RECORD_HEADER_LEN + source.record(index).1.len() as u64;
+        let lane = spans.len() as u64 + 1;
+        if lane < lanes as u64 && written * lanes as u64 >= total * lane {
+            spans.push((start, index + 1, start_at, data_start + written));
+            start = index + 1;
+            start_at = data_start + written;
+        }
+    }
+    spans.push((start, source.len(), start_at, data_end));
+
+    super::lanes::run_lanes(spans.len(), |lane| {
+        let (first, end, mut at, span_end) = spans[lane];
+        let mut buf = Vec::with_capacity(LANE_BUFFER);
+        for index in first..end {
+            let (key, data) = source.record(index);
+            // `RECORD_HEADER_LEN`: the u64 key and the u32 length.
+            let record_len = size_of::<u64>() + size_of::<u32>() + data.len();
+            if buf.len() + record_len > LANE_BUFFER && !buf.is_empty() {
+                file.write_all_at(&buf, at)?;
+                at += buf.len() as u64;
+                buf.clear();
+            }
+            buf.extend_from_slice(&key.raw().to_le_bytes());
+            buf.extend_from_slice(&chunk_u32(data.len(), "payload length")?.to_le_bytes());
+            if record_len > LANE_BUFFER {
+                file.write_all_at(&buf, at)?;
+                at += buf.len() as u64;
+                buf.clear();
+                file.write_all_at(data, at)?;
+                at += data.len() as u64;
+            } else {
+                buf.extend_from_slice(data);
+            }
+        }
+        file.write_all_at(&buf, at)?;
+        at += buf.len() as u64;
+        if at == span_end {
+            Ok(())
+        } else {
+            Err(io::Error::other(format!(
+                "sort chunk lane ended at byte {at}, planned {span_end}"
+            )))
+        }
+    })
+    .into_iter()
+    .collect::<io::Result<()>>()
+}
+
 pub(super) fn write_payload_chunk_records_presorted(
     records: &[PayloadRef],
     payload: &[u8],

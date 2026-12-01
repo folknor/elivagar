@@ -53,6 +53,11 @@
 
 ### Other
 
+- Sort chunk spills sort on helper threads, at most one fewer than
+  `--threads` per phase, and uncompressed chunks are also written from
+  them; chunk bytes are unchanged. Denmark phase12
+  drops by about a third. `sort::SpillCoalescer::with_write_lanes` sets
+  the lane count for library callers; `new` keeps one lane.
 - SIGTERM and SIGINT exit 128 plus the signal, after writing any
   profiling report.
 - Provenance records `build.elivagar.source_xxh3_128`.

@@ -15,8 +15,9 @@
 //! (c130906, cell 064303a5) held 31 to 31.6 of 32 cores through the whole
 //! read, its 6.0 s of summed `read_decoded_send` notwithstanding, so pooling
 //! could only remove per-block hand-off overhead, which no profile prices.
-//! What idles after the read is single-producer sort chunk writing, which
-//! is the spill design's, not the block scheduler's. Decoded blocks waiting
+//! What idled after the read was single-producer sort chunk writing, which
+//! was the spill design's, not the block scheduler's; spills now sort and
+//! write on helper lanes (`sort/lanes.rs`). Decoded blocks waiting
 //! outside way admission are bounded by the channel caps (about 1 GB at
 //! planet block sizes, against a 7.9 GB anon peak for the planet run, cell 0d9cea4e). A profile with
 //! idle cores during the read, or decoded retention that costs peak memory
@@ -532,10 +533,10 @@ pub(super) fn phase_read_and_process(
     // the drain writer and spill coalescer for concurrent, collision-free
     // writes; the coalescer outlives node workers, way tasks and the
     // relation tail, so it is finished only after all three.
-    let spill = Arc::new(SpillCoalescer::<FeatureOrder>::new(
-        sort_writer.chunk_sink(),
-        sort_chunk_budget,
-    ));
+    let spill = Arc::new(
+        SpillCoalescer::<FeatureOrder>::new(sort_writer.chunk_sink(), sort_chunk_budget)
+            .with_write_lanes(resources.threads),
+    );
     let missing_ref_stats = Arc::new(MissingRefStatsAtomic::default());
     let way_counters = Arc::new(WayCounters::default());
 

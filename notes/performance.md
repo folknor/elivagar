@@ -129,29 +129,18 @@ Mixed-labelled block before the tail walks it again. The fix is here: move
 to a pbfhogg release carrying `element_kinds` and replace the walk, after
 checking the release for other behaviour changes the pipeline relies on.
 
-## PERF-009 - Producers double as spill workers
+## PERF-009 - Planet spills on helper lanes are unmeasured
 
-The serialized arena copy in `SpillCoalescer::append` (`sort/write.rs`)
-stays: page ownership transfer was built, measured slower on denmark
-(6999 ms, run 66e188db, against 6829 and 6866 ms for the copying parent,
-486a0e14 and b6b95219; phase12 3876 to 4003 ms; anon after phase12 1.16
-to 1.78 GB) and reverted; the numbers live at `append`. What remains is
-that the producer whose append crosses the budget still sorts and writes
-the whole chunk before returning (about 0.5 s per 1 GiB chunk on denmark,
-4 chunks, 2.13 s summed, hotpath 41e7b42a). A way task sends
-its result and admission ticket only after its last flush returns, so a
-spill can delay admission as well as occupy a Rayon lane. The candidate
-is a dedicated spill writer with an explicit cap on detached runs and a
-`finish` barrier that waits for queued and active writes; it trades the
-stall for writer CPU competing with the same cores and a different memory
-bound. Measure the stall it removes (phase12 wall, way admission waits)
-before landing it. The process samples show where it lands in wall time:
-denmark locations (064303a5) runs phase12 from 0.07 to 2.19 s, the read
-at 31 of 32 cores until about 1.15 s, then about one core while some
-1.35 GB is written, around a 0.1 s relation tail. That shape is
-consistent with one producer's final spill plus the coalescer's
-residual write at `finish`, with nothing else runnable; raw denmark
-(a1dc6b7d) shows the same tail.
+Spills now sort and write on their producer plus free helper lanes
+(`sort/lanes.rs`, reference/performance.md "Spill lanes"); the dedicated
+writer thread is refused there. Denmark gained 0.75 s of phase12 because
+its spills all land after the read. Planet's 290 spills (116 s of summed
+`sort_chunk_write`, cell 0d9cea4e) mostly land mid-read on saturated
+cores, where lanes add the scatter pass and compete with the read, and a
+way task still holds its admission ticket through a spill it trips. A
+planet locations run at HEAD prices both; if mid-read lanes cost more than
+they save, the fix is a lane cap that depends on whether the read is still
+running, not a writer thread.
 
 ---
 

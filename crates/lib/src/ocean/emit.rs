@@ -319,19 +319,29 @@ pub(crate) fn process_ocean_shapefile(
         .and_then(|zooms| OceanPass::for_zoom(min_zoom).emission(zooms))
         .filter(|window| window.zooms().last() == max_zoom)
         .expect("test window lies inside one ocean pass");
-    process_ocean_shapefile_inner(path, data_bounds, window, sort_writer, band, false, None)
+    process_ocean_shapefile_inner(path, data_bounds, window, sort_writer, band, false, None, 1)
         .map(|(count, _)| count)
 }
 
 /// Process a shapefile and return hashes of the source buffers used.
+/// `spill_lanes` is the run's thread count, as for every lane-sized spill.
 pub(crate) fn process_ocean_shapefile_with_hashes(
     path: &std::path::Path,
     data_bounds: &MercBbox,
     window: PassWindow,
     sort_writer: &mut SortWriter<FeatureOrder>,
+    spill_lanes: usize,
 ) -> Result<(u64, OceanShapefileHashes), PipelineError> {
-    let (count, hashes) =
-        process_ocean_shapefile_inner(path, data_bounds, window, sort_writer, None, true, None)?;
+    let (count, hashes) = process_ocean_shapefile_inner(
+        path,
+        data_bounds,
+        window,
+        sort_writer,
+        None,
+        true,
+        None,
+        spill_lanes,
+    )?;
     let hashes = hashes.ok_or_else(|| {
         PipelineError::failed("ocean shapefile processing did not capture source hashes")
     })?;
@@ -350,6 +360,7 @@ pub(crate) fn process_ocean_shapefile_checked(
     sort_writer: &mut SortWriter<FeatureOrder>,
     band: Option<&OceanBand>,
     expected_hashes: OceanShapefileHashes,
+    spill_lanes: usize,
 ) -> Result<u64, PipelineError> {
     let (count, _) = process_ocean_shapefile_inner(
         path,
@@ -359,6 +370,7 @@ pub(crate) fn process_ocean_shapefile_checked(
         band,
         true,
         Some(expected_hashes),
+        spill_lanes,
     )?;
     Ok(count)
 }
@@ -371,7 +383,11 @@ pub(crate) fn process_ocean_shapefile_checked(
 /// stops at the window's last zoom, which cannot change a shallower zoom, and
 /// the sink drops zooms shallower than its first. `band`,
 /// when an artifact serves the run, prunes the cells the artifact owns.
-#[allow(clippy::too_many_lines, clippy::unwrap_in_result)]
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::unwrap_in_result
+)]
 fn process_ocean_shapefile_inner(
     path: &std::path::Path,
     data_bounds: &MercBbox,
@@ -380,6 +396,7 @@ fn process_ocean_shapefile_inner(
     band: Option<&OceanBand>,
     capture_hashes: bool,
     expected_hashes: Option<OceanShapefileHashes>,
+    spill_lanes: usize,
 ) -> Result<(u64, Option<OceanShapefileHashes>), PipelineError> {
     if band.is_some_and(OceanBand::is_empty) {
         eprintln!("  Ocean band is empty; skipping shapefile geometry");
@@ -430,6 +447,7 @@ fn process_ocean_shapefile_inner(
                 band.map(|band| band.low),
                 sort_writer,
                 hashes,
+                spill_lanes,
             )
         },
         |grid, (shapefile, sort_writer)| {
@@ -443,6 +461,7 @@ fn process_ocean_shapefile_inner(
                 band.map(|band| band.high),
                 sort_writer,
                 hashes,
+                spill_lanes,
             )
         },
     )
@@ -459,6 +478,7 @@ fn process_pass<const G: u8>(
     pass_grid: Option<band::PassGrid<G>>,
     sort_writer: &mut SortWriter<FeatureOrder>,
     hashes: Option<OceanShapefileHashes>,
+    spill_lanes: usize,
 ) -> Result<(u64, Option<OceanShapefileHashes>), PipelineError> {
     let pass = window.pass();
     let shape_count = shapefile.records().len();
@@ -574,7 +594,8 @@ fn process_pass<const G: u8>(
     let spill = sort::SpillCoalescer::<FeatureOrder>::new(
         sort_writer.chunk_sink(),
         sort_writer.chunk_size_bytes(),
-    );
+    )
+    .with_write_lanes(spill_lanes);
     let chunk_size = sort_writer.chunk_size_bytes().min(OCEAN_CHUNK_SIZE_LIMIT);
     let flush_if_full = |acc: &mut OceanAcc| acc.flush_if_full(&spill, chunk_size);
 
@@ -1415,7 +1436,7 @@ mod tests {
                         crate::tiling::ZoomRange::new(min_zoom, max_zoom).expect("test window");
                     if let Some(window) = pass.emission(zooms) {
                         process_ocean_shapefile_inner(
-                            &shp_path, &bounds, window, writer, None, false, None,
+                            &shp_path, &bounds, window, writer, None, false, None, 1,
                         )
                         .unwrap();
                     }
@@ -1564,6 +1585,7 @@ mod tests {
             &mut sort_writer,
             None,
             wrong,
+            1,
         )
         .expect_err("mismatch");
         assert!(
@@ -1584,7 +1606,7 @@ mod tests {
             .emission(crate::tiling::ZoomRange::new(0, 0).unwrap())
             .unwrap();
         let (_, hashes) =
-            process_ocean_shapefile_with_hashes(&shp_path, &world(), window, &mut sort_writer)
+            process_ocean_shapefile_with_hashes(&shp_path, &world(), window, &mut sort_writer, 1)
                 .unwrap();
         assert_eq!(hashes.shp_xxh128, Xxh128::hash_file(&shp_path).unwrap().0);
         assert_eq!(

@@ -69,6 +69,7 @@ pub fn ocean_build(
             &world,
             window,
             &mut writer,
+            threads.get(),
         )?;
         pass_hashes.push(hashes);
     }

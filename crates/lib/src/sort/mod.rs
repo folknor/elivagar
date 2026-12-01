@@ -248,6 +248,7 @@ mod error;
 pub use error::{ChunkStoreError, ChunkStoreErrorKind};
 mod format;
 mod key;
+mod lanes;
 mod merge;
 mod order;
 pub(crate) use order::FeatureOrder;

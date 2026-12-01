@@ -1273,6 +1273,39 @@ and the rayon encode of 32 MiB raw batches are gone.
   against the parent archive finds no differing tile, unsplit and with the
   split target forced to 10^6 bytes.
 
+## Spill lanes (2026-12-01, bygg 32 threads, denmark locations)
+
+A coalescer spill stays on the producer that trips the sort budget but
+sorts and writes on helper OS threads borrowed for it (`sort/lanes.rs`):
+a sample sort scatters records into per-lane key ranges, and plain chunks
+are written positionally, one byte-balanced span per lane, byte-identical
+to the serial writer.
+
+Before: on denmark every phase12 spill landed after the read. Process
+samples of `064303a5` show the read at 31 of 32 cores until about 1.15 s,
+13 MB written by 1.2 s, then about one core for 0.4 s writing 0.87 GB, the
+0.1 s relation tail, and about one core writing 0.47 GB to the phase end.
+A hotpath at the parent (`461ae551`) puts the four chunk writes at 1.35 s,
+about half sort and half serialization (`sort_chunk_write` 662 ms).
+
+| run | wall, best of 3 | phase12 | `sort_chunk_write` | peak RSS |
+|---|---|---|---|---|
+| `064303a5` (parent code, clean) | 3856 ms | 2123 ms | 627 ms | 2.30 GB |
+| `c37e598c` (landing diff, dirty tree) | 3103 ms | 1375 ms | 370 ms | 2.36 GB |
+
+- The landing arm ran from the uncommitted diff, so brokkr stores it as
+  non-comparable; the 20 percent is far outside the variance the reading
+  rules allow for. The 60 MB peak RSS increase is not attributed by
+  allocation; the scatter's second descriptor vector (24 bytes per
+  record) is the largest new allocation.
+- A dedicated spill writer thread was weighed and refused: on denmark it
+  could overlap only the relation tail, the residual write at `finish`
+  stays serial, and on a CPU-saturated planet read it moves the same write
+  CPU to another thread while holding detached GiB buffers. The reasoning
+  is at the top of `sort/lanes.rs`.
+- Planet is not re-measured. Mid-read spills there run with as many
+  helpers as the coalescer has free, on cores the read already saturates.
+
 ## Ring role typing (2026-11-27, plantasjen, denmark locations)
 
 Three iterations per run. Timing and peak sampled RSS come from the fastest

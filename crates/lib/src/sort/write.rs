@@ -309,6 +309,35 @@ pub fn write_partitioned_payload_chunks<O: RecordOrder>(
     Ok(vec![path])
 }
 
+/// One coalescer spill, sorted and written on `lanes` lanes. One lane is
+/// `write_partitioned_payload_chunks`; more produce the same chunk bytes.
+#[hotpath::measure]
+fn write_spill<O: RecordOrder>(
+    buf: CoalesceBuf,
+    sink: &ChunkSink<O>,
+    lanes: usize,
+) -> io::Result<Vec<PathBuf>> {
+    let CoalesceBuf {
+        mut records,
+        payload,
+    } = buf;
+    if lanes <= 1 {
+        return write_partitioned_payload_chunks(&mut records, &payload, sink);
+    }
+    let records = super::lanes::sort_payload_records_lanes::<O>(records, &payload, lanes);
+    let id = sink.allocate_chunk_id();
+    let path = write_partitioned_payload_chunk_lanes(
+        &records,
+        &payload,
+        &sink.tmp_dir,
+        id,
+        sink.compression,
+        O::TAG,
+        lanes,
+    )?;
+    Ok(vec![path])
+}
+
 // ---------------------------------------------------------------------------
 // SpillCoalescer - merges many small producer flushes into big sorted chunks
 // ---------------------------------------------------------------------------
@@ -355,6 +384,10 @@ pub struct SpillCoalescer<O: RecordOrder = ByteOrder> {
     /// Fast discard hint for `append`; `failure` decides the verdict.
     failed: std::sync::atomic::AtomicBool,
     failure: std::sync::Mutex<SpillFailure>,
+    /// Most lanes one spill may run on, its producer included.
+    max_lanes: usize,
+    /// Helper threads not currently lent to a spill.
+    helpers: super::lanes::HelperSlots,
 }
 
 #[derive(Default)]
@@ -379,9 +412,14 @@ impl<O: RecordOrder> SpillCoalescer<O> {
     /// Actual memory also includes spare vector capacity, the producer
     /// buffers copied by `append`, and per-spill scratch. Sorting arena
     /// records uses a `(u64, PayloadRef)` vector sized by the largest
-    /// equal-key run. Each write uses a 1 MiB file buffer and partition
-    /// metadata. Compression adds at most 1 MiB of serialization staging
-    /// plus the codec's block buffers per write.
+    /// equal-key run, per lane. Each write uses a 1 MiB file buffer per lane
+    /// and partition metadata. A spill on more than one lane also holds a
+    /// second descriptor vector (`size_of::<PayloadRef>()` per record) while
+    /// it scatters records into lane ranges. Compression adds at most 1 MiB
+    /// of serialization staging plus the codec's block buffers per write.
+    ///
+    /// A new coalescer writes each spill on its producer alone; see
+    /// [`Self::with_write_lanes`].
     pub fn new(sink: ChunkSink<O>, budget: usize) -> Self {
         Self {
             buf: std::sync::Mutex::new(CoalesceBuf::default()),
@@ -390,7 +428,21 @@ impl<O: RecordOrder> SpillCoalescer<O> {
             paths: std::sync::Mutex::new(Vec::new()),
             failed: std::sync::atomic::AtomicBool::new(false),
             failure: std::sync::Mutex::new(SpillFailure::None),
+            max_lanes: 1,
+            helpers: super::lanes::HelperSlots::new(0),
         }
+    }
+
+    /// Let a spill sort and write on up to `lanes` threads: its producer
+    /// plus helper OS threads, `lanes - 1` of which this coalescer lends in
+    /// total across concurrent spills. A spill claims whatever helpers are
+    /// free and never waits for more, so with none free it runs on its
+    /// producer alone. Chunk bytes do not depend on the lane count.
+    #[must_use]
+    pub fn with_write_lanes(mut self, lanes: usize) -> Self {
+        self.max_lanes = lanes.max(1);
+        self.helpers = super::lanes::HelperSlots::new(self.max_lanes - 1);
+        self
     }
 
     fn lock_failure(&self) -> std::sync::MutexGuard<'_, SpillFailure> {
@@ -413,9 +465,12 @@ impl<O: RecordOrder> SpillCoalescer<O> {
 
     /// Bulk-append one producer sink. Record offsets are rebased onto the
     /// shared payload. If the append trips the budget, the full buffer is
-    /// swapped out and written as a sorted chunk outside the lock. Each
-    /// producer that trips the threshold can write concurrently with the
-    /// others. The shared store-owned sink keeps the files distinct.
+    /// swapped out and written as a sorted chunk outside the lock, by this
+    /// producer plus whatever helper lanes are free; handing it to a
+    /// dedicated writer thread instead was weighed and refused (see
+    /// `sort/lanes.rs`). Each producer that trips the threshold can write
+    /// concurrently with the others. The shared store-owned sink keeps the
+    /// files distinct.
     ///
     /// The copy under the lock is deliberate, measured against handing the
     /// producer vectors over by ownership (2026-11-29, denmark locations,
@@ -456,11 +511,17 @@ impl<O: RecordOrder> SpillCoalescer<O> {
         }
     }
 
-    fn write(&self, mut buf: CoalesceBuf) {
+    /// Sort and write one detached buffer on the calling producer plus any
+    /// helpers free right now. The claim outlives the lanes' thread scopes.
+    fn write(&self, buf: CoalesceBuf) {
         if buf.records.is_empty() {
             return;
         }
-        match write_partitioned_payload_chunks(&mut buf.records, &buf.payload, &self.sink) {
+        let want = super::lanes::lane_target(buf.records.len(), self.max_lanes);
+        let claim = self.helpers.claim(want - 1);
+        let result = write_spill(buf, &self.sink, 1 + claim.count());
+        drop(claim);
+        match result {
             Ok(paths) => self
                 .paths
                 .lock()
@@ -680,5 +741,69 @@ mod spill_tests {
         fs::create_dir_all(&chunks).expect("recreate chunk dir");
         spill.append(&record, b"abcd");
         assert!(spill.finish().is_err());
+    }
+
+    /// One spill of many partitions, with key ties, through `lanes` lanes.
+    #[allow(clippy::cast_possible_truncation)]
+    fn spill_bytes(compression: ChunkCompression, lanes: usize) -> Vec<u8> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let writer =
+            SortWriter::<FeatureOrder>::new(dir.path(), 1 << 20, compression).expect("writer");
+        let spill = SpillCoalescer::<FeatureOrder>::new(writer.chunk_sink(), usize::MAX)
+            .with_write_lanes(lanes);
+        let n = super::super::lanes::MIN_RECORDS_PER_LANE * 8 + 17;
+        let mut records = Vec::with_capacity(n);
+        let mut payload = Vec::new();
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        for i in 0..n {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            // A few hundred tiles across several z7 partitions, so most
+            // keys tie and sections and buckets are many.
+            let tile = crate::tiling::TileId::at(
+                14,
+                ((state % 2048) as u32 & !0x3f) | ((state >> 40) as u32 % 3),
+                ((state >> 11) % 512) as u32 & !0x3f,
+            );
+            let key = SortKey::new(tile, crate::shortbread::Layer::Ocean, (i % 2) as u16);
+            let offset = payload.len();
+            payload.extend_from_slice(&(state >> 23).to_le_bytes());
+            payload.extend(std::iter::repeat_n((i % 7) as u8, i % 9));
+            records.push(PayloadRef {
+                key,
+                offset,
+                len: payload.len() - offset,
+            });
+        }
+        // One record larger than a lane's staging buffer.
+        let offset = payload.len();
+        payload.extend(std::iter::repeat_n(0xa5u8, (1 << 20) + 300));
+        records.push(PayloadRef {
+            key: records[n / 2].key,
+            offset,
+            len: payload.len() - offset,
+        });
+        spill.append(&records, &payload);
+        let paths = spill.finish().expect("spill");
+        assert_eq!(paths.len(), 1);
+        fs::read(&paths[0]).expect("read chunk")
+    }
+
+    #[test]
+    fn lane_count_does_not_change_chunk_bytes() {
+        for compression in [
+            ChunkCompression::None,
+            ChunkCompression::Lz4,
+            ChunkCompression::Snappy,
+        ] {
+            let serial = spill_bytes(compression, 1);
+            for lanes in [2, 5, 8] {
+                assert!(
+                    spill_bytes(compression, lanes) == serial,
+                    "{compression:?} on {lanes} lanes"
+                );
+            }
+        }
     }
 }
