@@ -48,6 +48,14 @@ in `ocean/emit.rs` and was verified by hand once, by comparing a bygg and a
 plantasjen world artifact by xxh128. A small multi-threaded fixture built
 at two thread counts and compared byte for byte would pin it.
 
+## A spill write failing on its final flush is untested
+
+Filed by the spar orchestrator from the spill-lanes landing report. The
+spill path now sorts and writes on helper lanes (`sort/lanes.rs`). A write
+that fails on its final flush must surface the error from `finish` and
+publish no chunk; the spar partner asked for a test of it, and none was
+written because no fault-injection hook exists to drive a failing flush.
+
 ## Two notes documents describe phase12 shapes that no longer exist
 
 Filed by the spar accountant from the relation-plan and node-store scouts'

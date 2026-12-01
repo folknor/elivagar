@@ -21,8 +21,8 @@
 //!
 //! Zooms stay bare `u8` on purpose. A single `Zoom` type would have to pick
 //! one bound, and the code meets at least four: the archive's 31, the
-//! profile's 14, the ocean pass grids' 7 and 14, and the sort key's 48-bit id
-//! field (z23). The checks live where a zoom enters a domain: `TileId`
+//! profile's 14, the ocean pass grids' 7 and 14, and the sort key's 40-bit id
+//! field (z19). The checks live where a zoom enters a domain: `TileId`
 //! construction for the archive, `SortKey::new` and `run`'s validation for
 //! the profile. Per-zoom storage is likewise a plain `[T; ZOOM_COUNT]`: a
 //! wrapper indexed by `u8` would check nothing the array index does not.

@@ -481,7 +481,10 @@ impl<O: RecordOrder> SpillCoalescer<O> {
     /// and 6866 ms: phase12 3876 to 4003 ms, each 1 GiB chunk write 532 to
     /// 588 ms, anon after phase12 1.16 to 1.78 GB. Removing the copy did not
     /// shorten the phase, which is read and way bound; revisit only where
-    /// append contention demonstrably starves producers.
+    /// append contention demonstrably starves producers. Pages would also
+    /// pay if a tile-bucket store removed the spill sort and the merge, and
+    /// that store is refused too (see the note above `PartitionMergeReader`
+    /// in `sort/merge.rs`).
     pub fn append(&self, records: &[PayloadRef], payload: &[u8]) {
         if records.is_empty() {
             return;

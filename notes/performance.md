@@ -35,8 +35,7 @@ where they apply.
 ## PERF-007 - Locations-on-ways blocks are walked and decoded several times
 
 Blocked on pbfhogg (pbfhogg ticket 88, no release exposes the machinery).
-Medium value alone, more as the ingress to the shared emission-packet
-rewrite (PERF-011). Reported by the phase12-actors, node-way-resolution and
+Medium value. Reported by the phase12-actors, node-way-resolution and
 line-kernels hunters.
 
 Everything elivagar can do through pbfhogg 0.6.0's public API has landed:
@@ -138,117 +137,17 @@ its spills all land after the read. Planet's 290 spills (116 s of summed
 `sort_chunk_write`, cell 0d9cea4e) mostly land mid-read on saturated
 cores, where lanes add the scatter pass and compete with the read, and a
 way task still holds its admission ticket through a spill it trips. A
-planet locations run at HEAD prices both; if mid-read lanes cost more than
+planet locations run with lanes exists (`fea81ac9`, f117beb: wall 449 s,
+phase12 330 s, 299 spills, `sort_chunk_write` 116.8 s summed; see
+reference/performance.md "The sort seam at planet, and why it stays"), but
+it has no single-lane arm, so it prices neither. A lanes-off planet run at
+the same commit does; if mid-read lanes cost more than
 they save, the fix is a lane cap that depends on whether the read is still
 running, not a writer thread.
 
 ---
 
 # The sort seam
-
-## PERF-010 - Replace sorted runs and the k-way merge with a tile-bucket store
-
-Rewrite; the sort hunter's highest conviction. Related proposals from the
-emission and line-kernels hunters are PERF-011.
-
-Mechanism. Runs are ordered by packed key then the logical record order, written, and
-reconstructed in assemble by a per-partition heap merge that picks a winner
-per record and copies its payload into `RawBatch` (`sort/key.rs`,
-`sort/merge.rs`). The integer key compare is cheap; the cost is ordering
-across unrelated tiles, per-record heap maintenance, readback and
-decompression, and payload movement. The fixed z7 split defines 136,533
-possible partitions by geography while work follows record density.
-
-Redesign. Producers transfer owned pages to bucket owners (a paged spill
-coalescer alone measured slower, see the code comment at
-`SpillCoalescer::append`, so pages pay only if the bucket store also
-removes the sort and merge);
-records are distributed by zoom and tile-id prefix with radix or counting
-partitioning, no comparison sort before spill. Buckets stay resident while the
-shared budget allows; spill workers write substantial bucket blocks into a
-bounded number of extent files with an explicit directory. When all producers
-finish, a worker gathers a bucket, groups descriptors by tile, orders each
-tile's features and encodes directly; assembly receives complete tiles or
-borrowed tile views instead of a record iterator. Tile order comes from
-enumerating occupied buckets. Route by prefix, then subdivide dense buckets by
-recorded byte and record distributions; keep the directory sparse. Emission
-should hand over owned pages with `(tile_id, layer, rank, payload_handle)`
-descriptors; assembly should request complete tiles or bounded ranges with
-occupancy and size. The final PMTiles drain stays Hilbert-ordered including
-artifact-only ranges.
-
-Payoff. Removes the coalescer copy, cross-tile comparison sorting, the heap
-and the merge-to-batch copy; resident buckets also skip readback.
-
-Risks. Scatter cost and fragmented reads with poor page sizing; buckets
-outgrowing memory need recursive repartitioning and extra passes; a single
-enormous tile needs an explicit strategy; descriptors, payloads and encode
-scratch must share one budget. Tile bytes need not change if order inside
-each tile stays `(tile_id, layer, rank, logical record order)`. Tile
-completion needs evidence: PBF order is not tile order, relations and ocean
-arrive later, so encoding waits for all producers or an exact watermark. Resume
-semantics: consuming resident buckets while also persisting them removes
-readback but keeps writes; skipping the writes means a replay-backed checkpoint
-or another stated change to resume behaviour. The backlog lists the sort phase
-as a non-target because its own time is near zero; this entry is about the
-merge and copies that run inside assemble and phase12.
-
-## PERF-011 - Records are expanded per tile before spatial ownership is established
-
-Rewrite; the emission hunter's first priority and the sort hunter's
-highest-upside follow-up. Also the storage half of the line-kernels hunter's
-first priority.
-
-Mechanism. A record carries an 8-byte feature id, geometry type, command
-count, 4 bytes per command word and a full attribute set; the chunk adds an
-8-byte key and 4-byte length, so 25 + 4C + A bytes uncompressed (38 for an
-attribute-free point, 70 for a full-tile rectangle), plus a 24-byte
-`PayloadRef` in the producer arena. Attributes are encoded once per zoom but
-`append_feature_data_with_attrs` copies them into every fragment. Each payload
-then goes through the coalescer, disk, a merge-source buffer, the assembly
-slab and an owned geometry vector. The arena removes allocations, not
-replication. Not all geometry is redundant: distinct clipped fragments carry
-distinct coordinates.
-
-Redesign (emission hunter). Emission produces feature packets: source
-identity and layer presentations with paint rank, typed attributes with
-visibility thresholds, geometry stored once at the packet's spatial scope,
-polygon frontier fragments, line geometry, points, and symbolic full-fill
-subtrees (for ocean only, see PERF-031; OSM full fills measured negligible).
-Packets collect into spatial pages covering bounded tile
-subtrees; a page worker generates its tile fragments, orders compact
-descriptors, merges and encodes. Large pages split recursively; low zooms get
-separate ownership so continent-wide features cannot force one huge working
-set. Storage must be spatially colocated (packets carry the geometry and
-dictionaries their pages need; replication across page boundaries is fine,
-replication into every tile is the cost) rather than a global store with
-random fetches. For polygons, hand off an owned frontier cell with its exact
-base-grid fragment, pins and zoom policy, and continue the same descent in the
-page worker (`pyramid.rs` already exposes frontier splitting and
-`emit_shape_pyramid_cell` resumption), preserving clip ancestry; reclipping
-from source per partition risks different rounding and topology.
-
-Line-kernels hunter's version of the storage half: replace per-tile geometry
-payloads with compact associations backed by spatially bundled geometry,
-designed for sequential regional reads; short z14-only lines terminate
-directly as compact quantized spans rather than carrying a hierarchy.
-
-Sort hunter's version: retain a feature or canonical fragment plus coverage
-and let bucket workers generate tile records into tile-local storage, reusing
-exact pyramid continuation state; points today become separate records at
-every emitted zoom.
-
-Payoff. Removes attribute copying, geometry serialization, external sorting,
-intermediate compression and decompression, merge scheduling and repeated key
-construction at once.
-
-Risks. Page skew, cross-page replication, moving too much work into
-assembly; page size must follow geometry cost with bounded expansion. Input
-completion still gates final tiles. Geometry policy must survive the move
-(canonical grids, inherited fragments, simplification, pins, buffered
-clipping, fanout caps, ring-cap partitioning, antimeridian handling). The
-backlog parks items 20, 21 and 24 (tile-owned polygon output, OSM polygon
-feature planner, delaying multi-zoom fanout), which overlap this.
 
 ## PERF-012 - The partition merge itself, after the chunk directory landing
 
@@ -304,7 +203,13 @@ measured 11.3 s and 8.1 s assemble on back-to-back single runs (`cdce2757`,
 code, set the cell. Every merge source refills through a synchronous 256 KiB
 read; a `POSIX_FADV_WILLNEED` hint on each reader's extent was tried once and
 not kept, unmeasured against that noise. Needs a cache-controlled germany
-cell before any read-ahead design is judged.
+cell before any read-ahead design is judged. Planet assemble at f117beb
+(`fea81ac9`) ran about 25 of 32 cores (user plus system) for 118 s while
+reading 294 GB against 290 GB of merge bytes, with
+`assemble_reader_total` 561 s summed; the idle cores are not yet split
+between refill latency and ordered-slot waits. That split is also the
+reopen condition for the refused tile-bucket store (reference/performance.md
+"The sort seam at planet, and why it stays").
 
 ## PERF-047 - MLT runs compute the whole ocean because the artifact is MVT-only
 

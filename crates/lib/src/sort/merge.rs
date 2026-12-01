@@ -3,6 +3,15 @@ use super::*;
 // ---------------------------------------------------------------------------
 // PartitionMergeReader - k-way merge of sorted chunk files
 // ---------------------------------------------------------------------------
+//
+// Replacing sorted runs and this merge with tile-prefix buckets (counting
+// scatter at spill, per-bucket gather and per-tile ordering in assembly)
+// was weighed and refused on 2026-12-01 planet measurements: the sort data
+// is eight times RAM, so buckets still write and read back every byte, and
+// this layout already reads each chunk byte about once (294 GB of device
+// reads against 290 GB of merge bytes). Reopen only if refill stalls here
+// survive read-ahead on the current layout (reference/performance.md, "The
+// sort seam at planet, and why it stays").
 
 /// One merge input: its chunk reader and its current record, held in a
 /// buffer the source reuses for every record it reads.

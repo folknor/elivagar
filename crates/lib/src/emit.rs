@@ -284,6 +284,15 @@ impl MultipolygonEmitScratch {
 // Sort record push helper
 // ---------------------------------------------------------------------------
 
+/// One finished per-tile record per emitted tile, geometry clipped and
+/// attributes copied in. Deferring that expansion (spatial feature packets
+/// carrying geometry once per page, the pyramid descent resumed in an
+/// assembly-side page worker) was weighed and refused on 2026-12-01
+/// measurements: it moves the descent rather than removing it, and both
+/// phases spend their CPU in geometry, not in record serialization.
+/// Reopen only on a measured net byte saving at planet scale or a host
+/// whose scratch capacity or bandwidth is the limit (reference/performance.md,
+/// "The sort seam at planet, and why it stays").
 pub(crate) struct RecordSink {
     pub(crate) records: Vec<sort::PayloadRef>,
     pub(crate) payload: Vec<u8>,

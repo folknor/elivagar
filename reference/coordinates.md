@@ -19,7 +19,7 @@ pixel is 16 extent units.
 | Tile-local MVT coordinates | Signed integer x and y | Zoom-grid coordinates minus the selected tile origin. Buffered geometry may lie outside the usual 0 to 4096 tile square. |
 | Tile address | `(z, x, y)` | A zoom and a coordinate in that zoom's `2^z` by `2^z` tile matrix. |
 | Hilbert tile id | Unsigned integer | PMTiles ordering id derived from a tile address. It orders tiles along a Hilbert curve within each zoom and places zooms in consecutive ranges. |
-| Sort key | Unsigned 64-bit integer | A Hilbert tile id followed by the layer byte and paint-priority byte. |
+| Sort key | Unsigned 64-bit integer | A Hilbert tile id followed by the layer byte and a 16-bit paint rank. |
 | Sort partition id | Unsigned integer | An ordered bucket derived from the zoom and the high-order Hilbert id range. It groups sort records for storage and assembly; it is not a tile address. |
 | Vertex identity | Endpoint node id with exact E7 position, exact E7 position, or base-grid integer pair | Relation joins first use node ids checked against their E7 positions. Salvage, longitude lifting, parity network membership and source pin detection use exact E7. The polygon pyramid looks up pins by base cell. |
 
@@ -248,10 +248,11 @@ only decides which of those zooms are written.
 The sort key is:
 
 ```text
-(tile_id << 16) | (layer << 8) | paint_priority
+(tile_id << 24) | (layer << 16) | paint_rank
 ```
 
-The tile id field is 48 bits, so a key can be built only for a profile-domain
+The paint rank is 16 bits and the layer 8. The tile id field is 40 bits,
+which would drop the high bits of an id above z19, so a key can be built only for a profile-domain
 tile; anything beyond z14 is refused when the key is built and when it is
 partitioned, never clamped. The layer byte is a Shortbread layer id, typed as
 a layer when the key is built; a key read back from a sort chunk whose layer

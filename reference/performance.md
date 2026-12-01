@@ -1091,7 +1091,8 @@ geometry, and the merger defects it existed for are now gated in code.
 ## H8b hot-partition splitting (2026-07-26, landed on 69e829b)
 
 Assemble splits any sort partition whose source record bytes exceed twice
-`ELIVAGAR_ASSEMBLE_SPLIT_TARGET` (default 64 MiB) into contiguous tile-range
+`ELIVAGAR_ASSEMBLE_SPLIT_TARGET` (64 MiB default at this landing; the
+current default is in `resources.rs` and reference/cli.md) into contiguous tile-range
 pieces, boundaries at byte quantiles from a header-only pre-scan of the hot
 partition's sources, each piece an independent worker job and ordered-writer
 slot. Counters: `assemble_split_partitions`, `assemble_split_pieces`.
@@ -1303,8 +1304,54 @@ about half sort and half serialization (`sort_chunk_write` 662 ms).
   stays serial, and on a CPU-saturated planet read it moves the same write
   CPU to another thread while holding detached GiB buffers. The reasoning
   is at the top of `sort/lanes.rs`.
-- Planet is not re-measured. Mid-read spills there run with as many
-  helpers as the coalescer has free, on cores the read already saturates.
+- Mid-read spills on planet run with as many helpers as the coalescer has
+  free, on cores the read already saturates. The planet cell in the next
+  section is at this landing but has no lanes-off arm, so it does not
+  price the lanes against a single-lane spill.
+
+## The sort seam at planet, and why it stays (2026-12-01, bygg 32 threads)
+
+Clean single runs at f117beb, locations input, default tilegen block:
+hotpath `8b24406c` on denmark, timing `fea81ac9` on planet.
+
+| | denmark | planet |
+|---|---|---|
+| wall | 3.79 s (hotpath) | 449 s |
+| phase12 / assemble | 1586 / 446 ms | 330 / 118 s |
+| `sort_records` / `sort_record_bytes` | 16.0 M / 1.36 GB | 2.64 G / 258 GB |
+| `sort_merge_bytes`, chunks, max fan-in | 1.55 GB, 4, 3 | 290 GB, 299, 299 |
+| `sort_chunk_write` (summed) | 483 ms | 116.8 s |
+| `assemble_reader_total` (summed, 32 workers) | 1.41 s | 561 s |
+| peak RSS | 5.2 GB (hotpath) | 15.4 GB |
+
+- Denmark: `write_spill` is 4 calls, 624 ms caller-side including the
+  descriptor sort, against `process_way_into` 31.5 s and
+  `emit_polygon_feature` 22.3 s summed. The device wrote nothing; the
+  chunks never leave the page cache.
+- Planet phase12 runs at about 30 of 32 cores (`utime` samples) from 60 s
+  to its end, and `read_decoded_send` waits 2337 s summed: the read is
+  CPU-bound downstream. Spill writing is about 1.4 percent of its
+  core-seconds, a few percent with the sort and helper lanes counted.
+- Planet assemble runs at about 24 cores user plus 1 system while the
+  device reads 294 GB in the phase window against 290 GB of
+  `sort_merge_bytes`, and writes 66 GB against 67 GB of output: each
+  chunk byte is read about once, with no fragmentation over-fetch.
+
+Refused on these numbers, both in full and as a bucket store alone:
+replacing sorted runs and the k-way merge with tile-prefix buckets, and
+emitting spatial feature packets whose tiles are expanded in assembly.
+Planet's sort data is eight times RAM, so any store still writes and reads
+back essentially every byte, and today's layout already reads each byte
+once. A counting scatter removes cross-tile comparisons but keeps the
+scatter, the serialization and the write, and per-tile ordering still
+merges records from every spill. Packets move pyramid descent into
+assembly rather than removing it, and geometry, not record serialization,
+is where both phases spend CPU. Reopen the bucket store only if refill
+stalls in the merge survive read-ahead on the current layout; reopen
+packets only on a measured net byte saving at planet, or on a host whose
+scratch capacity or bandwidth is the limit. The unexplained idle cores in
+planet assemble are a refill-latency and ordered-slot question for the
+merge loop, not a storage-shape one.
 
 ## Ring role typing (2026-11-27, plantasjen, denmark locations)
 
