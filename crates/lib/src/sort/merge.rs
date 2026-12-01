@@ -12,6 +12,17 @@ use super::*;
 // reads against 290 GB of merge bytes). Reopen only if refill stalls here
 // survive read-ahead on the current layout (reference/performance.md, "The
 // sort seam at planet, and why it stays").
+//
+// The binary index heap stays. A loser tree, cached comparison prefixes,
+// winner-run draining and a direct single-source path were weighed against
+// planet numbers: of 1320 summed assemble reader-seconds, 954 are inside
+// synchronous file calls, so decode, validation, this heap and the slab copy
+// together share at most the other 366 (about 11 s per worker of a 110 s
+// phase). The heap already stops after two comparisons while the root keeps
+// winning, where a loser tree always replays log2 k, and a single source
+// costs no comparison at all. Reopen on an on-CPU profile showing
+// `sift_down` or `record_cmp` significant at planet (reference/performance.md,
+// "Where planet assemble waits").
 
 /// One merge input: its chunk reader and its current record, held in a
 /// buffer the source reuses for every record it reads.

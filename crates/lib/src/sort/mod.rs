@@ -36,13 +36,24 @@ use lz4_flex::frame::{FrameDecoder, FrameEncoder};
 // readers in one partition), which grows with dataset size and drives the
 // per-record heap-compare cost. Flushed by emit_sort_counters after the reader
 // is dropped. `sort_chunks` already reports the chunk count.
+//
+// `sort_merge_read_wait_ns` is the elapsed time, summed over every merge
+// reader, spent inside the synchronous file calls beneath the read buffers:
+// each reader's open, magic check and seek, and every underlying `read`
+// (buffer refills, compressed-prefix replay, frame headers). It counts kernel
+// work, page-cache copies, device stalls and descheduling inside those calls,
+// so it is an upper bound on refill stalls, not a measure of them, and it
+// says nothing about merge CPU: decode, validation, heap and slab copies all
+// run outside it.
 static SORT_MERGE_BYTES: AtomicU64 = AtomicU64::new(0);
 static SORT_MERGE_MAX_FANIN: AtomicU64 = AtomicU64::new(0);
+static SORT_MERGE_READ_WAIT_NS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn reset_sort_counters() {
     use std::sync::atomic::Ordering::Relaxed;
     SORT_MERGE_BYTES.store(0, Relaxed);
     SORT_MERGE_MAX_FANIN.store(0, Relaxed);
+    SORT_MERGE_READ_WAIT_NS.store(0, Relaxed);
 }
 
 /// Emit decompressed record bytes consumed by the merge and its maximum
@@ -56,6 +67,10 @@ pub fn emit_sort_counters() {
     }
     crate::telemetry::emit_counter_u64("sort_merge_bytes", bytes);
     crate::telemetry::emit_counter_u64("sort_merge_max_fanin", SORT_MERGE_MAX_FANIN.load(Relaxed));
+    crate::telemetry::emit_counter_u64(
+        "sort_merge_read_wait_ns",
+        SORT_MERGE_READ_WAIT_NS.load(Relaxed),
+    );
 }
 
 // ---------------------------------------------------------------------------

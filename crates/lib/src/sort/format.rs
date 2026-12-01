@@ -1276,7 +1276,37 @@ pub(crate) struct SortSourceSlice {
 
 /// The file, bounded to the reader's extent beneath its buffer, so a read
 /// never fetches a neighbour's bytes and small sections get small buffers.
-type BoundedInput = BufReader<io::Take<File>>;
+type BoundedInput = BufReader<io::Take<TimedFile>>;
+
+/// A merge reader's file, timing every synchronous call beneath the read
+/// buffer and flushing the total to `sort_merge_read_wait_ns` on drop (see
+/// the counter's doc in `sort/mod.rs` for what it does and does not mean).
+struct TimedFile {
+    file: File,
+    wait_ns: u64,
+}
+
+impl TimedFile {
+    fn charge(&mut self, started: std::time::Instant) {
+        let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.wait_ns = self.wait_ns.saturating_add(ns);
+    }
+}
+
+impl Read for TimedFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let started = std::time::Instant::now();
+        let result = self.file.read(buf);
+        self.charge(started);
+        result
+    }
+}
+
+impl Drop for TimedFile {
+    fn drop(&mut self) {
+        SORT_MERGE_READ_WAIT_NS.fetch_add(self.wait_ns, std::sync::atomic::Ordering::Relaxed);
+    }
+}
 
 enum FrameDecode {
     Lz4(FrameDecoder<io::Take<BoundedInput>>),
@@ -1351,9 +1381,12 @@ fn bounded_input(
     start: u64,
     end: u64,
 ) -> Result<BoundedInput, ChunkStoreError> {
+    let started = std::time::Instant::now();
     let mut file = File::open(path).map_err(ChunkStoreError::open)?;
     check_magic(&mut file, path, compression, order)?;
     file.seek(SeekFrom::Start(start))?;
+    let mut file = TimedFile { file, wait_ns: 0 };
+    file.charge(started);
     let extent = end - start;
     let capacity = usize::try_from(extent).map_or(READ_BUFFER_BYTES, |extent| {
         extent.clamp(1, READ_BUFFER_BYTES)

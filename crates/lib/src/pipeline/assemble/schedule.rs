@@ -58,9 +58,15 @@ fn record_layer(key: sort::SortKey) -> Result<Layer, PipelineError> {
 /// splits finely enough that no slot holds a large share of the run.
 const MAX_PIECES: u64 = 128;
 
-/// Choose piece cut points as bucket indices: byte quantiles snapped to
-/// bucket edges. A bucket is never split, so the fattest achievable piece is
-/// bounded by the fattest bucket. Returns `None` when there is nothing to cut.
+/// Choose piece cut points as bucket indices: each byte quantile snaps to
+/// the nearest eligible edge (ties to the lower). An eligible edge has
+/// record bytes on both sides, and of a run of edges with equal bytes
+/// before them only the lowest is eligible, so no piece is record-empty and
+/// an early light bucket can still be cut off a heavy final one. A bucket is
+/// never split, so the fattest achievable piece is bounded by the fattest
+/// bucket; balance is in decoded sort bytes only, and an artifact-only gap
+/// goes wholly to one side. Returns `None` when there is nothing to cut,
+/// which includes a single occupied bucket wherever it sits.
 fn choose_bucket_cuts(
     bucket_bytes: &[u64],
     target_bytes: u64,
@@ -71,24 +77,47 @@ fn choose_bucket_cuts(
     if total == 0 {
         return None;
     }
-    let pieces_wanted = total.div_ceil(target_bytes).clamp(2, max_pieces);
-    let mut cuts = vec![0usize];
+    // (edge, record bytes before it) for every eligible interior edge.
+    let mut edges: Vec<(usize, u64)> = Vec::new();
     let mut acc = 0u64;
-    let mut next_quantile = 1u64;
-    for (bucket, &bytes) in bucket_bytes.iter().enumerate() {
+    for (bucket, &bytes) in bucket_bytes.iter().enumerate().take(bucket_count - 1) {
         acc += bytes;
-        while next_quantile < pieces_wanted
-            && acc.saturating_mul(pieces_wanted) >= total.saturating_mul(next_quantile)
-        {
-            if bucket + 1 < bucket_count {
-                cuts.push(bucket + 1);
-            }
-            next_quantile += 1;
+        if acc > 0 && acc < total && edges.last().is_none_or(|&(_, before)| before != acc) {
+            edges.push((bucket + 1, acc));
         }
+    }
+    if edges.is_empty() {
+        return None;
+    }
+    let pieces_wanted = total.div_ceil(target_bytes).clamp(2, max_pieces);
+    // Quantile q sits at total * q / pieces_wanted; distances are compared
+    // scaled by pieces_wanted, exactly, in u128.
+    let scaled = |before: u64| u128::from(before) * u128::from(pieces_wanted);
+    let mut cuts = vec![0usize];
+    let mut lower = 0usize;
+    for quantile in 1..pieces_wanted {
+        let target = u128::from(total) * u128::from(quantile);
+        // The first eligible edge at or past the quantile; the nearest edge
+        // is it or its predecessor. Quantiles rise, so the search resumes.
+        while lower < edges.len() && scaled(edges[lower].1) < target {
+            lower += 1;
+        }
+        let pick = match (lower.checked_sub(1), edges.get(lower)) {
+            (Some(below), Some(&(_, above_bytes))) => {
+                if target - scaled(edges[below].1) <= scaled(above_bytes) - target {
+                    below
+                } else {
+                    lower
+                }
+            }
+            (Some(below), None) => below,
+            (None, _) => lower,
+        };
+        cuts.push(edges[pick].0);
     }
     cuts.dedup();
     cuts.push(bucket_count);
-    if cuts.len() < 3 { None } else { Some(cuts) }
+    Some(cuts)
 }
 
 /// Plan a hot partition's pieces from its sources' bucket directories alone:
@@ -133,6 +162,64 @@ fn plan_pieces<O: sort::RecordOrder>(
         });
     }
     Ok(Some(pieces))
+}
+
+type PiecePlan = Result<Option<Vec<SortPiece>>, sort::ChunkStoreError>;
+
+/// Plan every hot partition's pieces, keyed by union index. Planning opens
+/// and reads one bucket directory per source (hundreds per partition at
+/// planet), so it runs on up to the assemble worker count of scoped threads
+/// rather than serially before the workers start: done serially, it held
+/// planet assemble at one core for about six seconds. Every partition is
+/// planned independently of the others and every directory read opens its
+/// own file, so the plans equal the serial planner's; the caller takes the
+/// first error in union order.
+fn plan_hot_partitions(
+    union: &[UnionPartition<'_>],
+    compression: sort::ChunkCompression,
+    split_target: u64,
+    resources: &crate::resources::Resources,
+) -> std::collections::BTreeMap<usize, PiecePlan> {
+    let hot: Vec<(usize, &sort::SortPartition<FeatureOrder>)> = union
+        .iter()
+        .enumerate()
+        .filter_map(|(index, entry)| match entry {
+            UnionPartition::Sort(partition)
+                if partition.record_bytes() > split_target.saturating_mul(2) =>
+            {
+                Some((index, *partition))
+            }
+            _ => None,
+        })
+        .collect();
+    if hot.is_empty() {
+        return std::collections::BTreeMap::new();
+    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let threads = resources.assemble_workers(hot.len());
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..threads)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut plans = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(&(index, partition)) = hot.get(i) else {
+                            return plans;
+                        };
+                        plans.push((index, plan_pieces(partition, compression, split_target)));
+                    }
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|handle| match handle.join() {
+                Ok(plans) => plans,
+                Err(panic) => std::panic::resume_unwind(panic),
+            })
+            .collect()
+    })
 }
 
 pub(super) struct AssembleCore {
@@ -334,26 +421,23 @@ pub(super) fn phase_assemble_partitions(
     // pieces; the target is overridable for A/Bs and for forcing splits on
     // small extracts (the bit-identity gate builds denmark split and
     // unsplit and compares archives with cmp).
+    let mut plans = plan_hot_partitions(&union, compression, split_target, resources);
     let mut split_partitions = 0usize;
     let mut split_pieces = 0usize;
     let mut split_union = Vec::with_capacity(union.len());
-    for entry in union {
-        match entry {
-            UnionPartition::Sort(partition)
-                if partition.record_bytes() > split_target.saturating_mul(2) =>
-            {
-                match plan_pieces(partition, compression, split_target)
-                    .map_err(PipelineError::from)?
-                {
-                    Some(pieces) => {
-                        split_partitions += 1;
-                        split_pieces += pieces.len();
-                        split_union.extend(pieces.into_iter().map(UnionPartition::SortPiece));
-                    }
-                    None => split_union.push(UnionPartition::Sort(partition)),
-                }
+    for (index, entry) in union.into_iter().enumerate() {
+        // The first error in union order, as the serial planner returned.
+        match plans
+            .remove(&index)
+            .transpose()
+            .map_err(PipelineError::from)?
+        {
+            Some(Some(pieces)) => {
+                split_partitions += 1;
+                split_pieces += pieces.len();
+                split_union.extend(pieces.into_iter().map(UnionPartition::SortPiece));
             }
-            entry => split_union.push(entry),
+            _ => split_union.push(entry),
         }
     }
     let union = split_union;
@@ -409,6 +493,9 @@ pub(super) fn phase_assemble_partitions(
                 // The worker's one-tile buffer, recycled across its slots.
                 let mut tile = RawBatch::default();
                 while let Some(order) = claims.claim(partition_count) {
+                    // Reader setup (opens, prefix replay, priming the merge)
+                    // counts as reader time, seeded into the slot's tally.
+                    let opened = std::time::Instant::now();
                     let result = match &union_ref[order] {
                         UnionPartition::Sort(partition) => {
                             sort::SortPartitionReader::<FeatureOrder>::open(partition, compression)
@@ -423,6 +510,7 @@ pub(super) fn phase_assemble_partitions(
                                         &tx,
                                         claims,
                                         &mut tile,
+                                        opened,
                                     )
                                 })
                         }
@@ -443,6 +531,7 @@ pub(super) fn phase_assemble_partitions(
                                     &tx,
                                     claims,
                                     &mut tile,
+                                    opened,
                                 )
                             })
                         }
@@ -669,7 +758,10 @@ fn assemble_slot<'a>(
     tx: &mpsc::Sender<PartitionResult<'a>>,
     claims: &'a ClaimGate,
     tile: &mut RawBatch,
+    opened: std::time::Instant,
 ) -> Result<(), PipelineError> {
+    let mut chunk = SlotChunk::default();
+    add_reader_elapsed(&mut chunk.reader_ns, opened);
     check_contract(contract, artifact)?;
     // For a whole partition this is its tile range; for a piece, the piece's
     // sub-range - artifact gap filling covers exactly this span, so pieces
@@ -678,7 +770,6 @@ fn assemble_slot<'a>(
         next: tile_range.0,
         end: tile_range.1,
     };
-    let mut chunk = SlotChunk::default();
     let mut batch_index = 0usize;
     loop {
         let read_started = std::time::Instant::now();
@@ -1026,6 +1117,7 @@ mod tests {
             &tx,
             &claims,
             &mut RawBatch::default(),
+            std::time::Instant::now(),
         )
         .expect_err("assembly refuses the forged layer byte");
         assert!(
@@ -1211,6 +1303,35 @@ mod tests {
             plan_pieces(z14_partition, sort::ChunkCompression::None, 0)
                 .unwrap()
                 .is_none()
+        );
+    }
+
+    #[test]
+    fn bucket_cuts_snap_to_the_nearest_edge_with_records_on_both_sides() {
+        // A lone occupied bucket cannot be cut, wherever it sits.
+        assert!(choose_bucket_cuts(&[0, 0, 90, 0], 1, MAX_PIECES).is_none());
+        assert!(choose_bucket_cuts(&[90, 0, 0, 0], 1, MAX_PIECES).is_none());
+        // 1% early, 99% in the final bucket: the edge after the crossing
+        // bucket is the range end, so only the edge before it can cut.
+        assert_eq!(
+            choose_bucket_cuts(&[1, 0, 0, 99], 50, MAX_PIECES),
+            Some(vec![0, 1, 4])
+        );
+        // One heavy early bucket: no record-empty tail piece.
+        assert_eq!(
+            choose_bucket_cuts(&[1, 98, 0, 1], 25, MAX_PIECES),
+            Some(vec![0, 1, 2, 4])
+        );
+        // An even spread cuts at the quantiles; ties go to the lower edge.
+        assert_eq!(
+            choose_bucket_cuts(&[10, 10, 10, 10], 20, MAX_PIECES),
+            Some(vec![0, 2, 4])
+        );
+        assert_eq!(choose_bucket_cuts(&[1, 2, 1], 2, 2), Some(vec![0, 1, 3]));
+        // Cuts never land inside a run of empty buckets twice.
+        assert_eq!(
+            choose_bucket_cuts(&[5, 0, 0, 5], 1, MAX_PIECES),
+            Some(vec![0, 1, 4])
         );
     }
 }

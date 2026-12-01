@@ -179,37 +179,37 @@ validation owner for a block's records; shared bucket edges are the cut
 points instead. (The piece ceiling later rose to 128 when assemble
 workers began encoding their own slots serially.)
 
-Residue, unmeasured: the merge loop (loser tree, cached comparison
-prefixes, winner-run draining, a direct single-source path), 16-byte arena
-descriptors (page-local u32 offset and length together), radix sort for
-large spill batches, and block-level decode tasks through shared handles.
-No host tilegen block sets `compress_sort_chunks`, so the compressed path
-has no bench cell.
+Since: piece planning runs on the worker count of threads (planet 6.3 to
+1.7 s before workers start), cuts snap to the nearest edge with records on
+both sides (no unsplit 1%/99% partitions, no record-empty pieces), and two
+instruments split the reader time. The merge-loop list (loser tree, cached
+comparison prefixes, winner-run draining, direct single-source path) was
+refused on planet numbers; reasoning at `PartitionMergeReader`, numbers in
+reference/performance.md "Where planet assemble waits".
 
-Piece planning edge cases (found while splitting finer): `choose_bucket_cuts`
-snaps each byte quantile to the edge AFTER the bucket that crosses it and
-drops a cut at the range end, so a partition with 1% of its bytes early and
-99% in its final bucket stays unsplit, and a single heavy early bucket can
-yield a record-empty tail piece (correct, it still owns its artifact range,
-but it is a wasted slot). Considering the edge before a heavy bucket too
-would fix both. And z14 buckets hold four Hilbert ids, so four expensive
-z14 tiles in one bucket are indivisible; one-tile buckets would need a
-directory format change.
+Residue: planet assemble waits in synchronous reads (954 of 1320 summed
+reader-seconds in `66df9ebe`; claim waits 0.026 s). Unknown is whether the
+slots that govern completion are held by request latency, aggregate device
+bandwidth (the merge pulls about 2.8 GB/s alongside output writes), or
+their own serial work; the writer's batch wait cannot say which. Whole-extent
+`POSIX_FADV_WILLNEED` was inconclusive in two single runs (`598a69f1`,
+`7b3437a7`). Candidates once that is split: a bounded next-extent prefetch
+or asynchronous reads for latency; shared file handles per chunk to drop the
+per-slot open, magic check and seek (127293 slots, fan-in up to 299);
+compressed chunks for bandwidth, at their phase12 and decode cost. No host
+tilegen block sets `compress_sort_chunks`, so the compressed path has no
+bench cell. Germany cells are cache-state dominated (`cdce2757` 11.3 s
+against `fd752341` 8.1 s assemble, same binary, reader total 109.5 s
+against 50.4 s), so judge read designs on planet or a cache-controlled cell.
+z14 buckets hold four Hilbert ids, so four expensive z14 tiles in one
+bucket are indivisible; one-tile buckets would need a directory format
+change.
 
-Merge reads miss the page cache at germany scale: germany locations assemble
-read about 14 GB from the device at about 1 to 1.5 GB/s, and the same binary
-measured 11.3 s and 8.1 s assemble on back-to-back single runs (`cdce2757`,
-`fd752341`, assemble reader total 118 s against 50 s), so cache state, not
-code, set the cell. Every merge source refills through a synchronous 256 KiB
-read; a `POSIX_FADV_WILLNEED` hint on each reader's extent was tried once and
-not kept, unmeasured against that noise. Needs a cache-controlled germany
-cell before any read-ahead design is judged. Planet assemble at f117beb
-(`fea81ac9`) ran about 25 of 32 cores (user plus system) for 118 s while
-reading 294 GB against 290 GB of merge bytes, with
-`assemble_reader_total` 561 s summed; the idle cores are not yet split
-between refill latency and ordered-slot waits. That split is also the
-reopen condition for the refused tile-bucket store (reference/performance.md
-"The sort seam at planet, and why it stays").
+Spill-side ideas filed with this entry and unpriced: 16-byte arena
+descriptors (page-local u32 offset and length together), which would fit
+more records under the spill budget and so change spill count and fan-in,
+against a prior page-ownership experiment that grew memory and slowed
+spills (`sort/write.rs`); radix sort for large spill batches.
 
 ## PERF-047 - MLT runs compute the whole ocean because the artifact is MVT-only
 

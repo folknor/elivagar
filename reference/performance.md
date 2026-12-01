@@ -1349,9 +1349,47 @@ assembly rather than removing it, and geometry, not record serialization,
 is where both phases spend CPU. Reopen the bucket store only if refill
 stalls in the merge survive read-ahead on the current layout; reopen
 packets only on a measured net byte saving at planet, or on a host whose
-scratch capacity or bandwidth is the limit. The unexplained idle cores in
-planet assemble are a refill-latency and ordered-slot question for the
-merge loop, not a storage-shape one.
+scratch capacity or bandwidth is the limit. The idle cores in planet
+assemble are read-side, not a storage-shape question: see the next section.
+
+## Where planet assemble waits (2026-12-01, bygg 32 threads, planet locations)
+
+Single runs on the tree after ebc8732, dirty, default tilegen block. Two
+instruments were added first. `assemble_reader_total` now also counts each
+slot's reader setup (opening every source, compressed-prefix replay,
+priming the merge), which the earlier span missed and which, for most of
+the 127293 order slots, is where their whole extent is read.
+`sort_merge_read_wait_ns` sums the elapsed time inside every synchronous
+file call beneath the merge readers' buffers: open, magic check, seek and
+each underlying read, with kernel work, page-cache copies, device stalls
+and descheduling inside those calls.
+
+| run | assemble | `assemble_reader_total` | `sort_merge_read_wait` |
+|---|---|---|---|
+| `fea81ac9` (f117beb, setup uncounted) | 117.9 s | 561 s | - |
+| `66df9ebe` | 109.7 s | 1320 s | 954 s |
+| `598a69f1`, WILLNEED on every extent | 104.0 s | 1071 s | 676 s |
+| `7b3437a7`, WILLNEED on every extent | 109.0 s | - | 903 s |
+
+- Hot-partition piece planning used to read every source's bucket
+  directory serially on the main thread before any worker started: 6.3 s
+  at about one tenth of a core. Planned on the worker count of threads it
+  takes 1.7 s (`66df9ebe`), with identical plans.
+- Of 1320 summed reader-seconds, 954 are inside file calls. The other
+  366 s, about 11 s per worker of a 110 s phase, is an upper bound on
+  decode, validation, heap work and the slab copy together; a cheaper
+  merge loop (loser tree, cached comparison prefixes, winner-run draining)
+  can recover only part of it. Claim-window waits are 0.026 s summed.
+- `POSIX_FADV_WILLNEED` over each reader's extent at open was inconclusive
+  in two runs: one moved read wait and assemble down, the other matched
+  the unhinted run. It was not kept. The merge pulls about 2.8 GB/s from
+  the device, alongside the output writes.
+
+Open: whether the slots that govern completion are delayed by request
+latency, by aggregate device bandwidth, or by their own serial work. A
+bounded next-extent prefetch or asynchronous reads test the first;
+compressed chunks, at their phase12 and decode cost, are the direct lever
+on the second.
 
 ## Ring role typing (2026-11-27, plantasjen, denmark locations)
 
