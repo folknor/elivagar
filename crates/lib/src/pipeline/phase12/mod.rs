@@ -6,6 +6,22 @@
 //! (`nodes`), the way dispatcher and drain with their admission control
 //! (`ways`), the relation prepass (`prepass`) and the unordered locations
 //! source (`input`). The [`Router`] here owns only the ordering between them.
+//!
+//! Replacing these fixed pools and hand-offs with one block scheduler
+//! (workers that decode, classify, process and publish each block) was
+//! weighed on 2026-12-01 and not built. Separately sized pools still lend
+//! cores through the kernel whenever another pool has runnable work: a
+//! decode thread parked on its send holds no core. Denmark locations
+//! (c130906, cell 064303a5) held 31 to 31.6 of 32 cores through the whole
+//! read, its 6.0 s of summed `read_decoded_send` notwithstanding, so pooling
+//! could only remove per-block hand-off overhead, which no profile prices.
+//! What idles after the read is single-producer sort chunk writing, which
+//! is the spill design's, not the block scheduler's. Decoded blocks waiting
+//! outside way admission are bounded by the channel caps (about 1 GB at
+//! planet block sizes, against a 7.9 GB anon peak for the planet run, cell 0d9cea4e). A profile with
+//! idle cores during the read, or decoded retention that costs peak memory
+//! or page-cache residency, reopens it; the node pools' own case is at
+//! `Resources::way_admission`.
 
 mod extent;
 mod input;

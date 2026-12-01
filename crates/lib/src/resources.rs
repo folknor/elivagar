@@ -264,6 +264,15 @@ impl Resources {
         WayAdmission {
             budget: self.way_budget.unwrap_or(default),
             max_inflight: self.threads.max(8),
+            // Fixed node pools beside a Rayon pool that idles until the first
+            // way block. Running node blocks on the shared pool instead was
+            // weighed (2026-12-01) and deferred: on planet locations the six
+            // workers did bound the node phase (node_block_send 13.8 s, cell
+            // 0d9cea4e) but finished some 24 s before the relation prepass
+            // released the first way block, so a faster node phase only waits
+            // longer there. Raw denmark (a1dc6b7d) left about 8 cores idle
+            // for about 0.3 s, and its send wait also covers ordered-apply
+            // credits. Reopen once the prepass no longer gates the way phase.
             node_workers: if locations_on_ways {
                 (self.threads / 4).clamp(2, 6)
             } else {

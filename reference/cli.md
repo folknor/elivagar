@@ -252,8 +252,9 @@ unsupported layers; `Layer` implements `FromStr` for wire names. Missing MLT
 build support is refused by `run` before phase work or scratch mutation.
 
 The CLI sizes Rayon from `--threads`; library callers size Rayon separately.
-Phase12 derives decode workers with `max(threads / 3, 1)` and, in locations
-mode, node workers with `(threads / 4).clamp(2, 6)`. Way admission allows
+Phase12 derives decode workers with `max(threads / 3, 1)` and node workers
+with `(threads / 4).clamp(2, 6)` in locations mode or `(threads / 2).clamp(2,
+12)` on raw input. Way admission allows
 `threads.max(8)` blocks in flight. Assembly derives partition workers from
 this value. Relation prepass, way dispatch and result drain use separate OS
 threads, so these counts do not divide a single process-wide allowance.
@@ -347,8 +348,8 @@ hold up to `(N + 1) * B + N * A` bytes by length. Each spill can exceed `B`
 by the append that triggered it. Way, relation and ocean producers share
 the Rayon pool of `T` threads (`--threads`). With inline way locations, up
 to `(T / 4).clamp(2, 6)` node workers can also append while way producers
-are active. In raw mode the single node worker finishes before way
-producers start. The serial sort writer's record buffer stays empty on
+are active. In raw mode the node workers, `(T / 2).clamp(2, 12)` of them,
+finish before way producers start. The serial sort writer's record buffer stays empty on
 both paths.
 
 Actual memory also includes vector capacity beyond length, producer-side

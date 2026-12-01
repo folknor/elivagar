@@ -288,7 +288,9 @@ impl Drop for Ticket {
 /// here: 26.9s of serial plan build - half of phase12. The admission claim
 /// therefore uses the block's decompressed size alone; the task adds its pin
 /// set and its queued member coordinates without waiting (bounded overshoot:
-/// at most max_inflight tasks' additions escape the wait).
+/// at most max_inflight tasks' additions escape the wait). Admission starts
+/// at decoded blocks rather than compressed frames; see the `phase12`
+/// module doc for why one block scheduler was not built.
 fn dispatch(
     cfg: &WayDispatchConfig,
     block_rx: &std::sync::mpsc::Receiver<WayBlock>,

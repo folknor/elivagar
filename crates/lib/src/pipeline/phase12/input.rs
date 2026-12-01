@@ -306,7 +306,9 @@ pub(super) fn create_node_store(
 /// buffered or replayed - so blocks go out as decodes complete. The two
 /// bounded channels, the decode workers, and the reader's frame lookahead
 /// bound the source's in-flight block count independently of file size.
-/// Backpressure propagates to the reader thread.
+/// Backpressure propagates to the reader thread. Decode workers parked on
+/// the decoded channel are that backpressure, not lost capacity: why the
+/// pool stays separate from Rayon is in the `phase12` module doc.
 ///
 /// The raw path needs file order (the node store seals at the first way
 /// block and its sorted variant needs ascending ids), so `spawn_ordered`

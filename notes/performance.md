@@ -67,46 +67,32 @@ missing-reference outcome; block-local pins count across the same ways as
 today, including ways later rejected by matching. Publish nothing from a block
 that later fails validation.
 
-## PERF-008 - Decoded blocks cross fixed pools instead of one scheduler
+## PERF-008 - Node blocks run on fixed pools while Rayon idles
 
-Rewrite of the execution model. The raw path's node phase no longer has a
-single store owner (node blocks fan out to a pool whose segments an ordered
-assembler applies, `phase12/nodes.rs`), so raw input no longer caps it at
-one core. Phase12 on Norway locations already runs at about 23 of 24 cores through the
-way phase and the relation tail, so the case rests on freed capacity, not idle
-cores. Reported by the phase12-actors, sort and shortbread-matching
-hunters.
+Residue. The one-scheduler rewrite (decode, classify, process and publish
+per block on shared workers) was weighed and refused; the reasoning is in
+the `phase12` module doc. Fixed pools lend cores through the kernel when
+another pool has runnable work, and denmark locations (064303a5) holds 31
+to 31.6 of 32 cores through the whole read.
 
-Locations input crosses a raw channel, a decode pool (`threads / 3`), a
-decoded channel, the router, a one-slot way channel, a dispatcher and a Rayon
-task; node emission has its own pool capped at six; the prepass another
-decoder pool (`phase12/input.rs`, `resources.rs`, `ways.rs`). The router does
-little work, so removing it alone is not a convincing speedup; the cost is
-blocks crossing ownership boundaries and independently sized pools that cannot
-lend capacity, and a blocked node or way send stalls routing of unrelated
-kinds.
+What remains is the node phase, where Rayon has nothing runnable until the
+first way block. Locations node workers are `(T / 4).clamp(2, 6)`: on
+planet locations (0d9cea4e, 23a86835, 32 threads) the node phase ran about
+14 s at about 8 cores with `node_block_send` 13.8 s, six workers busy 83.6
+worker-seconds. Raw node workers are `(T / 2).clamp(2, 12)`: raw denmark
+(a1dc6b7d) ran its node phase about 0.3 s at 15 to 24 of 32 cores; its
+`node_block_send` also covers ordered-apply credits, so a shared pool would
+not help where segments wait on apply order. Node blocks as Rayon tasks
+(locations order-free with per-task sinks merged at join; raw building
+segments for the existing ordered assembler under its credit window) is
+the candidate.
 
-Redesign. Queue compressed work or frame descriptors; a worker decompresses,
-validates, plans, processes and publishes before releasing the block; ready
-work shares capacity; dependencies are pending work items, not parked
-workers. Admission follows retained ownership through completion (a way
-ticket now covers queued `way_puts` until the drain consumes them, but not
-emission scratch or coalescer buffers being written). pbfhogg already shows fused transforms on decode
-workers, worker-resident bounded decode and reduction, and
-`parallel_classify_accumulate`/`parallel_project_accumulate`; its fused ordered
-reader would still serialize consumption, and element-level `par_map_reduce`
-lacks block context for pin planning, so build the block-execution shape
-phase12 needs and generalize afterwards. The sort hunter: the goal is a
-worker that decodes, matches, builds geometry and publishes owned bucket pages
-(PERF-010), with only accounting and dependency messages leaving it; workers
-blocked on spill or relation readiness must not stall unrelated work. Raw
-input still needs the node store before ways; relations still need members.
-Determinism holds: the sort orders by key and payload independent of
-scheduling. Three hunters note that elivagar's stated reason for its custom
-unordered source (an unbounded ordered decode window in pbfhogg) is stale;
-pbfhogg's admission permit now survives reorder and consumption, so the
-remaining ordered-reader costs are bounded retention, head-of-line blocking
-and extra handoffs.
+It pays nothing on planet locations while the relation prepass gates the
+first way block: there the node phase finished about 24 s before
+`prepass_join` released the router (see the prepass entry below), so a
+faster node phase only waits longer, and shares disk with the prepass
+while it runs. Take it after that entry; on raw input the prize is bounded
+by the idle cores of a short node phase.
 
 ## The relation prepass is unmeasured, and on injected input reads every relation blob for boundary metadata alone
 
@@ -116,13 +102,20 @@ Under injected membership (every standing and bench dataset, the
 full relations-only read through `BlobFilter::only_relations()`, decoding
 every relation blob only to fold boundary-way metadata; the main pass then
 decodes the same blobs again. Its duration goes to stderr only
-("Relation prepass: N.Ns"); no sidecar counter records it, and
-`prepass_join_wait_ns`, near zero because the prepass overlaps the node
-phase, hides its cost. Now that raw node blocks run on a pool, the
-capacity it overlapped is no longer idle (the module doc says the
-contention was never measured). First step: a `*_ns` busy counter for the
-prepass, then a profile deciding whether boundary metadata should come
-from the main pass or a projection.
+("Relation prepass: N.Ns"); no sidecar counter records it. On extracts
+`prepass_join_wait_ns` is near zero because the prepass overlaps the node
+phase (denmark locations 064303a5: 0.0015 ms), but on planet it gates the
+way phase: planet locations (0d9cea4e, 23a86835, bygg) logged
+`prepass_join` 30.6 s. Its samples show the node phase ending near 14 s,
+then about 24 s at under half a core of user time while physical reads
+climb from 33 to 100 GB at about 2.75 GB/s, ways starting near 38 s.
+That is the prepass reading the whole file for boundary metadata while
+the router waits at the first way block. The cell predates e2ba7af and
+ba65b91, so re-measure at HEAD. Now that raw node blocks run on a pool,
+the capacity it overlapped on extracts is no longer idle either (the
+module doc says the contention was never measured). First step: a `*_ns`
+busy counter for the prepass, then a profile deciding whether boundary
+metadata should come from the main pass or a projection.
 
 ## `routed_kind` walks every relation block because elivagar is pinned to pbfhogg 0.6.0
 
@@ -152,7 +145,13 @@ is a dedicated spill writer with an explicit cap on detached runs and a
 `finish` barrier that waits for queued and active writes; it trades the
 stall for writer CPU competing with the same cores and a different memory
 bound. Measure the stall it removes (phase12 wall, way admission waits)
-before landing it.
+before landing it. The process samples show where it lands in wall time:
+denmark locations (064303a5) runs phase12 from 0.07 to 2.19 s, the read
+at 31 of 32 cores until about 1.15 s, then about one core while some
+1.35 GB is written, around a 0.1 s relation tail. That shape is
+consistent with one producer's final spill plus the coalescer's
+residual write at `finish`, with nothing else runnable; raw denmark
+(a1dc6b7d) shows the same tail.
 
 ---
 
@@ -445,7 +444,8 @@ element over resolved strings; a per-PBF-block dictionary over string-table
 ids would classify each id once (pbfhogg exposes `raw_tags()` and
 `string_table_entry`; equal strings at two ids must classify identically
 and count as duplicate keys, and the checked walk must still reject invalid
-indices). The strongest form moves matching to decode workers (PERF-008), so
+indices). The strongest form moves relation matching to the decode workers (no
+longer as part of a block-scheduler rewrite, which was refused), so
 the relation tail's serial `par_bridge` side stops matching (raw-path node
 matching already runs on a pool). Way processing still matches a source-closed way as a
 ring before it knows it is one, and re-matches a source-closed non-ring.
