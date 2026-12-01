@@ -2,17 +2,14 @@
 //! project root is, the selected host's data, scratch and tilegen output
 //! directories, and the host table itself (its tilegen blocks and datasets).
 //!
-//! Composition follows brokkr's rules for tables, as nidhogg's devkit does:
-//! `brokkr.toml` and its recursive includes are merged with an included file
-//! merged before the file that includes it, so the includer wins, and tables
-//! merge key by key. Host selection and path resolution follow brokkr's rules
-//! and are held to them by brokkr's conformance fixtures, vendored under
-//! `tests/fixtures/brokkr-host/`: the host is picked by the `uname` nodename
-//! unless named, as `[host.<name>]` or the legacy `[<name>]` (never a
-//! reserved section), one host in both spellings is refused, and an
-//! unconfigured host gets brokkr's defaults. Paths are joined to the root
-//! without folding `..`, so a symlink is followed before it. The user-wide brokkr config is not read: brokkr refuses
-//! host tables there, so it cannot change anything resolved here.
+//! Project composition follows brokkr's include order and merge rules. The
+//! vendored fixtures under `tests/fixtures/brokkr-host/` cover composition,
+//! host selection, and path resolution. Normal loads use project files only:
+//! brokkr's user layer carries lint settings and cannot supply host tables.
+//! The host is picked by the `uname` nodename unless named, as
+//! `[host.<name>]` or a legacy hostname table. One host in both spellings is
+//! refused, and an unconfigured host gets brokkr's defaults. Paths are joined
+//! to the root without folding `..`, so a symlink is followed before it.
 //!
 //! All checked-in hosts set `scratch` to `data/scratch`. Brokkr puts each
 //! bench iteration under `<scratch>/bench-iterations/` and releases its
@@ -91,45 +88,42 @@ pub enum HostSelection {
     Unmatched { configured: Vec<String> },
 }
 
-/// Top-level sections brokkr reserves, so a table under one of these names is
-/// never a legacy `[<hostname>]` table: brokkr's `SECTIONS` plus its
-/// project-owned section keys. A host with one of these names uses
-/// `[host.<name>]`. Kept in step with brokkr by its selection fixtures, which
-/// `tests/config.rs` runs.
-const RESERVED_SECTIONS: &[&str] = &[
-    "project",
-    "include",
-    "host",
-    "dependency_rule",
-    "check",
-    "test",
-    "quarantine",
-    "capture_env",
-    "gremlins",
-    "header",
-    "textlint",
-    "textlint_preset",
-    "script_check",
-    "manifest",
-    "rustdoc",
-    "deps",
-    "clippy",
-    "lints",
-    "bin",
-    "member_check",
-    "fixture_lint",
-    "disable_toolchain",
-    "cargo_env",
-    "bench",
-    "bench_params",
-    "data",
-    "litehtml",
-    "sluggrs",
-    "ratatoskr",
-    "piners",
-    "dellingr",
-    "mogwai",
-];
+#[derive(serde::Deserialize)]
+struct TopLevelKeys {
+    key: Vec<KeyRule>,
+    #[cfg(test)]
+    user_keys: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct KeyRule {
+    name: String,
+    claim: Claim,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Claim {
+    Always,
+    Value,
+    HostShaped,
+    UserOnly,
+}
+
+static TOP_LEVEL_KEYS: std::sync::LazyLock<TopLevelKeys> = std::sync::LazyLock::new(|| {
+    toml::from_str(include_str!(
+        "../tests/fixtures/brokkr-host/top-level-keys.toml"
+    ))
+    .expect("vendored brokkr key rules")
+});
+
+fn claim(key: &str) -> Option<Claim> {
+    TOP_LEVEL_KEYS
+        .key
+        .iter()
+        .find(|rule| rule.name == key)
+        .map(|rule| rule.claim)
+}
 
 struct HostSection<'a> {
     name: &'a str,
@@ -137,24 +131,23 @@ struct HostSection<'a> {
     table: &'a toml::Table,
 }
 
-/// Whether top-level `key` is a legacy host table. Value keys brokkr claims
-/// (`strip_rustflags`, `install`, ...) are never tables when brokkr uses
-/// them, so only tables count and the value-key list is not needed here.
-/// brokkr reads `[program]` as a host when it parses as a host config; its
-/// named-program entries are subtables carrying `bin` or `command`, which no
-/// host field has, so that is the test here.
+/// Devkit preserves its program-table heuristic: a subtable carrying
+/// `bin` or `command` marks named programs. Brokkr instead validates the
+/// whole table as its typed host schema. Devkit hosts carry arbitrary
+/// extension tables and only validate the selected paths.
 fn is_legacy_host(key: &str, value: &toml::Value) -> bool {
     let Some(table) = value.as_table() else {
         return false;
     };
-    if key == "program" {
-        return !table.values().any(|entry| {
+    match claim(key) {
+        Some(Claim::Always) => false,
+        Some(Claim::HostShaped) => !table.values().any(|entry| {
             entry
                 .as_table()
                 .is_some_and(|e| e.contains_key("bin") || e.contains_key("command"))
-        });
+        }),
+        Some(Claim::Value | Claim::UserOnly) | None => true,
     }
-    !RESERVED_SECTIONS.contains(&key)
 }
 
 /// Every host table in the composed config. A hostname declared both as
@@ -236,9 +229,7 @@ pub fn load_from(project_file: &Path, host: Option<&str>) -> Result<Paths, DevEr
     let root =
         std::fs::canonicalize(parent).map_err(|e| config(format!("{}: {e}", parent.display())))?;
     let mut table = toml::Table::new();
-    let mut stack = Vec::new();
-    let mut seen = BTreeSet::new();
-    visit(project_file, &mut stack, &mut seen, &mut table)?;
+    compose_project(project_file, &mut table)?;
 
     let hostname = match host {
         Some(h) => h.to_owned(),
@@ -301,6 +292,10 @@ fn find_project_file() -> Result<PathBuf, DevError> {
     )))
 }
 
+fn compose_project(project_file: &Path, table: &mut toml::Table) -> Result<(), DevError> {
+    visit(project_file, &mut Vec::new(), &mut BTreeSet::new(), table)
+}
+
 fn visit(
     path: &Path,
     stack: &mut Vec<PathBuf>,
@@ -317,6 +312,14 @@ fn visit(
     }
     let text = std::fs::read_to_string(&canonical).map_err(|e| at(e.to_string()))?;
     let mut table: toml::Table = toml::from_str(&text).map_err(|e| at(e.to_string()))?;
+    if !stack.is_empty() && table.contains_key("project") {
+        return Err(at("'project' is only allowed in the root config".into()));
+    }
+    for (key, value) in &table {
+        if claim(key) == Some(Claim::UserOnly) && !value.is_table() {
+            return Err(at(format!("'{key}' belongs to the user-wide config")));
+        }
+    }
     let includes = match table.remove("include") {
         None => Vec::new(),
         Some(toml::Value::Array(items)) => items
@@ -337,17 +340,46 @@ fn visit(
         visit(&parent.join(name), stack, seen, merged)?;
     }
     stack.pop();
-    merge(merged, table);
+    merge(merged, table, &mut Vec::new());
     Ok(())
 }
 
-fn merge(base: &mut toml::Table, overlay: toml::Table) {
+fn merge(base: &mut toml::Table, overlay: toml::Table, path: &mut Vec<String>) {
+    let bench = matches!(path.as_slice(), [table, _] if table == "bench");
+    if bench && (overlay.contains_key("script") || overlay.contains_key("script_file")) {
+        base.remove("script");
+        base.remove("script_file");
+    }
+    let cargo_env = path.as_slice() == ["cargo_env"];
     for (key, value) in overlay {
         match (base.get_mut(&key), value) {
-            (Some(toml::Value::Table(b)), toml::Value::Table(o)) => merge(b, o),
+            (Some(toml::Value::Table(b)), toml::Value::Table(o)) if !cargo_env => {
+                path.push(key);
+                merge(b, o, path);
+                path.pop();
+            }
+            (Some(toml::Value::Array(b)), toml::Value::Array(o))
+                if !(bench && key == "changelog") && is_table_array(b) && is_table_array(&o) =>
+            {
+                let names: BTreeSet<_> = o.iter().filter_map(entry_name).collect();
+                b.retain(|entry| entry_name(entry).is_none_or(|name| !names.contains(name)));
+                b.extend(o);
+            }
             (_, value) => {
                 base.insert(key, value);
             }
         }
     }
 }
+
+fn is_table_array(items: &[toml::Value]) -> bool {
+    !items.is_empty() && items.iter().all(toml::Value::is_table)
+}
+
+fn entry_name(item: &toml::Value) -> Option<&str> {
+    item.get("name").and_then(toml::Value::as_str)
+}
+
+#[cfg(test)]
+#[path = "config_conformance.rs"]
+mod conformance;
