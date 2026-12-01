@@ -72,6 +72,11 @@
   both spellings.
 - Past `ELIVAGAR_REL_BLOCKS_CAP`, raw input replays only its relation
   frames instead of re-reading the whole PBF.
+- Raw input builds its node store on a worker pool and reads a way's
+  node coordinates without decoding whole chunks; denmark raw runs in
+  about 4.1 s instead of 5.7 s, output unchanged. `node_index` gains
+  `NodeSegment`, `NodeSegmentBuilder`, `NodeStore::segment_builder` and
+  `NodeStore::apply_segment`.
 
 ## 0.2.0 - 2026-11-15
 

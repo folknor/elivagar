@@ -1,16 +1,25 @@
-//! Node workers: store puts, tagged-node feature emission and data-extent
+//! Node workers: store writes, tagged-node feature emission and data-extent
 //! tracking, fed whole node blocks by the router.
 //!
-//! The two constructors are the two legal shapes. The raw path runs exactly
-//! ONE worker owning the sorted or flat node store, because the store needs
-//! sequential put order (the raw path's ordered source guarantees block order
-//! end to end). Locations mode runs a small pool with no store: an unordered
-//! source and per-worker sinks make node work order-free. Records flow to the
-//! shared spill coalescer, so workers never own the sort writer.
+//! The two constructors are the two legal shapes, and both run a pool.
+//! Locations mode has no store, so node work is order-free. The raw path
+//! builds the sorted or flat node store, which must see nodes in file order;
+//! there each worker turns its block into a [`NodeSegment`] and an ordered
+//! assembler applies the segments by the sequence number the router gave
+//! each block. The assembler's work follows chunks, not nodes (see
+//! `node_index`), so no single worker touches every node: one store-owning
+//! worker used to, and on raw denmark it was busy 2.85 s of a 6.7 s phase12
+//! while the router waited 2.84 s to hand it blocks (sidecar 672b1f84).
+//! Records flow to the shared spill coalescer, so workers never own the sort
+//! writer.
+
+use std::collections::BTreeMap;
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
 
 use crate::emit::{EmitCtx, FeatureGeometry, PointEmitScratch, RecordSink, emit_match};
 use crate::geometry;
-use crate::node_index::{LatLonE7, NodeId, NodeStore};
+use crate::node_index::{LatLonE7, NodeId, NodeSegment, NodeSegmentBuilder, NodeStore};
 use crate::pipeline::PipelineError;
 use crate::shortbread::{self, OsmGeomType, Tags};
 use crate::sort::{FeatureOrder, RecordTally, SpillCoalescer};
@@ -23,11 +32,14 @@ use super::input::{BlockKind, foreign_element_error};
 
 const NODE_SINK_FLUSH_BYTES: usize = 8 * 1024 * 1024;
 const NODE_BLOCK_CHANNEL_CAP: usize = 16;
+/// Raw path: blocks admitted but not yet applied, per worker. Bounds the
+/// assembler's reorder buffer when the block at its head is slow.
+const ORDERED_CREDITS_PER_WORKER: usize = 4;
 
 /// What the node workers hand back when joined, merged over the pool.
 #[derive(Default)]
 pub(super) struct NodeOutcome {
-    /// The raw path's store, returned by its single worker.
+    /// The raw path's store, returned by its assembler.
     pub(super) node_store: Option<NodeStore>,
     pub(super) node_count: u64,
     pub(super) features_emitted: u64,
@@ -39,9 +51,6 @@ pub(super) struct NodeOutcome {
 impl NodeOutcome {
     /// Merge one joined worker; its failure, if any, is handed back.
     fn absorb(&mut self, worker: NodeWorker) -> Option<PipelineError> {
-        if worker.node_store.is_some() {
-            self.node_store = worker.node_store;
-        }
         self.node_count += worker.node_count;
         self.features_emitted += worker.features_emitted;
         match self.tally.as_mut() {
@@ -53,51 +62,158 @@ impl NodeOutcome {
     }
 }
 
+/// What the raw path's router waits on before admitting a block.
+enum Credit {
+    /// A block retired from the assembler, freeing its place in the window.
+    Slot,
+    /// A worker is unwinding. Its block may never retire, so the router must
+    /// stop waiting for one and fail the run.
+    WorkerPanicked,
+}
+
+/// One block's segment and the first error its worker met, if any.
+struct BlockResult {
+    segment: NodeSegment,
+    error: Option<PipelineError>,
+}
+
+/// Applies the raw path's segments in block order.
+struct Assembler {
+    store: NodeStore,
+    next: u64,
+    ready: BTreeMap<u64, BlockResult>,
+    /// The first failure in block order. Later blocks still retire, without
+    /// being applied, so the router's credits keep flowing until it joins.
+    failure: Option<PipelineError>,
+    credits: Sender<Credit>,
+}
+
+impl Assembler {
+    /// File `seq`'s result and apply every block now contiguous with the
+    /// applied prefix. A block's segment goes in before its worker's error
+    /// is reported: the segment holds exactly the nodes before that error
+    /// (the failing node too when its put came first), and the store checks
+    /// the seam to the previous block before anything in it.
+    fn publish(&mut self, seq: u64, result: BlockResult) {
+        self.ready.insert(seq, result);
+        while let Some(result) = self.ready.remove(&self.next) {
+            self.next += 1;
+            if self.failure.is_none() {
+                let applied = self
+                    .store
+                    .apply_segment(result.segment)
+                    .map_err(PipelineError::from);
+                self.failure = applied.err().or(result.error);
+            }
+            // The router holds the receiver until the workers are joined;
+            // after that nothing waits on a credit.
+            drop(self.credits.send(Credit::Slot));
+        }
+    }
+}
+
+/// Tells the router when a raw-path worker unwinds. It holds its own sender,
+/// so it never needs the assembler's lock, which the panic may have
+/// poisoned; the credit channel is unbounded, so it never blocks.
+struct PanicNotice(Sender<Credit>);
+
+impl Drop for PanicNotice {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            drop(self.0.send(Credit::WorkerPanicked));
+        }
+    }
+}
+
+/// The raw path's admission side of the ordered assembler.
+struct Ordered {
+    assembler: Arc<Mutex<Assembler>>,
+    credits: Receiver<Credit>,
+    next_seq: u64,
+}
+
 /// Running node workers. Dropping it without [`NodeWorkers::join`] (an error
 /// return) still closes the channel and waits for every worker, so a failed
 /// run has stopped appending to the spill coalescer before it returns.
 pub(super) struct NodeWorkers {
-    tx: Option<std::sync::mpsc::SyncSender<PrimitiveBlock>>,
+    tx: Option<std::sync::mpsc::SyncSender<(u64, PrimitiveBlock)>>,
     handles: Vec<std::thread::JoinHandle<NodeWorker>>,
+    ordered: Option<Ordered>,
 }
 
 impl NodeWorkers {
-    /// The raw path: one worker, owning the node store.
+    /// The raw path: a pool of `count` workers building `store` through the
+    /// ordered assembler.
     pub(super) fn stored(
         store: NodeStore,
-        spill: &std::sync::Arc<SpillCoalescer<FeatureOrder>>,
+        count: usize,
+        spill: &Arc<SpillCoalescer<FeatureOrder>>,
         window: ZoomRange,
     ) -> Self {
-        Self::spawn(vec![Some(store)], spill, window)
+        let count = count.max(1);
+        let (credit_tx, credit_rx) = std::sync::mpsc::channel();
+        for _ in 0..count * ORDERED_CREDITS_PER_WORKER {
+            drop(credit_tx.send(Credit::Slot));
+        }
+        let builders: Vec<_> = (0..count).map(|_| store.segment_builder()).collect();
+        let assembler = Arc::new(Mutex::new(Assembler {
+            store,
+            next: 0,
+            ready: BTreeMap::new(),
+            failure: None,
+            credits: credit_tx.clone(),
+        }));
+        let workers = builders
+            .into_iter()
+            .map(|builder| {
+                let notice = PanicNotice(credit_tx.clone());
+                let ordered = OrderedWorker {
+                    builder,
+                    assembler: Arc::clone(&assembler),
+                };
+                (Some(ordered), Some(notice))
+            })
+            .collect();
+        let mut workers = Self::spawn(workers, spill, window);
+        workers.ordered = Some(Ordered {
+            assembler,
+            credits: credit_rx,
+            next_seq: 0,
+        });
+        workers
     }
 
     /// Locations mode: a pool of `count` storeless workers.
     pub(super) fn inline(
         count: usize,
-        spill: &std::sync::Arc<SpillCoalescer<FeatureOrder>>,
+        spill: &Arc<SpillCoalescer<FeatureOrder>>,
         window: ZoomRange,
     ) -> Self {
         Self::spawn(
-            std::iter::repeat_with(|| None).take(count).collect(),
+            std::iter::repeat_with(|| (None, None))
+                .take(count)
+                .collect(),
             spill,
             window,
         )
     }
 
     fn spawn(
-        stores: Vec<Option<NodeStore>>,
-        spill: &std::sync::Arc<SpillCoalescer<FeatureOrder>>,
+        workers: Vec<(Option<OrderedWorker>, Option<PanicNotice>)>,
+        spill: &Arc<SpillCoalescer<FeatureOrder>>,
         window: ZoomRange,
     ) -> Self {
-        let (tx, rx) = std::sync::mpsc::sync_channel::<PrimitiveBlock>(NODE_BLOCK_CHANNEL_CAP);
-        let shared_rx = std::sync::Arc::new(std::sync::Mutex::new(rx));
-        let handles = stores
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel::<(u64, PrimitiveBlock)>(NODE_BLOCK_CHANNEL_CAP);
+        let shared_rx = Arc::new(Mutex::new(rx));
+        let handles = workers
             .into_iter()
-            .map(|node_store| {
-                let rx = std::sync::Arc::clone(&shared_rx);
-                let spill = std::sync::Arc::clone(spill);
+            .map(|(ordered, notice)| {
+                let rx = Arc::clone(&shared_rx);
+                let spill = Arc::clone(spill);
                 std::thread::spawn(move || {
-                    let mut worker = NodeWorker::new(node_store, window);
+                    let _notice = notice;
+                    let mut worker = NodeWorker::new(ordered, window);
                     worker.run(&rx, &spill);
                     worker
                 })
@@ -106,26 +222,41 @@ impl NodeWorkers {
         Self {
             tx: Some(tx),
             handles,
+            ordered: None,
         }
     }
 
     /// Every worker holds the shared receiver until this side closes the
-    /// channel: a typed failure is kept in the worker, which keeps draining.
-    /// A closed channel therefore means every worker panicked, and panicking
-    /// here surfaces that bug under either panic strategy; it is not an
-    /// input or I/O outcome with an exit class.
-    pub(super) fn send(&self, block: PrimitiveBlock) {
+    /// channel: a typed failure is kept (in the worker, or the assembler on
+    /// the raw path), and workers keep draining. A closed channel, or a
+    /// panic notice on the raw path's credits, therefore means a worker
+    /// panicked, and panicking here surfaces that bug under either panic
+    /// strategy (the unwind drops `self`, which joins every worker); it is
+    /// not an input or I/O outcome with an exit class.
+    pub(super) fn send(&mut self, block: PrimitiveBlock) {
         let _wait = wait_span(&WAIT.node_block_send);
+        let seq = match self.ordered.as_mut() {
+            Some(ordered) => {
+                match ordered.credits.recv() {
+                    Ok(Credit::Slot) => {}
+                    Ok(Credit::WorkerPanicked) | Err(_) => panic!("node worker thread panicked"),
+                }
+                let seq = ordered.next_seq;
+                ordered.next_seq += 1;
+                seq
+            }
+            None => 0,
+        };
         self.tx
             .as_ref()
             .expect("node workers already joined")
-            .send(block)
+            .send((seq, block))
             .expect("node worker thread panicked");
     }
 
     /// Close the channel, wait for every worker, and merge what they return
-    /// into `outcome`. The first worker failure, in join order, is returned
-    /// once every worker has stopped.
+    /// into `outcome`. The first failure - in block order on the raw path,
+    /// in join order otherwise - is returned once every worker has stopped.
     pub(super) fn join(mut self, outcome: &mut NodeOutcome) -> Result<(), PipelineError> {
         drop(self.tx.take());
         let _wait = wait_span(&WAIT.node_worker_join);
@@ -144,6 +275,27 @@ impl NodeWorkers {
             }
         }
         assert!(!panicked, "node worker thread panicked");
+        if let Some(ordered) = self.ordered.take() {
+            let Ok(assembler) = Arc::try_unwrap(ordered.assembler) else {
+                return Err(PipelineError::internal(
+                    "node assembler still shared after its workers joined",
+                ));
+            };
+            // Poisoned only by a worker panic, which the assert above
+            // already surfaced.
+            let Ok(assembler) = assembler.into_inner() else {
+                return Err(PipelineError::internal("node assembler lock poisoned"));
+            };
+            if let Some(err) = assembler.failure {
+                return Err(err);
+            }
+            if assembler.next != ordered.next_seq {
+                return Err(PipelineError::internal(
+                    "node assembler retired fewer blocks than were admitted",
+                ));
+            }
+            outcome.node_store = Some(assembler.store);
+        }
         failure.map_or(Ok(()), Err)
     }
 }
@@ -159,9 +311,15 @@ impl Drop for NodeWorkers {
     }
 }
 
+/// A raw-path worker's segment builder and its way to the assembler.
+struct OrderedWorker {
+    builder: NodeSegmentBuilder,
+    assembler: Arc<Mutex<Assembler>>,
+}
+
 /// One node worker's state, handed back when it is joined.
 struct NodeWorker {
-    node_store: Option<NodeStore>,
+    ordered: Option<OrderedWorker>,
     window: ZoomRange,
     node_count: u64,
     features_emitted: u64,
@@ -169,16 +327,17 @@ struct NodeWorker {
     sink: RecordSink,
     /// Point scratch reused across nodes; every push rebuilds it.
     point: PointEmitScratch,
-    /// The first failure. Once set the worker stops storing and emitting but
-    /// keeps draining its channel, so the router's send never meets a closed
-    /// channel and mistakes the failure for a panic.
+    /// Locations mode's first failure. Once set the worker stops emitting
+    /// but keeps draining its channel, so the router's send never meets a
+    /// closed channel and mistakes the failure for a panic. Raw-path
+    /// failures go to the assembler with their block instead.
     failure: Option<PipelineError>,
 }
 
 impl NodeWorker {
-    fn new(node_store: Option<NodeStore>, window: ZoomRange) -> Self {
+    fn new(ordered: Option<OrderedWorker>, window: ZoomRange) -> Self {
         Self {
-            node_store,
+            ordered,
             window,
             node_count: 0,
             features_emitted: 0,
@@ -191,7 +350,7 @@ impl NodeWorker {
 
     fn run(
         &mut self,
-        rx: &std::sync::Mutex<std::sync::mpsc::Receiver<PrimitiveBlock>>,
+        rx: &Mutex<std::sync::mpsc::Receiver<(u64, PrimitiveBlock)>>,
         spill: &SpillCoalescer<FeatureOrder>,
     ) {
         loop {
@@ -201,50 +360,29 @@ impl NodeWorker {
                 let guard = rx.lock().expect("node worker receiver lock");
                 guard.recv()
             };
-            let Ok(block) = received else { break };
+            let Ok((seq, block)) = received else { break };
+            // A raw-path block is always processed and published, even
+            // after a failure, so the assembler's sequence has no holes.
             if self.failure.is_some() {
                 continue;
             }
-            let _busy = wait_span(&BUSY.phase12_node_blocks);
-            // Metadata-skipping traversal: the worker reads ids, coordinates
-            // and tags only, so the per-node DenseInfo decode is wasted work.
-            // pbfhogg's `elements*` iterators visit a group's dense nodes
-            // before its plain nodes, while `for_each_element` visits plain
-            // first. Only a group holding both representations sees the
-            // difference, and no known writer emits one. For such a group
-            // the order decides whether the sorted store's strictly
-            // increasing check accepts or refuses it (loud either way), and
-            // under the unsafe flat index which of two same-id nodes wins
-            // (input outside the distinct-id contract). Distinct-id input
-            // gets the same stored coordinates, extent and features in
-            // either order.
-            let mut tag_buf = Vec::new();
-            for element in block.elements_skip_metadata() {
-                if self.failure.is_some() {
-                    break;
+            let error = {
+                let _busy = wait_span(&BUSY.phase12_node_blocks);
+                self.process_block(&block).err()
+            };
+            match self.ordered.as_mut() {
+                Some(ordered) => {
+                    let result = BlockResult {
+                        segment: ordered.builder.take(),
+                        error,
+                    };
+                    ordered
+                        .assembler
+                        .lock()
+                        .expect("node assembler lock")
+                        .publish(seq, result);
                 }
-                let handled = match element {
-                    Element::DenseNode(node) => self.handle(
-                        node.id(),
-                        node.decimicro_lat(),
-                        node.decimicro_lon(),
-                        node.tags_checked(),
-                        &mut tag_buf,
-                    ),
-                    Element::Node(node) => self.handle(
-                        node.id(),
-                        node.decimicro_lat(),
-                        node.decimicro_lon(),
-                        node.tags_checked(),
-                        &mut tag_buf,
-                    ),
-                    // The block was routed by its group labels, which name
-                    // only each group's first element (see `routed_kind`).
-                    _ => Err(foreign_element_error(BlockKind::Nodes)),
-                };
-                if let Err(err) = handled {
-                    self.failure = Some(err);
-                }
+                None => self.failure = error,
             }
             if self.sink.bytes() >= NODE_SINK_FLUSH_BYTES {
                 spill.append(&self.sink.records, &self.sink.payload);
@@ -253,6 +391,45 @@ impl NodeWorker {
         }
         spill.append(&self.sink.records, &self.sink.payload);
         self.sink.clear_payload();
+    }
+
+    /// Every node of one block, stopping at the first failure.
+    fn process_block(&mut self, block: &PrimitiveBlock) -> Result<(), PipelineError> {
+        // Metadata-skipping traversal: the worker reads ids, coordinates
+        // and tags only, so the per-node DenseInfo decode is wasted work.
+        // pbfhogg's `elements*` iterators visit a group's dense nodes
+        // before its plain nodes, while `for_each_element` visits plain
+        // first. Only a group holding both representations sees the
+        // difference, and no known writer emits one. For such a group
+        // the order decides whether the sorted store's strictly
+        // increasing check accepts or refuses it (loud either way), and
+        // under the unsafe flat index which of two same-id nodes wins
+        // (input outside the distinct-id contract). Distinct-id input
+        // gets the same stored coordinates, extent and features in
+        // either order.
+        let mut tag_buf = Vec::new();
+        for element in block.elements_skip_metadata() {
+            match element {
+                Element::DenseNode(node) => self.handle(
+                    node.id(),
+                    node.decimicro_lat(),
+                    node.decimicro_lon(),
+                    node.tags_checked(),
+                    &mut tag_buf,
+                )?,
+                Element::Node(node) => self.handle(
+                    node.id(),
+                    node.decimicro_lat(),
+                    node.decimicro_lon(),
+                    node.tags_checked(),
+                    &mut tag_buf,
+                )?,
+                // The block was routed by its group labels, which name
+                // only each group's first element (see `routed_kind`).
+                _ => return Err(foreign_element_error(BlockKind::Nodes)),
+            }
+        }
+        Ok(())
     }
 
     /// One node, dense or not: `Node` and `DenseNode` are distinct pbfhogg
@@ -270,8 +447,12 @@ impl NodeWorker {
         tag_buf: &mut Vec<(&'block str, &'block str)>,
     ) -> Result<(), PipelineError> {
         self.node_count += 1;
-        if let Some(ns) = self.node_store.as_mut() {
-            ns.put_coord_id(NodeId::new(id), LatLonE7::new(lat_e7, lon_e7))?;
+        // The store write comes first, as it always has: a node refused by
+        // the store fails before its tags are read.
+        if let Some(ordered) = self.ordered.as_mut() {
+            ordered
+                .builder
+                .push(NodeId::new(id), LatLonE7::new(lat_e7, lon_e7))?;
         }
         self.extent.include(lat_e7, lon_e7);
 

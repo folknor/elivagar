@@ -479,9 +479,12 @@ coastal-multipolygon cost is not proven on denmark alone.
   runs that recorded them. Elivagar uses a pbfhogg 0.6 invocation without
   an instrumentation sink, so its current sidecar omits those counters.
 - In phase12, `phase12_drain_ns` is serial time spent handling results on
-  the drain thread. `phase12_node_blocks_ns` measures node worker time,
-  from one worker on the raw path or summed across workers in locations
-  mode. `phase12_block_pins_ns` sums the per-block shared-node pre-pass
+  the drain thread. `phase12_node_blocks_ns` measures node worker time
+  summed across the pool, including, on the raw path, building each
+  block's store segment (the ordered assembler's apply under its lock is
+  outside it). `node_block_send_wait_ns` on the raw path includes waiting
+  for an admission credit, which a block returns when the assembler
+  applies it. `phase12_block_pins_ns` sums the per-block shared-node pre-pass
   across Rayon tasks (block-local pins only; under injected pins it
   measures nothing). It replaced `phase12_plan_build_ns` when way tasks
   stopped building per-way plans ahead of processing.

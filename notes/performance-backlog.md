@@ -371,14 +371,11 @@ change.
   is calling them on fragments (P1), not making them faster.
 - Tuning `SPLIT_Z` / `SPLIT_MIN_VERTICES` / chunk sizes - knob-turning on a
   structure the P1 rewrite deletes.
-- `decompress_chunk` / `find_chunk_in_blob` (187 thread-s on germany!) - the
-  standard-path node store cost; the production pipeline is locations-on-ways,
-  which deletes the node store entirely. Treat the standard path as
-  legacy-adequate. (P2's selective-resolution landing shrinks it anyway as a
-  side effect.)
-- Do not micro-tune `match_element` (4.3-55 thread-s), `find_chunk_in_blob`,
-  bitpacking, or the DP inner loops - prior attempts died on DRAM latency;
-  none are structural.
+- The standard-path node store: lookups now extract one coordinate in
+  place instead of decoding a chunk, and the store builds on a pool; the
+  production pipeline is locations-on-ways, which has no node store.
+- Do not micro-tune `match_element` (4.3-55 thread-s), bitpacking, or the DP
+  inner loops - prior attempts died on DRAM latency; none are structural.
 - Do not touch seam-reconciliation or dedup machinery for perf; both are
   cheap in every profile (dedup reused 15.5M tiles on norway for free).
 - RSS knobs: clean-bench RSS is 2.8/4.1/10.3 GB (DK/NO/DE) - comfortable,

@@ -42,7 +42,7 @@ use ways::{WayCounters, WayDispatch, WayDispatchConfig};
 
 pub(super) use input::resolve_locations_on_ways;
 
-/// Node routing. The raw path's single store-owning worker ends at the first
+/// Node routing. The raw path's store-building workers end at the first
 /// way block, which takes the store back to build its reader; a node block
 /// after that would silently lose puts, so the input is refused - block
 /// order is the file's, and the raw path needs every node block before the
@@ -253,9 +253,12 @@ impl Router<'_> {
         match &mut self.nodes {
             NodeRoute::Stored(state) => {
                 *state = match std::mem::replace(state, StoredNodes::Ended) {
-                    StoredNodes::Pending(store) => {
-                        StoredNodes::Running(NodeWorkers::stored(*store, &ctx.spill, ctx.window))
-                    }
+                    StoredNodes::Pending(store) => StoredNodes::Running(NodeWorkers::stored(
+                        *store,
+                        ctx.admission.node_workers,
+                        &ctx.spill,
+                        ctx.window,
+                    )),
                     StoredNodes::Running(workers) => StoredNodes::Running(workers),
                     StoredNodes::Ended => {
                         return Err(PipelineError::input(
@@ -268,10 +271,11 @@ impl Router<'_> {
                     workers.send(block);
                 }
             }
-            // The single worker was the node-phase rate limiter in locations
+            // A single worker was the node-phase rate limiter in locations
             // mode (16.6s serial on NA locations, node_block_send wait 16.5s
             // from the consumer side); tagged-node emission and extent
-            // tracking are order-free there, so blocks fan out to a pool.
+            // tracking are order-free, so blocks fan out to a pool. The raw
+            // path fans out too, with its store writes applied in order.
             NodeRoute::Inline { workers, count } => workers
                 .get_or_insert_with(|| NodeWorkers::inline(*count, &ctx.spill, ctx.window))
                 .send(block),

@@ -158,8 +158,9 @@ pub(crate) struct WayAdmission {
     pub(crate) budget: usize,
     /// Count ceiling on in-flight way blocks: the primary admission control.
     pub(crate) max_inflight: usize,
-    /// Node block workers: one on the raw path, whose sorted store needs
-    /// sequential puts; a small pool in locations mode, which has no store.
+    /// Node block workers. Locations mode runs a small pool beside the way
+    /// tasks. The raw path's node phase runs before any way, so its pool,
+    /// whose store writes an ordered assembler applies, takes more cores.
     pub(crate) node_workers: usize,
 }
 
@@ -265,7 +266,7 @@ impl Resources {
             node_workers: if locations_on_ways {
                 (self.threads / 4).clamp(2, 6)
             } else {
-                1
+                (self.threads / 2).clamp(2, 12)
             },
         }
     }

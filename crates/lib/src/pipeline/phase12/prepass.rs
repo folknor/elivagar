@@ -14,9 +14,10 @@
 //! its own thread beside the node phase, and on the denmark raw and Norway
 //! locations benches of 2026-11-29 it had finished before the first way
 //! block (`prepass_join_wait_ns` 640 ns and 1.6 us). On that raw run the
-//! node phase used 1.5 to 4 of 24 cores behind its single store-owning
-//! worker, so the prepass's duplicate decode of every blob ran in idle
-//! capacity; its cost in contention there was not measured. Its
+//! node phase used 1.5 to 4 of 24 cores behind what was then a single
+//! store-owning worker, so the prepass's duplicate decode of every blob ran
+//! in idle capacity; its cost in contention there was not measured, and the
+//! node phase now runs on a pool, so that capacity is no longer idle. Its
 //! `BlobFilter` trusts blob index metadata to skip non-relation bodies;
 //! that is pbfhogg's index contract, and the relation tail no longer
 //! depends on it, since spilled relations replay the frames the main pass

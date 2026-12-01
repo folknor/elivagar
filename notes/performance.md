@@ -32,72 +32,6 @@ where they apply.
 
 # Ingest: phase12, nodes, ways, relations
 
-## PERF-004 - The raw node store has one owner, and lookups decode whole chunks
-
-Rewrite. Reported by the phase12-actors and node-way-resolution hunters.
-Applies to raw (non-locations) input only.
-
-Mechanism. One node worker performs coordinate insertion, compact-store
-construction, extent tracking, tag collection, matching and node emission
-(`phase12/nodes.rs`); the ordered source exists largely to feed it. The
-sorted store's builder advances mutable chunk and group state per insert
-(`node_index.rs`). Lookup is a dependent chain: group lookup, presence/rank,
-cache search, variable-length chunk navigation on a miss, full chunk
-decompression (up to 256 pairs to answer one query) and another rank. The FOR
-encoding does not require that: lat and lon are independently bit-packed
-offsets, so one coordinate can be extracted at its bit position once rank and
-count are known.
-
-Redesign. Build immutable ID-range segments in parallel on workers (256-node
-chunks and 64K-id groups are natural units), publish completed groups straight
-into the final directory, merge only fragments crossing block boundaries,
-validate order from intra-block checks plus adjacent blocks' first/last ids.
-Coordination becomes proportional to blocks, not nodes. Builder accepts
-independently completed chunks and yields an immutable reader; a mutex around
-`put` would keep the bottleneck. Resolve way references in batches grouped by
-node chunk, deduplicated within a block, scattered back to occurrence
-positions; sparse queries extract one exact E7 pair, dense ones decode a chunk
-once. Move tagged-node matching and emission off the store owner (the
-shortbread hunter makes the same point: ordered insertion needs sequencing,
-classification does not).
-
-Payoff. Removes the one-core ceiling on raw extracts; more decode workers
-cannot outrun a worker that touches every node.
-
-Risks. Groups split across blocks, preserving order rejection, transient
-duplication during publication; the unsafe flat backend needs an explicit
-policy for conflicting writes (today file order wins). Batching adds request
-metadata and scatter work, large batches delay emission, a direct-access
-format needs more location metadata, hot repeated access may still favour
-whole-chunk decode. The node-way hunter would not store nodes as projected
-doubles (16 bytes vs 8) nor assume an uncompressed rank store wins.
-pbfhogg's rank-indexed sparse store is a relevant alternative but its
-referenced-node set and rank index are hot build costs. The backlog lists the
-node-store chunk decode as a non-target because production runs
-locations-on-ways; this entry is raw-path only.
-
-## PERF-005 - Resolve raw node references by external join instead of a node index
-
-Alternative rewrite, high upside, medium confidence it wins on wall time.
-Reported by the node-way-resolution hunter.
-
-Sorted node ids do not make way references arrive in node order, so random
-access dominates when the index leaves cache. Invert resolution: read ways,
-emit (node id, destination occurrence) requests, partition by node-id range,
-join against sorted nodes, partition results back into bounded way batches
-that feed emission and the way index. Unreferenced nodes need no store
-(all nodes still contribute to extent and tagged-node emission). pbfhogg's
-external ALTW join already implements requests, merge resolution,
-destination-slot permutation and consumption before all payloads finish;
-integrate it with elivagar's consumers rather than writing and rereading an
-enriched PBF. Costs: request and result streams scale with reference count,
-and a compact resident index can beat them; favour this only when random
-access and residency dominate. Compatibility traps: pbfhogg's ALTW fills
-unresolved slots with zero coordinates while elivagar drops and counts them,
-so the result needs explicit validity; pbfhogg's raw coordinate scanner uses
-checked scaling while the element accessors wrap and narrow, so reuse can
-change accepted coordinates on pathological input.
-
 ## PERF-046 - Hole cuts in `compose_outer` run the general Difference
 
 Reported by the host-assignment landing that certified long inner shells.
@@ -160,8 +94,10 @@ that later fails validation.
 
 ## PERF-008 - Decoded blocks cross fixed pools instead of one scheduler
 
-Rewrite of the execution model; its wall-time payoff depends on PERF-004.
-Phase12 on Norway locations already runs at about 23 of 24 cores through the
+Rewrite of the execution model. The raw path's node phase no longer has a
+single store owner (node blocks fan out to a pool whose segments an ordered
+assembler applies, `phase12/nodes.rs`), so raw input no longer caps it at
+one core. Phase12 on Norway locations already runs at about 23 of 24 cores through the
 way phase and the relation tail, so the case rests on freed capacity, not idle
 cores. Reported by the phase12-actors, sort and shortbread-matching
 hunters.
@@ -507,8 +443,8 @@ ids would classify each id once (pbfhogg exposes `raw_tags()` and
 `string_table_entry`; equal strings at two ids must classify identically
 and count as duplicate keys, and the checked walk must still reject invalid
 indices). The strongest form moves matching to decode workers (PERF-008), so
-the raw-node owner and the relation tail's serial `par_bridge` side stop
-matching (PERF-004). Way processing still matches a source-closed way as a
+the relation tail's serial `par_bridge` side stops matching (raw-path node
+matching already runs on a pool). Way processing still matches a source-closed way as a
 ring before it knows it is one, and re-matches a source-closed non-ring.
 Dense-node tags are walked at validation, again to locate slices and again
 through the iterator; removing all three needs a decoder change. Attribute
