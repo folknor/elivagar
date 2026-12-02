@@ -1194,6 +1194,22 @@ fn emit_polygon_feature(
         return Ok(0);
     }
     scratch.base_pins.clear();
+    // Every polygon match of a way quantizes its copy here and normalizes the
+    // root again in `emit_shape_pyramid`. Preparing the copy once per way and
+    // borrowing it across matches, as relations do, was refused on price
+    // (bygg, denmark locations hotpath, 2026-12): 2,258 ways had more than
+    // one polygon match, 2,259 extra calls of 4.55M; this quantization
+    // averaged 176 ns and `normalize_root` 959 ns, so about 2.6 ms of the
+    // 29.3 s of way processing. It is not a correctness question either: the
+    // matches already quantize the same points with the same pins and
+    // normalize at zero area. An output-neutral share would have to keep the
+    // whole normalized batch (normalization can split or erase a ring) and
+    // the pre-normalization bbox that zoom and cap planning read. Cap
+    // planning in `emit_match` quantizes each copy once more when a fanout
+    // cap is set; no production config sets one, so that is unpriced.
+    // Reopen only if a representative workload puts repeated quantization
+    // and root normalization near 1% of way CPU or on the way-phase critical
+    // path; count polygon matches per way by layer pair first.
     let quantized = if !preserve_vertex_mask.contains(&true) {
         OSM_GRID.quantize_into(merc, &[], &mut scratch.base_pool)
     } else {

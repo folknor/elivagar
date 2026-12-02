@@ -204,23 +204,3 @@ descriptors (page-local u32 offset and length together), which would fit
 more records under the spill budget and so change spill count and fan-in,
 against a prior page-ownership experiment that grew memory and slowed
 spills (`sort/write.rs`); radix sort for large spill batches.
-
----
-
-# The polygon engine
-
-## PERF-028 - Way polygons re-quantize and re-normalize per layer match
-
-Unpriced sharing question. Reported by the pyramid hunter.
-
-`emit_polygon_feature` (`emit.rs`) quantizes a closed way's coordinates for
-every polygon layer match, and `emit_shape_pyramid` normalizes the root
-again for each one. Relation components already go through one prepared
-`BasePolygon` borrowed by every match, via `emit_normalized_pyramid`, but
-that path still copies the polygon into its working batch, and shifted
-world copies are rebuilt per match. Proposal: quantize and normalize a way
-polygon once and borrow it across its matches, and share emitted geometry
-only where the full policy (root zoom, caps, area, tolerance) matches.
-Price it first: count ways with more than one polygon match, and time
-quantization plus root normalization per extra match against phase12 read
-CPU, as was done for line sharing.

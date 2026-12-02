@@ -34,6 +34,16 @@ with that decision in the consolidations file, now drained and deleted.
 
 Reported by every hunt.
 
+## The ocean stats comment still calls ocean about 30% of wall
+
+The comment above `OceanStats` in `crates/lib/src/ocean/emit.rs` ends
+"Ocean is ~30% of wall and a top allocator, so this is the phase most worth
+a look." Artifact-active denmark now spends roughly 0.8 s of ocean in a
+2.3-2.7 s build, and the world ocean-build figures in
+`reference/performance.md` no longer support a fixed share either. Reword
+so no share is hard-coded, for example by pointing at the ocean sections of
+`reference/performance.md`.
+
 ---
 
 # Follow-ups from relation assembly

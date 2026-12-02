@@ -924,6 +924,8 @@ fn process_way_into<'block>(
         // quantization and DP per match. A way-local cache would be exact
         // (see the subdivision note in `emit_line_feature`) but was refused
         // on price: see that note for the measurement and reopen condition.
+        // Polygon matches likewise quantize and normalize per match; that
+        // sharing was refused on price too (see `emit_polygon_feature`).
         for m in &matches {
             emit_match(
                 osm_id,
