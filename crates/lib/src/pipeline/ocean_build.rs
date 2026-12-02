@@ -31,13 +31,12 @@ pub fn ocean_build(
     let plan = crate::ocean::OceanPlan::new(Some(full_shapefile), simplified_shapefile, None)
         .map_err(PipelineError::config)?
         .ok_or_else(|| PipelineError::config("ocean-build needs a full-resolution shapefile"))?;
-    // Fail on missing inputs before retaining the active artifact. The key
-    // itself is assembled from the buffers consumed by the passes below.
-    for pass in crate::ocean::OceanPass::ALL {
-        let files = plan.source(pass);
-        drop(std::fs::File::open(files.shp())?);
-        drop(std::fs::File::open(files.shx())?);
-    }
+    // Capture before retaining the active artifact, so unreadable inputs fail
+    // first. The key comes from this scan, and the passes below parse only
+    // bytes verified against it.
+    let inputs = plan
+        .capture()
+        .map_err(|e| PipelineError::io("ocean shapefile is unreadable", e))?;
     crate::ocean::retention::retain_outgoing_ocean_artifact(output_path)?;
     drop(std::fs::remove_dir_all(tmp_dir));
     let chunks_dir = tmp_dir.join(SORT_CHUNKS_DIR);
@@ -59,44 +58,22 @@ pub fn ocean_build(
     )
     .expect("the artifact zoom contract is a profile range");
     let ocean_span = PhaseSpan::enter(Phase::Ocean, &PhaseMarker::emit);
-    let mut pass_hashes = Vec::with_capacity(crate::ocean::OceanPass::ALL.len());
     let mut fills = crate::ocean::fills::FillSpans::default();
     for pass in crate::ocean::OceanPass::ALL {
         let window = pass.emission(artifact_zooms).ok_or_else(|| {
             PipelineError::internal(format!("artifact zoom range misses the {pass:?} pass"))
         })?;
-        let (_, hashes, pass_fills) = crate::ocean::process_ocean_shapefile_with_hashes(
-            plan.source(pass).shp(),
+        let (_, pass_fills) = crate::ocean::process_ocean_pass(
+            inputs.source(pass),
             &world,
             window,
             &mut writer,
+            None,
             threads.get(),
         )?;
-        pass_hashes.push(hashes);
         fills = fills.merge(pass_fills);
     }
-    let [low_hashes, full_hashes] = pass_hashes[..] else {
-        return Err(PipelineError::internal(
-            "ocean-build ran an unexpected number of passes",
-        ));
-    };
-    if !plan.has_simplified() && low_hashes != full_hashes {
-        // Two observations of one input disagree; nothing shows which is
-        // wrong, so this stays unclassified.
-        return Err(PipelineError::failed(
-            "full ocean shapefile changed between low and high zoom passes",
-        ));
-    }
-    let source = crate::ocean::OceanSourceKey::from_hashes(
-        full_hashes,
-        plan.has_simplified().then_some(low_hashes),
-        crate::ocean::artifact::ARTIFACT_MIN_ZOOM,
-        crate::ocean::artifact::ARTIFACT_MAX_ZOOM,
-    );
-    let key = crate::ocean::OceanArtifactKey {
-        source,
-        compression_level,
-    };
+    let key = inputs.artifact_key(compression_level);
     drop(ocean_span);
 
     let sort_span = PhaseSpan::enter(Phase::Sort, &PhaseMarker::emit);

@@ -45,7 +45,7 @@ so a planet build's ocean phase is free.
 
 **The artifact is a cache over the shapefiles, not a substitute for them**,
 and is rejected on its own. An extract still needs the shapefiles to compute
-its band, and the artifact's key is validated by re-hashing the shapefiles it
+its band, and the artifact's key is validated by hashing the shapefiles it
 claims to have been built from, so both sides must be present for the check to
 mean anything.
 

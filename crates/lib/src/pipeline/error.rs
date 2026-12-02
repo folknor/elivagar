@@ -366,13 +366,16 @@ impl From<crate::node_index::NodeStoreError> for PipelineError {
 }
 
 /// Shapefile bytes the reader refused are refused input; a failure to obtain
-/// the bytes keeps the ordinary I/O evidence rule.
+/// the bytes keeps the ordinary I/O evidence rule. A file that changed after
+/// its key was taken stays unclassified: two observations of one input
+/// disagree and nothing shows which is wrong.
 impl From<crate::ocean::ShapefileError> for PipelineError {
     fn from(error: crate::ocean::ShapefileError) -> Self {
         use crate::ocean::ShapefileError;
         match error {
             ShapefileError::Malformed(_) => Self::input(String::new()).with_cause(error),
             ShapefileError::Read(io) => Self::from(io),
+            ShapefileError::Changed(message) => Self::failed(message),
         }
     }
 }

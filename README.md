@@ -136,7 +136,7 @@ paying for it.
 
 The `.pmtiles` artifact is a cache over the shapefiles, not a substitute, and
 is rejected on its own: an extract still computes its boundary band from the
-shapefiles, and the artifact's key is validated by re-hashing them.
+shapefiles, and the artifact's key is validated by hashing them.
 
 Nothing is auto-detected. A run's ocean is a function of its arguments, so two
 runs of the same binary on the same input cannot differ by which files happen

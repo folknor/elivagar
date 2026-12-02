@@ -14,6 +14,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::shapefile::{OpenedPair, ShapefileSource};
 use super::{OceanArtifactKey, OceanShapefileHashes, OceanSourceKey, ShapefilePair};
 use crate::geometry::poly::frame::grid::Grid;
 use crate::provenance::ActiveLowZoomSource;
@@ -167,18 +168,6 @@ impl OceanPlan {
         self.artifact.as_deref()
     }
 
-    /// The shapefile a pass reads.
-    pub(crate) fn source(&self, pass: OceanPass) -> &ShapefilePair {
-        match pass {
-            OceanPass::Low => self.simplified.as_ref().unwrap_or(&self.full),
-            OceanPass::High => &self.full,
-        }
-    }
-
-    pub(crate) fn has_simplified(&self) -> bool {
-        self.simplified.is_some()
-    }
-
     /// Which file serves the low zooms a window emits. A window that emits
     /// no low zoom reports `Full`, as it always has on the wire.
     pub(crate) fn low_zoom_source(&self, min_zoom: u8) -> ActiveLowZoomSource {
@@ -189,33 +178,80 @@ impl OceanPlan {
         }
     }
 
-    /// Hash the named files into the computed-ocean identity for a window.
-    pub(crate) fn source_key(&self, min_zoom: u8, max_zoom: u8) -> std::io::Result<OceanSourceKey> {
-        OceanSourceKey::from_inputs(&self.full, self.simplified.as_ref(), min_zoom, max_zoom)
+    /// Open every named file, then read each distinct pair once. All four
+    /// descriptors are open together while roles are compared, so an alias
+    /// is the same two files, never a reused inode or a matching path.
+    pub(crate) fn capture(&self) -> std::io::Result<OceanInputs> {
+        let full = OpenedPair::open(&self.full)?;
+        let simplified = self.simplified.as_ref().map(OpenedPair::open).transpose()?;
+        let simplified = match simplified {
+            None => SimplifiedRole::Absent,
+            Some(opened) if opened.same_files(&full)? => SimplifiedRole::SameAsFull,
+            Some(opened) => SimplifiedRole::Distinct(opened),
+        };
+        let full = full.capture()?;
+        let simplified = match simplified {
+            SimplifiedRole::Absent => SimplifiedRole::Absent,
+            SimplifiedRole::SameAsFull => SimplifiedRole::SameAsFull,
+            SimplifiedRole::Distinct(opened) => SimplifiedRole::Distinct(opened.capture()?),
+        };
+        Ok(OceanInputs { full, simplified })
+    }
+}
+
+/// The simplified role of a plan, as captured.
+enum SimplifiedRole<T> {
+    Absent,
+    /// Named, and the same two files as the full role: read once, and both
+    /// roles carry its hashes, as they always have.
+    SameAsFull,
+    Distinct(T),
+}
+
+/// The ocean inputs of one run, each distinct pair scanned once. The run's
+/// key is built from these hashes and the passes read these sources, so the
+/// key describes exactly the bytes the passes parse. Roles stay distinct in
+/// the key even when they share one source.
+pub(crate) struct OceanInputs {
+    full: ShapefileSource,
+    simplified: SimplifiedRole<ShapefileSource>,
+}
+
+impl OceanInputs {
+    /// The source a pass reads.
+    pub(crate) fn source(&self, pass: OceanPass) -> &ShapefileSource {
+        match (pass, &self.simplified) {
+            (OceanPass::Low, SimplifiedRole::Distinct(simplified)) => simplified,
+            _ => &self.full,
+        }
     }
 
-    /// The key a world artifact built from these files carries.
-    pub(crate) fn artifact_key(&self, compression_level: u32) -> std::io::Result<OceanArtifactKey> {
-        OceanArtifactKey::from_inputs(
-            &self.full,
-            self.simplified.as_ref(),
-            super::artifact::ARTIFACT_MIN_ZOOM,
-            super::artifact::ARTIFACT_MAX_ZOOM,
-            compression_level,
+    fn simplified_hashes(&self) -> Option<OceanShapefileHashes> {
+        match &self.simplified {
+            SimplifiedRole::Absent => None,
+            SimplifiedRole::SameAsFull => Some(self.full.hashes()),
+            SimplifiedRole::Distinct(simplified) => Some(simplified.hashes()),
+        }
+    }
+
+    /// The computed-ocean identity for a window.
+    pub(crate) fn source_key(&self, min_zoom: u8, max_zoom: u8) -> OceanSourceKey {
+        OceanSourceKey::from_hashes(
+            self.full.hashes(),
+            self.simplified_hashes(),
+            min_zoom,
+            max_zoom,
         )
     }
 
-    /// The hashes a pass must find in the buffers it opens.
-    pub(crate) fn pass_hashes(
-        &self,
-        key: &OceanSourceKey,
-        pass: OceanPass,
-    ) -> Result<OceanShapefileHashes, String> {
-        match pass {
-            OceanPass::Low if self.simplified.is_some() => key
-                .simplified_shapefile_hashes()
-                .ok_or_else(|| "resolved ocean key has no simplified shapefile hashes".to_string()),
-            OceanPass::Low | OceanPass::High => Ok(key.full_shapefile_hashes()),
+    /// The key a world artifact built from these inputs carries.
+    pub(crate) fn artifact_key(&self, compression_level: u32) -> OceanArtifactKey {
+        OceanArtifactKey {
+            source: self.source_key(
+                super::artifact::ARTIFACT_MIN_ZOOM,
+                super::artifact::ARTIFACT_MAX_ZOOM,
+            ),
+            compression_level,
         }
     }
 }
@@ -250,27 +286,69 @@ mod tests {
     }
 
     #[test]
-    fn a_single_full_spelling_feeds_both_passes_from_the_full_file() {
-        let plan = OceanPlan::new(Some(Path::new("full.shp")), None, None)
-            .expect("valid plan")
-            .expect("ocean named");
-        assert_eq!(plan.source(OceanPass::Low).shp(), Path::new("full.shp"));
-        assert_eq!(plan.source(OceanPass::High).shp(), Path::new("full.shp"));
-        assert_eq!(plan.low_zoom_source(0), ActiveLowZoomSource::Full);
+    #[allow(clippy::unwrap_used)]
+    fn each_distinct_pair_is_captured_once_and_roles_stay_in_the_key() {
+        use super::super::shapefile::test_files::{
+            write_test_polygon_shapefile, write_test_polygon_with_hole_shapefile,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let full = dir.path().join("full.shp");
+        let simplified = dir.path().join("simplified.shp");
+        write_test_polygon_shapefile(&full);
+        write_test_polygon_with_hole_shapefile(&simplified);
+        let capture = |simplified: Option<&Path>| {
+            let plan = OceanPlan::new(Some(&full), simplified, None)
+                .unwrap()
+                .unwrap();
+            (plan.low_zoom_source(0), plan.capture().unwrap())
+        };
+        let same = |a: &ShapefileSource, b: &ShapefileSource| std::ptr::eq(a, b);
 
-        let split = OceanPlan::new(
-            Some(Path::new("full.shp")),
-            Some(Path::new("simplified.shp")),
-            None,
-        )
-        .expect("valid plan")
-        .expect("ocean named");
+        // z0-z14:<full>: one source for both passes, no simplified hashes.
+        let (low, inputs) = capture(None);
+        assert_eq!(low, ActiveLowZoomSource::Full);
+        assert!(same(
+            inputs.source(OceanPass::Low),
+            inputs.source(OceanPass::High)
+        ));
+        let key = inputs.source_key(0, 14);
+        assert_eq!(key.simplified_shp_xxh128, None);
+        assert_eq!(key.simplified_shx_xxh128, None);
+
+        // z0-z7:<full> z8-z14:<full>: still one source, both roles hashed.
+        let (low, inputs) = capture(Some(&full));
+        assert_eq!(low, ActiveLowZoomSource::Simplified);
+        assert!(same(
+            inputs.source(OceanPass::Low),
+            inputs.source(OceanPass::High)
+        ));
+        let key = inputs.source_key(0, 14);
+        assert_eq!(key.simplified_shp_xxh128, Some(key.full_shp_xxh128));
+        assert_eq!(key.simplified_shx_xxh128, Some(key.full_shx_xxh128));
+
+        // Distinct files: the low pass reads the simplified source.
+        let (low, inputs) = capture(Some(&simplified));
+        assert_eq!(low, ActiveLowZoomSource::Simplified);
+        assert!(!same(
+            inputs.source(OceanPass::Low),
+            inputs.source(OceanPass::High)
+        ));
+        let key = inputs.source_key(0, 14);
         assert_eq!(
-            split.source(OceanPass::Low).shp(),
-            Path::new("simplified.shp")
+            key.simplified_shp_xxh128,
+            Some(super::super::Xxh128::hash_file(&simplified).unwrap().0)
         );
-        assert_eq!(split.low_zoom_source(7), ActiveLowZoomSource::Simplified);
-        assert_eq!(split.low_zoom_source(8), ActiveLowZoomSource::Full);
+        assert_eq!(
+            key.full_shp_xxh128,
+            super::super::Xxh128::hash_file(&full).unwrap().0
+        );
+        assert_eq!(
+            inputs.artifact_key(6).source,
+            inputs.source_key(
+                super::super::artifact::ARTIFACT_MIN_ZOOM,
+                super::super::artifact::ARTIFACT_MAX_ZOOM
+            )
+        );
     }
 
     #[test]

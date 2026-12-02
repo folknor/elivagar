@@ -146,10 +146,10 @@ inside the record's declared bounds; malformed geometry fails rather than
 being silently skipped. Records are selected by their declared bounds
 without reading their points, so a record whose bounds understate its points
 is caught only when it is selected. Null shape records are ignored. These
-refusals exit 65; a shapefile read that fails to deliver its bytes, including
-a short read from a file that changed after it was mapped, keeps the I/O rule
-(74 with an OS errno, 2 without), and inputs replaced after source-key
-resolution stay unclassified (2).
+refusals exit 65; a shapefile read that fails to deliver its bytes keeps the
+I/O rule (74 with an OS errno, 2 without), and an input whose bytes changed
+after the scan that produced the key, short or different, stays unclassified
+(2).
 
 The low-zoom (z0-z7) pass unions its source pieces before pyramid descent
 (introduced at `OCEAN_POLICY_VERSION` v3; the ring-cap partition below
@@ -214,14 +214,24 @@ and `features` still count every fill.
 them**, and is rejected on its own. Two things force this. An extract still
 computes its boundary band near the bbox edge from the shapefiles and takes
 only the interior from the artifact (the band is empty only at world bounds).
-And the artifact's key is validated by re-hashing the shapefiles it claims to
+And the artifact's key is validated by hashing the shapefiles it claims to
 have been built from, so both sides must be present for the check to mean
 anything. Build one with `ocean-build`.
 
-When a run computes ocean geometry, it checks the opened shapefile and index
-buffers against the source key resolved before phase12, before emitting any
-records from that pass. Replacing an input between key resolution and reading
-it fails the run instead of recording the earlier key for different geometry.
+Each distinct shapefile pair is scanned once per run, before phase12, and no
+pass reopens an input path. That one scan yields the hashes in the source or
+artifact key and an XXH3-128 digest of every 4 KiB block of the `.shp`; the
+`.shx` is held in memory. Roles that name the same two files (told apart by
+the opened files, not the path) share one scan and still each carry the
+hashes in the key. A pass parses the held index and only `.shp` blocks it
+rereads from the scanned descriptor and checks against their digests, so,
+barring a digest collision, the geometry is what the keyed bytes produce. A block
+that comes back changed or short fails the run, unclassified, rather than
+recording the key for other geometry. A replaced path is never reopened.
+Edits to blocks no pass reads, and appends past the scanned length,
+go unnoticed and cannot reach the output; the scan of a file being written
+can mix versions, so the key is consistent with the scan, not proof that
+the pair existed in that state at one instant.
 
 A named artifact that cannot serve the run is an **error**. It applies only to
 the exact MVT + gzip + z0-14 contract at a matching compression level, and a
@@ -503,8 +513,8 @@ change. Policy v15 keeps such a split cut on the fast path when every
 surviving hole has a certified owner: its trace touches no other outer,
 and its signed winding around every other outer, and theirs around it,
 is zero. Anything else still goes to the exact boolean.
-Artifact builds hash the opened shapefile and index buffers
-used by each pass, so replacing an input path during the build cannot attach
+Artifact builds take their key from the same single scan a run takes
+(see above), so replacing an input path during the build cannot attach
 another file's hash to the geometry.
 
 Retention: when the output path already holds an artifact, `ocean-build`

@@ -10,12 +10,13 @@
 
 use super::band::{self, OceanBand, data_clip_rect, rect_contains};
 use super::fills::{FillRange, FillSpans, compact_ranges, push_subtree_ranges};
-use super::key::OceanShapefileHashes;
+#[cfg(test)]
+use super::key::ShapefilePair;
 #[cfg(test)]
 use super::plan::OceanPass;
 use super::plan::PassWindow;
 use super::policy::{FULL_FILL_FEATURE_ID, ocean_params};
-use super::shapefile::Shapefile;
+use super::shapefile::{Shapefile, ShapefileSource};
 #[cfg(test)]
 use crate::geometry::overlay::Contour;
 use crate::geometry::poly::IntEmitScratch;
@@ -366,12 +367,12 @@ impl OceanAcc {
 // Entry point
 // ---------------------------------------------------------------------------
 
-/// Features emitted (full fills included, one per copy), the source hashes
-/// when captured, and the full-fill spans that stand in for fill records.
-type PassOutput = (u64, Option<OceanShapefileHashes>, FillSpans);
+/// Features emitted (full fills included, one per copy) and the full-fill
+/// spans that stand in for fill records.
+type PassOutput = (u64, FillSpans);
 
-/// Process synthetic test inputs without a pre-resolved source key. The
-/// window must lie inside one pass.
+/// Capture synthetic test inputs and run one pass over them. The window
+/// must lie inside one pass.
 #[cfg(test)]
 #[allow(clippy::too_many_lines, clippy::unwrap_in_result)]
 #[hotpath::measure]
@@ -401,63 +402,17 @@ pub(crate) fn process_ocean_shapefile_fills(
         .and_then(|zooms| OceanPass::for_zoom(min_zoom).emission(zooms))
         .filter(|window| window.zooms().last() == max_zoom)
         .expect("test window lies inside one ocean pass");
-    process_ocean_shapefile_inner(path, data_bounds, window, sort_writer, band, false, None, 1)
-        .map(|(count, _, fills)| (count, fills))
+    let source = ShapefileSource::capture(&ShapefilePair::from_shp(path))
+        .map_err(|e| PipelineError::io("ocean shapefile is unreadable", e))?;
+    process_ocean_pass(&source, data_bounds, window, sort_writer, band, 1)
 }
 
-/// Process a shapefile and return hashes of the source buffers used.
-/// `spill_lanes` is the run's thread count, as for every lane-sized spill.
-pub(crate) fn process_ocean_shapefile_with_hashes(
-    path: &std::path::Path,
-    data_bounds: &MercBbox,
-    window: PassWindow,
-    sort_writer: &mut SortWriter<FeatureOrder>,
-    spill_lanes: usize,
-) -> Result<(u64, OceanShapefileHashes, FillSpans), PipelineError> {
-    let (count, hashes, fills) = process_ocean_shapefile_inner(
-        path,
-        data_bounds,
-        window,
-        sort_writer,
-        None,
-        true,
-        None,
-        spill_lanes,
-    )?;
-    let hashes = hashes.ok_or_else(|| {
-        PipelineError::failed("ocean shapefile processing did not capture source hashes")
-    })?;
-    Ok((count, hashes, fills))
-}
-
-/// Process a shapefile only if the buffers opened for this pass match the
-/// source key resolved before phase12. The comparison happens before parsing
-/// or emitting records, so a replaced input cannot stamp mixed chunks with
-/// the earlier key.
-#[hotpath::measure]
-pub(crate) fn process_ocean_shapefile_checked(
-    path: &std::path::Path,
-    data_bounds: &MercBbox,
-    window: PassWindow,
-    sort_writer: &mut SortWriter<FeatureOrder>,
-    band: Option<&OceanBand>,
-    expected_hashes: OceanShapefileHashes,
-    spill_lanes: usize,
-) -> Result<(u64, FillSpans), PipelineError> {
-    let (count, _, fills) = process_ocean_shapefile_inner(
-        path,
-        data_bounds,
-        window,
-        sort_writer,
-        band,
-        true,
-        Some(expected_hashes),
-        spill_lanes,
-    )?;
-    Ok((count, fills))
-}
-
-/// Run one ocean pass over one shapefile.
+/// Run one ocean pass over one captured source.
+///
+/// The source was scanned once when the run took its key, and the pass
+/// parses only bytes verified against that scan (see `shapefile.rs`), so
+/// nothing here re-hashes the file and no other bytes can reach the chunks
+/// stamped with that key.
 ///
 /// Construction is canonical: pieces are quantized on the pass grid, roots
 /// are chosen at the pass's first zoom and descent follows the pass, so the
@@ -465,59 +420,31 @@ pub(crate) fn process_ocean_shapefile_checked(
 /// stops at the window's last zoom, which cannot change a shallower zoom, and
 /// the sink drops zooms shallower than its first. `band`,
 /// when an artifact serves the run, prunes the cells the artifact owns.
-#[allow(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    clippy::unwrap_in_result
-)]
-fn process_ocean_shapefile_inner(
-    path: &std::path::Path,
+/// `spill_lanes` is the run's thread count, as for every lane-sized spill.
+#[hotpath::measure]
+pub(crate) fn process_ocean_pass(
+    source: &ShapefileSource,
     data_bounds: &MercBbox,
     window: PassWindow,
     sort_writer: &mut SortWriter<FeatureOrder>,
     band: Option<&OceanBand>,
-    capture_hashes: bool,
-    expected_hashes: Option<OceanShapefileHashes>,
     spill_lanes: usize,
 ) -> Result<PassOutput, PipelineError> {
     if band.is_some_and(OceanBand::is_empty) {
         eprintln!("  Ocean band is empty; skipping shapefile geometry");
-        return Ok((0, None, FillSpans::default()));
+        return Ok((0, FillSpans::default()));
     }
-    eprintln!("  Opening {}", path.display());
+    eprintln!("  Reading {}", source.files().shp().display());
 
-    // Opening validates the .shx index before the .shp is opened; the hash
-    // comparison follows and precedes any record parsing.
-    let shapefile = Shapefile::open(path)?;
-    // Hash the exact mapped bytes and index buffer consumed here. Artifact
-    // builds record them in the key; regular runs compare them with the key
-    // resolved before phase12.
-    let hashes = capture_hashes.then(|| shapefile.hashes());
-    if let Some(expected) = expected_hashes {
-        let actual = hashes.expect("checked processing captures source hashes");
-        if actual != expected {
-            return Err(PipelineError::failed(format!(
-                "ocean shapefile inputs changed after source-key resolution for {}: expected .shp/.shx hashes {}/{}, opened {}/{}",
-                path.display(),
-                expected.shp_xxh128,
-                expected.shx_xxh128,
-                actual.shp_xxh128,
-                actual.shx_xxh128,
-            )));
-        }
-    }
-    shapefile.advise_random()?;
-    eprintln!(
-        "  Mmapped {:.1} MB",
-        shapefile.mapped_len() as f64 / (1024.0 * 1024.0)
-    );
+    let shapefile = Shapefile::index(source)?;
+    eprintln!("  Source {:.1} MB", source.len() as f64 / (1024.0 * 1024.0));
     OCEAN_STATS.shapefile_bytes.fetch_add(
-        u64::try_from(shapefile.mapped_len()).unwrap_or(u64::MAX),
+        u64::try_from(source.len()).unwrap_or(u64::MAX),
         Ordering::Relaxed,
     );
 
     window.pass().with_grid(
-        (shapefile, sort_writer),
+        (&shapefile, sort_writer),
         |grid, (shapefile, sort_writer)| {
             process_pass(
                 grid,
@@ -528,7 +455,6 @@ fn process_ocean_shapefile_inner(
                 band,
                 band.map(|band| band.low),
                 sort_writer,
-                hashes,
                 spill_lanes,
             )
         },
@@ -542,7 +468,6 @@ fn process_ocean_shapefile_inner(
                 band,
                 band.map(|band| band.high),
                 sort_writer,
-                hashes,
                 spill_lanes,
             )
         },
@@ -553,13 +478,12 @@ fn process_ocean_shapefile_inner(
 fn process_pass<const G: u8>(
     grid: Grid<G>,
     worker_scratch: &'static LocalKey<RefCell<ParkedScratch>>,
-    shapefile: Shapefile,
+    shapefile: &Shapefile<'_>,
     data_bounds: &MercBbox,
     window: PassWindow,
     band: Option<&OceanBand>,
     pass_grid: Option<band::PassGrid<G>>,
     sort_writer: &mut SortWriter<FeatureOrder>,
-    hashes: Option<OceanShapefileHashes>,
     spill_lanes: usize,
 ) -> Result<PassOutput, PipelineError> {
     let pass = window.pass();
@@ -572,26 +496,29 @@ fn process_pass<const G: u8>(
     let parsed_records: Result<Vec<ParsedOceanRecord<G>>, super::ShapefileError> = shapefile
         .records()
         .par_iter()
-        .map_init(IntEmitScratch::new, |scratch, &record| {
-            // A record's pieces are local until it reads cleanly: on error
-            // the whole collection fails and nothing escapes.
-            let mut pieces = Vec::new();
-            let hit = shapefile.read_polygons(
-                record,
-                |merc_min, merc_max| record_wanted(merc_min, merc_max, data_bounds, band, pass),
-                |outer| grid.ocean_outer_collapses(outer),
-                |outer, inners| {
-                    push_quantized_pieces(scratch, &mut pieces, outer, inners, grid, data_rect);
-                },
-            )?;
-            Ok(ParsedOceanRecord {
-                pieces,
-                shapes_hit: u64::from(hit),
-            })
-        })
+        .map_init(
+            || (IntEmitScratch::new(), Vec::new()),
+            |(scratch, read_scratch), &record| {
+                // A record's pieces are local until it reads cleanly: on error
+                // the whole collection fails and nothing escapes.
+                let mut pieces = Vec::new();
+                let hit = shapefile.read_polygons(
+                    record,
+                    read_scratch,
+                    |merc_min, merc_max| record_wanted(merc_min, merc_max, data_bounds, band, pass),
+                    |outer| grid.ocean_outer_collapses(outer),
+                    |outer, inners| {
+                        push_quantized_pieces(scratch, &mut pieces, outer, inners, grid, data_rect);
+                    },
+                )?;
+                Ok(ParsedOceanRecord {
+                    pieces,
+                    shapes_hit: u64::from(hit),
+                })
+            },
+        )
         .collect();
     let parsed_records = parsed_records?;
-    shapefile.release()?;
     let shapes_hit: u64 = parsed_records.iter().map(|record| record.shapes_hit).sum();
     let parsed_pieces: usize = parsed_records
         .iter()
@@ -754,7 +681,7 @@ fn process_pass<const G: u8>(
         "  {poly_count} polygons, {count} features ({fill_tiles} full fills in {} spans)",
         fills.len()
     );
-    Ok((count, hashes, fills))
+    Ok((count, fills))
 }
 
 fn push_quantized_pieces<const G: u8>(
@@ -1014,7 +941,6 @@ mod tests {
         move |shape| OceanSource::Draft(fixture(grid.space(), shape).expect("valid ocean fixture"))
     }
 
-    use super::super::key::Xxh128;
     use super::super::shapefile::test_files::*;
     use super::*;
     use crate::geometry::poly::IntPoint;
@@ -1650,6 +1576,7 @@ mod tests {
             max_x: 1.0,
             max_y: 1.0,
         };
+        let source = ShapefileSource::capture(&ShapefilePair::from_shp(&shp_path)).unwrap();
         // Records and full fills, each fill as (tile id, copies).
         let run_window = |dir: &Path, min_zoom: u8, max_zoom: u8| {
             let mut fills = FillSpans::default();
@@ -1658,10 +1585,8 @@ mod tests {
                     let zooms =
                         crate::tiling::ZoomRange::new(min_zoom, max_zoom).expect("test window");
                     if let Some(window) = pass.emission(zooms) {
-                        let (_, _, pass_fills) = process_ocean_shapefile_inner(
-                            &shp_path, &bounds, window, writer, None, false, None, 1,
-                        )
-                        .unwrap();
+                        let (_, pass_fills) =
+                            process_ocean_pass(&source, &bounds, window, writer, None, 1).unwrap();
                         fills = std::mem::take(&mut fills).merge(pass_fills);
                     }
                 }
@@ -1787,25 +1712,32 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_band_skips_without_opening_the_input() {
+    fn an_empty_band_skips_without_reading_the_index() {
         let dir = tempfile::tempdir().unwrap();
-        let missing = dir.path().join("absent.shp");
+        let shp_path = dir.path().join("empty_band.shp");
+        write_test_polygon_shapefile(&shp_path);
+        fs::write(shp_path.with_extension("shx"), [0_u8; 64]).unwrap();
+        let source = ShapefileSource::capture(&ShapefilePair::from_shp(&shp_path)).unwrap();
         let band = OceanBand::for_bounds(&world());
         assert!(band.is_empty(), "world bounds leave no computed band");
         let mut sort_writer =
             SortWriter::<FeatureOrder>::new(dir.path(), 1 << 20, sort::ChunkCompression::None)
                 .unwrap();
-        let emitted =
-            process_ocean_shapefile(&missing, &world(), 0, 0, &mut sort_writer, Some(&band))
+        let window = OceanPass::Low
+            .emission(crate::tiling::ZoomRange::new(0, 0).unwrap())
+            .unwrap();
+        let (emitted, _) =
+            process_ocean_pass(&source, &world(), window, &mut sort_writer, Some(&band), 1)
                 .unwrap();
         assert_eq!(emitted, 0);
     }
 
     #[test]
-    fn a_hash_mismatch_is_reported_before_any_record_is_parsed() {
+    fn a_changed_header_is_refused_before_it_is_parsed() {
         let dir = tempfile::tempdir().unwrap();
-        let shp_path = dir.path().join("mismatch.shp");
+        let shp_path = dir.path().join("changed.shp");
         write_test_polygon_shapefile(&shp_path);
+        let source = ShapefileSource::capture(&ShapefilePair::from_shp(&shp_path)).unwrap();
         let mut shp = fs::read(&shp_path).unwrap();
         write_u32_le(&mut shp, 108, 3); // a malformed shape type
         fs::write(&shp_path, shp).unwrap();
@@ -1815,46 +1747,12 @@ mod tests {
         let window = OceanPass::Low
             .emission(crate::tiling::ZoomRange::new(0, 0).unwrap())
             .unwrap();
-        let wrong = OceanShapefileHashes {
-            shp_xxh128: Xxh128::from_u128(1),
-            shx_xxh128: Xxh128::from_u128(2),
-        };
-        let err = process_ocean_shapefile_checked(
-            &shp_path,
-            &world(),
-            window,
-            &mut sort_writer,
-            None,
-            wrong,
-            1,
-        )
-        .expect_err("mismatch");
+        let err = process_ocean_pass(&source, &world(), window, &mut sort_writer, None, 1)
+            .expect_err("changed input");
         assert!(
             err.to_string()
-                .contains("changed after source-key resolution")
-        );
-    }
-
-    #[test]
-    fn processing_returns_the_hashes_of_the_bytes_it_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let shp_path = dir.path().join("ocean_hash_input.shp");
-        write_test_polygon_shapefile(&shp_path);
-        let mut sort_writer =
-            SortWriter::<FeatureOrder>::new(dir.path(), 1 << 20, sort::ChunkCompression::None)
-                .unwrap();
-        let window = OceanPass::Low
-            .emission(crate::tiling::ZoomRange::new(0, 0).unwrap())
-            .unwrap();
-        let (_, hashes, _) =
-            process_ocean_shapefile_with_hashes(&shp_path, &world(), window, &mut sort_writer, 1)
-                .unwrap();
-        assert_eq!(hashes.shp_xxh128, Xxh128::hash_file(&shp_path).unwrap().0);
-        assert_eq!(
-            hashes.shx_xxh128,
-            Xxh128::hash_file(&shp_path.with_extension("shx"))
-                .unwrap()
-                .0
+                .contains("changed after the source key was taken"),
+            "{err}"
         );
     }
 

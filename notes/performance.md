@@ -346,25 +346,17 @@ left: when both grids use the same full shapefile, decode once and build
 both grids from original coordinates (deriving z7 from z14 coordinates
 double-rounds).
 
-## PERF-032 - Ocean shapefiles are hashed two or three times per run
+## The ocean input scan is untimed
 
-Focused ownership change. Reported by the ocean hunter.
-
-`resolve_ocean` hashes the named shapefile pairs at entry (`key.rs`), then each
-checked pass reopens its source and hashes the whole mapping again
-(`emit.rs`): distinct full and simplified sources twice each, a full-only
-setup three times, more if roles alias one file. Open each distinct file pair
-once, hash once, compare, and have consumers read that generation (pbfhogg's
-`PinnedInput` and `ElementReader::open_with` show the model); provenance keeps
-roles distinct. Hash with bounded buffers: `Shapefile::hashes` touches the
-whole `.shp` mapping, which stays resident while parsed geometry accumulates.
-An arbitrary mutable file cannot be validated without reading it; skipping the
-last scan needs sources published as trusted immutable generations bound to
-their XXH128 identity, and a metadata cache is not equivalent validation. This
-cost sits outside `ocean_ms` (admission precedes the ocean section), so phase
-timings omit it. Local step: `read_ring_points`
-(`shapefile.rs`) allocates a fresh 64 KiB buffer per ring; read records or
-bounded windows instead (backlog item 8).
+Unattributed cost, measured once. The single scan of each distinct ocean
+shapefile pair (`OceanPlan::capture`) runs in run resolution, before
+`PHASE12_START`, and no counter covers it. Denmark artifact-active on bygg
+moved `PHASE12_START` from about 51 ms (HEAD, c7065a96) to 65-69 ms (the
+scan with block digests, 8353dc56, dirty); hashing the blocks on Rayon
+beside the whole-file digest measured slower (98-104 ms, 739bf1ca, dirty)
+and was not kept. At planet the scan is the same 1.25 GB, so it stays
+small, but a counter around the capture would make it visible instead of
+inferred from a marker offset.
 
 ## The end of the world ocean phase once ran near idle while writes climbed
 

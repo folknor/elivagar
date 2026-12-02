@@ -445,11 +445,14 @@ fn resolve_ocean(
     else {
         return Ok(ResolvedOcean::None);
     };
+    // Each distinct shapefile pair is scanned once, here: the key comes from
+    // that scan and the passes parse only bytes verified against it.
     let Some(path) = plan.artifact() else {
-        let key = plan
-            .source_key(window.first(), window.last())
+        let inputs = plan
+            .capture()
             .map_err(|e| PipelineError::io("ocean shapefile is unreadable", e))?;
-        return Ok(ResolvedOcean::Computed { plan, key });
+        let key = inputs.source_key(window.first(), window.last());
+        return Ok(ResolvedOcean::Computed { plan, inputs, key });
     };
     let (tile_format, tile_compression) = tile.writer();
     let decoder = crate::archive::TileDecoder::for_contract(
@@ -470,10 +473,23 @@ fn resolve_ocean(
             window.last(),
         )));
     }
+    // Admission asks for the key only once its own checks pass, so the
+    // capture stays behind them.
+    let mut captured = None;
     let artifact = crate::ocean::OceanArtifact::admit(path, config.compression_level, || {
-        plan.artifact_key(config.compression_level)
+        let inputs = plan.capture()?;
+        let key = inputs.artifact_key(config.compression_level);
+        captured = Some(inputs);
+        Ok(key)
     })?;
-    Ok(ResolvedOcean::Artifact { plan, artifact })
+    let inputs = captured.ok_or_else(|| {
+        PipelineError::internal("ocean artifact admitted without capturing its shapefiles")
+    })?;
+    Ok(ResolvedOcean::Artifact {
+        plan,
+        inputs,
+        artifact,
+    })
 }
 
 /// The ocean this run produces, resolved once at entry.
@@ -485,10 +501,12 @@ enum ResolvedOcean {
     None,
     Computed {
         plan: crate::ocean::OceanPlan,
+        inputs: crate::ocean::OceanInputs,
         key: crate::ocean::OceanSourceKey,
     },
     Artifact {
         plan: crate::ocean::OceanPlan,
+        inputs: crate::ocean::OceanInputs,
         artifact: crate::ocean::OceanArtifact,
     },
 }
@@ -526,11 +544,10 @@ impl ResolvedOcean {
         }
     }
 
-    fn source_key(&self) -> Option<&crate::ocean::OceanSourceKey> {
+    fn inputs(&self) -> Option<&crate::ocean::OceanInputs> {
         match self {
             Self::None => None,
-            Self::Computed { key, .. } => Some(key),
-            Self::Artifact { artifact, .. } => Some(&artifact.key().source),
+            Self::Computed { inputs, .. } | Self::Artifact { inputs, .. } => Some(inputs),
         }
     }
 
@@ -945,7 +962,7 @@ fn process_ocean(
     // The plan fixes the passes: z0-z7 from the simplified file when one
     // is named and from the full file otherwise, z8-z14 from the full
     // file. The window only decides what each pass emits.
-    let (Some(plan), Some(source_key)) = (ocean.plan(), ocean.source_key()) else {
+    let Some(inputs) = ocean.inputs() else {
         return Ok(None);
     };
     let ocean_start = Instant::now();
@@ -956,21 +973,19 @@ fn process_ocean(
         let Some(window) = pass.emission(window) else {
             continue;
         };
-        let source = plan.source(pass);
+        let source = inputs.source(pass);
         eprintln!(
             "  {pass:?} pass (z{}-z{}) from {}:",
             window.zooms().first(),
             window.zooms().last(),
-            source.shp().display()
+            source.files().shp().display()
         );
-        let (features, pass_fills) = crate::ocean::process_ocean_shapefile_checked(
-            source.shp(),
+        let (features, pass_fills) = crate::ocean::process_ocean_pass(
+            source,
             data_bounds,
             window,
             sort_writer,
             producer_band,
-            plan.pass_hashes(source_key, pass)
-                .map_err(PipelineError::internal)?,
             spill_lanes,
         )?;
         ocean_features += features;

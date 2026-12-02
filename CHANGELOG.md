@@ -10,6 +10,12 @@
   and 12.7 to 8.1 GB peak; output is byte-identical. Resume checkpoints
   from older builds are refused. New counters `ocean_fill_tiles` and
   `ocean_fill_spans`.
+- Each distinct ocean shapefile pair is read once per run instead of two
+  or three times. One scan yields the key hashes and per-block digests,
+  and the passes parse only bytes verified against them, so the 1.25 GB
+  full file is no longer rehashed and mapped whole at the high pass. A
+  file that changes after the scan now fails at the first changed block
+  the run reads, rather than at pass start.
 
 ### Output changes
 

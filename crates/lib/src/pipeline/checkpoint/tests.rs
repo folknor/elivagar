@@ -2,8 +2,8 @@ use super::*;
 use crate::shortbread::Layer;
 use crate::{TileCompression, TilegenConfig};
 
-/// A synthetic ocean source key, built by hand rather than through
-/// `OceanSourceKey::from_inputs`, which hashes real shapefiles off disk.
+/// A synthetic ocean source key, built by hand rather than by capturing real
+/// shapefiles off disk.
 fn test_source_key(simplified: bool) -> crate::ocean::OceanSourceKey {
     crate::ocean::OceanSourceKey {
         full_shp_xxh128: crate::ocean::Xxh128::from_u128(0xdead_beef),

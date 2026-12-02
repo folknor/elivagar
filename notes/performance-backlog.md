@@ -331,11 +331,6 @@ full fills remain. A drive-by, never its own change.
 - **Item 7 (build_graph_view multi-rule extraction)**: only pays off if a
   future design extracts multiple overlay rules per tile; no such design
   exists.
-- **Item 8 (read_ring_points buffer / mmap reads)**: parse-path allocation in
-  the ocean prologue; ocean phase is flat 11-16s and the prologue is not the
-  long pole. The mmap version ("small but free") is a drive-by candidate when
-  ocean.rs is next open. The `#[cfg(unix)]` `read_exact_at` portability note
-  stands (Linux-only project, acceptable).
 - **Item 13 (hoist zoom-independent OSM attr encoding)**: measured 1.0-2.1s
   thread-time - noise. Drive-by only.
 - **Item 18 (parallelize relation prepare)**: DONE - landed after this

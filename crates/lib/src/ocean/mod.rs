@@ -24,13 +24,10 @@ mod shapefile;
 
 pub(crate) use artifact::{OceanArtifact, OceanTiles};
 pub(crate) use band::OceanBand;
-pub(crate) use emit::{
-    emit_ocean_counters, process_ocean_shapefile_checked, process_ocean_shapefile_with_hashes,
-    reset_ocean_counters,
-};
+pub(crate) use emit::{emit_ocean_counters, process_ocean_pass, reset_ocean_counters};
 pub(crate) use key::OceanShapefileHashes;
 pub use key::{OceanArtifactKey, OceanSourceKey, ShapefilePair, Xxh128};
-pub(crate) use plan::{OceanPass, OceanPlan};
+pub(crate) use plan::{OceanInputs, OceanPass, OceanPlan};
 #[cfg(test)]
 pub use policy::OCEAN_POLICY_VERSION;
 pub(crate) use shapefile::ShapefileError;

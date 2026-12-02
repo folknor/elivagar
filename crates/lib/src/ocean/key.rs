@@ -26,7 +26,9 @@ impl Xxh128 {
     }
 
     /// Stream a file through the shared digest implementation and return its
-    /// byte length with the digest.
+    /// byte length with the digest. Runs hash through the capture scan in
+    /// `shapefile.rs`; this is the independent reference tests compare with.
+    #[cfg(test)]
     pub fn hash_file(path: &std::path::Path) -> std::io::Result<(Self, u64)> {
         use std::io::Read;
         let mut file = std::fs::File::open(path)?;
@@ -195,32 +197,9 @@ impl<'de> Deserialize<'de> for OceanSourceKey {
 }
 
 impl OceanSourceKey {
-    pub fn from_inputs(
-        full: &ShapefilePair,
-        simplified: Option<&ShapefilePair>,
-        min_zoom: u8,
-        max_zoom: u8,
-    ) -> std::io::Result<Self> {
-        let (full_shp_xxh128, _) = Xxh128::hash_file(full.shp())?;
-        let (full_shx_xxh128, _) = Xxh128::hash_file(full.shx())?;
-        let (simplified_shp_xxh128, simplified_shx_xxh128) = if let Some(pair) = simplified {
-            let (shp, _) = Xxh128::hash_file(pair.shp())?;
-            let (shx, _) = Xxh128::hash_file(pair.shx())?;
-            (Some(shp), Some(shx))
-        } else {
-            (None, None)
-        };
-        Ok(Self {
-            full_shp_xxh128,
-            full_shx_xxh128,
-            simplified_shp_xxh128,
-            simplified_shx_xxh128,
-            min_zoom,
-            max_zoom,
-            policy_version: OCEAN_POLICY_VERSION,
-        })
-    }
-
+    /// The key over hashes a run captured (see `OceanInputs`); nothing here
+    /// reads a file, so the key and the bytes the passes parse come from one
+    /// scan.
     pub(crate) fn from_hashes(
         full: OceanShapefileHashes,
         simplified: Option<OceanShapefileHashes>,
@@ -236,20 +215,6 @@ impl OceanSourceKey {
             max_zoom,
             policy_version: OCEAN_POLICY_VERSION,
         }
-    }
-
-    pub(crate) fn full_shapefile_hashes(&self) -> OceanShapefileHashes {
-        OceanShapefileHashes {
-            shp_xxh128: self.full_shp_xxh128,
-            shx_xxh128: self.full_shx_xxh128,
-        }
-    }
-
-    pub(crate) fn simplified_shapefile_hashes(&self) -> Option<OceanShapefileHashes> {
-        Some(OceanShapefileHashes {
-            shp_xxh128: self.simplified_shp_xxh128?,
-            shx_xxh128: self.simplified_shx_xxh128?,
-        })
     }
 
     pub fn to_json(&self) -> serde_json::Value {
@@ -270,19 +235,6 @@ pub struct OceanArtifactKey {
 }
 
 impl OceanArtifactKey {
-    pub fn from_inputs(
-        full: &ShapefilePair,
-        simplified: Option<&ShapefilePair>,
-        min_zoom: u8,
-        max_zoom: u8,
-        compression_level: u32,
-    ) -> std::io::Result<Self> {
-        Ok(Self {
-            source: OceanSourceKey::from_inputs(full, simplified, min_zoom, max_zoom)?,
-            compression_level,
-        })
-    }
-
     pub fn to_json(&self) -> serde_json::Value {
         serde_json::to_value(self).expect("OceanArtifactKey has an infallible JSON representation")
     }
