@@ -17,7 +17,7 @@ consecutive duplicates, full-tile fills.
 ## The tessellation oracle
 
 ```sh
-node scripts/validate/earcut-oracle.mjs out.pmtiles all
+brokkr run earcut-oracle out.pmtiles all
 ```
 
 This is the gate that matters most, and the reason is worth stating plainly:

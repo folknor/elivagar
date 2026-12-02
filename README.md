@@ -333,7 +333,7 @@ The archive is the only sacred artifact here, and three gates define correct:
 - `elivagar verify <file>` - container integrity, metadata schema, tile
   decompression, MVT structure, geometry command validation, layer coverage,
   and ocean ring self-intersection checks.
-- `scripts/validate/earcut-oracle.mjs <file> all` - the tessellation-fidelity
+- `brokkr run earcut-oracle <file> all` - the tessellation-fidelity
   gate. Decodes every tile the way MapLibre does, groups rings with
   maplibre-gl's own `classifyRings`, tessellates with earcut, and requires zero
   deviant polygons and zero misattached holes on every polygon layer. This is

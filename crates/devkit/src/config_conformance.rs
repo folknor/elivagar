@@ -136,7 +136,6 @@ fn compose_with_fixture_user(project: &Path, user: &Path) -> Result<toml::Table,
     let mut project_only = toml::Table::new();
     compose_project(project, &mut project_only)?;
     compose_project(project, &mut table)?;
-
     let mut referenced = BTreeSet::new();
     if let Some(rules) = table.get("textlint").and_then(toml::Value::as_array) {
         for rule in rules {
@@ -160,12 +159,43 @@ fn compose_with_fixture_user(project: &Path, user: &Path) -> Result<toml::Table,
         .get("textlint_preset")
         .and_then(toml::Value::as_table);
     if let Some(toml::Value::Table(presets)) = table.get_mut("textlint_preset") {
-        presets.retain(|name, _| {
-            referenced.contains(name) || project_presets.is_some_and(|p| p.contains_key(name))
+        // Scalar entries stay in the composed config for brokkr's validation.
+        presets.retain(|name, value| {
+            !value.is_table()
+                || referenced.contains(name)
+                || project_presets.is_some_and(|p| p.contains_key(name))
         });
         if presets.is_empty() {
             table.remove("textlint_preset");
         }
     }
     Ok(table)
+}
+
+#[test]
+fn user_preset_pruning_preserves_scalar_entries() {
+    let dir = Path::new(FIXTURE_ROOT).join("local-user-preset-pruning");
+    std::fs::create_dir_all(&dir).expect("fixture directory");
+    let user = dir.join("user.toml");
+    let project = dir.join("brokkr.toml");
+    std::fs::write(
+        &user,
+        "[textlint_preset]\ninvalid = true\nunused = {}\nreplaced = {}\n",
+    )
+    .expect("user fixture");
+    std::fs::write(&project, "[textlint_preset]\nreplaced = false\n").expect("project fixture");
+    let expected = toml::from_str("[textlint_preset]\ninvalid = true\nreplaced = false\n")
+        .expect("expected table");
+    assert_eq!(
+        compose_with_fixture_user(&project, &user).expect("composed config"),
+        expected
+    );
+
+    std::fs::write(&user, "").expect("empty user fixture");
+    std::fs::write(&project, "[textlint_preset]\n").expect("empty preset table fixture");
+    assert!(
+        compose_with_fixture_user(&project, &user)
+            .expect("composed config")
+            .is_empty()
+    );
 }
