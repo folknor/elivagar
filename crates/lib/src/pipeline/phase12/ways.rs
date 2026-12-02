@@ -589,6 +589,8 @@ fn process_way_into<'block>(
     // Resolve every tag before matching anything: a bad tag after a valid
     // one fails the way with nothing emitted. A valid prefix may stay in the
     // scratch on error; the next way clears it first.
+    // pbfhogg resolves each referenced string-table index to text. Matching
+    // the decoded text handles duplicate entries at different indices.
     tag_buf.clear();
     for tag in way.tags_checked() {
         tag_buf.push(tag.map_err(|e| {

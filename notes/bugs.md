@@ -22,13 +22,6 @@ that added this file. Performance findings are in `notes/performance.md`.
 
 # Ingest
 
-## BUG-006 - pbfhogg's geocode scanner misses duplicate string-table entries
-
-Reported by the shortbread-matching hunter; in pbfhogg, not elivagar.
-`resolve_tag_indices` (`research/pbfhogg/src/scan/way.rs`) records only the
-first id per literal and matching compares ids, so a later dictionary entry
-with identical text is missed.
-
 ## BUG-070 - The POI value lists are neither Shortbread 1.0's nor recorded as a chosen extension
 
 `shortbread/pois.rs` matches values Shortbread 1.0 does not list (amenity
