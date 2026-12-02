@@ -67,16 +67,6 @@ boundary metadata, which on planet gates the way phase by about 29 s.
 the roadmap has not. Correct the three passages or mark them as
 describing membership only.
 
-## README.md gives the wrong range and codec for --compression-level
-
-Filed by the spar accountant from the brotli-encoder scout's report. The
-README usage table lists `--compression-level 0-10` as "Gzip compression
-level (default: 6)". `reference/cli.md` documents `<0-11>` as the MVT base
-level for either codec, validated per codec by the library (gzip 0-9,
-Brotli 0-11), and the CHANGELOG records gzip above 9 as a config error and
-brotli 11 as accepted. The 0-10 range dates from when one range mapped to
-both codecs. Correct the README row to match `reference/cli.md`.
-
 ## AGENTS.md names the Shortbread fixtures at a path that does not exist
 
 Filed by the spar accountant from the POI label scout's report. AGENTS.md

@@ -43,7 +43,7 @@ elivagar run <input.osm.pbf> -o <output.pmtiles> [options]
 | `--tmp-dir path` | Directory for temporary sort files (default: `data/tilegen_tmp`) |
 | `--skip-to ocean\|sort\|assemble` | Resume from a previous run's checkpoint |
 | `--in-memory` | Keep tile blob in RAM instead of streaming to disk |
-| `--compression-level 0-10` | Gzip compression level (default: 6). Lower = faster, larger output |
+| `--compression-level <0-11>` | MVT base compression level (default: 6). Valid ranges are 0-9 for gzip and 0-11 for Brotli. Ignored for MLT. |
 | `--force-sorted` | Use compact in-RAM node store even if PBF header lacks `Sort.Type_then_ID` |
 | `--allow-unsafe-flat-index` | Bypass flat-index safety guardrails (unsafe; may cause severe IO/RSS degradation) |
 | `--locations-on-ways` | PBF has node coordinates embedded in ways |
