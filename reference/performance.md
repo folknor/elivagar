@@ -716,9 +716,10 @@ to 21.1 s, wall 84.7 to 78.6 s, peak RSS 18.3 to 13.0 GB (`782a9cf4`,
 and changes which scratch holds what, so the memory fall is measured, not
 attributed. The job queue has no budget. `regress
 --raw-exact` found no differing tile on computed denmark or on the rebuilt
-world artifact, so `OCEAN_POLICY_VERSION` did not move. What remains
-serial is one piece's normalization and the cuts on its deepest range
-path.
+world artifact, so `OCEAN_POLICY_VERSION` did not move. What remained
+serial was one piece's normalization and the cuts on its deepest range
+path; the sibling cuts on that path are handed out since (see "Joined
+ocean passes and handed-out sibling cuts").
 
 ## Ocean full fills are spans, not sort records (2026-12-02, bygg 32 threads)
 
@@ -772,7 +773,7 @@ and parked engines not separated):
 
 - World `ocean-build`, low-zoom union: one engine, 517 MB at 1.70M links
   (split 253, graph 149, extraction 65, segments 50 MB). The union engine
-  is dropped before the high pass.
+  is dropped when the union returns.
 - World `ocean-build`, high pass, highest reported snapshot: 2.34 GB over
   all engines, of which 1.84 GB in the contour pools and about 0.5 GB in
   every engine-owned array together (split 0.21, graph 0.17, segments
@@ -818,6 +819,44 @@ RSS 8.18 to 5.19 GB, assemble-phase peak 9.28 to 5.86 GB, wall 17.5 to
 17.1 s (`d47b00ca`, dirty tree). The rebuilt world artifact is
 byte-identical (`cmp`), computed denmark is `regress --raw-exact` clean
 against `354f5e3`, and the standing gate passes.
+
+## Joined ocean passes and handed-out sibling cuts (2026-12-02, bygg 32 threads)
+
+The two ocean passes ran one after the other. On world `ocean-build` at
+`eab0515` (`736db313`, 16.9 s) the low pass took the first 4.6 s of a
+13.2 s ocean phase: a serial union to 0.94 s, then a job tree that kept
+about one core busy for two seconds and a few more until it ended. A run
+with temporary timers at `7d128f1` had attributed the stretch to one
+1,681,041-vertex unioned piece whose four children were cut back to back
+on one worker (427, 402, 370 and 369 ms), then an 838,744-vertex child
+cut four times the same way. The high pass then held about 30 cores for
+8.3 s.
+
+Two changes, both output-neutral:
+
+- The passes run under one `rayon::join`, sharing one spill coalescer and
+  so one spill budget. Each keeps its own pieces, scratches, feature ids
+  and fills; their zooms are disjoint, so their sort keys never tie, and
+  the chunk a record lands in already depended on the schedule between
+  jobs of one pass. Failures are reported in pass order, then the
+  residual write's, and chunks are adopted only when every pass and the
+  write succeeded.
+- A range or cell batch over the handoff size (8192 vertices) is no
+  longer cut by its own job. Each owned half or child is handed out as a
+  pending cut of the shared batch, which the job that runs it cuts on its
+  own scratch and then traverses as before. The last cutter frees the
+  batch. A cut is a function of the batch and the rect alone.
+
+World `ocean-build`, one iteration each: 16.9 to 13.2 s wall, ocean phase
+13.2 to 9.3 s at 20.7 to 30.6 average cores, ocean-phase peak RSS 5.33 to
+5.00 GB (`736db313`, `4abd15db`, dirty tree). With the cut hand-out
+disabled the build is also 13.2 s (`f5002ff6`): the joined high pass
+hides the low pass's chains. Artifact-active denmark, best of 3: 2646 to
+2315 ms, ocean phase 813 to 461 ms, ocean peak RSS 1.26 to 1.30 GB
+(`3a910fb0` at `eab0515`, `7e201f37`); without the cut hand-out 2444 ms
+(`bd668e14`), so on an extract both changes pay. The rebuilt world
+artifact is byte-identical (`cmp`), computed denmark is `regress
+--raw-exact` clean against `354f5e3`, and the standing gate passes.
 
 ## E3 rect-clip pooling close (2026-07-13, REVERTED, denmark locations)
 

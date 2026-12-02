@@ -229,62 +229,6 @@ CPU, as was done for line sharing.
 
 # Ocean
 
-The first two entries below come from one timing of the artifact-active denmark
-band (edc1233, bygg, 2026-12-02): production cell `585c15ab`, ocean phase
-861 ms of 2.7 s wall, then temporary per-stage timers in `process_pass`
-(cell `73c31b20`, dirty, timers removed). Low pass: open and hash 1 ms,
-parse 5 ms, union 56 ms, job tree 374 ms. High pass: hash 33 ms, parse
-167 ms, job tree 213 ms.
-
-## The low pass cuts its largest pieces' siblings serially on one worker
-
-Partly attributed on world, unattributed on denmark.
-
-Denmark (same timing as above): the low pass's job tree runs 374 ms wall to
-emit 124 features from 444 unioned shapes; the largest shape has 153,759
-vertices, but the timer covers root normalization, clipping,
-simplification, emission and spill together.
-
-World ocean-build (2026-12-02, 7d128f1, bygg, temporary timers logging
-every boolean rect fallback over 50 ms with its start time; 17.8 s wall):
-one 1,681,041-vertex low-pass piece is refused by the fast clip and cut
-through the overlay four times strictly back to back on one worker (427,
-402, 370, 369 ms, ~1.57 s), then an 838,744-vertex piece four times
-(~205 ms each). Nothing else in the low pass exceeds ~100 ms. Sibling cuts
-in `pyramid.rs` run inline on the worker holding the parent batch. Cutting
-the siblings of an oversized parent concurrently, each on private scratch
-with results carried forward in the existing traversal order, is
-byte-identical and would shorten the first chain to ~0.43 s if workers are
-free (ideal saving ~1.1 s, ~0.6 s for the second). Unknown: worker
-occupancy during those chains, whether the two chains depend on each other,
-and how much of either holds the pass end. Price on world wall and peak RSS
-(four concurrent million-vertex working sets); output gate is `regress
---raw-exact` on computed and artifact-backed builds.
-
-## Low and high ocean passes run one after the other
-
-Unmeasured. Same timing as above.
-
-`pipeline/mod.rs` runs the two passes serially. Their geometry is
-independent, their emitted zooms are disjoint (so their sort keys never
-tie), and both end in a tail with idle workers (374 ms and 213 ms job trees
-above). Running them concurrently with a shared spill and bounded scratch
-would let the tails overlap without changing any tile; it costs holding
-both passes' pieces at once, which is small for an extract and must be
-priced for world ocean-build.
-
-The high-pass parse has its own tail to hide. Per-clip timers (denmark
-locations, artifact-active, bygg, 2026-12-02, bench `1c01bbca`): the
-extract clip in `push_quantized_pieces` runs 21 polygons through the
-overlay for about 713 ms of summed CPU, and four of 0.37 to 0.57M vertices
-take 128 to 150 ms each in parallel, so one overlay sets about 150 ms of the
-167 ms parse stage with the rest of the pool idle. Starting the high-pass
-parse during the low pass's job tree is work available to hide, not a
-predicted saving: the result depends on when it starts and how much it
-competes with low-pass emission. Keep the indexed collection and ordered
-flattening inside each pass, since piece order assigns feature ids. The clip
-itself stays on the overlay (reasoning at `push_quantized_pieces`).
-
 ## PERF-031 - Both ocean grids decode the same shapefile separately
 
 Narrowed: full fills are spans now (reference/performance.md, "Ocean full

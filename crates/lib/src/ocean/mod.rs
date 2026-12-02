@@ -24,7 +24,9 @@ mod shapefile;
 
 pub(crate) use artifact::{OceanArtifact, OceanTiles};
 pub(crate) use band::OceanBand;
-pub(crate) use emit::{emit_ocean_counters, process_ocean_pass, reset_ocean_counters};
+pub(crate) use emit::{
+    OceanPassInput, emit_ocean_counters, process_ocean_passes, reset_ocean_counters,
+};
 pub(crate) use key::OceanShapefileHashes;
 pub use key::{OceanArtifactKey, OceanSourceKey, ShapefilePair, Xxh128};
 pub(crate) use plan::{OceanInputs, OceanPass, OceanPlan};

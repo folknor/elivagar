@@ -4,8 +4,9 @@
 //! pyramid on the calling thread. [`run_range`] recursively halves the longer
 //! axis of its top-zoom tile range and clips each half to its buffered
 //! rectangle. A parallel producer instead calls [`prepare_shape_job`] and
-//! [`run_job`], which hands range halves and large child cells back as
-//! [`PyramidJob`]s for the caller to schedule on any thread. Descent
+//! [`run_job`], which hands range halves, large child cells and the cuts of
+//! large batches back as [`PyramidJob`]s for the caller to schedule on any
+//! thread. Descent
 //! clips fragments to buffered child cells on the base grid. [`emit_cell`]
 //! (in `frame::cell`, the only place zoom-space geometry exists) rescales
 //! and emits per-zoom fragments, while [`emit_full_subtree`] handles a cell
@@ -36,6 +37,7 @@ use super::polygon::{
 use super::{IntEmitScratch, IntPoint};
 use crate::geometry::polygon::Area;
 use crate::geometry::tile_geom::GeomView;
+use std::sync::Arc;
 
 // The ocean producer's output from this engine is cached world-wide in the
 // durable ocean artifact (`ocean-build`, keyed by OCEAN_POLICY_VERSION in
@@ -203,6 +205,19 @@ impl<const G: u8> PyramidScratch<G> {
         self.batch_pool.push(retag_empty(shapes));
     }
 
+    /// A batch leaves this scratch shared by pending cut jobs; no scratch
+    /// takes it back.
+    #[allow(clippy::unused_self)]
+    fn release_shared(&mut self) {
+        #[cfg(debug_assertions)]
+        {
+            self.outstanding_fragments = self
+                .outstanding_fragments
+                .checked_sub(1)
+                .expect("sharing a pyramid fragment with none outstanding");
+        }
+    }
+
     #[cfg(debug_assertions)]
     fn track_fragment(&mut self) {
         self.outstanding_fragments += 1;
@@ -275,22 +290,16 @@ pub(crate) fn emit_normalized_pyramid<const G: u8>(
 /// Runs a prepared root on the scratch that prepared it, every subtree on
 /// this thread in depth-first order.
 fn run_inline<const G: u8>(
-    root: Option<PyramidJob<G>>,
+    root: Option<PreparedRoot<G>>,
     params: &PyramidParams<'_, G>,
     scratch: &mut PyramidScratch<G>,
     sink: PyramidSink<'_>,
     mut stats: PyramidStats,
 ) -> PyramidEmission<()> {
     let result = match root {
-        Some(job) => run_range(
-            job.range,
-            job.fragments,
-            params,
-            scratch,
-            sink,
-            &mut stats,
-            None,
-        ),
+        Some((range, fragments)) => {
+            run_range(range, fragments, params, scratch, sink, &mut stats, None)
+        }
         None => Ok(()),
     };
     #[cfg(debug_assertions)]
@@ -310,13 +319,33 @@ fn run_inline<const G: u8>(
 /// as running it inline.
 pub(crate) struct PyramidJob<const G: u8> {
     range: CellRange<G>,
-    fragments: Vec<Polygon<Base<G>, Fragment>>,
+    input: JobInput<G>,
+}
+
+/// What a job starts from: fragments already cut to its range, or the
+/// parent batch it still has to cut.
+enum JobInput<const G: u8> {
+    Ready(Vec<Polygon<Base<G>, Fragment>>),
+    /// The siblings of a parent over the handoff size each cut the shared
+    /// parent batch on their own job, so the cuts run in parallel instead of
+    /// back to back on the parent's worker. The world low pass once cut a
+    /// 1.68M-vertex piece's four children serially for about 1.6 s with the
+    /// rest of the pool idle. The cut is a function of the parent batch and
+    /// the rect alone, so where it runs changes no record.
+    Cut {
+        parent: Arc<Vec<Polygon<Base<G>, Fragment>>>,
+        rect: Rect<Base<G>>,
+    },
 }
 
 impl<const G: u8> PyramidJob<G> {
-    /// Vertices in the job's fragments, a proxy for its retained geometry.
+    /// Vertices the job starts from: its fragments, or for a pending cut the
+    /// parent batch it reads. A proxy for the job's working set.
     pub(crate) fn vertex_count(&self) -> usize {
-        shapes_vertices(&self.fragments)
+        match &self.input {
+            JobInput::Ready(fragments) => shapes_vertices(fragments),
+            JobInput::Cut { parent, .. } => shapes_vertices(parent),
+        }
     }
 
     /// True while the job still covers more than one cell, so running it
@@ -329,7 +358,9 @@ impl<const G: u8> PyramidJob<G> {
 /// A child cell whose fragments exceed this many vertices is handed out as
 /// its own job instead of being descended inline; range halves are always
 /// handed out. Smaller cells descend inline: their subtrees are cheap enough
-/// that a job would cost more in scheduling than it returns in balance.
+/// that a job would cost more in scheduling than it returns in balance. A
+/// range or cell batch over this size is not cut by its own job: each owned
+/// half or child is handed out as a pending cut of the shared batch.
 pub(crate) const HANDOFF_CELL_VERTICES: usize = 8192;
 
 /// Normalizes a source shape and places it on its top-zoom root range. The
@@ -350,6 +381,10 @@ pub(crate) fn prepare_shape_job<const G: u8>(
             scratch,
             &mut stats,
         )
+        .map(|(range, fragments)| PyramidJob {
+            range,
+            input: JobInput::Ready(fragments),
+        })
     };
     #[cfg(debug_assertions)]
     scratch.finish_fragments(usize::from(root.is_some()));
@@ -366,10 +401,12 @@ struct Handoff<'h, const G: u8> {
     cell_vertices: usize,
 }
 
-/// Runs one detached job on `scratch`. Range halves, and child cells over
-/// `cell_vertices` (production passes [`HANDOFF_CELL_VERTICES`]), are pushed
-/// to `jobs` instead of being run here; the caller schedules them. On error
-/// the jobs this call handed out are recycled into `scratch` and removed.
+/// Runs one detached job on `scratch`. Range halves, child cells over
+/// `cell_vertices` (production passes [`HANDOFF_CELL_VERTICES`]), and the
+/// cuts of any batch over `cell_vertices` are pushed to `jobs` instead of
+/// being run here; the caller schedules them. A pending cut is made here,
+/// first, on `scratch`. On error the jobs this call handed out are recycled
+/// into `scratch` and removed.
 ///
 /// Nothing in here calls back into a thread pool, so a caller may check a
 /// per-worker scratch out for the duration of the call.
@@ -382,14 +419,32 @@ pub(crate) fn run_job<const G: u8>(
     cell_vertices: usize,
 ) -> PyramidEmission<()> {
     let mut stats = PyramidStats::default();
-    // The job's fragments were cut on another scratch (or detached from this
-    // one) and are now ours to recycle.
-    #[cfg(debug_assertions)]
-    scratch.track_fragment();
+    let fragments = match job.input {
+        JobInput::Ready(fragments) => {
+            // Cut on another scratch (or detached from this one), now ours
+            // to recycle.
+            #[cfg(debug_assertions)]
+            scratch.track_fragment();
+            fragments
+        }
+        JobInput::Cut { parent, rect } => {
+            let mut cut = scratch.take_batch();
+            intersect_shapes_with_rect(
+                &mut scratch.int,
+                &parent,
+                rect,
+                &mut cut,
+                &mut stats.rect_clip,
+            );
+            // The last sibling to cut frees the parent before descending.
+            drop(parent);
+            cut
+        }
+    };
     let start = jobs.len();
     let result = run_range(
         job.range,
-        job.fragments,
+        fragments,
         params,
         scratch,
         sink,
@@ -401,12 +456,42 @@ pub(crate) fn run_job<const G: u8>(
     );
     if result.is_err() {
         for job in jobs.drain(start..) {
-            scratch.return_batch(job.fragments);
+            if let JobInput::Ready(fragments) = job.input {
+                scratch.return_batch(fragments);
+            }
         }
     }
     #[cfg(debug_assertions)]
-    scratch.finish_fragments(jobs.len() - start);
+    scratch.finish_fragments(
+        jobs[start..]
+            .iter()
+            .filter(|job| matches!(job.input, JobInput::Ready(_)))
+            .count(),
+    );
     PyramidEmission { result, stats }
+}
+
+/// Hands a batch over the handoff size out as pending cuts, one per
+/// `(range, rect)` target, instead of cutting it here. The batch leaves
+/// `scratch` shared by those jobs and is freed by the last of them; with no
+/// target it is freed now.
+fn hand_out_cuts<const G: u8>(
+    frag: Vec<Polygon<Base<G>, Fragment>>,
+    targets: impl IntoIterator<Item = (CellRange<G>, Rect<Base<G>>)>,
+    scratch: &mut PyramidScratch<G>,
+    out: &mut Handoff<'_, G>,
+) {
+    scratch.release_shared();
+    let parent = Arc::new(frag);
+    for (range, rect) in targets {
+        out.jobs.push(PyramidJob {
+            range,
+            input: JobInput::Cut {
+                parent: Arc::clone(&parent),
+                rect,
+            },
+        });
+    }
 }
 
 /// Normalize a source view before it is placed on its root range.
@@ -427,6 +512,9 @@ fn normalize_root<const G: u8>(
     normalized
 }
 
+/// A root range and the shape's fragments, cut to it where needed.
+type PreparedRoot<const G: u8> = (CellRange<G>, Vec<Polygon<Base<G>, Fragment>>);
+
 /// Places a normalized batch on the cell range covering it at the top zoom.
 /// None when nothing owned remains.
 fn prepare_root<const G: u8>(
@@ -434,7 +522,7 @@ fn prepare_root<const G: u8>(
     params: &PyramidParams<'_, G>,
     scratch: &mut PyramidScratch<G>,
     stats: &mut PyramidStats,
-) -> Option<PyramidJob<G>> {
+) -> Option<PreparedRoot<G>> {
     // An empty batch is the only way to have no bbox.
     let Some(bbox) = batch_bbox(&normalized) else {
         scratch.return_batch(normalized);
@@ -475,10 +563,7 @@ fn prepare_root<const G: u8>(
         scratch.return_batch(normalized);
         return None;
     }
-    Some(PyramidJob {
-        range,
-        fragments: normalized,
-    })
+    Some((range, normalized))
 }
 
 /// Recursive quadrant bisection of the top-zoom cell range: cuts the shape set
@@ -509,6 +594,21 @@ fn run_range<const G: u8>(
     if let Some(cell) = range.singleton() {
         return descend(cell, frag, params, scratch, sink, stats, handoff);
     }
+    if let Some(out) = handoff
+        .as_deref_mut()
+        .filter(|out| shapes_vertices(&frag) > out.cell_vertices)
+    {
+        let targets = range
+            .bisect()
+            .into_iter()
+            .filter(|half| {
+                half.singleton()
+                    .is_none_or(|cell| cell_is_owned(cell, params))
+            })
+            .map(|half| (half, params.grid.buffered_range_rect(half)));
+        hand_out_cuts(frag, targets, scratch, out);
+        return Ok(());
+    }
     let mut result = Ok(());
     for half in range.bisect() {
         if half
@@ -528,7 +628,7 @@ fn run_range<const G: u8>(
         match handoff.as_deref_mut() {
             Some(out) if !half_frag.is_empty() => out.jobs.push(PyramidJob {
                 range: half,
-                fragments: half_frag,
+                input: JobInput::Ready(half_frag),
             }),
             _ => {
                 result = run_range(
@@ -578,6 +678,28 @@ fn descend<const G: u8>(
 
     let mut result = emit_cell(cell, &frag, params, scratch, sink, stats);
     if result.is_ok() && cell.z() < params.zooms.bottom() {
+        if let Some(out) = handoff
+            .as_deref_mut()
+            .filter(|out| shapes_vertices(&frag) > out.cell_vertices)
+        {
+            let targets = cell
+                .children()
+                .expect("descent stays within the base grid")
+                .into_iter()
+                .filter(|&child| cell_is_owned(child, params))
+                .map(|child| {
+                    (
+                        CellRange::inclusive(
+                            child.z(),
+                            (child.tx(), child.tx()),
+                            (child.ty(), child.ty()),
+                        ),
+                        params.grid.buffered_rect(child),
+                    )
+                });
+            hand_out_cuts(frag, targets, scratch, out);
+            return Ok(());
+        }
         for child in cell.children().expect("descent stays within the base grid") {
             // Ownership is tested before the cut: an unowned child would
             // only be clipped to be discarded on entry. Each child cuts the
@@ -605,7 +727,7 @@ fn descend<const G: u8>(
                             (child.tx(), child.tx()),
                             (child.ty(), child.ty()),
                         ),
-                        fragments: child_frag,
+                        input: JobInput::Ready(child_frag),
                     });
                 }
                 _ => {
@@ -791,7 +913,7 @@ mod tests {
             .collect();
         PyramidJob {
             range: CellRange::inclusive(cell.z(), (cell.tx(), cell.tx()), (cell.ty(), cell.ty())),
-            fragments: into_fragments(normalized),
+            input: JobInput::Ready(into_fragments(normalized)),
         }
     }
 
@@ -803,6 +925,8 @@ mod tests {
         ranges: usize,
         roots: usize,
         cells: usize,
+        /// Of those, jobs that started by cutting a shared parent batch.
+        cuts: usize,
     }
 
     /// Runs `job` and everything it hands out on `scratch`, as one worker
@@ -824,6 +948,7 @@ mod tests {
                     Some(cell) if cell.z() == params.zooms.top() => run.roots += 1,
                     Some(_) => run.cells += 1,
                 }
+                run.cuts += usize::from(matches!(job.input, JobInput::Cut { .. }));
             }
             first = false;
             let emission = run_job(job, params, scratch, &mut *sink, &mut queue, cell_vertices);
@@ -1574,6 +1699,7 @@ mod tests {
         // The z0 root takes no cut; its four z1 children each cut the shape.
         assert!(stats.rect_clip.visits() >= 4);
         assert!(run.cells > 0, "child cells were handed out");
+        assert!(run.cuts > 0, "sibling cuts were handed out");
     }
 
     #[test]
@@ -1598,13 +1724,18 @@ mod tests {
         assert!(run.ranges > 0, "range halves were handed out");
         assert_eq!(run.roots, 4, "every root was handed out");
         assert!(run.cells > 0, "child cells were handed out");
-        // At the production size this shape's cells stay inline.
+        // Every batch is over a zero bound, so every half and child is a
+        // pending cut of its parent's shared batch.
+        assert_eq!(run.cuts, run.ranges + run.roots + run.cells);
+        // At the production size this shape's cells stay inline and its
+        // range halves are cut by the job that bisects them.
         let (_, run) = assert_jobs_match_inline(
             &typed.source_view(),
             &params::<0, 2>(1, 2),
             HANDOFF_CELL_VERTICES,
         );
         assert_eq!(run.cells, 0);
+        assert_eq!(run.cuts, 0);
     }
 
     #[test]
@@ -1641,6 +1772,11 @@ mod tests {
             .collect();
         assert_eq!(some, expected, "pruning changes no owned tile");
         assert!(some_cuts < all_cuts, "unowned children take no cut");
+        // Handed out as pending cuts, unowned children are pruned the same
+        // way: the job tree matches the inline records and cut tally.
+        let (_, run) = assert_jobs_match_inline(&typed.source_view(), &filtered, 0);
+        assert!(run.cuts > 0, "sibling cuts were handed out");
+        assert_eq!(run.stats.rect_clip.visits(), some_cuts);
     }
 
     #[test]
@@ -1678,8 +1814,10 @@ mod tests {
             .expect("one owned root");
         // The uncut root keeps the normal-form certificate of its perfect
         // single-contour normalization.
-        let frag: Vec<_> = root
-            .fragments
+        let JobInput::Ready(fragments) = &root.input else {
+            panic!("a prepared root is cut by its preparation");
+        };
+        let frag: Vec<_> = fragments
             .iter()
             .map(|p| (p.is_normal_form(), p.clone().into_storage()))
             .collect();

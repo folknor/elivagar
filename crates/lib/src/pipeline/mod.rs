@@ -968,27 +968,29 @@ fn process_ocean(
     };
     let ocean_start = Instant::now();
     eprintln!("--- Ocean shapefile ---");
-    let mut ocean_features: u64 = 0;
-    let mut fills = crate::ocean::fills::FillSpans::default();
+    let mut passes = Vec::new();
     for pass in crate::ocean::OceanPass::ALL {
         let Some(window) = pass.emission(window) else {
             continue;
         };
         let source = inputs.source(pass);
         eprintln!(
-            "  {pass:?} pass (z{}-z{}) from {}:",
+            "  {pass:?} pass (z{}-z{}) from {}",
             window.zooms().first(),
             window.zooms().last(),
             source.files().shp().display()
         );
-        let (features, pass_fills) = crate::ocean::process_ocean_pass(
-            source,
-            data_bounds,
-            window,
-            sort_writer,
-            producer_band,
-            spill_lanes,
-        )?;
+        passes.push(crate::ocean::OceanPassInput { source, window });
+    }
+    let mut ocean_features: u64 = 0;
+    let mut fills = crate::ocean::fills::FillSpans::default();
+    for (features, pass_fills) in crate::ocean::process_ocean_passes(
+        &passes,
+        data_bounds,
+        sort_writer,
+        producer_band,
+        spill_lanes,
+    )? {
         ocean_features += features;
         fills = fills.merge(pass_fills);
     }

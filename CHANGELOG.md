@@ -4,6 +4,13 @@
 
 ### Performance
 
+- The low-zoom and high-zoom ocean passes run at the same time and share
+  one spill budget, and the children of a large ocean cell are cut in
+  parallel rather than one after another on one worker. World
+  `ocean-build` drops from 16.9 to 13.2 s and artifact-active denmark
+  from 2.65 to 2.32 s, one run and best of 3. Output is byte-identical.
+  The ocean pass progress lines on stderr now name their pass and may
+  interleave.
 - Pyramid contour pools are bounded, and ocean worker scratch lives only
   as long as its pass. The ocean worker pools had been keeping every
   contour and shell recycled into them, about a million of each per

@@ -58,19 +58,20 @@ pub fn ocean_build(
     )
     .expect("the artifact zoom contract is a profile range");
     let ocean_span = PhaseSpan::enter(Phase::Ocean, &PhaseMarker::emit);
-    let mut fills = crate::ocean::fills::FillSpans::default();
+    let mut passes = Vec::new();
     for pass in crate::ocean::OceanPass::ALL {
         let window = pass.emission(artifact_zooms).ok_or_else(|| {
             PipelineError::internal(format!("artifact zoom range misses the {pass:?} pass"))
         })?;
-        let (_, pass_fills) = crate::ocean::process_ocean_pass(
-            inputs.source(pass),
-            &world,
+        passes.push(crate::ocean::OceanPassInput {
+            source: inputs.source(pass),
             window,
-            &mut writer,
-            None,
-            threads.get(),
-        )?;
+        });
+    }
+    let mut fills = crate::ocean::fills::FillSpans::default();
+    for (_, pass_fills) in
+        crate::ocean::process_ocean_passes(&passes, &world, &mut writer, None, threads.get())?
+    {
         fills = fills.merge(pass_fills);
     }
     let key = inputs.artifact_key(compression_level);

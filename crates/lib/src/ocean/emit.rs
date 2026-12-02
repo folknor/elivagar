@@ -214,8 +214,8 @@ impl<const G: u8> OceanSource<G> {
 /// builder would orient every piece after the first as a hole, and NonZero
 /// Simplify would subtract it.
 ///
-/// The overlay runs serially on the calling thread while the pool waits.
-/// Parallelizing the splitter inside it was refused on measurement; the
+/// The overlay runs serially on the calling thread, while the high pass,
+/// joined with this one, keeps the rest of the pool busy. Parallelizing the splitter inside it was refused on measurement; the
 /// reasoning and reopen condition sit on `SplitSolver::process`.
 ///
 /// A specialized mosaic assembler (stitch shared source-cell borders instead
@@ -470,7 +470,107 @@ pub(crate) fn process_ocean_shapefile_fills(
     process_ocean_pass(&source, data_bounds, window, sort_writer, band, 1)
 }
 
-/// Run one ocean pass over one captured source.
+/// [`process_ocean_passes`] over a single pass.
+#[cfg(test)]
+pub(crate) fn process_ocean_pass(
+    source: &ShapefileSource,
+    data_bounds: &MercBbox,
+    window: PassWindow,
+    sort_writer: &mut SortWriter<FeatureOrder>,
+    band: Option<&OceanBand>,
+    spill_lanes: usize,
+) -> Result<PassOutput, PipelineError> {
+    let mut outputs = process_ocean_passes(
+        &[OceanPassInput { source, window }],
+        data_bounds,
+        sort_writer,
+        band,
+        spill_lanes,
+    )?;
+    Ok(outputs.remove(0))
+}
+
+/// One ocean pass to run: the source it parses and the zooms it emits.
+#[derive(Clone, Copy)]
+pub(crate) struct OceanPassInput<'a> {
+    pub source: &'a ShapefileSource,
+    pub window: PassWindow,
+}
+
+/// Runs the ocean passes concurrently and returns their outputs in the
+/// order given.
+///
+/// The passes are independent: their geometry, pieces, scratches, feature
+/// ids and fills are their own, and their zooms are disjoint, so their sort
+/// keys never tie. Run one after the other, the low pass's serial union and
+/// its few giant pieces held the machine near one core for seconds of the
+/// world build while the high pass waited; joined, the high pass's parse and
+/// job tree fill the pool around them. Each pass keeps its indexed parse
+/// collection and ordered flattening, since piece order assigns feature ids.
+///
+/// Both passes flush into one spill coalescer, so the phase holds one spill
+/// budget, not one per pass. Which records share a chunk then depends on the
+/// schedule, as it already did between jobs of one pass; the merge orders
+/// them, so no output byte depends on it. The chunks are adopted only once
+/// every pass and the residual write have succeeded. A failure is reported
+/// in pass order, then the spill's own write error.
+///
+/// `spill_lanes` is the run's thread count, as for every lane-sized spill.
+#[hotpath::measure]
+pub(crate) fn process_ocean_passes(
+    passes: &[OceanPassInput<'_>],
+    data_bounds: &MercBbox,
+    sort_writer: &mut SortWriter<FeatureOrder>,
+    band: Option<&OceanBand>,
+    spill_lanes: usize,
+) -> Result<Vec<PassOutput>, PipelineError> {
+    // Ocean chunks share the current partitioned filename grammar and chunk
+    // ID sequence with PBF chunks, so resume scans find the complete set.
+    let spill = sort::SpillCoalescer::<FeatureOrder>::new(
+        sort_writer.chunk_sink(),
+        sort_writer.chunk_size_bytes(),
+    )
+    .with_write_lanes(spill_lanes);
+    let chunk_size = sort_writer.chunk_size_bytes().min(OCEAN_CHUNK_SIZE_LIMIT);
+    let outputs = run_joined(passes, &|input| {
+        process_ocean_pass_into(input, data_bounds, band, &spill, chunk_size)
+    })
+    .into_iter()
+    .collect::<Result<Vec<_>, _>>()?;
+
+    // Every producer above has completed, so the verdict is final.
+    //
+    // The residual write here is the last thing the ocean phase does. On the
+    // world build at the bounded-pool tree it wrote about 1 GB on helper lanes
+    // in about 0.2 s of a 13.3 s phase, kernel-copy bound, with no near-idle
+    // stretch before OCEAN_END. A multi-second near-idle end once seen on a
+    // pre-lane, pre-job-tree build was several budget spills on a device
+    // averaging ~29 ms write wait, not this residual. Timing only this call
+    // would miss such a tail: if one recurs, time the budget spills and this
+    // residual together. Overlapping it with SORT gains nothing, since SORT
+    // needs the finished chunk files.
+    let paths = spill
+        .finish()
+        .map_err(|err| PipelineError::io("ocean sort chunk write failed", err))?;
+    sort_writer.adopt_chunk_files(paths);
+    Ok(outputs)
+}
+
+/// Runs `f` over every input at once on the Rayon pool, results in input
+/// order.
+fn run_joined<T: Sync, R: Send>(inputs: &[T], f: &(dyn Fn(&T) -> R + Sync)) -> Vec<R> {
+    match inputs {
+        [] => Vec::new(),
+        [only] => vec![f(only)],
+        [first, rest @ ..] => {
+            let (first, mut rest) = rayon::join(|| f(first), || run_joined(rest, f));
+            rest.insert(0, first);
+            rest
+        }
+    }
+}
+
+/// Run one ocean pass over one captured source, flushing into `spill`.
 ///
 /// The source was scanned once when the run took its key, and the pass
 /// parses only bytes verified against that scan (see `shapefile.rs`), so
@@ -483,16 +583,15 @@ pub(crate) fn process_ocean_shapefile_fills(
 /// stops at the window's last zoom, which cannot change a shallower zoom, and
 /// the sink drops zooms shallower than its first. `band`,
 /// when an artifact serves the run, prunes the cells the artifact owns.
-/// `spill_lanes` is the run's thread count, as for every lane-sized spill.
 #[hotpath::measure]
-pub(crate) fn process_ocean_pass(
-    source: &ShapefileSource,
+fn process_ocean_pass_into(
+    input: &OceanPassInput<'_>,
     data_bounds: &MercBbox,
-    window: PassWindow,
-    sort_writer: &mut SortWriter<FeatureOrder>,
     band: Option<&OceanBand>,
-    spill_lanes: usize,
+    spill: &sort::SpillCoalescer<FeatureOrder>,
+    chunk_size: usize,
 ) -> Result<PassOutput, PipelineError> {
+    let OceanPassInput { source, window } = *input;
     if band.is_some_and(OceanBand::is_empty) {
         eprintln!("  Ocean band is empty; skipping shapefile geometry");
         return Ok((0, FillSpans::default()));
@@ -507,8 +606,8 @@ pub(crate) fn process_ocean_pass(
     );
 
     window.pass().with_grid(
-        (&shapefile, sort_writer),
-        |grid, (shapefile, sort_writer)| {
+        &shapefile,
+        |grid, shapefile| {
             process_pass(
                 grid,
                 shapefile,
@@ -516,11 +615,11 @@ pub(crate) fn process_ocean_pass(
                 window,
                 band,
                 band.map(|band| band.low),
-                sort_writer,
-                spill_lanes,
+                spill,
+                chunk_size,
             )
         },
-        |grid, (shapefile, sort_writer)| {
+        |grid, shapefile| {
             process_pass(
                 grid,
                 shapefile,
@@ -528,8 +627,8 @@ pub(crate) fn process_ocean_pass(
                 window,
                 band,
                 band.map(|band| band.high),
-                sort_writer,
-                spill_lanes,
+                spill,
+                chunk_size,
             )
         },
     )
@@ -543,8 +642,8 @@ fn process_pass<const G: u8>(
     window: PassWindow,
     band: Option<&OceanBand>,
     pass_grid: Option<band::PassGrid<G>>,
-    sort_writer: &mut SortWriter<FeatureOrder>,
-    spill_lanes: usize,
+    spill: &sort::SpillCoalescer<FeatureOrder>,
+    chunk_size: usize,
 ) -> Result<PassOutput, PipelineError> {
     let pass = window.pass();
     let shape_count = shapefile.records().len();
@@ -650,22 +749,13 @@ fn process_pass<const G: u8>(
 
     let poly_count = pieces.len();
     eprintln!(
-        "  {shape_count} shapes, {shapes_hit} in bounds, {poly_count} polygons - processing in parallel"
+        "  {pass:?} pass: {shape_count} shapes, {shapes_hit} in bounds, {poly_count} polygons - processing in parallel"
     );
 
     // Flush each producer's records to the shared coalescer during traversal.
     // Collecting all ocean sort records would hold 10-30 GB at planet scale.
     let mut empty_attrs_bytes = Vec::new();
     encode_attrs_bytes(&mut empty_attrs_bytes, &[], G);
-
-    // Ocean chunks share the current partitioned filename grammar and chunk
-    // ID sequence with PBF chunks, so resume scans find the complete set.
-    let spill = sort::SpillCoalescer::<FeatureOrder>::new(
-        sort_writer.chunk_sink(),
-        sort_writer.chunk_size_bytes(),
-    )
-    .with_write_lanes(spill_lanes);
-    let chunk_size = sort_writer.chunk_size_bytes().min(OCEAN_CHUNK_SIZE_LIMIT);
 
     // The traversal filter is band ownership only. The emission window must
     // not join it: a pruned cell loses its whole subtree, so filtering zooms
@@ -683,7 +773,7 @@ fn process_pass<const G: u8>(
         params: &params,
         attrs_bytes: &empty_attrs_bytes,
         first_emitted,
-        spill: &spill,
+        spill,
         chunk_size,
         count: AtomicU64::new(0),
         fills: Mutex::new(Vec::new()),
@@ -719,21 +809,7 @@ fn process_pass<const G: u8>(
         return Err(err.into());
     }
 
-    // Every producer above has completed, so the verdict is final.
-    //
-    // The residual write here is the last thing the ocean phase does. On the
-    // world build at the bounded-pool tree it wrote about 1 GB on helper lanes
-    // in about 0.2 s of a 13.3 s phase, kernel-copy bound, with no near-idle
-    // stretch before OCEAN_END. A multi-second near-idle end once seen on a
-    // pre-lane, pre-job-tree build was several budget spills on a device
-    // averaging ~29 ms write wait, not this residual. Timing only this call
-    // would miss such a tail: if one recurs, time the budget spills and this
-    // residual together. Overlapping it with SORT gains nothing, since SORT
-    // needs the finished chunk files.
-    let paths = spill
-        .finish()
-        .map_err(|err| PipelineError::io("ocean sort chunk write failed", err))?;
-    sort_writer.adopt_chunk_files(paths);
+    // Records this pass flushed; the caller finishes the shared spill.
     let records = count.into_inner();
     let fills = FillSpans::from_ranges(
         fills
@@ -751,7 +827,7 @@ fn process_pass<const G: u8>(
     let count = records + fill_tiles;
 
     eprintln!(
-        "  {poly_count} polygons, {count} features ({fill_tiles} full fills in {} spans)",
+        "  {pass:?} pass: {poly_count} polygons, {count} features ({fill_tiles} full fills in {} spans)",
         fills.len()
     );
     Ok((count, fills))
@@ -785,8 +861,8 @@ fn push_quantized_pieces<const G: u8>(
     // polygons for about 713 ms of summed CPU, but four of 0.37 to 0.57M
     // vertices take 128 to 150 ms each in parallel, so the slowest single
     // overlay is about 150 ms of a 167 ms parse stage. The low pass clips
-    // sum about 11 ms. Running the parse while the low pass's job tree runs
-    // can hide that tail without touching geometry or piece ids.
+    // sum about 11 ms. The passes run joined, so the low pass's union and
+    // job tree overlap that tail without touching geometry or piece ids.
     //
     // Other routes were weighed and refused. The descent's fast rect clip
     // (`clip_rect.rs`) takes a normalized fragment, and its snap certificate
@@ -945,11 +1021,13 @@ fn ocean_piece_job<'s, const G: u8>(
     }
 }
 
-/// One subtree of a large piece. Range halves and large child cells come
-/// back as new jobs and are spawned once this one has finished, released its
-/// scratch and flushed. The scratch is chosen by the job's input: range jobs
-/// and cells over the handoff size run on a scratch of their own, dropped
-/// with the job; cells within it run on the worker's pass scratch. That keeps
+/// One subtree of a large piece. Range halves, large child cells and the
+/// pending cuts of a large batch come back as new jobs and are spawned once
+/// this one has finished, released its scratch and flushed. The scratch is
+/// chosen by the job's input: range jobs, cells over the handoff size and
+/// pending cuts (whose input is the parent batch) run on a scratch of their
+/// own, dropped with the job; cells within it run on the worker's pass
+/// scratch. That keeps
 /// whole pieces and root ranges off the worker scratches. The contours and
 /// shells those scratches pool are bounded by the contour pool's admission
 /// limits; their empty batch pools are not, and stay small.
@@ -1979,6 +2057,80 @@ mod tests {
         assert_eq!(err.kind().exit_code(), 65);
         assert!(
             err.to_string().starts_with("invalid shapefile record 1"),
+            "{err}"
+        );
+    }
+
+    /// Joined passes report a failure in pass order, whichever finishes
+    /// first, and adopt no chunks from a failed phase.
+    #[test]
+    fn joined_passes_report_failures_in_pass_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let shapefile = |name: &str, corrupt: Option<(usize, u32)>, after_capture: bool| {
+            let path = dir.path().join(name);
+            write_test_polygon_shapefile(&path);
+            let corrupt_now = |path: &std::path::Path| {
+                if let Some((offset, value)) = corrupt {
+                    let mut shp = fs::read(path).unwrap();
+                    write_u32_le(&mut shp, offset, value);
+                    fs::write(path, shp).unwrap();
+                }
+            };
+            if !after_capture {
+                corrupt_now(&path);
+            }
+            let source = ShapefileSource::capture(&ShapefilePair::from_shp(&path)).unwrap();
+            if after_capture {
+                corrupt_now(&path);
+            }
+            source
+        };
+        let good = shapefile("good.shp", None, false);
+        // An out-of-range part index, and a shape type changed after the scan.
+        let malformed = shapefile("malformed.shp", Some((100 + 8 + 44, 6)), false);
+        let changed = shapefile("changed.shp", Some((108, 3)), true);
+        let low = OceanPass::Low
+            .emission(crate::tiling::ZoomRange::new(0, 0).unwrap())
+            .unwrap();
+        let high = OceanPass::High
+            .emission(crate::tiling::ZoomRange::new(8, 8).unwrap())
+            .unwrap();
+        let run = |low_source: &ShapefileSource, high_source: &ShapefileSource| {
+            let chunks = dir.path().join("chunks");
+            drop(fs::remove_dir_all(&chunks));
+            let mut sort_writer =
+                SortWriter::<FeatureOrder>::new(&chunks, 1 << 20, sort::ChunkCompression::None)
+                    .unwrap();
+            let err = process_ocean_passes(
+                &[
+                    OceanPassInput {
+                        source: low_source,
+                        window: low,
+                    },
+                    OceanPassInput {
+                        source: high_source,
+                        window: high,
+                    },
+                ],
+                &world(),
+                &mut sort_writer,
+                None,
+                4,
+            )
+            .expect_err("a failed pass fails the phase")
+            .to_string();
+            let mut reader = sort_writer.finish().unwrap();
+            assert!(
+                reader.take_partitions().is_empty(),
+                "a failed phase adopts no chunks"
+            );
+            err
+        };
+        let err = run(&good, &malformed);
+        assert!(err.starts_with("invalid shapefile record 1"), "{err}");
+        let err = run(&changed, &malformed);
+        assert!(
+            err.contains("changed after the source key was taken"),
             "{err}"
         );
     }
