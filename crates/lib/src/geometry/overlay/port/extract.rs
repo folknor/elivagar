@@ -13,7 +13,6 @@
 use crate::geometry::overlay::port::ContourDirection;
 use crate::geometry::overlay::port::graph::OverlayGraph;
 use crate::geometry::overlay::port::graph::OverlayLink;
-use crate::geometry::overlay::port::graph::OverlayLinkFilter;
 use crate::geometry::overlay::port::point::IntPoint;
 use crate::geometry::overlay::port::point::IntVector;
 use crate::geometry::overlay::port::point::Triangle;
@@ -986,7 +985,6 @@ mod bind_solver_tests {
 pub(crate) enum VisitState {
     #[default]
     Unvisited = 0,
-    Skipped = 1,
     HoleVisited = 2,
     HullVisited = 3,
 }
@@ -1044,29 +1042,37 @@ impl BooleanExtractionBuffer {
 }
 
 impl OverlayGraph<'_> {
+    /// Every link starts unvisited. Upstream builds a graph once and extracts
+    /// it under any rule, so its extraction re-filters links per rule; here
+    /// the graph is built for one rule and its links are already exactly the
+    /// included ones, so that pass could only ever write `Unvisited`.
     #[inline]
     pub fn extract_shapes_into(
         &self,
-        overlay_rule: OverlayRule,
         buffer: &mut BooleanExtractionBuffer,
         out: &mut Vec<Polygon<Unplaced, Extracted>>,
     ) {
-        self.links
-            .filter_by_overlay_into(overlay_rule, &mut buffer.visited);
-        self.extract_into(overlay_rule, buffer, out);
+        buffer.visited.clear();
+        buffer
+            .visited
+            .resize(self.links.len(), VisitState::Unvisited);
+        self.extract_into(buffer, out);
     }
 
     pub(crate) fn extract_into(
         &self,
-        overlay_rule: OverlayRule,
         buffer: &mut BooleanExtractionBuffer,
         out: &mut Vec<Polygon<Unplaced, Extracted>>,
     ) {
+        let overlay_rule = self.overlay_rule;
         let clockwise = self.options.output_direction == ContourDirection::Clockwise;
 
         buffer.holes.clear();
         buffer.anchors.clear();
 
+        // Upstream's whole-graph reservation, kept: capacity beyond the
+        // longest accepted contour measured at most 12 MB on any engine of a
+        // world ocean build, too little to justify diverging.
         buffer.points.reserve_capacity(buffer.visited.len());
 
         let mut link_index = 0;
@@ -1260,16 +1266,6 @@ impl GraphContour for IntContour {
             self.push(link.b.point);
             link.a.id
         }
-    }
-}
-
-impl VisitState {
-    #[inline(always)]
-    pub(crate) fn new(skipped: bool) -> Self {
-        let raw = skipped as u8; // 0 or 1
-        debug_assert!(raw <= VisitState::Skipped as u8);
-        // SAFETY: repr(u8) and raw is in range 0..=1
-        unsafe { core::mem::transmute(raw) }
     }
 }
 

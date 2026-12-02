@@ -31,6 +31,19 @@ impl FragmentBuffer {
         }
     }
 
+    /// Allocation-free stand-in, held in the solver only while a split pass
+    /// has the real buffer moved out.
+    #[inline]
+    pub(super) fn placeholder() -> Self {
+        Self {
+            layout: GridLayout::empty(),
+            groups: Vec::new(),
+            active_groups: 0,
+            on_border: Vec::new(),
+            counts: Vec::new(),
+        }
+    }
+
     // Production recycles the buffer via reset_layout; the upstream
     // grid-layout tests build fresh buffers with this.
     #[allow(dead_code)]

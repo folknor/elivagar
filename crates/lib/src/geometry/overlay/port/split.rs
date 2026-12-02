@@ -940,7 +940,8 @@ impl SplitSolver {
                 self.fragment_buffer.add_segment(i, segment.x_segment);
             }
 
-            let mut buffer = core::mem::replace(&mut self.fragment_buffer, FragmentBuffer::empty());
+            let mut buffer =
+                core::mem::replace(&mut self.fragment_buffer, FragmentBuffer::placeholder());
             need_to_fix = self.process(snap_radius, &mut buffer, solver);
 
             #[cfg(debug_assertions)]

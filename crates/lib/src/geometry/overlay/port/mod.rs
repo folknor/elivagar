@@ -217,7 +217,7 @@ impl Overlay {
                 &self.solver,
                 &self.segments,
             )
-            .extract_shapes_into(overlay_rule, &mut buffer, out);
+            .extract_shapes_into(&mut buffer, out);
         self.boolean_buffer = Some(buffer);
     }
 }

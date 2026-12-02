@@ -242,21 +242,35 @@ on it is unpriced.
 
 ## PERF-050 - Pyramid scratch pools keep every capacity they ever held
 
-Unmeasured memory policy. Found while moving ocean passes onto a job tree.
+Memory policy, partly measured. Found while moving ocean passes onto a job
+tree.
 
 `PyramidScratch` batch pools and the overlay `ContourPool` recycle every
 buffer they are given and never shrink (`pyramid.rs` `return_batch`,
 `polygon.rs` `recycle_contour`). `take_vec_with_capacity` hands out any
-pooled buffer at least as large as asked for, so a small fragment cut on a
-scratch that once held a million-vertex piece can carry that capacity to
-another worker. Ocean workers park their scratch in a thread-local for the
-whole process. The job tree runs range jobs and cells over the handoff size
-on a scratch of their own to limit this, and world ocean-build peak RSS
-fell from 18.3 to 13.0 GB with it, but nothing bounds what a parked pool
-retains. Fix candidates: cap retained capacity at park-back or pool
-admission, or size-class the pools (overlaps PERF-029's local step on
-`take_vec_with_capacity`). Measure retained capacity per worker after a
-world build first.
+pooled buffer at least as large as asked for (and scans the whole pool
+twice when none fits), so a small fragment cut on a scratch that once held
+a million-vertex piece can carry that capacity to another worker. Ocean
+workers park their scratch in a thread-local for the whole process. The job
+tree runs range jobs and cells over the handoff size on a scratch of their
+own to limit this, and world ocean-build peak RSS fell from 18.3 to 13.0 GB
+with it, but nothing bounds what a parked pool retains.
+
+Measured 2026-12-02 at 3ba1db7 with a temporary probe summing `Vec`
+capacities over every live overlay engine, sampled at extraction exits
+(active and parked engines not separated; scan trees and the simplifier not
+counted): on a world ocean-build the highest reported high-pass snapshot
+held 1.84 GB in the contour pools against about 0.5 GB in all engine-owned
+arrays together (split 0.21, graph 0.17, segments 0.10, extraction 0.03),
+and the pool term rose across every reported snapshot. On computed denmark
+the OSM phase never exceeded 32 MB for all engines. Pool contents come from
+many routes (extraction copies, root copies, identity and fast clips, cell
+rescaling), and the sample cannot say which grew them.
+
+First experiment: a retained-byte cap at ocean park-back, judged on bytes
+at park-back plus same-run RSS and wall. If it loses on timing, attribute
+capacity growth and reuse by route before considering size classes or an
+arena that replaces extraction's contour copies.
 
 ## PERF-028 - Way polygons re-quantize and re-normalize per layer match
 
@@ -273,33 +287,6 @@ only where the full policy (root zoom, caps, area, tolerance) matches.
 Price it first: count ways with more than one polygon match, and time
 quantization plus root normalization per extra match against phase12 read
 CPU, as was done for line sharing.
-
-## PERF-029 - Overlay backend keeps nine representations of one boundary
-
-Representation rewrite, high for memory, medium for wall time. Reported by
-the overlay hunter.
-
-A general call holds segments and sort scratch, spatial fragments and split
-marks, fill bytes, links with endpoint coordinates and node ids, endpoint
-records and their sort scratch, CSR adjacency, a walked contour buffer, copied
-contour vectors and `Polygon<St>` shells, and a second segment set for hole
-binding (`fill.rs` `GraphBuilder`, `graph.rs`, `extract.rs` `extract_into`). Use
-compact vertex storage, indexed boundary edges and a contour arena with
-ranges; extraction writes into the arena, hole binding attaches contour ids,
-collinear cleanup runs after binding; the pyramid consumes ranges and views.
-Use retained input connectivity for successors where unambiguous; angular
-routing only at real junctions. Hole ownership must still be decided on raw
-noded geometry before collinear removal; extraction order must be explicit,
-not arena allocation order; a general half-edge structure could cost more
-memory than today.
-
-Local steps: fuse fill consumption with boundary selection via the existing
-`FillHandler` (extraction re-evaluates the inclusion predicate on filtered
-links; keep angular order at equal origins); size the single-contour buffer
-to the contour, not the whole graph's visited-link count; size-class the
-contour pool instead of two linear scans in `take_vec_with_capacity`; stop
-`fragment_split` allocating `FragmentBuffer::empty()` each pass. Workspace
-reservation defects are in the bug document.
 
 ## PERF-042 - Split-hole deferrals are now the largest rect-cut refusal
 

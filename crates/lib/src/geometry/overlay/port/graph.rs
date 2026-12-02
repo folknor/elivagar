@@ -4,14 +4,12 @@
 
 use crate::geometry::overlay::port::IntOverlayOptions;
 use crate::geometry::overlay::port::extract::OverlayRule;
-use crate::geometry::overlay::port::extract::VisitState;
 use crate::geometry::overlay::port::fill::GraphBuilder;
 use crate::geometry::overlay::port::segment::End;
 use crate::geometry::overlay::port::segment::IdPoint;
 use crate::geometry::overlay::port::segment::SegmentFill;
 use crate::geometry::overlay::port::segment::WindingCount;
 use crate::geometry::overlay::port::sort::TwoKeysSort;
-use alloc::vec::Vec;
 
 /// A representation of geometric shapes organized for efficient boolean operations.
 ///
@@ -20,6 +18,9 @@ use alloc::vec::Vec;
 /// Use `OverlayGraph` to perform boolean operations on the geometric shapes you've added to an `Overlay`, after it has processed the shapes according to the specified build and overlay rules.
 /// [More information](https://ishape-rust.github.io/iShape-js/overlay/overlay_graph/overlay_graph.html) about Overlay Graph.
 pub struct OverlayGraph<'a> {
+    /// The rule `links` were filtered by. Extraction classifies holes by the
+    /// same rule, so it is carried here rather than passed a second time.
+    pub(crate) overlay_rule: OverlayRule,
     pub(crate) options: IntOverlayOptions,
     pub(crate) node_offsets: &'a [u32],
     pub(crate) node_indices: &'a [u32],
@@ -48,10 +49,6 @@ impl OverlayLink {
     pub(crate) fn is_direct(&self) -> bool {
         self.a.point < self.b.point
     }
-}
-
-pub(crate) trait OverlayLinkFilter {
-    fn filter_by_overlay_into(&self, overlay_rule: OverlayRule, buffer: &mut Vec<VisitState>);
 }
 
 impl<C> GraphBuilder<C>

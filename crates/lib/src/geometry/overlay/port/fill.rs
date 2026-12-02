@@ -4,10 +4,8 @@ use crate::geometry::overlay::port::Solver;
 use crate::geometry::overlay::port::extract::Int;
 use crate::geometry::overlay::port::extract::OverlayRule;
 use crate::geometry::overlay::port::extract::Reserve;
-use crate::geometry::overlay::port::extract::VisitState;
 use crate::geometry::overlay::port::graph::OverlayGraph;
 use crate::geometry::overlay::port::graph::OverlayLink;
-use crate::geometry::overlay::port::graph::OverlayLinkFilter;
 use crate::geometry::overlay::port::point::IntPoint;
 use crate::geometry::overlay::port::point::Triangle;
 use crate::geometry::overlay::port::scan::{KeyExpCollection, KeyExpList, KeyExpTree};
@@ -57,6 +55,19 @@ impl<C> FillHandler<C> for StoreFillsHandler<'_> {
     fn finalize(self) {}
 }
 
+/// Segments, fills, links, sorted ends, CSR nodes and the extraction and
+/// binder buffers are separate arrays held in one engine scratch. Replacing
+/// them with compact vertex storage, indexed edges and a contour arena was
+/// measured and refused: on a world ocean build the engine-owned arrays
+/// summed over every live engine were about 0.5 GB at the highest sampled
+/// point (graph 0.17 GB, extraction 0.03 GB), against 1.84 GB parked in the
+/// contour pools those engines share with the pyramid. Dropping the sorted
+/// ends for an index sort targets a fraction of the 0.17 GB. The memory is
+/// in pool retention; a retained-byte cap at ocean park-back is the first
+/// lever, and an arena is worth pricing only if that cap loses on timing
+/// and the capacity proves to come from extraction copies. The one-shot
+/// low-zoom union is the largest single engine (517 MB at 1.70M links,
+/// split scratch 253 MB of it), dropped before the high pass.
 pub(crate) struct GraphBuilder<C> {
     sweep_runner: SweepRunner<C>,
     pub(super) links: Vec<OverlayLink>,
@@ -305,7 +316,7 @@ impl GraphBuilder<ShapeCountBoolean> {
             OverlayRule::Intersect => self.build_links_by_filter::<IntersectFilter>(segments),
             OverlayRule::Difference => self.build_links_by_filter::<DifferenceFilter>(segments),
         }
-        self.boolean_graph(options)
+        self.boolean_graph(overlay_rule, options)
     }
 
     #[inline]
@@ -326,12 +337,17 @@ impl GraphBuilder<ShapeCountBoolean> {
     }
 
     #[inline]
-    fn boolean_graph(&mut self, options: IntOverlayOptions) -> OverlayGraph<'_> {
+    fn boolean_graph(
+        &mut self,
+        overlay_rule: OverlayRule,
+        options: IntOverlayOptions,
+    ) -> OverlayGraph<'_> {
         self.build_nodes_and_connect_links();
         OverlayGraph {
             node_offsets: &self.node_offsets,
             node_indices: &self.node_indices,
             links: &self.links,
+            overlay_rule,
             options,
         }
     }
@@ -392,41 +408,6 @@ impl BooleanFillFilter for SegmentFill {
         let bottom = fill & BOTH_BOTTOM;
 
         (top == BOTH_TOP || bottom == BOTH_BOTTOM) && fill != ALL
-    }
-}
-
-impl OverlayLinkFilter for [OverlayLink] {
-    #[inline]
-    fn filter_by_overlay_into(&self, overlay_rule: OverlayRule, buffer: &mut Vec<VisitState>) {
-        match overlay_rule {
-            OverlayRule::Subject => filter_subject_into(self, buffer),
-            OverlayRule::Intersect => filter_intersect_into(self, buffer),
-            OverlayRule::Difference => {
-                buffer.clear();
-                buffer.extend(
-                    self.iter()
-                        .map(|link| VisitState::new(!DifferenceFilter::is_included(link.fill))),
-                );
-            }
-        }
-    }
-}
-
-#[inline]
-fn filter_subject_into(links: &[OverlayLink], buffer: &mut Vec<VisitState>) {
-    buffer.clear();
-    buffer.reserve_capacity(links.len());
-    for link in links {
-        buffer.push(VisitState::new(!link.fill.is_subject()));
-    }
-}
-
-#[inline]
-fn filter_intersect_into(links: &[OverlayLink], buffer: &mut Vec<VisitState>) {
-    buffer.clear();
-    buffer.reserve_capacity(links.len());
-    for link in links {
-        buffer.push(VisitState::new(!link.fill.is_intersect()));
     }
 }
 

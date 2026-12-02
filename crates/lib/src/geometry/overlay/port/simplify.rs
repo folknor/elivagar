@@ -79,7 +79,7 @@ impl Overlay {
                 &self.solver,
                 &self.segments,
             )
-            .extract_shapes_into(OverlayRule::Subject, &mut boolean_buffer, out);
+            .extract_shapes_into(&mut boolean_buffer, out);
 
         self.boolean_buffer = Some(boolean_buffer);
 

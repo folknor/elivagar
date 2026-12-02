@@ -672,6 +672,32 @@ world artifact, so `OCEAN_POLICY_VERSION` did not move. What remains
 serial is one piece's normalization and the cuts on its deepest range
 path.
 
+## Where overlay engine memory sits (2026-12-02, bygg 32 threads, 3ba1db7)
+
+The overlay engine keeps segments, split marks and fragments, fill bytes,
+links, sorted ends, CSR nodes, extraction buffers and binder segments as
+separate arrays in one scratch, all retained at once although they are
+used in sequence. Replacing them with compact vertex storage, indexed edges
+and a contour arena was proposed and refused on this measurement. A
+temporary probe summed `Vec` capacities over every live engine after each
+extraction (scan trees and the collinear simplifier not counted; active
+and parked engines not separated):
+
+- World `ocean-build`, low-zoom union: one engine, 517 MB at 1.70M links
+  (split 253, graph 149, extraction 65, segments 50 MB). The union engine
+  is dropped before the high pass.
+- World `ocean-build`, high pass, highest reported snapshot: 2.34 GB over
+  all engines, of which 1.84 GB in the contour pools and about 0.5 GB in
+  every engine-owned array together (split 0.21, graph 0.17, segments
+  0.10, extraction 0.03 GB). The pool term rose across every snapshot.
+- Computed-ocean denmark, OSM phase: never above 32 MB for all engines.
+  Ocean high pass: 0.90 GB, largest engine 281 MB at 1.11M links.
+
+So the representations are not where the memory is; pool retention is,
+and a retention cap at ocean park-back is the first lever there. The
+extraction loop also re-ran the rule's inclusion filter over links that
+were already filtered by that rule; it now resets the visit states.
+
 ## E3 rect-clip pooling close (2026-07-13, REVERTED, denmark locations)
 
 E3 pooled the descent rect clip (`clip_shape_rect_fast` /
