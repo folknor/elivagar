@@ -68,6 +68,14 @@ pub(in crate::geometry::poly) struct CellScratch {
 }
 
 impl CellScratch {
+    pub(in crate::geometry::poly) fn pooled_bytes(&self) -> usize {
+        self.batches
+            .iter()
+            .map(|batch| batch.capacity() * size_of::<Polygon<Zoom, Normalized>>())
+            .sum::<usize>()
+            + self.batches.capacity() * size_of::<Vec<Polygon<Zoom, Normalized>>>()
+    }
+
     fn take_batch(&mut self) -> Vec<Polygon<Zoom, Normalized>> {
         self.batches.pop().unwrap_or_default()
     }

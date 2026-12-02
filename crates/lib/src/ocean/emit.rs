@@ -39,10 +39,8 @@ use crate::shortbread::Layer;
 use crate::sort::{self, FeatureOrder, SortWriter};
 use crate::telemetry::{PyramidProducer, record_pyramid_stats};
 use crate::wire_format::{append_feature, encode_attrs_bytes};
-use std::cell::RefCell;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::thread::LocalKey;
 
 // ---------------------------------------------------------------------------
 // Ocean input stats
@@ -251,21 +249,86 @@ struct ParsedOceanRecord<const G: u8> {
     shapes_hit: u64,
 }
 
-// Every emission entry point balances fragment accounting before returning.
-// The worker keeps the empty fragment buffers, including those returned by
-// jobs cut on other scratches, until the thread exits. One pool serves both
-// passes: it is parked on a fixed grid and regridded to the pass's grid
-// around each job (only empty buffers cross), so the high pass starts warm
-// from the low pass and a worker never holds a pool per grid.
-type ParkedScratch = PyramidScratch<0>;
+/// One reusable scratch per Rayon worker of the pool running a pass, owned
+/// by the pass and dropped when its job tree drains, so nothing a pass
+/// pooled outlives it. Within the pass, jobs cut on one scratch are
+/// recycled on another; the contour pool's admission bounds are what keep
+/// that inflow from accumulating on a worker.
+struct WorkerScratches<const G: u8> {
+    slots: Vec<Mutex<WorkerSlot<G>>>,
+}
 
-thread_local! {
-    static OCEAN_SCRATCH: RefCell<ParkedScratch> = RefCell::new(PyramidScratch::new());
+enum WorkerSlot<const G: u8> {
+    Empty,
+    Parked(Box<PyramidScratch<G>>),
+    CheckedOut,
+}
+
+impl<const G: u8> WorkerScratches<G> {
+    fn new() -> Self {
+        Self {
+            slots: (0..rayon::current_num_threads())
+                .map(|_| Mutex::new(WorkerSlot::Empty))
+                .collect(),
+        }
+    }
+
+    fn slot(&self) -> Option<&Mutex<WorkerSlot<G>>> {
+        rayon::current_thread_index().and_then(|index| self.slots.get(index))
+    }
+
+    /// Runs `f` on this worker's scratch. The slot lock is held only to move
+    /// the scratch, never while `f` runs. `f` must not wait on the thread
+    /// pool; if a job ever ran nested on a worker whose scratch is checked
+    /// out, it would run on a fresh scratch dropped after it.
+    fn with<R>(&self, f: impl FnOnce(&mut PyramidScratch<G>) -> R) -> R {
+        let Some(slot) = self.slot() else {
+            return f(&mut PyramidScratch::new());
+        };
+        let taken = {
+            let mut guard = slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match std::mem::replace(&mut *guard, WorkerSlot::CheckedOut) {
+                WorkerSlot::Parked(scratch) => Some(scratch),
+                WorkerSlot::Empty => Some(Box::new(PyramidScratch::new())),
+                WorkerSlot::CheckedOut => {
+                    *guard = WorkerSlot::CheckedOut;
+                    None
+                }
+            }
+        };
+        let Some(mut scratch) = taken else {
+            return f(&mut PyramidScratch::new());
+        };
+        let result = f(&mut scratch);
+        *slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = WorkerSlot::Parked(scratch);
+        result
+    }
+
+    /// Bytes pooled by the parked scratches: the sum and the largest.
+    fn pooled_bytes(&mut self) -> (usize, usize) {
+        let mut sum = 0;
+        let mut max = 0;
+        for slot in &mut self.slots {
+            let slot = slot
+                .get_mut()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let WorkerSlot::Parked(scratch) = slot {
+                let bytes = scratch.pooled_bytes();
+                sum += bytes;
+                max = max.max(bytes);
+            }
+        }
+        (sum, max)
+    }
 }
 
 /// What every job of one pass shares.
 struct OceanJobCtx<'a, const G: u8> {
-    worker_scratch: &'static LocalKey<RefCell<ParkedScratch>>,
+    scratches: WorkerScratches<G>,
     pieces: &'a [OceanSource<G>],
     params: &'a PyramidParams<'a, G>,
     attrs_bytes: &'a [u8],
@@ -448,7 +511,6 @@ pub(crate) fn process_ocean_pass(
         |grid, (shapefile, sort_writer)| {
             process_pass(
                 grid,
-                &OCEAN_SCRATCH,
                 shapefile,
                 data_bounds,
                 window,
@@ -461,7 +523,6 @@ pub(crate) fn process_ocean_pass(
         |grid, (shapefile, sort_writer)| {
             process_pass(
                 grid,
-                &OCEAN_SCRATCH,
                 shapefile,
                 data_bounds,
                 window,
@@ -477,7 +538,6 @@ pub(crate) fn process_ocean_pass(
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn process_pass<const G: u8>(
     grid: Grid<G>,
-    worker_scratch: &'static LocalKey<RefCell<ParkedScratch>>,
     shapefile: &Shapefile<'_>,
     data_bounds: &MercBbox,
     window: PassWindow,
@@ -617,8 +677,8 @@ fn process_pass<const G: u8>(
         .expect("a pass window lies inside its pass grid");
     let params = ocean_params(grid, zooms, tile_filter_dyn);
     let first_emitted = window.zooms().first();
-    let ctx = OceanJobCtx {
-        worker_scratch,
+    let mut ctx = OceanJobCtx {
+        scratches: WorkerScratches::new(),
         pieces: &pieces,
         params: &params,
         attrs_bytes: &empty_attrs_bytes,
@@ -643,12 +703,15 @@ fn process_pass<const G: u8>(
             scope.spawn(move |scope| ocean_piece_job(scope, ctx, piece_idx));
         }
     });
+    emit_parked_pool_bytes(&mut ctx.scratches, pass.first_zoom());
     let OceanJobCtx {
+        scratches,
         count,
         error,
         fills,
         ..
     } = ctx;
+    drop(scratches);
     if let Some(err) = error
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -786,24 +849,15 @@ fn ocean_sink<'a>(
     }
 }
 
-/// Runs `f` on this worker's parked scratch, regridded to the pass grid.
-///
-/// The scratch is moved out of the thread-local and the borrow released
-/// before `f` runs, then put back. `f` must not wait on the thread pool:
-/// a worker that waits may run another job, which would find an empty
-/// placeholder here and have its pool overwritten on the way out. Pyramid
-/// jobs only cut, emit and append to the spill coalescer, whose write lanes
-/// are OS threads.
-fn with_parked_scratch<const G: u8, R>(
-    worker_scratch: &'static LocalKey<RefCell<ParkedScratch>>,
-    f: impl FnOnce(&mut PyramidScratch<G>) -> R,
-) -> R {
-    let parked = worker_scratch
-        .with(|parked| std::mem::replace(&mut *parked.borrow_mut(), PyramidScratch::new()));
-    let mut scratch: PyramidScratch<G> = parked.regrid();
-    let result = f(&mut scratch);
-    worker_scratch.with(|parked| *parked.borrow_mut() = scratch.regrid());
-    result
+/// Reports what the workers' parked pools hold once a pass has drained:
+/// the sum over workers and the largest single worker, by capacity.
+fn emit_parked_pool_bytes<const G: u8>(scratches: &mut WorkerScratches<G>, first_zoom: u8) {
+    let (sum, max) = scratches.pooled_bytes();
+    crate::telemetry::emit_counter_usize(&format!("ocean_parked_pool_bytes_z{first_zoom}"), sum);
+    crate::telemetry::emit_counter_usize(
+        &format!("ocean_parked_pool_bytes_max_z{first_zoom}"),
+        max,
+    );
 }
 
 /// Folds a finished job's verdict into the pass. A successful job flushes
@@ -846,7 +900,7 @@ fn ocean_piece_job<'s, const G: u8>(
     let piece = &ctx.pieces[piece_idx];
     let mut acc = OceanAcc::new();
     if piece.vertex_count() < LARGE_PIECE_VERTICES {
-        let emission = with_parked_scratch(ctx.worker_scratch, |scratch| {
+        let emission = ctx.scratches.with(|scratch| {
             let mut sink = ctx.sink(piece_idx, &mut acc);
             emit_shape_pyramid(&piece.view(), ctx.params, scratch, &mut sink)
         });
@@ -865,10 +919,10 @@ fn ocean_piece_job<'s, const G: u8>(
 /// back as new jobs and are spawned once this one has finished, released its
 /// scratch and flushed. The scratch is chosen by the job's input: range jobs
 /// and cells over the handoff size run on a scratch of their own, dropped
-/// with the job; cells within it run on the parked scratch. That keeps whole
-/// pieces and root ranges out of the parked pools, but does not bound them:
-/// a parked cell can still cut a child above the handoff size before
-/// handing it out.
+/// with the job; cells within it run on the worker's pass scratch. That keeps
+/// whole pieces and root ranges off the worker scratches. The contours and
+/// shells those scratches pool are bounded by the contour pool's admission
+/// limits; their empty batch pools are not, and stay small.
 #[hotpath::measure]
 fn ocean_range_job<'s, const G: u8>(
     scope: &rayon::Scope<'s>,
@@ -896,7 +950,7 @@ fn ocean_range_job<'s, const G: u8>(
     let emission = if own_scratch {
         run(&mut PyramidScratch::new())
     } else {
-        with_parked_scratch(ctx.worker_scratch, run)
+        ctx.scratches.with(run)
     };
     finish_ocean_job(ctx, acc, emission);
     for job in handoff {
@@ -955,10 +1009,6 @@ mod tests {
             .into_storage()
     }
 
-    thread_local! {
-        static TEST_SCRATCH: RefCell<ParkedScratch> = RefCell::new(PyramidScratch::new());
-    }
-
     const Z0_CELL: TileAddr = TileAddr { z: 0, tx: 0, ty: 0 };
 
     fn record_osm_id(data: &[u8]) -> u64 {
@@ -995,50 +1045,65 @@ mod tests {
         );
         let mut attrs = Vec::new();
         encode_attrs_bytes(&mut attrs, &[], 1);
-        let whole = || {
-            let mut acc = OceanAcc::new();
-            with_parked_scratch(&TEST_SCRATCH, |scratch| {
-                // The no-op spill callback leaves emitted records buffered.
-                let mut sink = ocean_sink(77, &attrs, 0, &mut acc, |_| {});
-                emit_shape_pyramid(&pieces[0].view(), &params, scratch, &mut sink)
-                    .result
-                    .expect("whole piece emits");
-            });
-            assert!(!acc.records.is_empty(), "ocean piece must emit records");
-            record_set(&acc.payload, &acc.records)
-        };
-        let jobs = || {
-            let mut acc = OceanAcc::new();
-            let mut queue: Vec<_> =
-                prepare_shape_job(&pieces[0].view(), &params, &mut PyramidScratch::new())
-                    .result
-                    .expect("preparation succeeds")
-                    .into_iter()
-                    .collect();
-            let mut ran = 0;
-            while let Some(job) = queue.pop() {
-                ran += 1;
-                with_parked_scratch(&TEST_SCRATCH, |scratch| {
+        // One worker, so every job below reuses the same parked scratch.
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(1)
+            .build()
+            .expect("test pool");
+        pool.install(|| {
+            let scratches = WorkerScratches::<1>::new();
+            let whole = || {
+                let mut acc = OceanAcc::new();
+                scratches.with(|scratch| {
+                    // The no-op spill callback leaves emitted records buffered.
                     let mut sink = ocean_sink(77, &attrs, 0, &mut acc, |_| {});
-                    run_job(
-                        job,
-                        &params,
-                        scratch,
-                        &mut sink,
-                        &mut queue,
-                        HANDOFF_CELL_VERTICES,
-                    )
-                    .result
-                    .expect("job emits");
+                    emit_shape_pyramid(&pieces[0].view(), &params, scratch, &mut sink)
+                        .result
+                        .expect("whole piece emits");
                 });
-            }
-            assert_eq!(ran, 1, "a small piece is one root job");
-            record_set(&acc.payload, &acc.records)
-        };
-        let first = whole();
-        assert_eq!(jobs(), first);
-        assert_eq!(whole(), first);
-        assert_eq!(jobs(), first);
+                assert!(!acc.records.is_empty(), "ocean piece must emit records");
+                record_set(&acc.payload, &acc.records)
+            };
+            let jobs = || {
+                let mut acc = OceanAcc::new();
+                let mut queue: Vec<_> =
+                    prepare_shape_job(&pieces[0].view(), &params, &mut PyramidScratch::new())
+                        .result
+                        .expect("preparation succeeds")
+                        .into_iter()
+                        .collect();
+                let mut ran = 0;
+                while let Some(job) = queue.pop() {
+                    ran += 1;
+                    scratches.with(|scratch| {
+                        let mut sink = ocean_sink(77, &attrs, 0, &mut acc, |_| {});
+                        run_job(
+                            job,
+                            &params,
+                            scratch,
+                            &mut sink,
+                            &mut queue,
+                            HANDOFF_CELL_VERTICES,
+                        )
+                        .result
+                        .expect("job emits");
+                    });
+                }
+                assert_eq!(ran, 1, "a small piece is one root job");
+                record_set(&acc.payload, &acc.records)
+            };
+            let first = whole();
+            assert!(
+                matches!(
+                    *scratches.slots[0].lock().expect("slot"),
+                    WorkerSlot::Parked(_)
+                ),
+                "the worker parks its scratch after a job"
+            );
+            assert_eq!(jobs(), first);
+            assert_eq!(whole(), first);
+            assert_eq!(jobs(), first);
+        });
     }
 
     fn sink_fixture() -> crate::geometry::tile_geom::TileGeomBuf {

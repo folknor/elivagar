@@ -3,9 +3,9 @@
 //! A spill stays synchronous to the producer whose append trips the budget,
 //! but its sort and plain write run on that producer plus helper OS threads
 //! borrowed for the spill alone. Helpers are scoped threads, never Rayon:
-//! producers run inside Rayon (way tasks, the relation fold, ocean
-//! traversals that hold a thread-local scratch borrow across the whole
-//! traversal) or on fixed node workers, and a Rayon join inside the spill
+//! producers run inside Rayon (way tasks, the relation fold, ocean jobs
+//! that hold their worker's checked-out scratch across the whole job) or
+//! on fixed node workers, and a Rayon join inside the spill
 //! would let the waiting producer execute another producer's job mid-spill.
 //! Blocked in a scope join, the producer executes nothing else, exactly as
 //! when it wrote alone, and the helpers need nothing but the arena and the

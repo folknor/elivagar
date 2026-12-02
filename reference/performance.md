@@ -703,7 +703,7 @@ the job that cut it finishes. Smaller cells descend inline. Output is
 unchanged because every cut reads the batch of its parent, inline or
 handed out, and the sort orders records. The scratch is chosen by a job's
 input: whole small pieces and cells within the handoff size use the
-worker's parked pool, while root placement, range jobs and larger cells
+worker's scratch for the pass, while root placement, range jobs and larger cells
 run on a scratch dropped with the job, as the old preparation's scratch
 was. OSM emission runs the same traversal with handoff off, in its old
 visit order, and no longer collects every root before descending.
@@ -780,10 +780,44 @@ and parked engines not separated):
 - Computed-ocean denmark, OSM phase: never above 32 MB for all engines.
   Ocean high pass: 0.90 GB, largest engine 281 MB at 1.11M links.
 
-So the representations are not where the memory is; pool retention is,
-and a retention cap at ocean park-back is the first lever there. The
-extraction loop also re-ran the rule's inclusion filter over links that
-were already filtered by that rule; it now resets the visit states.
+So the representations are not where the memory is; pool retention is
+(see the next section). The extraction loop also re-ran the rule's
+inclusion filter over links that were already filtered by that rule; it
+now resets the visit states.
+
+## Bounded contour pools and pass-owned ocean scratch (2026-12-02, bygg 32 threads, 354f5e3)
+
+Two pass-level counters, `ocean_parked_pool_bytes_z<first zoom>` (sum over
+workers) and `ocean_parked_pool_bytes_max_z<first zoom>` (largest
+worker), report what the ocean worker scratches pool once a pass has
+drained. At `354f5e3` the world high pass left 5.06 GB in them (`b9203c52`):
+30.7M pooled contours of about 10 points each (2.36 GB of points), 29.9M
+pooled shells (0.74 GB of ring slots) and 1.96 GB in the pool vectors'
+own backing, with batches at 3 MB. The cause was count, not size. Jobs cut
+on one scratch are recycled on another, so a long-lived worker scratch
+admitted more buffers than it ever handed out. The thread-local scratches
+also lived on the global Rayon pool for the whole process, through
+assemble. Two experiments failed. Trimming only pooled contour points to
+16 MB per worker at park-back still left 3.04 GB and cost 1.4 s of wall
+(`204e629b`). Best-fit selection in the pool scan took about 60 times
+longer per run, because every take scanned a million-entry pool.
+
+The contour pool now keeps two bounded caches, one for contours and one for
+shells. Each has a slot count, which its backing vector does not grow
+past, and a byte bound on summed buffer capacity. A recycled buffer that
+does not fit is freed. Empty batch pools stay unbounded (3 MB of the
+5.06 GB). The bound applies at the
+pool's only admission point, so it covers every scratch, OSM included. The
+ocean pass owns one scratch slot per Rayon worker of the pool that runs it.
+A job checks the slot's scratch out and puts it back, and the slots drop
+when the pass's job tree drains. Nothing a pass pools outlives the pass.
+
+World `ocean-build`, one iteration each, against `b9203c52`: pools after
+the high pass 5.06 GB to 71 MB (largest worker 3.4 MB), ocean-phase peak
+RSS 8.18 to 5.19 GB, assemble-phase peak 9.28 to 5.86 GB, wall 17.5 to
+17.1 s (`d47b00ca`, dirty tree). The rebuilt world artifact is
+byte-identical (`cmp`), computed denmark is `regress --raw-exact` clean
+against `354f5e3`, and the standing gate passes.
 
 ## E3 rect-clip pooling close (2026-07-13, REVERTED, denmark locations)
 

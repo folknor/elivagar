@@ -152,31 +152,53 @@ impl<Sp, St> Polygon<Sp, St> {
     }
 }
 
+/// Idle contour and shell buffers kept for reuse, each in a bounded cache.
+///
+/// A pool admits a recycled buffer only while its cache has a free slot and
+/// the buffer's capacity fits the cache's byte bound; anything else is
+/// freed. Without the bound a pool kept every buffer it was ever handed:
+/// ocean jobs cut on one scratch are recycled on another, so inflow on a
+/// long-lived scratch outruns its takes, and on the world ocean build the
+/// per-worker pools reached about a million contours and a million shells
+/// each, 5 GB across 32 workers, alive into assemble. A cache's backing
+/// vector grows no further than its slot count, which also bounds the scan
+/// a take makes.
 #[derive(Default)]
 pub(crate) struct ContourPool {
-    contours: Vec<Contour>,
-    shells: Vec<Vec<Contour>>,
+    contours: BoundedCache<super::IntPoint>,
+    shells: BoundedCache<Contour>,
 }
+
+const CONTOUR_SLOTS: usize = 4096;
+const CONTOUR_BYTES: usize = 8 << 20;
+const SHELL_SLOTS: usize = 4096;
+const SHELL_BYTES: usize = 1 << 20;
 
 impl ContourPool {
     pub(in crate::geometry) fn take_contour(&mut self, capacity: usize) -> Contour {
-        take_vec_with_capacity(&mut self.contours, capacity)
+        self.contours.take(capacity)
     }
 
     pub(in crate::geometry) fn take_shell(&mut self, capacity: usize) -> Vec<Contour> {
-        let mut shell = take_vec_with_capacity(&mut self.shells, capacity);
+        let mut shell = self.shells.take(capacity);
         shell.reserve_exact(capacity);
         shell
     }
 
     pub(in crate::geometry) fn recycle_contour(&mut self, mut contour: Contour) {
         contour.clear();
-        self.contours.push(contour);
+        self.contours.admit(contour, CONTOUR_SLOTS, CONTOUR_BYTES);
     }
 
     pub(crate) fn recycle(&mut self, mut shell: Vec<Contour>) {
         self.recycle_from(&mut shell, 0);
-        self.shells.push(shell);
+        self.shells.admit(shell, SHELL_SLOTS, SHELL_BYTES);
+    }
+
+    /// Heap bytes the cached buffers and both backing vectors hold, by
+    /// capacity.
+    pub(crate) fn pooled_bytes(&self) -> usize {
+        self.contours.bytes() + self.shells.bytes()
     }
 
     fn recycle_from(&mut self, shell: &mut Vec<Contour>, start: usize) {
@@ -186,17 +208,63 @@ impl ContourPool {
     }
 }
 
-fn take_vec_with_capacity<T>(pool: &mut Vec<Vec<T>>, needed: usize) -> Vec<T> {
-    let index = pool
-        .iter()
-        .rposition(|buffer| buffer.capacity() >= needed)
-        .or_else(|| {
-            pool.iter()
-                .enumerate()
-                .max_by_key(|(_, buffer)| buffer.capacity())
-                .map(|(index, _)| index)
-        });
-    index.map_or_else(Vec::new, |index| pool.swap_remove(index))
+/// Empty buffers with their summed element capacity tracked.
+struct BoundedCache<T> {
+    buffers: Vec<Vec<T>>,
+    elements: usize,
+}
+
+impl<T> Default for BoundedCache<T> {
+    fn default() -> Self {
+        Self {
+            buffers: Vec::new(),
+            elements: 0,
+        }
+    }
+}
+
+impl<T> BoundedCache<T> {
+    /// The most recently cached buffer that holds `needed`, else the
+    /// largest one, else a fresh buffer.
+    fn take(&mut self, needed: usize) -> Vec<T> {
+        let pool = &mut self.buffers;
+        let index = pool
+            .iter()
+            .rposition(|buffer| buffer.capacity() >= needed)
+            .or_else(|| {
+                pool.iter()
+                    .enumerate()
+                    .max_by_key(|(_, buffer)| buffer.capacity())
+                    .map(|(index, _)| index)
+            });
+        let buffer = index.map_or_else(Vec::new, |index| pool.swap_remove(index));
+        self.elements -= buffer.capacity();
+        buffer
+    }
+
+    /// Caches an empty `buffer` if a slot is free and its capacity fits
+    /// `max_bytes`; frees it otherwise. The backing vector grows by
+    /// doubling, clamped to `max_slots`.
+    fn admit(&mut self, buffer: Vec<T>, max_slots: usize, max_bytes: usize) {
+        debug_assert!(buffer.is_empty());
+        let elements = self.elements + buffer.capacity();
+        if buffer.capacity() == 0
+            || self.buffers.len() >= max_slots
+            || elements * size_of::<T>() > max_bytes
+        {
+            return;
+        }
+        if self.buffers.len() == self.buffers.capacity() {
+            let grown = (self.buffers.capacity() * 2).clamp(4, max_slots);
+            self.buffers.reserve_exact(grown - self.buffers.len());
+        }
+        self.elements = elements;
+        self.buffers.push(buffer);
+    }
+
+    fn bytes(&self) -> usize {
+        self.elements * size_of::<T>() + self.buffers.capacity() * size_of::<Vec<T>>()
+    }
 }
 
 pub(crate) struct PolygonBuilder<'p, Sp> {
@@ -941,7 +1009,7 @@ mod tests {
                 })
                 .is_none()
         );
-        assert_eq!(pool.contours.len(), 2);
+        assert_eq!(pool.contours.buffers.len(), 2);
 
         let mut masks = PinnedRings::default();
         let polygon = fixture(GRID.space(), vec![square(0, 12), square(1, 3)]).expect("outer");

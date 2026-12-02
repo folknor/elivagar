@@ -61,6 +61,11 @@ impl IntEmitScratch {
         }
     }
 
+    /// Heap bytes held by the shared contour pool.
+    pub(crate) fn pooled_bytes(&mut self) -> usize {
+        self.overlay.contour_pool().pooled_bytes()
+    }
+
     #[cfg(test)]
     fn take_shape(&mut self, ring_count: usize) -> RawPolygonFixture {
         let pool = self.overlay.contour_pool();

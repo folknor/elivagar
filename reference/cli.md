@@ -210,6 +210,13 @@ for, copies counted) and `ocean_fill_spans`; `sort_layer_ocean_records`
 counts only the records that do go through the sort, while `ocean_features`
 and `features` still count every fill.
 
+Each ocean pass runs on one reusable scratch per worker, owned by the pass
+and dropped when it ends. After a pass the sidecar carries
+`ocean_parked_pool_bytes_z<Z>` and `ocean_parked_pool_bytes_max_z<Z>`, `<Z>`
+being the pass's first zoom: the bytes the scratches' contour, shell and
+batch pools still hold, backing vectors included, summed over workers and
+for the largest one. Engine working arrays are not counted.
+
 **The `.pmtiles` artifact is a cache over the shapefiles, not a substitute for
 them**, and is rejected on its own. Two things force this. An extract still
 computes its boundary band near the bbox edge from the shapefiles and takes

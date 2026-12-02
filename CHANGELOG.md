@@ -4,6 +4,13 @@
 
 ### Performance
 
+- Pyramid contour pools are bounded, and ocean worker scratch lives only
+  as long as its pass. The ocean worker pools had been keeping every
+  contour and shell recycled into them, about a million of each per
+  worker on the world build, until the process exited. World
+  `ocean-build` peak memory drops from 9.3 to 5.9 GB (wall 17.5 to
+  17.1 s, one run each), with output byte-identical. New counters
+  `ocean_parked_pool_bytes_z<Z>` and `ocean_parked_pool_bytes_max_z<Z>`.
 - Computed ocean no longer sorts one record per fully covered tile. Full
   fills travel as tile-id spans that assembly appends to mixed tiles and
   writes as runs elsewhere. World `ocean-build` drops from 74 s to 18 s

@@ -62,10 +62,11 @@ impl<C> FillHandler<C> for StoreFillsHandler<'_> {
 /// summed over every live engine were about 0.5 GB at the highest sampled
 /// point (graph 0.17 GB, extraction 0.03 GB), against 1.84 GB parked in the
 /// contour pools those engines share with the pyramid. Dropping the sorted
-/// ends for an index sort targets a fraction of the 0.17 GB. The memory is
-/// in pool retention; a retained-byte cap at ocean park-back is the first
-/// lever, and an arena is worth pricing only if that cap loses on timing
-/// and the capacity proves to come from extraction copies. The one-shot
+/// ends for an index sort targets a fraction of the 0.17 GB. The memory was
+/// pool retention, from buffer count rather than buffer size, and the
+/// contour pool's admission bounds took the world pools from 5.06 GB to
+/// 71 MB at no wall cost; an arena would only shrink what is already
+/// small. The one-shot
 /// low-zoom union is the largest single engine (517 MB at 1.70M links,
 /// split scratch 253 MB of it), dropped before the high pass.
 pub(crate) struct GraphBuilder<C> {

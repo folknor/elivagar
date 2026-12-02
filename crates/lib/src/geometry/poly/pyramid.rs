@@ -171,25 +171,18 @@ impl<const G: u8> PyramidScratch<G> {
         }
     }
 
-    /// Moves every pooled buffer to a scratch for another grid. The pooled
-    /// batches are empty, so only their capacity crosses grids; no element
-    /// changes space. Lets one per-thread pool serve passes on different
-    /// grids instead of each grid keeping its own warm pool alive.
-    pub(crate) fn regrid<const H: u8>(self) -> PyramidScratch<H> {
-        let Self {
-            int,
-            batch_pool,
-            #[cfg(debug_assertions)]
-            outstanding_fragments,
-            cell_scratch,
-        } = self;
-        PyramidScratch {
-            int,
-            batch_pool: batch_pool.into_iter().map(retag_empty).collect(),
-            #[cfg(debug_assertions)]
-            outstanding_fragments,
-            cell_scratch,
-        }
+    /// Heap bytes held by the pooled buffers and their backing vectors:
+    /// contours, shells and empty batches. Engine working arrays are not
+    /// counted. The batch pools are not bounded; they stay small because a
+    /// batch holds polygon headers, not points.
+    pub(crate) fn pooled_bytes(&mut self) -> usize {
+        let batches: usize = self
+            .batch_pool
+            .iter()
+            .map(|batch| batch.capacity() * size_of::<Polygon<Base<G>, Fragment>>())
+            .sum::<usize>()
+            + self.batch_pool.capacity() * size_of::<Vec<Polygon<Base<G>, Fragment>>>();
+        self.int.pooled_bytes() + batches + self.cell_scratch.pooled_bytes()
     }
 
     fn take_batch<St>(&mut self) -> Vec<Polygon<Base<G>, St>> {
@@ -379,7 +372,7 @@ struct Handoff<'h, const G: u8> {
 /// the jobs this call handed out are recycled into `scratch` and removed.
 ///
 /// Nothing in here calls back into a thread pool, so a caller may check a
-/// thread-local scratch out for the duration of the call.
+/// per-worker scratch out for the duration of the call.
 pub(crate) fn run_job<const G: u8>(
     job: PyramidJob<G>,
     params: &PyramidParams<'_, G>,

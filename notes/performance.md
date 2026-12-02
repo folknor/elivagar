@@ -209,38 +209,6 @@ spills (`sort/write.rs`); radix sort for large spill batches.
 
 # The polygon engine
 
-## PERF-050 - Pyramid scratch pools keep every capacity they ever held
-
-Memory policy, partly measured. Found while moving ocean passes onto a job
-tree.
-
-`PyramidScratch` batch pools and the overlay `ContourPool` recycle every
-buffer they are given and never shrink (`pyramid.rs` `return_batch`,
-`polygon.rs` `recycle_contour`). `take_vec_with_capacity` hands out any
-pooled buffer at least as large as asked for (and scans the whole pool
-twice when none fits), so a small fragment cut on a scratch that once held
-a million-vertex piece can carry that capacity to another worker. Ocean
-workers park their scratch in a thread-local for the whole process. The job
-tree runs range jobs and cells over the handoff size on a scratch of their
-own to limit this, and world ocean-build peak RSS fell from 18.3 to 13.0 GB
-with it, but nothing bounds what a parked pool retains.
-
-Measured 2026-12-02 at 3ba1db7 with a temporary probe summing `Vec`
-capacities over every live overlay engine, sampled at extraction exits
-(active and parked engines not separated; scan trees and the simplifier not
-counted): on a world ocean-build the highest reported high-pass snapshot
-held 1.84 GB in the contour pools against about 0.5 GB in all engine-owned
-arrays together (split 0.21, graph 0.17, segments 0.10, extraction 0.03),
-and the pool term rose across every reported snapshot. On computed denmark
-the OSM phase never exceeded 32 MB for all engines. Pool contents come from
-many routes (extraction copies, root copies, identity and fast clips, cell
-rescaling), and the sample cannot say which grew them.
-
-First experiment: a retained-byte cap at ocean park-back, judged on bytes
-at park-back plus same-run RSS and wall. If it loses on timing, attribute
-capacity growth and reuse by route before considering size classes or an
-arena that replaces extraction's contour copies.
-
 ## PERF-028 - Way polygons re-quantize and re-normalize per layer match
 
 Unpriced sharing question. Reported by the pyramid hunter.
