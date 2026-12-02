@@ -34,20 +34,6 @@ with that decision in the consolidations file, now drained and deleted.
 
 Reported by every hunt.
 
-## No test builds a multi-threaded ocean artifact twice and compares
-
-Filed by the spar accountant from the ocean-corpus scout's report.
-AGENTS.md states two builds of one commit are byte-identical on any host,
-and the ocean path leans on it: the corpus contract identifies the artifact
-by key alone. The only ocean build test,
-`synthetic_ocean_archive_matches_policy_golden`, runs one thread on a
-fixture its own header says exercises neither snapping nor full fills.
-Thread-count independence of `ocean_build` (parallel descent accumulators
-flushing in scheduling order, then the sort) is asserted only by comments
-in `ocean/emit.rs` and was verified by hand once, by comparing a bygg and a
-plantasjen world artifact by xxh128. A small multi-threaded fixture built
-at two thread counts and compared byte for byte would pin it.
-
 ## A spill write failing on its final flush is untested
 
 Filed by the spar orchestrator from the spill-lanes landing report. The

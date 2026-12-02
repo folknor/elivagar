@@ -1525,6 +1525,80 @@ mod tests {
         assert_eq!(count, emitted, "emitted count should match sorted records");
     }
 
+    #[test]
+    fn ocean_artifact_bytes_are_independent_of_worker_count() {
+        use crate::archive::Archive;
+        use crate::tile_detail::{Strictness, decode_detail_tile};
+        use crate::tiling::TileId;
+        use std::num::NonZeroUsize;
+
+        let dir = tempfile::Builder::new()
+            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
+            .expect("create ocean fixture directory");
+        let shp = dir.path().join("ocean.shp");
+        let rectangle = |west, south, east, north| {
+            vec![
+                (west, south),
+                (west, north),
+                (east, north),
+                (east, south),
+                (west, south),
+            ]
+        };
+        // Both pieces fit in one z12 tile. The larger one covers the buffered
+        // z14 tile at local x=1, y=1. Both contribute fragments at x=2, y=1.
+        write_single_record_polygon_shapefile(
+            &shp,
+            &[
+                rectangle(2_000.0, -5_350.0, 5_350.0, -2_000.0),
+                rectangle(5_550.0, -4_000.0, 6_500.0, -3_000.0),
+            ],
+        );
+        let build = |workers| {
+            let threads = NonZeroUsize::new(workers).expect("nonzero worker count");
+            let output = dir.path().join(format!("ocean-{workers}.pmtiles"));
+            let scratch = dir.path().join(format!("scratch-{workers}"));
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(workers)
+                .build()
+                .expect("create ocean worker pool")
+                .install(|| crate::ocean_build(&shp, None, &output, &scratch, 6, threads))
+                .expect("build ocean artifact");
+            output
+        };
+        let two = build(2);
+        let four = build(4);
+        let two_bytes = std::fs::read(&two).expect("read two-worker artifact");
+        let four_bytes = std::fs::read(four).expect("read four-worker artifact");
+        assert!(
+            two_bytes == four_bytes,
+            "ocean PMTiles bytes differ between two and four workers"
+        );
+
+        let archive = Archive::open(&two).expect("open ocean artifact");
+        let runs = archive.read_all_runs().expect("read ocean runs");
+        let feature_ids_at = |x: u32| {
+            let blob = runs
+                .find(TileId::at(14, 8_192 + x, 8_193))
+                .expect("fixture tile exists");
+            let bytes = archive.read_tile(blob).expect("read fixture tile");
+            decode_detail_tile(&bytes, Strictness::Strict)
+                .expect("decode fixture tile")
+                .layers
+                .into_iter()
+                .flat_map(|layer| layer.features.into_iter().map(|feature| feature.id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(feature_ids_at(1), [Some(FULL_FILL_FEATURE_ID)]);
+        let fragments = feature_ids_at(2);
+        assert_eq!(fragments.len(), 2, "both pieces emit into the edge tile");
+        assert!(
+            fragments
+                .iter()
+                .all(|&id| id.is_some() && id != Some(FULL_FILL_FEATURE_ID))
+        );
+    }
+
     fn sorted_records(
         dir: &Path,
         run: impl FnOnce(&mut SortWriter<FeatureOrder>),
