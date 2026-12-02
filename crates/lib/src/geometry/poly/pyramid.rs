@@ -540,7 +540,9 @@ fn descend<const G: u8>(
     if result.is_ok() && cell.z() < params.zooms.bottom() {
         for child in cell.children().expect("descent stays within the base grid") {
             // Ownership is tested before the cut: an unowned child would
-            // only be clipped to be discarded on entry.
+            // only be clipped to be discarded on entry. Each child cuts the
+            // whole parent batch on its own; batching the four cuts was
+            // priced and refused (see `intersect_shapes_with_rect`).
             if !cell_is_owned(child, params) {
                 continue;
             }

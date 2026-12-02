@@ -26,6 +26,24 @@ use crate::geometry::polygon::{Area, Area2x};
 /// Every shape visit lands in exactly one field of `tally`: skip, identity,
 /// fast (including a fast cut that leaves nothing), or the reason the fast
 /// path refused it. A fallback counts once however many fragments it yields.
+///
+/// Per-child cost was priced and the byte-preserving rewrites refused
+/// (2026-12-02, temporary timers, hotpath `f05282ad`, denmark raw, default
+/// block): 12.98M calls, 4.45 thread-s, of which the boolean fallback is
+/// 2.20 s, leaving about 2.25 s for skip, identity copies, bbox scans and the
+/// fast clip against ~34 s of CPU-saturated geometry work - about 70 ms of a
+/// 4.4 s wall if all of it vanished. Refused on that ceiling: sharing the
+/// rounded X-pass prefix among siblings (only fast-route siblings, and it
+/// must hold the prefix across the first child's subtree), identity copies
+/// sharing storage (reopen only on an allocation profile showing copy volume
+/// in peak live or retained bytes; pool lifetime changes raised RSS before),
+/// cached bounds (bounded by the same 2.25 s), and one shared cut for the
+/// ring-cap bisection (rare, and the engine's tie rule depends on segment
+/// order, so byte identity is unproven). The world ocean artifact build has
+/// no per-function profile and stays unpriced. Path-dependent four-pass
+/// rounding is not to be frozen into a new shared representation: exact clip
+/// state through descent, rounding at emission, is the structural fix and an
+/// output change.
 pub(super) fn intersect_shapes_with_rect<Sp: SpaceTag>(
     scratch: &mut IntEmitScratch,
     shapes: &[Polygon<Sp, Fragment>],

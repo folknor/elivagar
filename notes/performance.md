@@ -215,38 +215,30 @@ spills (`sort/write.rs`); radix sort for large spill batches.
 
 # The polygon engine
 
-## PERF-025 - Pyramid descent copies whole fragments at every level
+## PERF-048 - Rectangle fallbacks rebuild subject segments for each cut
 
-Residue after the ownership-before-cut landing (descent, parallel split, root
-bisection and the singleton root now test band ownership before clipping).
-Measured at 3eaf72d against 755ad26, denmark locations default block, best
-of 3: 6646 ms `600feff2` vs 6774 ms `4212c859`; ocean phase 1659 vs 1784 ms,
-404 vs 455 cpu jiffies. Corpus check passed on the 3eaf72d build.
+Measured 2026-12-02 with temporary timers (hotpath `f05282ad`, denmark raw,
+default block, bygg): `intersect_rect_into` 6,340 calls, 2.20 thread-s,
+346 us each, half of all rect-clip time; 6,298 of those calls are pyramid
+wrapper fallbacks (`intersect_shapes_with_rect` refusals, 6,185 OSM and 113
+ocean), the rest direct callers. Each call clears the overlay and rebuilds
+the subject's segments. Unknown, and to be measured before any design: how
+often one parent shape is refused by several children (repeat uploads of
+one subject), weighted by subject vertices, and how the 346 us splits
+between upload, overlay and output cleanup. A reuse design must keep each
+cut's input segment order (the engine's tie rule depends on it) and give
+each rect its own mutable working state; sharing noding across cuts needs
+its own correctness argument.
 
-Mechanism, still true. Each child scans the parent's shapes and computes
-bboxes independently; a contained child copies every coordinate into a new
-owned shape (`copy_verbatim`); a crossing child goes to `clip_shape_rect_fast`,
-which clones the outer and materializes chains, endpoint lists and rebuilt
-rings over four half-plane passes, and may fall back to `intersect_rect_into`,
-which clears and uploads the subject per call. No hotpath cell attributes time
-to `descend`, `emit_cell` or the clipper at HEAD, so the payoff is unpriced.
+## PERF-049 - World ocean-build under hotpath is killed in assemble on bygg
 
-Ruling (sparred): the shared-chain redesign the hunters proposed, held
-byte-identical to today's path-dependent four-pass rounding, pins the new
-representation to the rounding sequence the bugs.md rect-clip route entry
-names as the defect. The structural rewrite belongs to that entry's fix shape
-(exact clip state through descent, rounding only at emission), an output
-change with its own rotation, not to a byte-preserving rewrite here.
-
-Open byte-preserving candidates, each to be priced by an isolating hotpath
-run first: siblings in one column share the exact rounded X-pass prefix of the
-fast clip (both X passes precede either Y pass), so a batch can run that
-prefix once with its snap certification and each Y suffix per child, refusals
-still taking the per-child boolean with the original subject; contained rings
-sharing storage with their exact vertex order; cached bounds and vertex
-counts; the ring-cap bisection's two rectangle intersections as one shared cut
-(keep the longer-axis split, midpoint, traversal order and zero area
-threshold; only matters above 500 contours).
+`brokkr bench --hotpath --iterations 1 ocean-build` (`4eaaa908`, 2026-12-02,
+bygg, 29 GB available) finished the ocean phase in 46.4 s and was killed by
+signal 9 after ASSEMBLE_START, so no hotpath report was written. Cause not
+confirmed (no kernel or cgroup evidence read); earlier failed ocean-build
+cells `255fef9d` and `4fd11af1` were not examined. Until it runs, the world
+artifact build has no per-function profile, and descent and rect-clip cost
+on it is unpriced.
 
 ## PERF-026 - Normalization rebuilds topology that is already known
 
@@ -318,10 +310,10 @@ expands fragments and emits expanded cells synchronously; ocean preparation
 collects all prepared items before processing; OSM polygon descent stays in
 the worker handling that way or relation. `split_for_parallel` and
 `emit_shape_pyramid_cell` exist and ocean uses them; relation emission does
-not. Use a bounded queue of polygon-region jobs over shared geometry
-(PERF-025): roots yield jobs incrementally, workers spill expensive
-descendants as jobs and keep small ones, full coverage yields the
-symbolic full-fill spans of PERF-031. Task-local output must avoid a shared mutable sink; jobs bounded
+not. Use a bounded queue of polygon-region jobs over shared geometry: roots
+yield jobs incrementally, workers spill expensive descendants as jobs and
+keep small ones, full coverage yields the symbolic full-fill spans of
+PERF-031. Task-local output must avoid a shared mutable sink; jobs bounded
 by retained geometry and estimated work. Determinism holds through the sort's
 total order. Does not parallelize one enormous normalization. The relations
 hunter's emission handoff: an immutable prepared polygon per component and
