@@ -321,6 +321,12 @@ impl RelTotals {
 pub(super) struct RelationTail {
     pub(super) rel_count: u64,
     pub(super) features: u64,
+    /// Peak of a working-set estimate, not total relation memory: the
+    /// prepared-relation struct, match-owned heap capacity and resolved
+    /// member and coordinate capacity, charged from `resolve_relation` on.
+    /// It excludes each block's queued `RelationJob` vector (bounded by the
+    /// block's relation count), the jobs' member-id vectors, and assembly
+    /// and emission scratch. A reported counter, never a budget.
     pub(super) max_inflight_bytes: usize,
 }
 

@@ -191,6 +191,12 @@ impl AttrCache {
     }
 
     /// Start a match. Every later lookup must pass the same `attrs`.
+    ///
+    /// This scans the attributes once per zoom. One pass collecting a
+    /// bitmask of `from_zoom`s would give the same intervals; it is left
+    /// undone because the scan is a few dozen L1 loads per match, invisible
+    /// in every cell so far. Take it alongside an emission profile that
+    /// shows `reset`.
     fn reset(&mut self, attrs: &[Attr<'_>]) {
         self.buf.clear();
         self.ranges = [None; ZOOM_COUNT];

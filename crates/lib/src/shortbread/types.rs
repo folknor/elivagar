@@ -88,6 +88,15 @@ impl PolygonPointStrategy {
 /// SmallVec avoids heap allocation: most matches have 1-6 attrs (inline up to 8),
 /// and most elements match 1-3 layers. Every profile layer's range ends at
 /// `tiling::MAX_ZOOM`, so a match carries only where it starts.
+///
+/// A compact recipe representation (static per-row recipes, boolean flags,
+/// output descriptors, an owned arena for relation strings) was refused on
+/// a measured ceiling: at eea6bcc the Denmark hotpath (cell bc7b4ad0) puts
+/// all of `match_way`, tag lookups included, at 2.49 s summed against about
+/// 54 core-seconds of phase12 read, and recipes keep every lookup. Live
+/// matches sit on worker stacks per element; only queued relations hold
+/// them. Reopen only on a profile isolating match construction or moves
+/// as a material share of read CPU.
 pub(crate) struct LayerMatch<'a> {
     pub(crate) layer: Layer,
     pub(crate) min_zoom: u8,
@@ -240,6 +249,14 @@ impl<'a> Hits<'a> {
     /// Finish every match. `area_m2` is the element's true area in square
     /// metres (`geometry::polygon::area_sq_meters` over the source rings),
     /// called at most once and only when a match needs it.
+    ///
+    /// This collects a second vector: one move of up to four inline
+    /// matches, plus a fresh allocation only for an element with five or
+    /// more hits. Finishing in place behind a private finished wrapper over
+    /// the same storage would keep the pending rule attached through the
+    /// `retain`s and keep emission typed to finished matches; it was not
+    /// built because no profile isolates this move. Take that shape if one
+    /// does.
     pub(crate) fn finish(self, area_m2: impl FnOnce() -> f64) -> SmallVec<[LayerMatch<'a>; 4]> {
         let mut area_m2 = Some(area_m2);
         let mut area = None;

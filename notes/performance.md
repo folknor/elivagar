@@ -215,35 +215,6 @@ spills (`sort/write.rs`); radix sort for large spill batches.
 
 # Matching and emission
 
-## PERF-021 - Match representation is a generic attribute list
-
-Residue. Matches now borrow tag text (`LayerMatch<'a>`, `Attr<'a>`; only a
-queued relation owns its strings, once, through `Hits::into_owned`), and
-emission serializes each match's attributes once per distinct visibility
-interval (`AttrCache` in `emit.rs`), shared by every zoom, world copy and
-component. Output is byte-identical (corpus check passes). Denmark locations
-wall did not move: 6877.3 ms at the parent a4b9e04 (8cd68fe4) against
-6894.2 ms (33dfbbfc), phase12 3484 against 3471 ms, inside noise. The
-hotpath pair (a0e8d048 parent, 33c8b70e) shows the summed CPU it took:
-`process_planned_way_into` 48.94 to 47.67 s, `emit_line_feature` 2.98 to
-2.50 s, `process_node` 1.38 to 1.22 s, `emit_polygon_feature` 32.72 to
-31.85 s; the 13.9M per-zoom `encode_attrs_bytes` calls (563 ms) are gone.
-
-What remains is the representation. `LayerMatch` is still 280 bytes with
-inline room for eight generic attributes even for a single constant kind,
-`Hits` reserves four, and `Hits::finish` still collects a second vector
-(keeping each pending rule attached to its hit through
-`apply_closed_way_area_tag` and `finish_line_only` compaction is the
-constraint a side list of rules must honour). The element-level plan
-(static recipes, flags for booleans, output descriptors, a shared owned
-arena for relation strings) would shrink live match storage, which no
-profile has yet shown to matter; claim nothing from it without an alloc
-or hotpath run. `LayerMatch` is invariant in its lifetime (SmallVec's
-item projection), so constructors that take no tag text are generic over
-`'a` rather than returning `'static`. Wire bytes are unchanged, so any
-representation change that keeps attribute order, types, visibility and
-string treatment needs no checkpoint bump.
-
 ## PERF-023 - Line Douglas-Peucker repeats per match of one way
 
 Residue. Each line copy now builds one DP subdivision for all its zooms
