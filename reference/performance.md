@@ -494,6 +494,11 @@ coastal-multipolygon cost is not proven on denmark alone.
   stopped building per-way plans ahead of processing.
   `phase12_relation_tail_ns` measures elapsed wall time around the full
   relation pass, including its parallel work.
+  `phase12_prepass_ns` is the relation prepass thread's elapsed wall time,
+  I/O and pipeline waits included, emitted when the thread returns
+  (failures too). It overlaps node work and `prepass_join_wait_ns`, so the
+  two never add. The prepass reads the whole input under pbfhogg 0.6.0:
+  its blob filter skips decoding of rejected frames but not reading them.
 
 ## Reference profiles (2026-07-06 campaign, commit 95d6d52)
 

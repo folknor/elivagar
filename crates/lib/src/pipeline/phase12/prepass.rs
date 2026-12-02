@@ -17,11 +17,35 @@
 //! node phase used 1.5 to 4 of 24 cores behind what was then a single
 //! store-owning worker, so the prepass's duplicate decode of every blob ran
 //! in idle capacity; its cost in contention there was not measured, and the
-//! node phase now runs on a pool, so that capacity is no longer idle. Its
-//! `BlobFilter` trusts blob index metadata to skip non-relation bodies;
-//! that is pbfhogg's index contract, and the relation tail no longer
-//! depends on it, since spilled relations replay the frames the main pass
-//! classified by body.
+//! node phase now runs on a pool, so that capacity is no longer idle.
+//!
+//! On planet it is not hidden: planet locations builds at f117beb and later
+//! still wait about 29 s at the first way block (`prepass_join_wait_ns`),
+//! and the process-wide samples over that wait show physical reads climbing
+//! about 67 GB at under half a core - consistent with this pass reading the
+//! whole file. pbfhogg 0.6.0's pipelined reader reads every frame in full
+//! and applies `BlobFilter` in the decode task: frames whose recognised
+//! indexdata the filter rejects skip decompression and decoding, never the
+//! I/O of their bodies, although that indexdata sits in the blob header
+//! (frames without indexdata are decoded). pbfhogg's header walk and
+//! indexdata types are crate-private, so elivagar cannot skip those bodies
+//! itself without reimplementing pbfhogg's index format; the fix is a
+//! pbfhogg filtered read that seeks past rejected bodies (filed in bz
+//! against pbfhogg). Folding the boundary metadata into the main pass
+//! instead would hold every way until the relations at the end of the file
+//! are read, buffering them or re-reading and re-decoding the way frames,
+//! against a prepass that with that fix reads only the relation frames.
+//!
+//! `BlobFilter` trusts blob index metadata, which is pbfhogg's index
+//! contract. The main pass classifies by body, so a relation blob whose
+//! index claims another kind would be skipped here and still accepted
+//! there, leaving its boundary members without their metadata. The prepass
+//! therefore counts every relation it folds, the main pass counts every
+//! relation it routes, and the router refuses the run when they differ:
+//! both read the same unchanged file and the prepass sees a subset of its
+//! blobs, so equal counts mean no relation was skipped. The relation tail
+//! does not depend on the index at all, since spilled relations replay the
+//! frames the main pass classified by body.
 
 use rustc_hash::FxHashSet;
 
@@ -42,6 +66,9 @@ pub(super) struct RelationPlan {
     /// (superset semantics), so `superset_ways_count / needed_ways.len()`
     /// is the superset inflation factor. Count only; the set is transient.
     pub(super) superset_ways_count: usize,
+    /// Every relation occurrence folded, for the router's completeness check
+    /// against the relations the main pass routed.
+    pub(super) relations_seen: u64,
 }
 
 type PrepassHandle = std::thread::JoinHandle<Result<RelationPlan, PipelineError>>;
@@ -59,7 +86,12 @@ impl Prepass {
     pub(super) fn spawn(pbf: PbfInput, decode_threads: usize, collect_members: bool) -> Self {
         Self {
             handle: Some(std::thread::spawn(move || {
-                prepass_relation_plan(&pbf, decode_threads, collect_members)
+                // Timed here so a failed prepass still reports its span.
+                let start = std::time::Instant::now();
+                let plan = prepass_relation_plan(&pbf, decode_threads, collect_members);
+                crate::telemetry::BusyCounter::PHASE12_PREPASS
+                    .emit(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
+                plan
             })),
         }
     }
@@ -69,11 +101,12 @@ impl Prepass {
         join_handle(self.handle.take().expect("relation prepass already joined"))
     }
 
-    /// Join the thread if no way block ever did, propagating its error.
-    pub(super) fn finish(mut self) -> Result<(), PipelineError> {
+    /// Join the thread if no way block ever did, propagating its error; its
+    /// relation count then, `None` if a way block already joined it.
+    pub(super) fn finish(mut self) -> Result<Option<u64>, PipelineError> {
         match self.handle.take() {
-            Some(handle) => join_handle(handle).map(drop),
-            None => Ok(()),
+            Some(handle) => join_handle(handle).map(|plan| Some(plan.relations_seen)),
+            None => Ok(None),
         }
     }
 }
@@ -112,6 +145,7 @@ fn prepass_relation_plan(
     // kept; the set is dropped before the plan is returned.
     let mut superset_ways: FxHashSet<i64> = FxHashSet::default();
     let mut matched_relations: u64 = 0;
+    let mut relations_seen: u64 = 0;
     let blocks = reader.into_blocks_pipelined().map_err(|e| {
         PipelineError::failed("relation prepass: PBF pipeline start failed").with_cause(e)
     })?;
@@ -120,6 +154,7 @@ fn prepass_relation_plan(
             PipelineError::failed("relation prepass: PBF read failed").with_cause(e)
         })?;
         for rel in block.groups().flat_map(|group| group.relations()) {
+            relations_seen += 1;
             let tags = relation_tags(&rel)?;
             let tag_helper = Tags::new(&tags);
             // Boundary metadata deliberately has no type gate: canonical
@@ -174,5 +209,6 @@ fn prepass_relation_plan(
         needed_ways,
         boundary_way_meta,
         superset_ways_count,
+        relations_seen,
     })
 }

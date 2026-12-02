@@ -77,6 +77,11 @@
 
 ### Other
 
+- A PBF whose blob index data labels a relation block as another element
+  kind is refused (exit 65). The relation prepass trusts that index and
+  skipped such a block, so its boundary members silently lost their
+  admin level, maritime and disputed attributes. New sidecar counter
+  `phase12_prepass_ns` times the prepass.
 - A streaming `PmtilesWriter` that fails to read back earlier output
   while verifying a dedup candidate now returns the error from
   `add_tile`, `add_tile_id` or `add_run` instead of storing the payload

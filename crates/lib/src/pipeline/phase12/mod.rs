@@ -213,6 +213,10 @@ struct Router<'a> {
     relation_plan_needed_ways: usize,
     relation_plan_superset_ways: usize,
     relations: RelationBuffer,
+    /// Relations the prepass folded, once a way block joined it.
+    prepass_relations: Option<u64>,
+    /// Relations in every block routed as relations, counted by body.
+    routed_relations: u64,
 }
 
 /// What the read hands to the relation tail and the stats.
@@ -236,9 +240,11 @@ impl Router<'_> {
         &mut self,
         block: PrimitiveBlock,
         kind: Option<BlockKind>,
+        relations: u64,
         members: Option<InjectedMembers>,
         range: Option<FrameRange>,
     ) -> Result<(), PipelineError> {
+        self.routed_relations += relations;
         match kind {
             Some(BlockKind::Nodes) => self.route_nodes(block)?,
             Some(BlockKind::Ways) => {
@@ -347,6 +353,7 @@ impl Router<'_> {
             let _wait = wait_span(&WAIT.prepass_join);
             self.prepass.join()?
         };
+        self.prepass_relations = Some(relation_plan.relations_seen);
         // Under injected membership the prepass built no member set: every
         // way block carries its own bitmap.
         self.plan_members = match self.ctx.member_source {
@@ -399,6 +406,8 @@ impl Router<'_> {
             relation_plan_needed_ways,
             relation_plan_superset_ways,
             relations,
+            prepass_relations,
+            routed_relations,
         } = self;
         match nodes {
             NodeRoute::Stored(StoredNodes::Running(workers))
@@ -412,7 +421,7 @@ impl Router<'_> {
         // Nothing after the way phase reads the node store - release it.
         drop(node_outcome.node_store.take());
 
-        prepass.finish()?;
+        let prepass_relations = prepass_relations.or(prepass.finish()?);
 
         let (way_index, way_features, fanout, way_extent) = match ways {
             Some(dispatch) => {
@@ -443,6 +452,9 @@ impl Router<'_> {
         }
         let mut extent = node_outcome.extent;
         extent.merge(way_extent);
+        // Checked after every worker reported, so a real worker failure is
+        // never masked by this refusal (the prepass module doc says why).
+        check_prepass_relations(prepass_relations, routed_relations)?;
         Ok(Routed {
             way_index,
             sort_writer,
@@ -455,6 +467,30 @@ impl Router<'_> {
             relation_plan_superset_ways,
             relations,
         })
+    }
+}
+
+/// Refuse a read whose relation prepass folded fewer relations than the main
+/// pass routed: the prepass trusts blob index metadata, so a relation blob
+/// indexed as another kind was skipped there and its boundary metadata never
+/// reached the ways. More relations in the prepass than in the main pass
+/// cannot happen on an unchanged file and is reported as an internal fault.
+fn check_prepass_relations(prepass: Option<u64>, routed: u64) -> Result<(), PipelineError> {
+    let Some(prepass) = prepass else {
+        return Err(PipelineError::internal(
+            "relation prepass finished without reporting its relation count",
+        ));
+    };
+    match prepass.cmp(&routed) {
+        std::cmp::Ordering::Equal => Ok(()),
+        std::cmp::Ordering::Less => Err(PipelineError::input(format!(
+            "relation prepass saw {prepass} relations but the input holds {routed}: \
+             blob index metadata claims a relation blob is another kind, so the \
+             input's index data must be regenerated"
+        ))),
+        std::cmp::Ordering::Greater => Err(PipelineError::internal(format!(
+            "relation prepass saw {prepass} relations but the main pass routed only {routed}"
+        ))),
     }
 }
 
@@ -574,6 +610,8 @@ pub(super) fn phase_read_and_process(
             spilled: false,
             frames: Vec::new(),
         },
+        prepass_relations: None,
+        routed_relations: 0,
     };
 
     // Elivagar-owned bounded read (see BlockSource), recording frame ranges
@@ -593,7 +631,13 @@ pub(super) fn phase_read_and_process(
     };
     while let Some(item) = source.recv() {
         let decoded = item?;
-        router.route(decoded.block, decoded.kind, decoded.members, decoded.range)?;
+        router.route(
+            decoded.block,
+            decoded.kind,
+            decoded.relations,
+            decoded.members,
+            decoded.range,
+        )?;
     }
     source.finish();
 

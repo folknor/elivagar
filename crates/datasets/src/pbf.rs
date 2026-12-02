@@ -10,7 +10,8 @@
 //!   --index-type external --inject-prepass --compression zstd:1`: node
 //!   coordinates on the ways, plus pbfhogg's WayMembers-v1 and
 //!   SharedNodePins-v1 prepass metadata, which elivagar reads instead of
-//!   running its own relation prepass. Untagged nodes are dropped and an
+//!   collecting member ways in its own relation prepass (that prepass still
+//!   runs for boundary metadata). Untagged nodes are dropped and an
 //!   unresolvable way reference fails the run, the CLI's defaults.
 //!
 //! Each output is a pbfhogg `Output` staged beside its destination and

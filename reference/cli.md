@@ -63,7 +63,7 @@ bytes remain findings in a completed report.
 | 3 | `--skip-to` resume refused: the resume records under `--tmp-dir` are absent or do not match this run |
 | 4 | the named ocean artifact cannot serve this run because of its own bytes or identity |
 | 64 | invalid invocation: a clap usage error, or a value or combination the library refuses before work (including environment knobs, and an artifact named for a tile contract or zoom window it cannot serve) |
-| 65 | input bytes read and rejected, e.g. an unsorted PBF without an opt-in, node IDs the node store refuses (negative, not increasing under `--force-sorted`, at or above 2^40 in the compact store, over the flat index safety cap), a node block after the first way block when the node store is in use, a PBF block holding more than one element kind, malformed injected data, a malformed ocean shapefile index or selected record (in `run` and `ocean-build`), or a header that refuses `--locations-on-ways` |
+| 65 | input bytes read and rejected, e.g. an unsorted PBF without an opt-in, node IDs the node store refuses (negative, not increasing under `--force-sorted`, at or above 2^40 in the compact store, over the flat index safety cap), a node block after the first way block when the node store is in use, a PBF block holding more than one element kind, a relation block whose blob index data claims another kind, malformed injected data, a malformed ocean shapefile index or selected record (in `run` and `ocean-build`), or a header that refuses `--locations-on-ways` |
 | 70 | an internal invariant failed, e.g. a polygon over the 500-ring cap reaching a clip rect too small to split, which the ring-cap partition proves cannot happen |
 | 74 | an I/O failure the OS reported |
 
@@ -358,6 +358,13 @@ first element mislabels it: an empty dense-node group in front of ways is
 refused rather than read as ways. A way that carries node refs but no
 inline coordinates in a locations-on-ways input is counted with the
 missing node refs, like an unresolved ref on the raw path.
+
+The relation prepass that gathers boundary metadata for the way phase reads
+relations through pbfhogg's blob index data, while the main read classifies
+blocks by their contents. A relation block whose index data claims another
+element kind would lose its boundary metadata silently, so the run counts
+relations both ways and refuses the input (exit 65) when the prepass saw
+fewer. The count assumes the input file does not change during the run.
 
 ### Memory budgets
 

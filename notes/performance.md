@@ -88,37 +88,27 @@ the candidate.
 
 It pays nothing on planet locations while the relation prepass gates the
 first way block: there the node phase finished about 24 s before
-`prepass_join` released the router (see the prepass entry below), so a
+`prepass_join` released the router (see the planet prepass entry below), so a
 faster node phase only waits longer, and shares disk with the prepass
 while it runs. Take it after that entry; on raw input the prize is bounded
 by the idle cores of a short node phase.
 
-## The relation prepass is unmeasured, and on injected input reads every relation blob for boundary metadata alone
+## The planet relation prepass reads the whole file, waiting on a pbfhogg filtered read that skips rejected bodies
 
-Filed by the spar accountant from the relation-plan scout's report.
-Under injected membership (every standing and bench dataset, the
-`-locations-prepass` files) the prepass in `phase12/prepass.rs` still runs a
-full relations-only read through `BlobFilter::only_relations()`, decoding
-every relation blob only to fold boundary-way metadata; the main pass then
-decodes the same blobs again. Its duration goes to stderr only
-("Relation prepass: N.Ns"); no sidecar counter records it. On extracts
-`prepass_join_wait_ns` is near zero because the prepass overlaps the node
-phase (denmark locations 064303a5: 0.0015 ms), but on planet it gates the
-way phase: planet locations (0d9cea4e, 23a86835, bygg) logged
-`prepass_join` 30.6 s. Its samples show the node phase ending near 14 s,
-then about 24 s at under half a core of user time while physical reads
-climb from 33 to 100 GB at about 2.75 GB/s, ways starting near 38 s.
-That is the prepass reading the whole file for boundary metadata while
-the router waits at the first way block. The cell predates e2ba7af and
-ba65b91, so re-measure at HEAD. Now that raw node blocks run on a pool,
-the capacity it overlapped on extracts is no longer idle either (the
-module doc says the contention was never measured). First step: a `*_ns`
-busy counter for the prepass, then a profile deciding whether boundary
-metadata should come from the main pass or a projection. That profile
-should also show whether `relation_tags` spills (relations over 16 tags
-heap-allocate, 1 KiB first, doubling after) are visible in the prepass;
-the bound at its doc says about 0.1 s per planet pass at a denmark-like
-spill fraction.
+On planet locations the prepass still gates the first way block by about
+29 s (`prepass_join_wait_ns`: fea81ac9 at f117beb 29.2 s, a5dd9362 28.3 s,
+bygg). pbfhogg 0.6.0 applies `BlobFilter` after reading each frame, so
+`only_relations()` skips decoding node and way blobs but still reads them
+(about 67 GB, consistent with the process-wide samples, for about 2 GB of
+relation frames). The fix is upstream, filed in bz against pbfhogg; the
+reasoning, including why elivagar does not parse indexdata itself and
+why boundary metadata does not move into the main pass, is in the
+`phase12/prepass.rs` module doc. When a pbfhogg release ships it: bump
+(alongside the `routed_kind` entry below), take a planet locations cell,
+read the new `phase12_prepass_ns` against `prepass_join_wait_ns`, and in
+that profile check whether `relation_tags` spills (relations over 16 tags
+heap-allocate) are visible; the bound at its doc says about 0.1 s per
+planet pass. Raw extracts' contention with the node pool stays unmeasured.
 
 ## `routed_kind` walks every relation block because elivagar is pinned to pbfhogg 0.6.0
 

@@ -68,19 +68,28 @@ pub(super) enum BlockKind {
 /// group in front of ways labels the block as nodes, and the node worker
 /// then refuses the ways - rather than exact; exact acceptance needs the
 /// kind set from pbfhogg.
-pub(super) fn routed_kind(block: &PrimitiveBlock) -> Result<Option<BlockKind>, PipelineError> {
+///
+/// The second value counts the block's relations, taken from the same walk;
+/// it is zero unless the kind is `Relations`.
+pub(super) fn routed_kind(
+    block: &PrimitiveBlock,
+) -> Result<(Option<BlockKind>, u64), PipelineError> {
     match block.block_type() {
-        BlockType::DenseNodes | BlockType::Nodes => return Ok(Some(BlockKind::Nodes)),
-        BlockType::Ways => return Ok(Some(BlockKind::Ways)),
-        BlockType::Empty => return Ok(None),
+        BlockType::DenseNodes | BlockType::Nodes => return Ok((Some(BlockKind::Nodes), 0)),
+        BlockType::Ways => return Ok((Some(BlockKind::Ways), 0)),
+        BlockType::Empty => return Ok((None, 0)),
         BlockType::Relations | BlockType::Mixed => {}
     }
     let mut kind = None;
+    let mut relations = 0u64;
     for element in block.elements() {
         let this = match element {
             Element::Node(_) | Element::DenseNode(_) => BlockKind::Nodes,
             Element::Way(_) => BlockKind::Ways,
-            Element::Relation(_) => BlockKind::Relations,
+            Element::Relation(_) => {
+                relations += 1;
+                BlockKind::Relations
+            }
             _ => continue,
         };
         match kind {
@@ -89,7 +98,7 @@ pub(super) fn routed_kind(block: &PrimitiveBlock) -> Result<Option<BlockKind>, P
             Some(seen) => return Err(mixed_kinds_error(seen, this)),
         }
     }
-    Ok(kind)
+    Ok((kind, relations))
 }
 
 fn mixed_kinds_error(a: BlockKind, b: BlockKind) -> PipelineError {
@@ -114,6 +123,8 @@ pub(super) fn foreign_element_error(routed: BlockKind) -> PipelineError {
 pub(super) struct Decoded {
     pub(super) block: PrimitiveBlock,
     pub(super) kind: Option<BlockKind>,
+    /// Relations in the block, from the routing walk (`routed_kind`).
+    pub(super) relations: u64,
     pub(super) members: Option<InjectedMembers>,
     pub(super) range: Option<FrameRange>,
 }
@@ -681,7 +692,7 @@ fn decode_blob(
     })?;
     // The same classification routes the block, so the bitmap is validated
     // for exactly the blocks the way tasks receive.
-    let kind = routed_kind(&block)?;
+    let (kind, relations) = routed_kind(&block)?;
     let count_ways = injected_members && kind == Some(BlockKind::Ways);
     // One scan over the block's ways alone (group way fields, never its
     // dense nodes) counts them for the membership check and remembers the
@@ -704,6 +715,7 @@ fn decode_blob(
     Ok(Decoded {
         block,
         kind,
+        relations,
         members,
         range: None,
     })

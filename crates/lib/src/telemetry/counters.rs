@@ -355,6 +355,9 @@ impl BusyCounter {
     pub(crate) const ASSEMBLE_READER_TOTAL: Self =
         Self(counter_name!(Busy, "assemble_reader_total"));
     pub(crate) const OCEAN_UNION: Self = Self(counter_name!(Busy, "ocean_union"));
+    /// Wall time of the relation prepass thread, I/O and pipeline waits
+    /// included. It overlaps the node phase and `prepass_join_wait_ns`.
+    pub(crate) const PHASE12_PREPASS: Self = Self(counter_name!(Busy, "phase12_prepass"));
     pub(crate) const WAY_INDEX_POPULATE: Self = Self(counter_name!(Busy, "way_index_populate"));
 
     pub(crate) fn emit(self, nanos: u64) {
@@ -399,6 +402,7 @@ mod tests {
             "assemble_reader_total_ns"
         );
         assert_eq!(BusyCounter::OCEAN_UNION.0, "ocean_union_ns");
+        assert_eq!(BusyCounter::PHASE12_PREPASS.0, "phase12_prepass_ns");
         assert_eq!(BusyCounter::WAY_INDEX_POPULATE.0, "way_index_populate_ns");
     }
 }

@@ -114,6 +114,16 @@ Brotli 0-11), and the CHANGELOG records gzip above 9 as a config error and
 brotli 11 as accepted. The 0-10 range dates from when one range mapped to
 both codecs. Correct the README row to match `reference/cli.md`.
 
+## AGENTS.md names the Shortbread fixtures at a path that does not exist
+
+Filed by the spar accountant from the POI label scout's report. AGENTS.md
+"Conventions" says "Shortbread spec fixtures: `tests/fixtures/` (YAML)",
+but there is no repository-root `tests/`: the fixtures moved with the
+workspace split and live in `crates/lib/tests/fixtures/` (`shortbread.yml`,
+`shortbread.spec.yml`). The doc comment in `shortbread/types.rs` that names
+`tests/fixtures/shortbread.yml` is crate-relative and correct. Give the
+AGENTS.md line the crate path.
+
 ---
 
 # Follow-ups from relation assembly

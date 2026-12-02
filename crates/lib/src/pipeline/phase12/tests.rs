@@ -197,6 +197,85 @@ fn spilled_relations_replay_their_frames_on_raw_input() {
     assert_spilled_relations_replay(false);
 }
 
+/// Rewrite the element-kind byte of the blob index whose id range is
+/// `min..=max` and kind `from`, in an uncompressed fixture. The index layout
+/// is pbfhogg's v3 `BlobIndex` (version, kind ordinal, min id, max id, ...);
+/// only tests forge it, to build input whose claims lie.
+fn forge_index_kind(path: &std::path::Path, from: u8, to: u8, min: i64, max: i64) {
+    let mut bytes = std::fs::read(path).expect("read fixture");
+    // BlobHeader field 2 (indexdata), length 42, then the index itself, so
+    // the match can only be a header's index, never body bytes.
+    let mut needle = vec![0x12, 42, 0x03, from];
+    needle.extend_from_slice(&min.to_le_bytes());
+    needle.extend_from_slice(&max.to_le_bytes());
+    let mut hits = bytes
+        .windows(needle.len())
+        .enumerate()
+        .filter(|(_, window)| *window == needle.as_slice())
+        .map(|(at, _)| at);
+    let at = hits.next().expect("blob index present");
+    assert!(hits.next().is_none(), "blob index ambiguous");
+    bytes[at + 3] = to;
+    std::fs::write(path, bytes).expect("write forged fixture");
+}
+
+/// Locations fixture with relation blob 100 claiming to hold ways, and
+/// optionally the way blob claiming to hold relations.
+#[allow(clippy::unwrap_in_result)]
+fn forged_index_fixture(
+    relation_lies: bool,
+    ways_lie: bool,
+) -> Result<Phase12Stats, PipelineError> {
+    const WAY: u8 = 1;
+    const RELATION: u8 = 2;
+    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("test directory");
+    let config = TilegenConfig {
+        pbf_path: dir.path().join("forged.osm.pbf"),
+        tmp_dir: dir.path().join("tmp"),
+        ..TilegenConfig::for_test()
+    };
+    write_two_relation_frames_pbf(&config.pbf_path, true);
+    if relation_lies {
+        forge_index_kind(&config.pbf_path, RELATION, WAY, 100, 100);
+    }
+    if ways_lie {
+        forge_index_kind(&config.pbf_path, WAY, RELATION, 3, 4);
+    }
+    process_fixture(&config).map(|(_, _, stats)| stats)
+}
+
+/// The prepass trusts blob index claims and the main pass reads bodies, so a
+/// relation blob indexed as ways would lose its boundary metadata silently;
+/// the relation counts catch it, and a way blob indexed as relations (which
+/// the prepass decodes and finds no relation in) cannot offset it.
+#[test]
+fn a_relation_blob_indexed_as_ways_refuses_the_input() {
+    for ways_lie in [false, true] {
+        let Err(err) = forged_index_fixture(true, ways_lie) else {
+            panic!("forged index must refuse");
+        };
+        assert_eq!(err.kind(), ErrorKind::InputRefused, "{err}");
+        assert!(err.to_string().contains("saw 1 relations"), "{err}");
+    }
+}
+
+#[test]
+fn a_way_blob_indexed_as_relations_is_harmless() {
+    let stats = forged_index_fixture(false, true).expect("prepass finds no relation there");
+    assert_eq!(stats.rel_count, 2);
+}
+
+#[test]
+fn prepass_relation_count_check() {
+    assert!(check_prepass_relations(Some(3), 3).is_ok());
+    let fewer = check_prepass_relations(Some(2), 3).expect_err("missed relation");
+    assert_eq!(fewer.kind(), ErrorKind::InputRefused);
+    let more = check_prepass_relations(Some(4), 3).expect_err("impossible surplus");
+    assert_eq!(more.kind(), ErrorKind::Internal);
+    let none = check_prepass_relations(None, 0).expect_err("unjoined prepass");
+    assert_eq!(none.kind(), ErrorKind::Internal);
+}
+
 #[allow(clippy::unwrap_in_result)]
 fn injected_members_fixture(payload: Option<&[u8]>) -> Result<Phase12Stats, PipelineError> {
     let dir = tempfile::tempdir().expect("create tempdir");
