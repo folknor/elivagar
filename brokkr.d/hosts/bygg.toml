@@ -28,6 +28,22 @@ ocean = [
     "ocean-tiles.pmtiles",
 ]
 
+# Brotli MVT; the ocean artifact serves only MVT + gzip, so shapefiles only.
+# The instrument behind the per-tile encoder note at `compress_brotli`.
+[bygg.tilegen.brotli]
+ocean = [
+    "z0-z7:simplified-water-polygons-split-3857/simplified_water_polygons.shp",
+    "z8-z14:water-polygons-split-3857/water_polygons.shp",
+]
+tile_compression = "brotli"
+
+# The gzip control for the brotli block: same ocean inputs.
+[bygg.tilegen.shapefiles]
+ocean = [
+    "z0-z7:simplified-water-polygons-split-3857/simplified_water_polygons.shp",
+    "z8-z14:water-polygons-split-3857/water_polygons.shp",
+]
+
 [bygg.datasets.denmark]
 origin = "Geofabrik"
 download_date = "2026-02-20"

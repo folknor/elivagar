@@ -174,6 +174,23 @@ fn encode_tile_mvt(
     }))
 }
 
+/// Compresses one tile with a fresh encoder state, deliberately.
+///
+/// brotli 9 has no supported reset: parameters lock at first use and the
+/// `pub` stream fields are not a contract. The cost of a fresh state is its
+/// allocations, the multi-MB hasher tables at quality 5 and up. Measured on
+/// bygg, denmark locations, assemble only, shapefile ocean (the
+/// `brotli` tilegen block against its gzip control `shapefiles`):
+/// fresh state assembles in 1.47 s with 4.7 kernel core-s against the gzip
+/// control's 0.6, so the allocations are real. A per-thread pool that
+/// refills recycled buffers with `T::default()` (byte-identical, tested) was
+/// slower, 1.65 s at 2.9x peak RSS: the refill touches whole buffers.
+/// Transparent huge pages may explain the fresh kernel cost, but page sizes
+/// were not measured. Recycling without the refill would rest on every
+/// hasher initializing what it reads, an internal of the dependency.
+/// Reopen when a representative brotli workload shows encoder state cost is
+/// material; a process-level THP A/B is the first lever, since it keeps the
+/// fresh state.
 fn compress_brotli(input: &[u8], level: u32) -> std::io::Result<Vec<u8>> {
     use brotli::enc::StandardAlloc;
     use brotli::enc::encode::{

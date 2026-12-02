@@ -81,6 +81,29 @@ cannot tell which host shape produced them. Add bygg to "Hosts" with its
 current shape, and date the older thread count where it is quoted rather
 than restating it as current.
 
+## docs/guide/install.md claims madvise and fadvise I/O hints the code no longer has
+
+Filed by the spar accountant from the partition-merge scout's report. The
+platform paragraph of `docs/guide/install.md` says "The pipeline uses
+`madvise` and `fadvise` I/O hints". No such call exists in `crates/lib/src`:
+the hints added in February 2026 (sequential on sort chunk readers,
+DONTNEED on written and exhausted chunks) were all reverted after a 3.5x
+regression bisected to MADV_HUGEPAGE on the node index, and the
+partition-merge landing of 2026-12-02 tried a whole-extent WILLNEED on
+merge reads and did not keep it. The guide sentence should drop the hints
+claim, keeping positional reads and the 4K-aligned layout.
+
+## AGENTS.md says the bench store is not in git, but results.db is tracked
+
+Filed by the spar accountant from the ordered-writer scout's report.
+AGENTS.md "Benchmarks" says "The bench store is not in git, so copy numbers
+a spec cites into the spec or `reference/performance.md`", while
+`.brokkr/results.db` is tracked and CLAUDE.md has it ride along with every
+commit. The advice to copy numbers still holds for another reason: brokkr
+plans to stop reading results.db and sidecar.db on or after 2026-12-10,
+after which stored sidecar counters are unreadable. Reword the AGENTS.md
+sentence to give that reason rather than a false one.
+
 ---
 
 # Follow-ups from relation assembly
