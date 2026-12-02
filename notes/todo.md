@@ -12,17 +12,6 @@ validator, since the MVT command grammar checks do not apply. Surfaced by the
 2026-10-28 design hunt; set aside at triage on 2026-11-04 as a new capability
 rather than a fix.
 
-## Planet assemble parallelism and memory
-
-Open after the 2026-11-16 planet round (measurements in the "Planet
-assemble and close" section of reference/performance.md).
-
-- Re-measure planet assemble since workers read and encode their own
-  slots (one worker per thread, no encoder threads, no raw batch slabs).
-  The 2026-11-16 round saw about 17.6 of 24 cores with the writer waiting
-  on batches; whether that, and the 9.2 GB assemble peak anon, survive the
-  new shape is unmeasured.
-
 # Leftovers from moving the elivagar tooling out of brokkr
 
 Small items left after the in-tree crates took over from brokkr's elivagar

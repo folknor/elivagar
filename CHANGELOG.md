@@ -94,6 +94,13 @@
 
 ### Other
 
+- A compressed sort chunk whose LZ4 or Snappy data the decoder rejects is
+  now `ChunkStoreErrorKind::Corrupt`, so a `--skip-to` resume refuses it
+  (exit 3) as the exit status table says, instead of failing unclassified.
+  LZ4 frames are parsed by elivagar itself and must carry the descriptor
+  the chunk writer emits and end in an EndMark at the frame's last four
+  bytes; one to three stray bytes or an empty block before the mark were
+  previously accepted when the records still decoded in full.
 - Assembly opens each sort chunk once and reads every section through
   that handle, so it holds one file descriptor per chunk instead of one
   per merge source of every slot in flight. At planet the sort sources

@@ -34,6 +34,24 @@ with that decision in the consolidations file, now drained and deleted.
 
 Reported by every hunt.
 
+## Decide whether to compare planet assemble peak anonymous memory
+
+The planet locations runs for `e6c569c` and `2c93af5` cover assemble
+timing under the worker-per-slot design. The published measurements in
+`reference/performance.md` include peak anonymous memory comparisons for
+Denmark and Germany under that design. The older planet baseline used
+a different worker budget on the same host. Decide whether the project
+still needs a like-for-like planet peak anonymous memory comparison
+across the worker change.
+
+## The website architecture draft describes obsolete index advice
+
+`notes/website-architecture.md`, under "Memory-mapped node and way indices",
+attributes `MADV_RANDOM`, `MADV_HUGEPAGE`, and `MADV_POPULATE_READ` to a
+RAM threshold. The flat node map uses default advice, sorted input uses an
+in-memory node index, and the way index's map warmup uses
+`MADV_POPULATE_READ` with a `MADV_WILLNEED` fallback.
+
 ---
 
 # Follow-ups from relation assembly

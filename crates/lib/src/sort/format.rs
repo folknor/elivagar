@@ -30,7 +30,9 @@
 //! target of decoded bytes, never a section prefix.
 //!
 //! Readers of a whole section ignore the directory and validate the stream:
-//! frame headers, frame termination and section totals. Piece readers
+//! frame headers, frame termination (an LZ4 frame's EndMark is the last four
+//! bytes of its extent; a Snappy frame's extent ends on a chunk boundary)
+//! and section totals. Decoder rejections are corruption. Piece readers
 //! validate every directory entry they are routed by: each owned bucket's
 //! tile interval, record count and byte count, the replayed prefix, and each
 //! frame header against the directory's frame grouping.
@@ -52,8 +54,6 @@ fn le_u32(bytes: &[u8], at: usize) -> u32 {
 fn le_u64(bytes: &[u8], at: usize) -> u64 {
     u64::from_le_bytes(bytes[at..at + 8].try_into().expect("eight-byte field"))
 }
-/// An LZ4 frame without content checksum ends in a four-byte zero EndMark.
-const LZ4_END_MARK: [u8; 4] = [0; 4];
 const RECORD_HEADER_LEN: u64 = 12;
 /// A compressed frame closes at the first bucket edge at or past this many
 /// decoded record bytes.
@@ -229,6 +229,31 @@ impl Write for ChunkSerializationBuffer<'_> {
     }
 }
 
+/// The LZ4 frame settings of every chunk frame: independent blocks, no
+/// checksums, no content size, block size chosen by the encoder from its
+/// first write. [`LZ4_FRAME_PREFIXES`] is the reader's copy of what this
+/// emits, and a test holds the two together.
+fn lz4_frame_info() -> lz4_flex::frame::FrameInfo {
+    lz4_flex::frame::FrameInfo::new()
+        .content_checksum(false)
+        .block_checksums(false)
+}
+
+/// Magic, descriptor flags, block-size byte and header checksum of each
+/// frame [`lz4_frame_info`] can produce (the encoder's automatic block size
+/// picks 64 KiB, 256 KiB or 4 MiB; 1 MiB is the remaining standard size),
+/// with that block size. The reader accepts these and no other descriptor,
+/// so the block loop below them can rely on independent, checksum-free
+/// blocks.
+const LZ4_FRAME_PREFIXES: [([u8; 7], usize); 4] = [
+    ([0x04, 0x22, 0x4D, 0x18, 0x60, 0x40, 0x82], 64 << 10),
+    ([0x04, 0x22, 0x4D, 0x18, 0x60, 0x50, 0xFB], 256 << 10),
+    ([0x04, 0x22, 0x4D, 0x18, 0x60, 0x60, 0x51], 1 << 20),
+    ([0x04, 0x22, 0x4D, 0x18, 0x60, 0x70, 0x73], 4 << 20),
+];
+/// A block size with this bit set stores its bytes uncompressed.
+const LZ4_UNCOMPRESSED_BLOCK: u32 = 0x8000_0000;
+
 pub(super) fn write_compressed_frame<W: Write>(
     writer: &mut W,
     compression: ChunkCompression,
@@ -238,12 +263,7 @@ pub(super) fn write_compressed_frame<W: Write>(
     match compression {
         ChunkCompression::None => unreachable!(),
         ChunkCompression::Lz4 => {
-            // No content checksum: the frame then ends in exactly the
-            // four-byte EndMark the reader checks for itself.
-            let info = lz4_flex::frame::FrameInfo::new()
-                .content_checksum(false)
-                .block_checksums(false);
-            let mut encoder = FrameEncoder::with_frame_info(info, writer);
+            let mut encoder = FrameEncoder::with_frame_info(lz4_frame_info(), writer);
             let mut buffered =
                 ChunkSerializationBuffer::with_buffer(&mut encoder, std::mem::take(scratch));
             serialize(&mut buffered)?;
@@ -1368,30 +1388,196 @@ impl Drop for TimedFile {
     }
 }
 
+/// A failure inside a compressed frame: a read of the chunk's bytes, which
+/// [`ChunkStoreError::read`] classifies, or a decoder's rejection of them.
+#[derive(Debug)]
+enum FrameError {
+    Read(io::Error),
+    Corrupt(String),
+}
+
+impl FrameError {
+    /// A snap decoder failure. snap reports every rejection of its input as
+    /// an errno-free `ErrorKind::Other` carrying a `snap::Error`, and passes
+    /// errors of the bytes beneath it through unchanged.
+    fn snappy(error: io::Error) -> Self {
+        if error.raw_os_error().is_none()
+            && let Some(rejection) = error
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<snap::Error>())
+        {
+            return Self::Corrupt(format!("snappy frame rejected: {rejection}"));
+        }
+        Self::Read(error)
+    }
+}
+
+/// One LZ4 frame, parsed here rather than by `lz4_flex::frame::FrameDecoder`.
+/// That decoder reports a block header cut short by the end of its input as
+/// a clean end of stream, and a zero-size block as no output, so neither its
+/// end of stream nor the input it consumed proves the frame reached its
+/// EndMark. This reader accepts only a descriptor in [`LZ4_FRAME_PREFIXES`],
+/// decodes blocks with the `lz4_flex` block codec, and ends the frame only
+/// at an EndMark that is the last four bytes of the frame's extent.
+struct Lz4Frame<R> {
+    input: io::Take<R>,
+    max_block: usize,
+    compressed: Vec<u8>,
+    decoded: Vec<u8>,
+    /// Bytes of `decoded` the current block filled, and how many of them
+    /// have been read.
+    filled: usize,
+    at: usize,
+    ended: bool,
+}
+
+impl<R: Read> Lz4Frame<R> {
+    fn open(mut input: io::Take<R>) -> Result<Self, FrameError> {
+        let mut prefix = [0u8; 7];
+        input.read_exact(&mut prefix).map_err(FrameError::Read)?;
+        let Some(&(_, max_block)) = LZ4_FRAME_PREFIXES.iter().find(|(p, _)| *p == prefix) else {
+            return Err(FrameError::Corrupt(format!(
+                "lz4 frame descriptor {prefix:02x?} is not one the chunk writer emits"
+            )));
+        };
+        Ok(Self {
+            input,
+            max_block,
+            compressed: vec![0; max_block],
+            decoded: vec![0; max_block],
+            filled: 0,
+            at: 0,
+            ended: false,
+        })
+    }
+
+    /// Decode the next block into `decoded`; false once the EndMark is read.
+    fn next_block(&mut self) -> Result<bool, FrameError> {
+        if self.ended {
+            return Ok(false);
+        }
+        let mut header = [0u8; 4];
+        self.input
+            .read_exact(&mut header)
+            .map_err(FrameError::Read)?;
+        let size = u32::from_le_bytes(header);
+        if size == 0 {
+            self.ended = true;
+            return Ok(false);
+        }
+        let len = usize::try_from(size & !LZ4_UNCOMPRESSED_BLOCK).unwrap_or(usize::MAX);
+        // The encoder writes a block only for buffered data, so an empty
+        // block is never its output.
+        if len == 0 || len > self.max_block {
+            return Err(FrameError::Corrupt(format!(
+                "lz4 block declares {len} bytes, outside 1 to {}",
+                self.max_block
+            )));
+        }
+        self.filled = if size & LZ4_UNCOMPRESSED_BLOCK != 0 {
+            self.input
+                .read_exact(&mut self.decoded[..len])
+                .map_err(FrameError::Read)?;
+            len
+        } else {
+            self.input
+                .read_exact(&mut self.compressed[..len])
+                .map_err(FrameError::Read)?;
+            match lz4_flex::block::decompress_into(&self.compressed[..len], &mut self.decoded) {
+                Ok(0) => return Err(FrameError::Corrupt("lz4 block decodes to nothing".into())),
+                Ok(filled) => filled,
+                Err(rejection) => {
+                    return Err(FrameError::Corrupt(format!(
+                        "lz4 block rejected: {rejection}"
+                    )));
+                }
+            }
+        };
+        self.at = 0;
+        Ok(true)
+    }
+
+    fn read_exact(&mut self, mut buf: &mut [u8]) -> Result<(), FrameError> {
+        while !buf.is_empty() {
+            if self.at == self.filled && !self.next_block()? {
+                return Err(FrameError::Corrupt(
+                    "lz4 frame ends before its declared bytes".into(),
+                ));
+            }
+            let n = buf.len().min(self.filled - self.at);
+            buf[..n].copy_from_slice(&self.decoded[self.at..self.at + n]);
+            self.at += n;
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+
+    /// Once the frame's declared bytes are read: nothing more decodes, the
+    /// next block header is the EndMark, and it ends the extent. Only the
+    /// header is read: a nonzero one is already corruption, whatever reading
+    /// its block would do.
+    fn finish(mut self) -> Result<R, FrameError> {
+        let mut header = [0xFFu8; 4];
+        if self.at == self.filled {
+            if self.ended {
+                header = [0; 4];
+            } else {
+                self.input
+                    .read_exact(&mut header)
+                    .map_err(FrameError::Read)?;
+            }
+        }
+        if header != [0; 4] {
+            return Err(FrameError::Corrupt(
+                "frame decodes past its declared bytes".into(),
+            ));
+        }
+        if self.input.limit() != 0 {
+            return Err(FrameError::Corrupt(
+                "lz4 frame's EndMark is not the end of its extent".into(),
+            ));
+        }
+        Ok(self.input.into_inner())
+    }
+}
+
 enum FrameDecode {
-    Lz4(FrameDecoder<io::Take<BoundedInput>>),
+    Lz4(Lz4Frame<BoundedInput>),
     Snappy(snap::read::FrameDecoder<io::Take<BoundedInput>>),
 }
 
 impl FrameDecode {
-    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+    fn read_exact(&mut self, buf: &mut [u8]) -> Result<(), FrameError> {
         match self {
-            Self::Lz4(decoder) => decoder.read(buf),
-            Self::Snappy(decoder) => decoder.read(buf),
+            Self::Lz4(frame) => frame.read_exact(buf),
+            Self::Snappy(decoder) => decoder.read_exact(buf).map_err(FrameError::snappy),
         }
     }
 
-    fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
+    /// Prove the frame ended exactly where its extent does and hand back the
+    /// input beneath it.
+    fn finish(self) -> Result<BoundedInput, FrameError> {
         match self {
-            Self::Lz4(decoder) => decoder.read_exact(buf),
-            Self::Snappy(decoder) => decoder.read_exact(buf),
-        }
-    }
-
-    fn into_inner(self) -> io::Take<BoundedInput> {
-        match self {
-            Self::Lz4(decoder) => decoder.into_inner(),
-            Self::Snappy(decoder) => decoder.into_inner(),
+            Self::Lz4(frame) => frame.finish(),
+            // snap fails on a chunk header or body cut short, so a probe
+            // returning nothing means the extent ended on a chunk boundary.
+            // Complete padding, skippable chunks and repeated stream
+            // identifiers still pass: the writer never emits them, and the
+            // decoded bytes are held to the declared records regardless.
+            Self::Snappy(mut decoder) => {
+                if decoder.read(&mut [0u8; 1]).map_err(FrameError::snappy)? != 0 {
+                    return Err(FrameError::Corrupt(
+                        "frame decodes past its declared bytes".into(),
+                    ));
+                }
+                let rest = decoder.into_inner();
+                if rest.limit() != 0 {
+                    return Err(FrameError::Corrupt(
+                        "frame decoder stopped before its extent".into(),
+                    ));
+                }
+                Ok(rest.into_inner())
+            }
         }
     }
 }
@@ -1577,11 +1763,9 @@ impl ChunkReader {
         let end = (at + FRAME_HEADER_LEN as u64)
             .checked_add(compressed_len)
             .filter(|&end| end <= self.extent_end);
-        let Some(end) = end.filter(|_| {
-            records != 0
-                && raw_bytes >= RECORD_HEADER_LEN * u64::from(records)
-                && (self.compression != ChunkCompression::Lz4 || compressed_len >= 4)
-        }) else {
+        let Some(end) =
+            end.filter(|_| records != 0 && raw_bytes >= RECORD_HEADER_LEN * u64::from(records))
+        else {
             return Err(self.corrupt(format!(
                 "frame at {at} declares {records} records, {raw_bytes} bytes in {compressed_len}"
             )));
@@ -1603,12 +1787,10 @@ impl ChunkReader {
         }
         let decoder = match self.compression {
             ChunkCompression::None => unreachable!(),
-            // The decoder sees the frame without its EndMark, which
-            // `finish_frame` reads and checks itself: the decoder reports a
-            // missing EndMark and a clean one alike.
-            ChunkCompression::Lz4 => FrameDecode::Lz4(FrameDecoder::new(
-                input.take(compressed_len - LZ4_END_MARK.len() as u64),
-            )),
+            ChunkCompression::Lz4 => FrameDecode::Lz4(
+                Lz4Frame::open(input.take(compressed_len))
+                    .map_err(|error| self.frame_error(error))?,
+            ),
             ChunkCompression::Snappy => {
                 FrameDecode::Snappy(snap::read::FrameDecoder::new(input.take(compressed_len)))
             }
@@ -1622,35 +1804,25 @@ impl ChunkReader {
     }
 
     /// Prove the frame ended exactly: nothing decodes past its declared
-    /// bytes, the decoder consumed its whole extent and, for LZ4, the
-    /// EndMark sits where the extent ends.
+    /// bytes and the frame's own end is where its extent ends.
     fn finish_frame(&mut self) -> Result<(), ChunkStoreError> {
-        let mut frame = self.frame.take().expect("an open frame");
+        let frame = self.frame.take().expect("an open frame");
         if frame.raw_left != 0 {
             return Err(self.corrupt("frame holds bytes past its records"));
         }
-        if frame
+        let input = frame
             .decoder
-            .read(&mut [0u8; 1])
-            .map_err(ChunkStoreError::read)?
-            != 0
-        {
-            return Err(self.corrupt("frame decodes past its declared bytes"));
-        }
-        let rest = frame.decoder.into_inner();
-        if rest.limit() != 0 {
-            return Err(self.corrupt("frame decoder stopped before its extent"));
-        }
-        let mut input = rest.into_inner();
-        if self.compression == ChunkCompression::Lz4 {
-            let mut mark = [0xFFu8; 4];
-            input.read_exact(&mut mark).map_err(ChunkStoreError::read)?;
-            if mark != LZ4_END_MARK {
-                return Err(self.corrupt("lz4 frame lacks its EndMark"));
-            }
-        }
+            .finish()
+            .map_err(|error| self.frame_error(error))?;
         self.input = Some(input);
         Ok(())
+    }
+
+    fn frame_error(&self, error: FrameError) -> ChunkStoreError {
+        match error {
+            FrameError::Read(error) => ChunkStoreError::read(error),
+            FrameError::Corrupt(what) => self.corrupt(what),
+        }
     }
 
     fn read_decoded(&mut self, buf: &mut [u8]) -> Result<(), ChunkStoreError> {
@@ -1659,15 +1831,16 @@ impl ChunkReader {
         match &mut self.frame {
             Some(frame) => {
                 frame.raw_left -= len;
-                frame.decoder.read_exact(buf)
+                let result = frame.decoder.read_exact(buf);
+                result.map_err(|error| self.frame_error(error))
             }
             None => self
                 .input
                 .as_mut()
                 .expect("plain reader input")
-                .read_exact(buf),
+                .read_exact(buf)
+                .map_err(ChunkStoreError::read),
         }
-        .map_err(ChunkStoreError::read)
     }
 
     /// Check `len` more decoded bytes against the reader and frame budgets
@@ -2146,11 +2319,13 @@ mod tests {
             let source = &all[0];
             assert!(read_section(source).is_ok());
             let header = usize::try_from(source.section.data_offset).expect("offset");
-            let mut patches = vec![(header + 16, 2u32.to_le_bytes().to_vec())];
-            if compression == ChunkCompression::Lz4 {
-                let end = usize::try_from(source.section.data_end).expect("end");
-                patches.push((end - 1, vec![1]));
-            }
+            let end = usize::try_from(source.section.data_end).expect("end");
+            // The last byte is LZ4's EndMark and the tail of Snappy's last
+            // checksummed chunk: a snap rejection is corruption too.
+            let patches = vec![
+                (header + 16, 2u32.to_le_bytes().to_vec()),
+                (end - 1, vec![good[end - 1] ^ 0xFF]),
+            ];
             for (at, patch) in patches {
                 let mut bytes = good.clone();
                 bytes[at..at + patch.len()].copy_from_slice(&patch);
@@ -2164,6 +2339,88 @@ mod tests {
                 );
             }
             fs::write(&path, &good).expect("restore chunk");
+        }
+    }
+
+    #[test]
+    fn lz4_frame_prefixes_are_what_the_writer_emits() {
+        use lz4_flex::frame::BlockSize;
+        let sizes = [
+            BlockSize::Max64KB,
+            BlockSize::Max256KB,
+            BlockSize::Max1MB,
+            BlockSize::Max4MB,
+        ];
+        for (size, &(prefix, max_block)) in sizes.into_iter().zip(&LZ4_FRAME_PREFIXES) {
+            let mut frame = Vec::new();
+            FrameEncoder::with_frame_info(lz4_frame_info().block_size(size), &mut frame)
+                .finish()
+                .expect("encode an empty frame");
+            assert_eq!(frame.len(), 11, "{size:?}");
+            assert_eq!(frame[..7], prefix, "{size:?}");
+            assert_eq!(frame[7..], [0; 4], "{size:?}");
+            assert_eq!(max_block, size_of_block(size), "{size:?}");
+        }
+
+        fn size_of_block(size: BlockSize) -> usize {
+            match size {
+                BlockSize::Max64KB => 64 << 10,
+                BlockSize::Max256KB => 256 << 10,
+                BlockSize::Max1MB => 1 << 20,
+                _ => 4 << 20,
+            }
+        }
+    }
+
+    #[test]
+    fn lz4_frames_end_only_at_an_end_mark_ending_their_extent() {
+        let data: Vec<u8> = (0..200_000u32)
+            .map(|i| ((i % 251) ^ (i / 997)).to_le_bytes()[0])
+            .collect();
+        let mut good = Vec::new();
+        write_compressed_frame(&mut good, ChunkCompression::Lz4, &mut Vec::new(), |w| {
+            w.write_all(&data)
+        })
+        .expect("encode frame");
+        let read = |frame: &[u8]| -> Result<Vec<u8>, ChunkStoreErrorKind> {
+            let kind = |error| match error {
+                FrameError::Read(error) => ChunkStoreError::read(error).kind(),
+                FrameError::Corrupt(_) => ChunkStoreErrorKind::Corrupt,
+            };
+            let mut lz4 = Lz4Frame::open(Read::take(frame, frame.len() as u64)).map_err(kind)?;
+            let mut out = vec![0; data.len()];
+            lz4.read_exact(&mut out).map_err(kind)?;
+            lz4.finish().map_err(kind)?;
+            Ok(out)
+        };
+        assert_eq!(read(&good).expect("writer frame"), data);
+
+        let (body, mark) = good.split_at(good.len() - 4);
+        let spliced = |middle: &[u8], tail: &[u8]| [body, middle, tail].concat();
+        let mut flagged = good.clone();
+        flagged[4] |= 0b100; // content checksum flag
+        let mut oversized = good.clone();
+        oversized[7..11].copy_from_slice(&(8u32 << 20).to_le_bytes());
+        let mut garbled = good.clone();
+        garbled[11..40].fill(0xFF);
+        let cases = [
+            ("one stray byte", spliced(&[1], mark)),
+            ("two stray bytes", spliced(&[1, 2], mark)),
+            ("three stray bytes", spliced(&[1, 2, 3], mark)),
+            ("zero-size block", spliced(&[0, 0, 0, 0x80], mark)),
+            ("missing EndMark", body.to_vec()),
+            ("bytes after the EndMark", spliced(mark, &[0])),
+            ("doubled EndMark", spliced(mark, mark)),
+            ("unknown descriptor", flagged),
+            ("oversized block", oversized),
+            ("garbled block", garbled),
+        ];
+        for (what, frame) in cases {
+            assert_eq!(
+                read(&frame).map(|_| ()),
+                Err(ChunkStoreErrorKind::Corrupt),
+                "{what}"
+            );
         }
     }
 

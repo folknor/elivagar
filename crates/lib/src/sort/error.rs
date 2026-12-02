@@ -70,7 +70,8 @@ impl ChunkStoreError {
         self.0.kind
     }
 
-    // Only chunk byte reads call this. EOF and frame decoder rejections here
+    // Only reads of chunk bytes call this, never a decoder's rejection (the
+    // frame readers classify those themselves). EOF and InvalidData here
     // establish corruption; other errno-free errors remain unclassified I/O.
     pub(super) fn read(error: io::Error) -> Self {
         let kind = if error.raw_os_error().is_none()

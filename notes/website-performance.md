@@ -120,27 +120,23 @@ feature-zoom combinations (3.7% of total).
 
 ### Linux kernel I/O hints
 
-The pipeline uses `madvise` and `fadvise` to guide the kernel's page cache
-and readahead behavior. These hints are tuned per access pattern:
+Linux I/O behavior depends on the read path.
 
-- **Node index** -- `MADV_RANDOM` disables readahead (each page fault is a
-  random 4 KB read; readahead wastes bandwidth). `MADV_HUGEPAGE` requests
-  transparent huge pages for TLB efficiency. On machines where the index
-  fits in RAM, `MADV_POPULATE_READ` pre-faults all pages before processing
-  begins.
-- **Way index** -- `MADV_RANDOM` for the same random-access reason.
-- **Ocean shapefile** -- `MADV_SEQUENTIAL` for the linear bbox scan.
-- **Sort chunks** -- `FADV_SEQUENTIAL` on reads, `FADV_DONTNEED` when a
-  chunk is drained (releases pages immediately instead of polluting cache).
-  Write-side also uses `FADV_DONTNEED` to avoid evicting hot node index
-  pages.
-- **PMTiles temp blob** -- `FADV_SEQUENTIAL` + `FADV_DONTNEED` on
-  read-back.
-
-On a 32 GB machine processing Denmark (where the 110 GB node index exceeds
-RAM by 3.4x), the main thread spends 86% of its time in kernel page fault
-handling. These hints do not eliminate the I/O cost, but they prevent
-readahead waste and page cache pollution from making it worse.
+- **Node index.** Sorted input uses an in-memory index. The optional flat
+  mmap index for unsorted input uses default advice. LocationsOnWays input
+  skips the node index.
+- **Way index.** The reader warms its maps with `MADV_POPULATE_READ` and
+  falls back to `MADV_WILLNEED` when the kernel lacks that advice.
+- **Buffered PBF.** pbfhogg uses `POSIX_FADV_SEQUENTIAL` for sequential
+  readahead.
+- **Ocean shapefile.** The scan uses positional reads with default kernel
+  readahead.
+- **Sort chunks.** Merge readers share a file handle per chunk and use
+  positional reads with kernel readahead. The whole-extent
+  `POSIX_FADV_WILLNEED` experiment was inconclusive and was dropped.
+- **PMTiles payloads.** The streaming writer writes straight to the
+  destination file. Deduplication compares against buffered bytes or reads
+  earlier payloads positionally from that file.
 
 ### Hilbert-ordered PMTiles
 
