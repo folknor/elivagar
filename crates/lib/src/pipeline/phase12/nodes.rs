@@ -407,6 +407,12 @@ impl NodeWorker {
         // (input outside the distinct-id contract). Distinct-id input
         // gets the same stored coordinates, extent and features in
         // either order.
+        // pbfhogg walks a dense group's packed keys_vals three times for the
+        // tags consumed here: block validation, locating each node's slice,
+        // and the checked iteration. Removing the slice walk (keeping the
+        // validated run offsets) is a pbfhogg decoder change no profile has
+        // priced; ask for it only on a node-phase profile showing slice
+        // location material.
         let mut tag_buf = Vec::new();
         for element in block.elements_skip_metadata() {
             match element {

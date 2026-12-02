@@ -71,6 +71,17 @@ pub(super) fn relation_tags<'a>(
 /// roles fail even for relations that do not match. Tag matching runs here
 /// while PBF borrows are alive, so only the matched attribute strings of a
 /// queued relation are copied.
+///
+/// Moving this onto the tail's workers was refused on evidence: the planet
+/// tail (103.7 s over 14.1M relations, spilled replay, 32 threads) keeps
+/// about 29.5 cores busy throughout, and this job costs about 318 ns per
+/// relation (Denmark hotpath), some 4.5 core-seconds at planet hidden under
+/// a saturated tail. Reopen only on a profile showing pool workers idle
+/// because the bridge is preparing blocks, as opposed to waiting on replay
+/// input, spill backpressure or a few expensive relations at the end; a
+/// reject-heavy relation input (routes, many roles, few way members) is the
+/// shape that could get there. The fix then is decode workers producing
+/// bounded batches of jobs that the geometry workers steal one at a time.
 #[hotpath::measure]
 pub(super) fn relation_job(
     rel: &pbfhogg::Relation<'_>,

@@ -774,7 +774,14 @@ fn process_way_into<'block>(
     // The tag-only probes match a ring and a source-open way; a source-closed
     // way that is no ring is neither and matches here. The open probe stays a
     // sound admission filter for it: with no boundary metadata the area tag
-    // only removes open-way hits.
+    // only removes open-way hits. That is also why the open probe cannot be
+    // reused here: it ran without source closure, so it never applied the
+    // way's own `area` tag, and reusing it would emit lines for `area=yes`.
+    // Such a way can match three times (empty ring probe, open probe, this
+    // match), and a ring whose closed probe was empty also ran the open
+    // probe for nothing. Removing those was judged not worth it on no
+    // evidence of volume; reopen on a count of discarded matcher calls that
+    // is material, and probe with source closure set if so.
     let probe = if is_closed {
         closed_probe
     } else if source_closed {

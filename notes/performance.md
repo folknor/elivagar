@@ -215,34 +215,6 @@ spills (`sort/write.rs`); radix sort for large spill batches.
 
 # Matching and emission
 
-## PERF-020 - Shortbread matching still classifies tags per element, on the serial side
-
-Residue of a landed rewrite. `Tags` is now an indexed view over a closed
-compile-time `Key` vocabulary (one hashed classification per tag, O(1)
-lookups, duplicate keys falling back to the any-occurrence scan), row
-tables skip absent key runs, source-open ways match once as open ways, the
-POI category decision is shared by addresses and POIs, street flags are
-computed once, and `osm_value` length parsing no longer allocates in the
-common case. Measured on denmark locations, the landing against 9b136a3
-(fastest of 3): 7.1 s to 6.8 s wall, phase12 3.66 s to 3.47 s, phase12
-CPU down 7.5% (runs 939980a8, a59493b2); output raw-exact identical.
-Before it, a hotpath profile (4b13fbe8) put `match_way` at 12.1M calls,
-838 ns each, about 18% of way-worker thread time.
-
-What remains is the block-level form. Key classification still runs per
-element over resolved strings; a per-PBF-block dictionary over string-table
-ids would classify each id once (pbfhogg exposes `raw_tags()` and
-`string_table_entry`; equal strings at two ids must classify identically
-and count as duplicate keys, and the checked walk must still reject invalid
-indices). The strongest form moves relation matching to the decode workers (no
-longer as part of a block-scheduler rewrite, which was refused), so
-the relation tail's serial `par_bridge` side stops matching (raw-path node
-matching already runs on a pool). Way processing still matches a source-closed way as a
-ring before it knows it is one, and re-matches a source-closed non-ring.
-Dense-node tags are walked at validation, again to locate slices and again
-through the iterator; removing all three needs a decoder change. Attribute
-materialization is PERF-021.
-
 ## PERF-021 - Match representation is a generic attribute list
 
 Residue. Matches now borrow tag text (`LayerMatch<'a>`, `Attr<'a>`; only a

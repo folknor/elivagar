@@ -22,6 +22,19 @@
 //! phase): it paid an `O(n log n)` setup per element and still compared
 //! strings per lookup. This index costs one hash per tag and makes each
 //! lookup constant time.
+//!
+//! A per-PBF-block dictionary over string-table ids, classifying each key id
+//! once per block, was refused on arithmetic. The hash it would replace is
+//! a short FNV-1a, one table read and one compare: on the order of a
+//! billion tagged planet elements at about three tags and ten nanoseconds
+//! each, some 30 core-seconds, about 0.35% of the planet read's CPU. The
+//! dictionary would trade that for an id-indexed load plus a per-block
+//! build, and still has to resolve value strings, walk the indices checked
+//! (an invalid value id on an irrelevant key must still fail the element),
+//! and give equal key text at two ids one classification and the duplicate
+//! bit. Reopen only on a profile pricing key classification and key-string
+//! lookup at a material share of way-worker CPU, with enough repeated key
+//! ids per block to amortize the build.
 
 macro_rules! keys {
     ($($variant:ident = $name:literal),+ $(,)?) => {
