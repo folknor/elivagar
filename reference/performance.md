@@ -589,6 +589,46 @@ timers, sharded counters, and shadow wiring were removed; the prior
 test-only strict-convex predicate and slow-body soundness reference remain.
 No Landing 2 production skip was attempted.
 
+## Terminal normal-form skip (2026-12-02, bygg 32 threads, denmark locations)
+
+Every OSM polygon is normalized at the pyramid root, and every cell
+normalizes its fragment again after rescale and simplification. At z14
+the OSM policy is an identity: shift zero copies points verbatim, the
+tolerance is zero so neither DP nor window thinning runs, and the convex
+admission is off. For a root shape that took the port's perfect,
+correctly wound single-contour path and then met only identity cuts, the
+second normalization returns the same ring from the same start, so it
+was pure cost.
+
+The polygon now carries a normal-form certificate. It is minted only on
+that perfect path, kept by verbatim identity copies and retags, and
+cleared by every cut that builds new rings. A z14 cell at an identity
+zoom encodes a certified fragment directly after the inclusive area test
+`clean_ring` would have applied. A unit test checks the fixed point on
+seeded rings: renormalizing a certified ring yields the same vertices
+from the same start, certified again.
+
+Split with temporary hotpath timers, before the change (`383d3893`):
+`normalize_into` ran 11.63M times. 11.56M were single contours (10.56 s
+summed), of which 11.16M took the perfect path. 69K were multi-contour
+(1.13 s). By caller, the root made 4.55M calls (5.26 s), z14 cells 5.06M
+(4.71 s), and cells below z14 2.02M (4.02 s). After the change
+(`183913e0`), z14 cells made 0.60M calls (1.11 s): 4.46M, 88 percent, were
+skipped. `emit_polygon_feature` fell from 25.6 s to 21.4 s summed, since
+the skip also avoids the rescale copy and edge flags. Wall time, best of
+3 without timers: 3090 ms at 93f49c0 (`49caed98`) and 3049 ms with the
+skip (`f9c709b7`, dirty tree). `regress --raw-exact` against the
+previous archive found no differing tile.
+
+The broader rewrite was weighed and refused: retained topology with
+exact classifiers ahead of the normalizer. The perfect-path check is
+already the validator, and E1b priced an exact classifier at a loss.
+Multi-contour work is 1.1 s. Below z14, DP runs first, so a skip needs
+validation of changed chords, containment and traversal. Ocean pieces
+that arrive normalized are re-normalized at the root, which costs 68 ms
+on denmark, and skipping that pass could restart rings in the durable
+artifact.
+
 ## E3 rect-clip pooling close (2026-07-13, REVERTED, denmark locations)
 
 E3 pooled the descent rect clip (`clip_shape_rect_fast` /

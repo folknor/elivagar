@@ -13,7 +13,7 @@ use crate::geometry::poly::pyramid::{
     PyramidEmitKind, PyramidParams, PyramidScratch, PyramidSink, PyramidStats, TileAddr,
 };
 use crate::geometry::poly::ring::{
-    PinnedRingMut, contour_area_is_below, is_convex_ring, ring_is_valid,
+    PinnedRingMut, contour_area_is_below, is_convex_ring, ring_is_valid, true_area,
 };
 use crate::geometry::poly::simplify::{DpScratch, simplify_pinned_dp, simplify_pinned_vw};
 use crate::geometry::poly::space::{TILE_BUFFER_I32, TILE_EXTENT_I32, shift_round, split_rect};
@@ -220,7 +220,23 @@ pub(in crate::geometry::poly) fn emit_cell<const G: u8>(
     } = scratch;
     let policy = params.policy.at(cell.z());
     let min_area = policy.min_area;
+    // An identity zoom leaves the fragment's points as they are: shift zero
+    // rescales verbatim, and no simplification, window thinning or convex
+    // admission runs. Normalizing a certified fragment there returns the
+    // same ring from the same start, so the cell only re-applies the area
+    // test `clean_ring` would and encodes the base points directly.
+    let identity_zoom = frame.shift == 0
+        && matches!(policy.simplify, Simplify::None)
+        && !policy.thin_window
+        && !policy.convex_fast_path;
     for shape in frag {
+        if identity_zoom && shape.is_normal_form() {
+            if true_area(shape.outer()).meets(min_area) {
+                localize(Encodable(shape.encoding_rings()), frame.origin, int);
+                emit_fragment(sink, frame.cell, &int.tile_geom);
+            }
+            continue;
+        }
         let edges = build_edge_flags(shape, params, frame, &mut scratch.edge_flags);
         let pool = int.overlay.contour_pool();
         let Some(pinned) = rescale(frame, &edges, pool, &mut scratch.flags_z) else {

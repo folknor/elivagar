@@ -240,44 +240,6 @@ cells `255fef9d` and `4fd11af1` were not examined. Until it runs, the world
 artifact build has no per-function profile, and descent and rect-clip cost
 on it is unpriced.
 
-## PERF-026 - Normalization rebuilds topology that is already known
-
-Rewrite spanning engine and caller; the overlay hunter's first priority.
-Reported by the overlay, pyramid and ocean hunters.
-
-The single-contour fast path builds segments, sorts, merges duplicates, runs
-intersection finding and checks repeated vertices (pairwise below 64
-vertices, copy-and-sort above) even when the answer is "unchanged"
-(`overlay/port/simplify.rs` `find_intersections`). Below 4,000 segments the
-split strategy is a nested candidate scan (`list_split`), quadratic when
-bounding ranges overlap with no crossings. Multi-contour shapes have no
-unchanged path: `normalize_into` runs fill, graph construction, extraction and
-hole binding. `root_fragments` normalizes the source and `emit_cell`
-normalizes again after rescale and simplify unless the convex single-ring
-bypass applies. At OSM z14 rescale is identity and tolerance and min area are
-zero, yet emission copies and normalizes again. Ocean union and exact clip
-outputs are normalized, and `root_fragments` normalizes them again.
-
-Redesign. Extend `Polygon<St>` to retain containment and contacts, whether
-boundaries are fully noded, stable edge ids and spatial index, which vertices
-and edges a transformation changed, and what is needed to reproduce output traversal. DP and VW decisions stay; they report what they
-changed; validate against retained topology and run arrangement construction
-only when repair is needed. Small single contours get a direct exact
-classifier; larger ones an indexed classifier; conservative rejection falls
-into the existing algorithm. For multiple rings, recognize an unchanged simple
-outer with strictly contained, mutually disjoint holes. The caller passes
-topology and mutation info instead of bare `Vec<Vec<Point>>`. Local step
-(pyramid and ocean hunters): carry normalization provenance and consume the
-terminal fragment at the last level instead of copying it.
-
-Risks. "Valid" does not mean "return verbatim": the perfect single-ring path
-keeps its start vertex while rebuilt output follows graph traversal order;
-multi-ring rebuild sets hole order and rotation; collinear cleanup and area
-filtering must match. Quantization, DP and VW can create contacts, collapse
-channels or change containment, so exact post-transformation validation is
-needed, not an unchecked validity flag; touching boundaries keep today's
-non-OGC traversal.
-
 ## PERF-027 - One large arrangement runs on one core
 
 Engine rewrite. Reported by the overlay hunter.

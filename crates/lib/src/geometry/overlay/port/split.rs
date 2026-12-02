@@ -350,6 +350,14 @@ impl Solver {
 }
 
 impl SplitSolver {
+    /// Nested candidate scan below the list threshold; quadratic when
+    /// bounding ranges overlap without crossings. Upstream's design, kept
+    /// as ported. Moving work off it was priced in July: list-heavy and
+    /// tree-heavy threshold arms landed within 1.6 percent of each other on
+    /// norway (median normalization call under a microsecond), and on
+    /// denmark (2026-12-02) 96.5 percent of single-contour normalizations
+    /// already end on the perfect path. Reopen only on a profile that puts
+    /// this scan itself on top.
     pub(super) fn list_split(
         &mut self,
         snap_radius: SnapRadius,

@@ -410,6 +410,14 @@ pub(crate) fn split_for_parallel<const G: u8>(
     }
 }
 
+/// Normalize a source view and place it on the root cells.
+///
+/// Ocean union and exact-clip pieces arrive here already normalized
+/// (`OceanSource::Normalized`) and are normalized again. Routing them
+/// through `place_roots` directly was weighed and refused: it is 68 ms of
+/// ocean piece emission on denmark (2026-12-02), and a rebuilt ring's
+/// second pass may restart or reorder rings, which would change the
+/// durable ocean artifact and need its own world-build evidence first.
 fn root_fragments<const G: u8>(
     shape_base: &SourcePolygonView<'_, Base<G>>,
     params: &PyramidParams<'_, G>,
@@ -1499,21 +1507,31 @@ mod tests {
         );
         // A contained singleton root takes no cut.
         assert_eq!(stats.rect_clip.visits(), 0);
-        assert_eq!(
-            roots,
-            vec![(
-                Grid::<2>::new().cell(1, 0, 0).expect("fixture cell"),
-                into_fragments(
-                    normalize(source, Area::ZERO)
-                        .into_iter()
-                        .map(|raw| Polygon::from_cleaned(Grid::<2>::new().space(), raw))
-                        .collect()
-                ),
-            )],
-        );
+        // The uncut root keeps the normal-form certificate of its perfect
+        // single-contour normalization.
+        let seen: Vec<_> = roots
+            .iter()
+            .map(|(cell, frag)| {
+                let frag: Vec<_> = frag
+                    .iter()
+                    .map(|p| (p.is_normal_form(), p.clone().into_storage()))
+                    .collect();
+                (*cell, frag)
+            })
+            .collect();
         for (_, frag) in roots {
             scratch.return_batch(frag);
         }
+        assert_eq!(
+            seen,
+            vec![(
+                Grid::<2>::new().cell(1, 0, 0).expect("fixture cell"),
+                normalize(source, Area::ZERO)
+                    .into_iter()
+                    .map(|raw| (true, raw))
+                    .collect::<Vec<_>>(),
+            )],
+        );
         #[cfg(debug_assertions)]
         scratch.finish_fragments(0);
     }

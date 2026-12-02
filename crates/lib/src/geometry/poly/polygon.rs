@@ -51,6 +51,16 @@ pub(in crate::geometry) struct Extracted;
 #[cfg_attr(test, derive(Clone, Debug, PartialEq, Eq))]
 pub(crate) struct Polygon<Sp, St> {
     rings: Vec<Contour>,
+    /// Normal-form certificate: `normalize_into` would return these rings,
+    /// vertex for vertex and from the same start, at any area threshold the
+    /// shape meets. Minted only after the port
+    /// reported a singleton outer perfect and correctly wound, so cleanup
+    /// removed and reoriented nothing and a second run reaches the same
+    /// verdict on the same points (`clean_perfect_singleton`). Carried only by verbatim copies and
+    /// retags; every constructor that builds or edits rings starts it false.
+    /// It is a fact about the stored points, not about the type state, so it
+    /// lives beside them: one cut can copy one shape and rebuild another.
+    normal_form: bool,
     state: PhantomData<(Sp, St)>,
 }
 
@@ -245,6 +255,7 @@ impl<Sp: SpaceTag> HoleBuilder<'_, Sp> {
     pub(crate) fn finish(self) -> Polygon<Sp, Draft> {
         Polygon {
             rings: self.0.shell,
+            normal_form: false,
             state: PhantomData,
         }
     }
@@ -519,6 +530,7 @@ impl<Sp: SpaceTag> Polygon<Sp, Draft> {
     pub(crate) fn from_fixture(_: Space<Sp>, rings: Vec<Contour>) -> Option<Self> {
         (!rings.is_empty()).then_some(Self {
             rings,
+            normal_form: false,
             state: PhantomData,
         })
     }
@@ -541,6 +553,7 @@ impl<Sp: SpaceTag> Polygon<Sp, Draft> {
         }
         Self {
             rings,
+            normal_form: false,
             state: PhantomData,
         }
     }
@@ -602,6 +615,7 @@ impl<'m, Sp: SpaceTag> Pinned<'m, Sp, Draft> {
         }
         let polygon = Polygon {
             rings,
+            normal_form: false,
             state: PhantomData,
         };
         masks.validate(&polygon);
@@ -674,6 +688,7 @@ impl<Sp: SpaceTag> Polygon<Sp, Normalized> {
         debug_assert!(rings.first().is_some_and(|outer| outer.len() >= 3));
         Self {
             rings,
+            normal_form: false,
             state: PhantomData,
         }
     }
@@ -682,6 +697,7 @@ impl<Sp: SpaceTag> Polygon<Sp, Normalized> {
     /// simple, after the adapter's ring cleanup. The draft keeps its own
     /// space. Fragments and normalized polygons are not inputs: a fragment
     /// is not overlay-certified, and retagging one would skip normalization.
+    #[cfg(test)]
     pub(super) fn clean_draft(
         polygon: Polygon<Sp, Draft>,
         pool: &mut ContourPool,
@@ -689,6 +705,24 @@ impl<Sp: SpaceTag> Polygon<Sp, Normalized> {
     ) -> Option<Self> {
         polygon.compact_polygon(pool, keep).map(|p| Self {
             rings: p.rings,
+            normal_form: false,
+            state: PhantomData,
+        })
+    }
+
+    /// `clean_draft` for the one production caller: a singleton outer the
+    /// port reported perfect and correctly wound. The verdict covers
+    /// duplicates and winding, so `keep` changes no point and the result
+    /// carries the normal-form certificate.
+    pub(super) fn clean_perfect_singleton(
+        polygon: Polygon<Sp, Draft>,
+        pool: &mut ContourPool,
+        keep: impl FnMut(RingRole, &mut Contour) -> bool,
+    ) -> Option<Self> {
+        debug_assert!(polygon.holes().is_empty());
+        polygon.compact_polygon(pool, keep).map(|p| Self {
+            rings: p.rings,
+            normal_form: true,
             state: PhantomData,
         })
     }
@@ -704,6 +738,7 @@ impl<Sp: SpaceTag> Polygon<Sp, Normalized> {
     ) -> Option<Self> {
         polygon.compact_polygon(pool, keep).map(|p| Self {
             rings: p.rings,
+            normal_form: false,
             state: PhantomData,
         })
     }
@@ -719,6 +754,7 @@ impl Polygon<Unplaced, Extracted> {
         rings.push(outer);
         Self {
             rings,
+            normal_form: false,
             state: PhantomData,
         }
     }
@@ -762,6 +798,7 @@ impl<Sp: SpaceTag> Polygon<Sp, Fragment> {
         rings.push(outer);
         Self {
             rings,
+            normal_form: false,
             state: PhantomData,
         }
     }
@@ -769,14 +806,23 @@ impl<Sp: SpaceTag> Polygon<Sp, Fragment> {
     pub(super) fn push_clipped_hole(&mut self, hole: Contour) {
         debug_assert!(hole.len() >= 3);
         self.rings.push(hole);
+        self.normal_form = false;
     }
 
     pub(super) fn copy_verbatim(&self, pool: &mut ContourPool) -> Self {
         let draft = Polygon::copy_from_view(&self.source_view(), pool);
         Self {
             rings: draft.rings,
+            normal_form: self.normal_form,
             state: PhantomData,
         }
+    }
+
+    /// The normal-form certificate, carried from the root normalization
+    /// through identity cuts only. A certified fragment is a singleton
+    /// outer that normalization would return unchanged.
+    pub(super) const fn is_normal_form(&self) -> bool {
+        self.normal_form
     }
 }
 
@@ -800,6 +846,7 @@ pub(super) fn into_fragments<Sp>(
         .into_iter()
         .map(|p| Polygon {
             rings: p.rings,
+            normal_form: p.normal_form,
             state: PhantomData,
         })
         .collect();
@@ -817,6 +864,7 @@ pub(super) fn retag_empty<SA, A, SB, B>(batch: Vec<Polygon<SA, A>>) -> Vec<Polyg
         .into_iter()
         .map(|p| Polygon {
             rings: p.rings,
+            normal_form: false,
             state: PhantomData,
         })
         .collect();

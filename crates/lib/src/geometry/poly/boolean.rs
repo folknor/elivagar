@@ -76,6 +76,26 @@ pub(super) fn normalize_legacy_into<Sp: SpaceTag>(
     }
 }
 
+/// NonZero Subject normalization of one draft.
+///
+/// Only the singleton outer the port calls perfect and correctly wound
+/// leaves here with the normal-form certificate, which lets a terminal
+/// identity zoom skip normalizing it again (`frame::cell::emit_cell`). A
+/// reversed or rebuilt result stays uncertified: a rebuilt ring is a fixed
+/// point only up to rotation and hole order, and the reverse-only route
+/// would need a three-way port verdict for about 3 percent of single-contour
+/// calls (denmark, 2026-12-02).
+///
+/// Retained topology with exact classifiers in front of this call was weighed
+/// and refused. On denmark locations (2026-12-02) 99.4 percent of calls are
+/// single contours and 96.5 percent of those take the perfect path, whose
+/// check is the validator any classifier would have to beat; the July
+/// exact-classifier pricing on norway came out 24.9 s net negative
+/// (`reference/performance.md`, E1b). Multi-contour calls are 69K, 1.1 s
+/// summed. Below z14 the cell runs DP first, so any skip there needs
+/// post-simplification validation of changed chords, containment and
+/// traversal, which is the same work. Reopen only on a priced mechanism
+/// for that validation.
 #[hotpath::measure]
 pub(crate) fn normalize_into<Sp: SpaceTag>(
     scratch: &mut IntEmitScratch,
@@ -99,7 +119,7 @@ pub(crate) fn normalize_into<Sp: SpaceTag>(
         }
         *out = retag_empty(raw);
         if let Some(clean) =
-            Polygon::clean_draft(shape, scratch.overlay.contour_pool(), |role, ring| {
+            Polygon::clean_perfect_singleton(shape, scratch.overlay.contour_pool(), |role, ring| {
                 clean_ring(role, ring, min_area)
             })
         {
@@ -357,6 +377,67 @@ mod tests {
         for shape in &shapes {
             assert_winding(&fixture(GRID.space(), shape.clone()).expect("normalized polygon"));
         }
+    }
+
+    /// The normal-form certificate promises that normalizing the shape again
+    /// returns the same ring from the same start. Check that on seeded
+    /// single contours, and that only the perfect, correctly wound route
+    /// mints it: reversed and rebuilt outputs stay uncertified.
+    #[test]
+    fn normal_form_certificate_is_an_exact_fixed_point() {
+        use super::super::polygon::into_fragments;
+        fn certified(out: Vec<Polygon<Base, Normalized>>) -> Vec<(bool, Vec<Contour>)> {
+            into_fragments(out)
+                .into_iter()
+                .map(|p| (p.is_normal_form(), p.into_storage()))
+                .collect()
+        }
+        type Base = super::super::frame::Base<0>;
+        let mut scratch = IntEmitScratch::new();
+        let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = |upper: u64| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            i32::try_from((state >> 33) % upper).expect("small")
+        };
+        let mut minted = 0;
+        for _ in 0..4_000 {
+            let n = 3 + usize::try_from(next(10)).expect("small");
+            let ring: Vec<IntPoint> = (0..n).map(|_| p(next(48), next(48))).collect();
+            let mut out = Vec::new();
+            let draft = fixture(GRID.space(), vec![ring]).expect("ring");
+            normalize_into(&mut scratch, draft, Area::ZERO, &mut out);
+            for (normal_form, rings) in certified(out) {
+                if !normal_form {
+                    continue;
+                }
+                minted += 1;
+                let mut again = Vec::new();
+                let draft = fixture(GRID.space(), rings.clone()).expect("ring");
+                normalize_into(&mut scratch, draft, Area::ZERO, &mut again);
+                assert_eq!(certified(again), vec![(true, rings)]);
+            }
+        }
+        assert!(minted > 100, "seeded rings exercise the certificate");
+
+        let mut out = Vec::new();
+        let ccw = fixture(GRID.space(), square_shape(0, 10)).expect("square");
+        normalize_into(&mut scratch, ccw, Area::ZERO, &mut out);
+        assert!(matches!(certified(out).as_slice(), [(true, _)]));
+        let mut out = Vec::new();
+        let mut cw = square_shape(0, 10);
+        cw[0].reverse();
+        let cw = fixture(GRID.space(), cw).expect("square");
+        normalize_into(&mut scratch, cw, Area::ZERO, &mut out);
+        assert!(matches!(certified(out).as_slice(), [(false, _)]));
+        let mut out = Vec::new();
+        let bowtie = vec![vec![p(0, 0), p(20, 20), p(0, 20), p(20, 0)]];
+        let bowtie = fixture(GRID.space(), bowtie).expect("bowtie");
+        normalize_into(&mut scratch, bowtie, Area::ZERO, &mut out);
+        let out = certified(out);
+        assert_eq!(out.len(), 2);
+        assert!(out.iter().all(|(normal_form, _)| !normal_form));
     }
 
     #[test]
