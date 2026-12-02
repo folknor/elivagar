@@ -979,6 +979,24 @@ impl SplitSolver {
         any_intersection
     }
 
+    // Serial over groups on purpose. Upstream's `parallel_split` (bin_split per
+    // group on Rayon, marks concatenated in group order, round flags ORed) would
+    // be byte-identical here, since apply() sorts and dedups the marks, and a
+    // fuller rewrite (parallel pair discovery, sorts and reconstruction within
+    // each snap pass) was proposed too. Both were refused on measurement
+    // (2026-12): the only large single arrangement is the low-zoom ocean union,
+    // whose whole overlay (sort, split, fill, extract) took 68 ms of a 7.1 s
+    // denmark tilegen with the artifact (the artifact does not shrink the
+    // union) and 1.16 s of a 237 s world ocean-build; root renormalization of
+    // the union output is of the same order. Relation arrangements already run
+    // on parallel workers that keep the pool saturated. Group parallelism also
+    // helps only when the time is in bin_split across many groups, not in one
+    // dominant group, a list or tree scan, or fill and extraction. Reopen when
+    // one split pass is a material share of a supported workload's critical
+    // path with workers idle during it. Any owner-per-pair scheme must keep
+    // every candidate the column scan finds: the 9.0.0 port removed a
+    // fragment-rect filter because it lost crossings reported in a neighbour
+    // column.
     #[inline]
     fn process(
         &mut self,

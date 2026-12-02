@@ -199,6 +199,10 @@ impl<const G: u8> OceanSource<G> {
 /// overlay in their stored order and winding. Building it through a polygon
 /// builder would orient every piece after the first as a hole, and NonZero
 /// Simplify would subtract it.
+///
+/// The overlay runs serially on the calling thread while the pool waits.
+/// Parallelizing the splitter inside it was refused on measurement; the
+/// reasoning and reopen condition sit on `SplitSolver::process`.
 fn union_pieces<const G: u8>(pieces: Vec<OceanSource<G>>) -> Vec<OceanSource<G>> {
     if pieces.len() <= 1 {
         return pieces;

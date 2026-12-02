@@ -240,28 +240,6 @@ cells `255fef9d` and `4fd11af1` were not examined. Until it runs, the world
 artifact build has no per-function profile, and descent and rect-clip cost
 on it is unpriced.
 
-## PERF-027 - One large arrangement runs on one core
-
-Engine rewrite. Reported by the overlay hunter.
-
-`union_pieces` (`ocean/emit.rs`) submits one contour soup to one normalizer,
-and the large splitter builds spatial fragment groups but `process`
-(`overlay/port/split.rs`) handles every group sequentially into one marks
-vector. Keep the global snap-pass sequence and parallelize inside it:
-candidate pairs in parallel, crossings with the current arithmetic,
-orientation and snap state, deterministic merge-sort-dedup of marks, apply
-splits, advance snap state as today; parallel large sorts and segment
-reconstruction with prefix counts and disjoint output ranges. Upstream
-i_overlay has a `parallel_split` showing parallel discovery plus deterministic
-reduction. Later, replace column-replicated fragments (long segments copied
-into many columns, pairs reaching the solver through several groups) with an
-adaptive index with explicit pair ownership. Risks: a dense group straggles;
-per-task marks raise peak memory; fill and extraction stay serial. Unioning
-batches and then unioning results is a different algorithm (intermediate
-snapping changes later intersections), so not equivalent. Benefit is limited
-to large arrangements actually executed (ocean-build, artifact-absent runs,
-large relations).
-
 ## PERF-028 - Large polygons stay one serial unit of work
 
 Scheduling rewrite with payoff in long tails. Reported by the pyramid and
@@ -444,8 +422,10 @@ bounded spatial groups with deterministic boundary reconciliation for full
 computation. The overlay hunter: a specialized mosaic assembler that keeps
 piece identity and source-border relations, normalizes local defects, splits
 differently segmented shared borders into common intervals, cancels interior
-intervals and stitches the surviving boundary in parallel, judged against the
-parallel general engine (PERF-027). Both note that `SplitSolver::split_segments`
+intervals and stitches the surviving boundary in parallel. A parallel general
+splitter was refused on measurement (reasoning at `SplitSolver::process`): the
+whole union is 68 ms of a 7.1 s denmark run and 1.16 s of a 237 s world
+ocean-build, which bounds this item's payoff too. Both note that `SplitSolver::split_segments`
 already sorts and merges coincident (including opposite) segments, so a
 cancellation table feeding the same global machinery would duplicate work; the
 redesign must avoid global arrangement, reuse topology across queries, or
