@@ -719,6 +719,7 @@ impl PbfInput {
             diagnostics: Diagnostics::discard(),
             process: Arc::new(NoProcessActions),
             resources: Arc::new(MachineProbe),
+            // pbfhogg still advises sequential readahead on buffered opens.
             page_cache: PageCachePolicy::Keep,
             executor: Executor::Ambient,
             invocation: Invocation::new(),

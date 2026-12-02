@@ -54,17 +54,18 @@ path stays on pbfhogg's ordered reader for the sorted node store; raw input
 now reads through elivagar's own ordered block source and builds the store
 on a worker pool. Either correct both or retire the sections.
 
-## docs/guide/install.md claims madvise and fadvise I/O hints the code no longer has
+## The planet roadmap says the runtime relation prepass is skipped on injected input
 
-Filed by the spar accountant from the partition-merge scout's report. The
-platform paragraph of `docs/guide/install.md` says "The pipeline uses
-`madvise` and `fadvise` I/O hints". No such call exists in `crates/lib/src`:
-the hints added in February 2026 (sequential on sort chunk readers,
-DONTNEED on written and exhausted chunks) were all reverted after a 3.5x
-regression bisected to MADV_HUGEPAGE on the node index, and the
-partition-merge landing of 2026-12-02 tried a whole-extent WILLNEED on
-merge reads and did not keep it. The guide sentence should drop the hints
-claim, keeping positional reads and the 4K-aligned layout.
+Filed by the spar accountant from the relation-prepass scout's report.
+`notes/planet-30gb-roadmap.md` says the relation-plan prepass "runs only
+on non-enriched input" (H2) and reads `relation_plan_needed_ways=0` as
+the runtime prepass never running (planet run record, resolved item 1).
+The prepass thread runs on every input: under injected membership it
+skips only member collection and still reads every relation blob to fold
+boundary metadata, which on planet gates the way phase by about 29 s.
+`crates/datasets/src/pbf.rs` made the same claim and has been corrected;
+the roadmap has not. Correct the three passages or mark them as
+describing membership only.
 
 ## AGENTS.md says the bench store is not in git, but results.db is tracked
 

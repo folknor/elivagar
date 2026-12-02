@@ -107,9 +107,11 @@ Treat it as experimental and validate against your renderer before serving it.
 
 ## Platform
 
-Developed on Linux, untested elsewhere. The pipeline uses `madvise` and
-`fadvise` I/O hints, positional reads, and a 4K-aligned output layout intended
-for `O_DIRECT` serving.
+Developed on Linux, untested elsewhere. The way index uses `madvise` to warm
+its memory maps, and pbfhogg uses `posix_fadvise` for sequential readahead on
+buffered PBF reads. The ocean shapefile scan uses positional reads. The
+PMTiles tile data section starts at a 4K-aligned offset for `O_DIRECT`
+serving.
 
 ## Requirements
 

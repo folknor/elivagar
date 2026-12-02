@@ -1374,6 +1374,8 @@ impl Drop for ChunkReader {
     }
 }
 
+// Merge reads rely on kernel readahead. Whole-extent WILLNEED was tried
+// and dropped, as described in reference/performance.md.
 fn bounded_input(
     path: &Path,
     compression: ChunkCompression,

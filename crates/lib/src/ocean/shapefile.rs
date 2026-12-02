@@ -143,6 +143,7 @@ impl OpenedPair {
 
 /// Stream a `.shp` through its descriptor: the whole-file digest, the byte
 /// length read up to EOF, and one digest per block (the last may be short).
+/// The scan uses positional reads with the kernel's default readahead.
 fn scan(file: &std::fs::File) -> std::io::Result<(Xxh128, usize, Vec<u128>)> {
     let mut whole = xxhash_rust::xxh3::Xxh3::new();
     let mut blocks = Vec::new();
