@@ -5356,7 +5356,7 @@
   </g>
   <g id="streets_polygons_labels">
     <circle id="streets_polygons_labels-f0-p0" cx="2477" cy="1370" r="4" fill="#333333"/>
-    <circle id="streets_polygons_labels-f1-p0" cx="709" cy="850" r="4" fill="#333333"/>
+    <circle id="streets_polygons_labels-f1-p0" cx="710" cy="850" r="4" fill="#333333"/>
   </g>
   <g id="street_labels">
     <path id="street_labels-f0" d="M2389 104 L2422 -88 L2429 -128M1891 3278 L1892 3255 L1894 3234 L1899 3209 L1897 3197 L2348 557M2348 557 L2345 511 L2341 482 L2337 461 L2339 417 L2370 216 L2384 136 L2389 104" fill="none" stroke="#888888" stroke-width="1"/>
@@ -5489,79 +5489,79 @@
     <path id="street_labels-f127" d="M3516 236 L3476 228 L3472 222 L3474 134 L3464 108 L3302 98" fill="none" stroke="#888888" stroke-width="1"/>
   </g>
   <g id="water_polygons_labels">
-    <circle id="water_polygons_labels-f0-p0" cx="310" cy="3935" r="4" fill="#4a80a0"/>
+    <circle id="water_polygons_labels-f0-p0" cx="309" cy="3935" r="4" fill="#4a80a0"/>
   </g>
   <g id="pois">
     <circle id="pois-f0-p0" cx="2198" cy="643" r="4" fill="#666666"/>
     <circle id="pois-f1-p0" cx="998" cy="4064" r="4" fill="#666666"/>
-    <circle id="pois-f2-p0" cx="1352" cy="3763" r="4" fill="#666666"/>
-    <circle id="pois-f3-p0" cx="1569" cy="3655" r="4" fill="#666666"/>
+    <circle id="pois-f2-p0" cx="1353" cy="3763" r="4" fill="#666666"/>
+    <circle id="pois-f3-p0" cx="1569" cy="3656" r="4" fill="#666666"/>
     <circle id="pois-f4-p0" cx="1954" cy="3291" r="4" fill="#666666"/>
-    <circle id="pois-f5-p0" cx="3377" cy="3078" r="4" fill="#666666"/>
+    <circle id="pois-f5-p0" cx="3378" cy="3078" r="4" fill="#666666"/>
     <circle id="pois-f6-p0" cx="4032" cy="1" r="4" fill="#666666"/>
     <circle id="pois-f7-p0" cx="3429" cy="2703" r="4" fill="#666666"/>
     <circle id="pois-f8-p0" cx="987" cy="3305" r="4" fill="#666666"/>
     <circle id="pois-f9-p0" cx="1099" cy="3174" r="4" fill="#666666"/>
-    <circle id="pois-f10-p0" cx="434" cy="3557" r="4" fill="#666666"/>
-    <circle id="pois-f11-p0" cx="1280" cy="4011" r="4" fill="#666666"/>
-    <circle id="pois-f12-p0" cx="3358" cy="2859" r="4" fill="#666666"/>
-    <circle id="pois-f13-p0" cx="3288" cy="3599" r="4" fill="#666666"/>
-    <circle id="pois-f14-p0" cx="3200" cy="3190" r="4" fill="#666666"/>
+    <circle id="pois-f10-p0" cx="434" cy="3556" r="4" fill="#666666"/>
+    <circle id="pois-f11-p0" cx="1280" cy="4012" r="4" fill="#666666"/>
+    <circle id="pois-f12-p0" cx="3358" cy="2860" r="4" fill="#666666"/>
+    <circle id="pois-f13-p0" cx="3286" cy="3622" r="4" fill="#666666"/>
+    <circle id="pois-f14-p0" cx="3198" cy="3205" r="4" fill="#666666"/>
     <circle id="pois-f15-p0" cx="3163" cy="3654" r="4" fill="#666666"/>
     <circle id="pois-f16-p0" cx="1436" cy="2682" r="4" fill="#666666"/>
-    <circle id="pois-f17-p0" cx="1664" cy="2555" r="4" fill="#666666"/>
+    <circle id="pois-f17-p0" cx="1663" cy="2555" r="4" fill="#666666"/>
     <circle id="pois-f18-p0" cx="906" cy="3662" r="4" fill="#666666"/>
     <circle id="pois-f19-p0" cx="141" cy="1767" r="4" fill="#666666"/>
     <circle id="pois-f20-p0" cx="325" cy="1253" r="4" fill="#666666"/>
     <circle id="pois-f21-p0" cx="1833" cy="3359" r="4" fill="#666666"/>
     <circle id="pois-f22-p0" cx="553" cy="3618" r="4" fill="#666666"/>
-    <circle id="pois-f23-p0" cx="704" cy="907" r="4" fill="#666666"/>
+    <circle id="pois-f23-p0" cx="704" cy="908" r="4" fill="#666666"/>
     <circle id="pois-f24-p0" cx="3288" cy="2229" r="4" fill="#666666"/>
-    <circle id="pois-f25-p0" cx="777" cy="885" r="4" fill="#666666"/>
+    <circle id="pois-f25-p0" cx="777" cy="859" r="4" fill="#666666"/>
     <circle id="pois-f26-p0" cx="1299" cy="1880" r="4" fill="#666666"/>
     <circle id="pois-f27-p0" cx="1344" cy="993" r="4" fill="#666666"/>
     <circle id="pois-f28-p0" cx="1290" cy="734" r="4" fill="#666666"/>
     <circle id="pois-f29-p0" cx="731" cy="624" r="4" fill="#666666"/>
     <circle id="pois-f30-p0" cx="987" cy="585" r="4" fill="#666666"/>
-    <circle id="pois-f31-p0" cx="1172" cy="1032" r="4" fill="#666666"/>
-    <circle id="pois-f32-p0" cx="1173" cy="956" r="4" fill="#666666"/>
+    <circle id="pois-f31-p0" cx="1172" cy="1053" r="4" fill="#666666"/>
+    <circle id="pois-f32-p0" cx="1174" cy="932" r="4" fill="#666666"/>
     <circle id="pois-f33-p0" cx="1174" cy="876" r="4" fill="#666666"/>
-    <circle id="pois-f34-p0" cx="1175" cy="740" r="4" fill="#666666"/>
+    <circle id="pois-f34-p0" cx="1174" cy="834" r="4" fill="#666666"/>
     <circle id="pois-f35-p0" cx="797" cy="965" r="4" fill="#666666"/>
     <circle id="pois-f36-p0" cx="799" cy="816" r="4" fill="#666666"/>
     <circle id="pois-f37-p0" cx="866" cy="631" r="4" fill="#666666"/>
-    <circle id="pois-f38-p0" cx="1292" cy="645" r="4" fill="#666666"/>
+    <circle id="pois-f38-p0" cx="1292" cy="644" r="4" fill="#666666"/>
     <circle id="pois-f39-p0" cx="498" cy="566" r="4" fill="#666666"/>
     <circle id="pois-f40-p0" cx="1087" cy="1285" r="4" fill="#666666"/>
-    <circle id="pois-f41-p0" cx="418" cy="1341" r="4" fill="#666666"/>
+    <circle id="pois-f41-p0" cx="417" cy="1341" r="4" fill="#666666"/>
     <circle id="pois-f42-p0" cx="1120" cy="1289" r="4" fill="#666666"/>
     <circle id="pois-f43-p0" cx="1128" cy="3573" r="4" fill="#666666"/>
     <circle id="pois-f44-p0" cx="177" cy="3528" r="4" fill="#666666"/>
-    <circle id="pois-f45-p0" cx="3963" cy="3213" r="4" fill="#666666"/>
+    <circle id="pois-f45-p0" cx="3960" cy="3204" r="4" fill="#666666"/>
     <circle id="pois-f46-p0" cx="4010" cy="3232" r="4" fill="#666666"/>
-    <circle id="pois-f47-p0" cx="2224" cy="280" r="4" fill="#666666"/>
-    <circle id="pois-f48-p0" cx="2401" cy="116" r="4" fill="#666666"/>
-    <circle id="pois-f49-p0" cx="1704" cy="1767" r="4" fill="#666666"/>
-    <circle id="pois-f50-p0" cx="906" cy="454" r="4" fill="#666666"/>
+    <circle id="pois-f47-p0" cx="2225" cy="280" r="4" fill="#666666"/>
+    <circle id="pois-f48-p0" cx="2396" cy="146" r="4" fill="#666666"/>
+    <circle id="pois-f49-p0" cx="1703" cy="1767" r="4" fill="#666666"/>
+    <circle id="pois-f50-p0" cx="905" cy="453" r="4" fill="#666666"/>
     <circle id="pois-f51-p0" cx="3241" cy="3980" r="4" fill="#666666"/>
     <circle id="pois-f52-p0" cx="3340" cy="3924" r="4" fill="#666666"/>
-    <circle id="pois-f53-p0" cx="2102" cy="3203" r="4" fill="#666666"/>
-    <circle id="pois-f54-p0" cx="1627" cy="615" r="4" fill="#666666"/>
-    <circle id="pois-f55-p0" cx="376" cy="1424" r="4" fill="#666666"/>
+    <circle id="pois-f53-p0" cx="2130" cy="3185" r="4" fill="#666666"/>
+    <circle id="pois-f54-p0" cx="1628" cy="615" r="4" fill="#666666"/>
+    <circle id="pois-f55-p0" cx="377" cy="1429" r="4" fill="#666666"/>
     <circle id="pois-f56-p0" cx="422" cy="1440" r="4" fill="#666666"/>
-    <circle id="pois-f57-p0" cx="1143" cy="2895" r="4" fill="#666666"/>
+    <circle id="pois-f57-p0" cx="1142" cy="2895" r="4" fill="#666666"/>
     <circle id="pois-f58-p0" cx="3291" cy="4040" r="4" fill="#666666"/>
-    <circle id="pois-f59-p0" cx="512" cy="3452" r="4" fill="#666666"/>
+    <circle id="pois-f59-p0" cx="511" cy="3451" r="4" fill="#666666"/>
     <circle id="pois-f60-p0" cx="686" cy="3111" r="4" fill="#666666"/>
     <circle id="pois-f61-p0" cx="1793" cy="3610" r="4" fill="#666666"/>
-    <circle id="pois-f62-p0" cx="751" cy="1310" r="4" fill="#666666"/>
+    <circle id="pois-f62-p0" cx="751" cy="1311" r="4" fill="#666666"/>
     <circle id="pois-f63-p0" cx="1197" cy="2270" r="4" fill="#666666"/>
     <circle id="pois-f64-p0" cx="1106" cy="2381" r="4" fill="#666666"/>
     <circle id="pois-f65-p0" cx="3541" cy="2223" r="4" fill="#666666"/>
     <circle id="pois-f66-p0" cx="3379" cy="3104" r="4" fill="#666666"/>
     <circle id="pois-f67-p0" cx="421" cy="3791" r="4" fill="#666666"/>
     <circle id="pois-f68-p0" cx="1283" cy="376" r="4" fill="#666666"/>
-    <circle id="pois-f69-p0" cx="1407" cy="379" r="4" fill="#666666"/>
+    <circle id="pois-f69-p0" cx="1406" cy="379" r="4" fill="#666666"/>
     <circle id="pois-f70-p0" cx="4013" cy="894" r="4" fill="#666666"/>
     <circle id="pois-f71-p0" cx="3950" cy="1566" r="4" fill="#666666"/>
     <circle id="pois-f72-p0" cx="2749" cy="1246" r="4" fill="#666666"/>
@@ -5574,14 +5574,14 @@
     <circle id="pois-f79-p0" cx="3371" cy="2911" r="4" fill="#666666"/>
     <circle id="pois-f80-p0" cx="905" cy="335" r="4" fill="#666666"/>
     <circle id="pois-f81-p0" cx="1040" cy="284" r="4" fill="#666666"/>
-    <circle id="pois-f82-p0" cx="338" cy="2910" r="4" fill="#666666"/>
+    <circle id="pois-f82-p0" cx="338" cy="2911" r="4" fill="#666666"/>
     <circle id="pois-f83-p0" cx="2026" cy="621" r="4" fill="#666666"/>
     <circle id="pois-f84-p0" cx="2473" cy="711" r="4" fill="#666666"/>
     <circle id="pois-f85-p0" cx="1115" cy="2578" r="4" fill="#666666"/>
-    <circle id="pois-f86-p0" cx="1535" cy="3053" r="4" fill="#666666"/>
+    <circle id="pois-f86-p0" cx="1592" cy="2782" r="4" fill="#666666"/>
     <circle id="pois-f87-p0" cx="2425" cy="1051" r="4" fill="#666666"/>
     <circle id="pois-f88-p0" cx="2526" cy="479" r="4" fill="#666666"/>
-    <circle id="pois-f89-p0" cx="599" cy="1701" r="4" fill="#666666"/>
+    <circle id="pois-f89-p0" cx="600" cy="1701" r="4" fill="#666666"/>
     <circle id="pois-f90-p0" cx="4086" cy="82" r="4" fill="#666666"/>
     <circle id="pois-f91-p0" cx="2808" cy="1809" r="4" fill="#666666"/>
     <circle id="pois-f92-p0" cx="1014" cy="4076" r="4" fill="#666666"/>

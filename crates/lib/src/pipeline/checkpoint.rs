@@ -108,7 +108,7 @@ const FILL_SPANS_FILE: &str = "ocean_fill_spans.bin";
 /// (`ocean_fill_spans.bin`), which the completion record names by span count
 /// and digest. Older ocean chunks hold the fills as records and have no
 /// span file.
-pub(super) const CHECKPOINT_VERSION: u32 = 23;
+pub(super) const CHECKPOINT_VERSION: u32 = 24;
 
 /// What produced the PBF chunks, and what phase12 derived from the input.
 ///

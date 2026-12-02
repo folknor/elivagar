@@ -9,7 +9,7 @@ use crate::geometry::poly::frame::cell::RingCapError;
 use crate::geometry::tile_geom::GeomView;
 use crate::geometry::{
     self,
-    multipolygon::{self, MemberRole, MemberWay, RelationPolygon},
+    multipolygon::{self, LabelPolygon, MemberRole, MemberWay},
 };
 use crate::shortbread::{self, Hits, Tags};
 use crate::sort::{self, FeatureOrder, SortWriter};
@@ -564,9 +564,9 @@ pub(super) fn process_prepared_relation_into(
         return Ok(());
     }
     // Dequantized once, and only if an area rule or a label needs it.
-    let label_polygons = std::cell::OnceCell::<Vec<RelationPolygon>>::new();
+    let label_polygons = std::cell::OnceCell::<Vec<LabelPolygon>>::new();
     let dequantized =
-        || label_polygons.get_or_init(|| components.iter().map(RelationPolygon::from).collect());
+        || label_polygons.get_or_init(|| components.iter().map(LabelPolygon::from).collect());
     let matches = rel.matches.finish(|| {
         dequantized()
             .iter()
@@ -588,7 +588,7 @@ pub(super) fn process_prepared_relation_into(
     };
     for m in &matches {
         if let Some(strategy) = m.layer.polygon_point_strategy() {
-            if let Some(label_point) = multipolygon::relation_label_point(dequantized(), strategy) {
+            if let Some(label_point) = multipolygon::label_point(dequantized(), strategy) {
                 emit_match(
                     rel.osm_id,
                     FeatureGeometry::AreaLabel {

@@ -85,13 +85,19 @@ fn fill_quantized_ocean_ring(points: &[Point], scale: i64, ring: &mut Contour) -
     ring_is_valid(ring)
 }
 
+/// The grid's one rounding rule, in grid units: nearest, ties away from zero.
+#[allow(clippy::cast_precision_loss)] // The scale is a power of two at most 2^26.
+fn round_to_grid(v: f64, scale: i64) -> f64 {
+    (v * scale as f64).round()
+}
+
 /// Every caller has passed the polygon through `check_representable`, so the
 /// rounded value is finite and inside the overlay interval; the debug
 /// assertion restates that before the saturating float cast.
 fn quantize_coord(v: f64, scale: i64) -> i32 {
     debug_assert!(coord_is_representable(v, scale));
     #[allow(clippy::cast_possible_truncation)]
-    let rounded = (v * scale as f64).round() as i64;
+    let rounded = round_to_grid(v, scale) as i64;
     i32::try_from(rounded).expect("a representability-checked base coordinate fits i32")
 }
 
@@ -206,6 +212,18 @@ impl<const G: u8> Grid<G> {
     }
 
     /// Quantize one point, refusing it if it falls outside the overlay interval.
+    /// Snap a normalized point onto the grid without leaving f64: the point
+    /// `quantize_point` would encode, dequantized, wherever that succeeds,
+    /// and never refused. Exact, because the scale is a power of two.
+    #[allow(clippy::cast_precision_loss)] // The scale is a power of two at most 2^26.
+    pub(crate) fn snap_point(self, point: Point) -> Point {
+        let scale = Self::SCALE as f64;
+        Point::new(
+            round_to_grid(point.x, Self::SCALE) / scale,
+            round_to_grid(point.y, Self::SCALE) / scale,
+        )
+    }
+
     pub(crate) fn quantize_point(self, point: Point) -> Result<IntPoint, Unrepresentable> {
         let scale = Self::SCALE;
         if !coord_is_representable(point.x, scale) || !coord_is_representable(point.y, scale) {

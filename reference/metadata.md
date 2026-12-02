@@ -256,6 +256,18 @@ polygons without holes and otherwise uses point-on-surface. Other polygon
 point layers keep point-on-surface placement. Area centroids can lie outside
 a polygon or inside a hole.
 
+Every label point is computed on base-grid geometry, never on the f64
+source: a closed way's ring is snapped vertex by vertex to the z14 base grid
+(the grid's own rounding, without its range check, after the seam lift), and
+a relation's assembled components are already on it. A label point is
+therefore a function of the grid geometry and the layer's strategy, so a
+sub-unit change in projection that leaves the grid ring unchanged cannot
+move it. Point-on-surface is still discontinuous in that geometry: it keeps
+the first of several equally long scanline intervals, so moving one grid
+vertex can move a label by a fraction of the polygon's height. A way ring
+that collapses on the grid gets no label, as a collapsed relation component
+already does.
+
 A relation emits one aggregate label point per layer per eligible zoom in
 `water_polygons_labels`, `boundary_labels`, `addresses`,
 `streets_polygons_labels`, `public_transport`, and `pois`. Its water label

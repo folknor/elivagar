@@ -337,7 +337,9 @@ fn addresses_use_centroid_only_for_convex_polygons_without_holes() {
         let layer = decode_to_layer(&records[0].data);
         let points = decode_commands_to_abs_coords(&layer.features()[0].geometry);
         let expected = if use_surface {
-            geometry::surface::point_on_surface_with_holes(ring, &holes).expect("surface point")
+            let snapped = geometry::multipolygon::LabelPolygon::snapped(ring, &holes);
+            geometry::surface::point_on_surface_with_holes(&snapped.outer, &snapped.holes)
+                .expect("surface point")
         } else {
             Point::new(0.5, 0.5)
         };
@@ -361,6 +363,87 @@ fn addresses_use_centroid_only_for_convex_polygons_without_holes() {
                 .any(|hole| geometry::polygon::point_in_polygon(&point, hole))
         );
     }
+}
+
+/// One base-grid unit in normalized coordinates.
+const BASE_UNIT: f64 = 1.0 / (1_u64 << 26) as f64;
+
+fn unit_rect_ring(x0: f64, y0: f64, width_units: f64, height_units: f64) -> Vec<Point> {
+    let (x1, y1) = (x0 + width_units * BASE_UNIT, y0 + height_units * BASE_UNIT);
+    vec![
+        Point::new(x0, y0),
+        Point::new(x1, y0),
+        Point::new(x1, y1),
+        Point::new(x0, y1),
+        Point::new(x0, y0),
+    ]
+}
+
+fn emit_surface_label(ring: &[Point], z: u8) -> Vec<SortRecord> {
+    let m = test_layer_match(Layer::Pois, GeomExpect::PolygonPointOnSurface);
+    let mut records = Vec::new();
+    let mut scratch = PointEmitScratch::new();
+    emit_point_or_centroid(42, ring, None, &m, z, z, &mut records, &mut scratch);
+    records
+}
+
+#[test]
+fn surface_label_ignores_sub_unit_source_changes() {
+    // Every scanline of a grid rectangle ties, so the first wins. Leaning the
+    // right edge by a quarter unit makes the top scanline longest on the f64
+    // source, a jump of four sixths of the height, yet the ring snaps to the
+    // same grid rectangle.
+    let ring = unit_rect_ring(0.5, 0.25, 1000.0, 600.0);
+    let mut leaned = ring.clone();
+    leaned[2].x += BASE_UNIT / 4.0;
+    let raw_y = |r: &[Point]| {
+        geometry::surface::point_on_surface(r)
+            .expect("surface point")
+            .y
+    };
+    assert!(
+        (raw_y(&leaned) - raw_y(&ring)) > 300.0 * BASE_UNIT,
+        "the f64 scan must jump"
+    );
+
+    let records = emit_surface_label(&ring, 14);
+    assert_eq!(records.len(), 1);
+    let leaned_records = emit_surface_label(&leaned, 14);
+    assert_eq!(leaned_records.len(), 1);
+    assert_eq!(records[0].key, leaned_records[0].key);
+    assert_eq!(records[0].data, leaned_records[0].data);
+}
+
+#[test]
+fn surface_label_survives_zero_net_area_bow_tie() {
+    let (x, y, d) = (0.5, 0.25, 64.0 * BASE_UNIT);
+    let bow_tie = [
+        Point::new(x, y),
+        Point::new(x + d, y + d),
+        Point::new(x + d, y),
+        Point::new(x, y + d),
+        Point::new(x, y),
+    ];
+    assert_eq!(emit_surface_label(&bow_tie, 14).len(), 1);
+}
+
+#[test]
+fn surface_label_keeps_wide_lifted_rings_outside_the_overlay_interval() {
+    // The lift can carry a ring past the 16 worlds a base coordinate may
+    // span; the snapped label input never refuses, only the wrapped point
+    // is encoded.
+    let mut ring = unit_rect_ring(0.1, 0.25, 0.0, 600.0);
+    ring[1].x = 16.25;
+    ring[2].x = 16.25;
+    assert!(OSM_GRID.quantize_point(ring[1]).is_err());
+    assert_eq!(emit_surface_label(&ring, 0).len(), 1);
+}
+
+#[test]
+fn surface_label_drops_a_ring_that_collapses_on_the_grid() {
+    let ring = unit_rect_ring(0.5, 0.25 + BASE_UNIT / 8.0, 1000.0, 0.125);
+    assert!(geometry::surface::point_on_surface(&ring).is_some());
+    assert!(emit_surface_label(&ring, 14).is_empty());
 }
 
 #[test]

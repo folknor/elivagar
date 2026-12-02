@@ -927,26 +927,21 @@ fn emit_point_or_centroid(
     if coords.is_empty() {
         return 0;
     }
-    let use_surface = m.geom_expect != GeomExpect::Point
-        && match m.layer.polygon_point_strategy() {
-            Some(PolygonPointStrategy::CentroidIfConvex) => {
-                inners.is_some_and(|holes| !holes.is_empty())
-                    || !geometry::surface::is_convex(coords)
-            }
-            Some(PolygonPointStrategy::PointOnSurface) => true,
-            Some(PolygonPointStrategy::Centroid) => false,
-            None => m.geom_expect == GeomExpect::PolygonPointOnSurface,
-        };
     let pt = if m.geom_expect == GeomExpect::Point {
         coords.first().copied()
-    } else if use_surface {
-        if let Some(holes) = inners {
-            geometry::surface::point_on_surface_with_holes(coords, holes)
-        } else {
-            geometry::surface::point_on_surface(coords)
-        }
     } else {
-        geometry::surface::polygon_centroid(coords, inners.unwrap_or(&[]))
+        // The same placement relations use, on the ring snapped to the base
+        // grid (see `LabelPolygon`), so a sub-unit source change that leaves
+        // the grid ring intact cannot move the label.
+        let strategy = m.layer.polygon_point_strategy().unwrap_or(
+            if m.geom_expect == GeomExpect::PolygonPointOnSurface {
+                PolygonPointStrategy::PointOnSurface
+            } else {
+                PolygonPointStrategy::Centroid
+            },
+        );
+        let polygon = geometry::multipolygon::LabelPolygon::snapped(coords, inners.unwrap_or(&[]));
+        geometry::multipolygon::label_point(std::slice::from_ref(&polygon), strategy)
     };
     let Some(p) = pt else { return 0 };
     emit_projected_point(osm_id, p, m, z_lo, z_hi, records, scratch)

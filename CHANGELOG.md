@@ -25,6 +25,12 @@
   different `way_area` bits from one commit. `way_area` values move in
   their last digits, some `water_polygons` regroup, and a few POI label
   points move. Resume checkpoints from older builds are refused.
+- Closed-way label points are placed on the ring snapped to the z14 base
+  grid, as relation labels already were, so a sub-unit change in
+  projection no longer moves them. Most area labels in `pois`,
+  `addresses`, `public_transport`, `streets_polygons_labels` and
+  `water_polygons_labels` move by one unit; rings whose scanlines now tie
+  exactly move further. Resume checkpoints from older builds are refused.
 - `streets` and `street_polygons` order by Shortbread z-order (`layer`,
   bridge, tunnel, then class); features of different z-order no longer
   merge.

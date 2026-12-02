@@ -74,18 +74,19 @@ part of the same decision.
 
 # Emission and lines
 
-## Area POI label points jump on sub-unit coordinate changes
+## Point-on-surface breaks scanline ties toward the polygon's north edge
 
-Found 2026-12-01 while moving the projection table off the host libm: ULP
-shifts in 12524 of the table's 262145 entries left every tile's geometry
-unchanged on the integer grid yet moved 80 Denmark z14 `pois` by up to
-187 extent units (p50 11, e.g. `pois` 4099384272 at z14/8709/5150 moved
-83). The likely mechanism is `PolygonPointStrategy::CentroidIfConvex`:
-`geometry::surface::is_convex` tests f64 source coordinates, so a
-near-collinear vertex flips the ring between centroid and point-on-surface.
-Unconfirmed per feature. If so, the label point is discontinuous in its
-input, and any upstream float change shows up as POI jumps. A fix would
-decide convexity with a tolerance or on the quantized ring.
+`geometry::surface::point_on_surface` keeps the first of equally long
+scanline intervals with a strict `>`, scanning from the bbox minimum y
+(north in normalized Mercator). Label input now lies on the base grid, so
+grid rectangles, common for buildings, tie exactly on all five scanlines and
+their labels sit one sixth of the height below the north edge rather than at
+the middle. The landing that snapped way rings moved 3955 Denmark z14
+`pois` by 65 units or more; exact ties are the expected cause, not
+confirmed per feature. JTS `InteriorPointArea`
+(Planetiler's point-on-surface) scans near the bbox middle. A central tie
+preference would be an output change on placement quality alone; it needs an
+owner decision.
 
 ---
 

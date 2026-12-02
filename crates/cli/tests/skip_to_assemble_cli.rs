@@ -48,7 +48,7 @@ fn checkpoint_json(pbf_hash: &str) -> serde_json::Value {
         polygon_simplify_factor: elivagar::SimplifyFactor::default(),
     };
     serde_json::json!({
-        "version": 23,
+        "version": 24,
         "bounds": [0.0, 0.0, 1.0, 1.0],
         "chunks": 1,
         "input_xxh3_128": pbf_hash,
@@ -67,7 +67,7 @@ fn checkpoint_json(pbf_hash: &str) -> serde_json::Value {
 /// record is never read here: chunk-state validation refuses first.
 fn completion_json(chunks: usize) -> String {
     serde_json::json!({
-        "version": 23,
+        "version": 24,
         "chunks": chunks,
         "ocean": {"mode": "none"},
         "fill_spans": {"spans": 0, "xxh3_128": "00000000000000000000000000000000"},

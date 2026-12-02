@@ -95,6 +95,12 @@ pub(crate) fn polygon_area_centroid(
 /// Whether a polygon is convex and winds once. Accept either ring closure
 /// convention and ignore zero-length edges and collinear triples. Holes must
 /// be ruled out by the caller before using this for centroid placement.
+///
+/// The exact signs are not a stability hazard for labels: only `addresses`
+/// asks, and its rings arrive on the base grid (`LabelPolygon`), so a
+/// sub-unit source change that leaves the grid ring alone cannot flip the
+/// answer. `pois` label jumps once blamed on this test came from the
+/// point-on-surface scanline choice on f64 input instead.
 #[allow(clippy::float_cmp)] // Exact closure and turn signs; no tolerance-based geometry changes.
 pub(crate) fn is_convex(ring: &[Point]) -> bool {
     let ring = if ring.len() > 1

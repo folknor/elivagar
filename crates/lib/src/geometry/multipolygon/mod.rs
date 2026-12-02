@@ -40,7 +40,7 @@ use crate::geometry::poly::polygon::{Normalized, PinSet, Polygon};
 use crate::node_index::LatLonE7;
 use crate::tiling::MAX_ZOOM;
 
-pub(crate) use label::{RelationPolygon, relation_label_point};
+pub(crate) use label::{LabelPolygon, label_point};
 pub(crate) use lift::{lift_way, unroll_winding};
 
 pub(crate) const GRID: Grid<MAX_ZOOM> = Grid::new();

@@ -1,14 +1,36 @@
-use crate::geometry::{self, projection::Point};
+use crate::geometry::{self, OSM_GRID, projection::Point};
 use crate::shortbread::PolygonPointStrategy;
 
 use super::{Component, SCALE};
 
-pub(crate) struct RelationPolygon {
+/// One polygon of a label source, on the base grid. Relation components are
+/// dequantized from it; way rings are snapped onto it
+/// (`LabelPolygon::snapped`). Placing labels on the base grid rather than on
+/// the f64 source makes the label a function of the grid geometry: the
+/// surface scan keeps the first of several equally long scanline intervals,
+/// so on the f64 source a last-bit change in projection could hand the win
+/// to another scanline and move a label by a sixth of the polygon's height
+/// while every emitted vertex stayed put.
+pub(crate) struct LabelPolygon {
     pub(crate) outer: Vec<Point>,
     pub(crate) holes: Vec<Vec<Point>>,
 }
 
-impl From<&Component> for RelationPolygon {
+impl LabelPolygon {
+    /// Snap a lifted source polygon to the base grid in f64, with the grid's
+    /// own rounding. Unlike quantizing, snapping never refuses a coordinate
+    /// outside the overlay interval, so a wide lifted ring whose wrapped label
+    /// fits keeps its label.
+    pub(crate) fn snapped(outer: &[Point], holes: &[Vec<Point>]) -> Self {
+        let snap = |ring: &[Point]| ring.iter().map(|&p| OSM_GRID.snap_point(p)).collect();
+        Self {
+            outer: snap(outer),
+            holes: holes.iter().map(|hole| snap(hole)).collect(),
+        }
+    }
+}
+
+impl From<&Component> for LabelPolygon {
     fn from(component: &Component) -> Self {
         let dequantize = |ring: &crate::geometry::poly::Contour| {
             ring.iter()
@@ -22,10 +44,10 @@ impl From<&Component> for RelationPolygon {
     }
 }
 
-/// Place one label for an assembled relation, treating all polygon components
-/// as one source geometry.
-pub(crate) fn relation_label_point(
-    polygons: &[RelationPolygon],
+/// Place one label for a closed way or an assembled relation, treating all
+/// polygon components as one source geometry.
+pub(crate) fn label_point(
+    polygons: &[LabelPolygon],
     strategy: PolygonPointStrategy,
 ) -> Option<Point> {
     match strategy {
@@ -33,7 +55,7 @@ pub(crate) fn relation_label_point(
         PolygonPointStrategy::CentroidIfConvex => {
             // A single-shell relation is a Polygon in Planetiler too. Preserve
             // the convex shortcut for that case; multiple shells use a surface point.
-            if let [RelationPolygon { outer, holes }] = polygons
+            if let [LabelPolygon { outer, holes }] = polygons
                 && holes.is_empty()
                 && geometry::surface::is_convex(outer)
             {
@@ -46,13 +68,13 @@ pub(crate) fn relation_label_point(
     }
 }
 
-fn aggregate_centroid(polygons: &[RelationPolygon]) -> Option<Point> {
+fn aggregate_centroid(polygons: &[LabelPolygon]) -> Option<Point> {
     if let [polygon] = polygons {
         return geometry::surface::polygon_centroid(&polygon.outer, &polygon.holes);
     }
     let reference_x = polygons
         .iter()
-        .filter_map(|RelationPolygon { outer, holes }| {
+        .filter_map(|LabelPolygon { outer, holes }| {
             let (area, centroid) = geometry::surface::polygon_area_centroid(outer, holes)?;
             Some((area, centroid.x))
         })
@@ -62,7 +84,7 @@ fn aggregate_centroid(polygons: &[RelationPolygon]) -> Option<Point> {
     let mut weighted_x = 0.0;
     let mut weighted_y = 0.0;
 
-    for RelationPolygon { outer, holes } in polygons {
+    for LabelPolygon { outer, holes } in polygons {
         let Some((area, centroid)) = geometry::surface::polygon_area_centroid(outer, holes) else {
             continue;
         };
@@ -90,8 +112,15 @@ fn aggregate_centroid(polygons: &[RelationPolygon]) -> Option<Point> {
 /// (`polygon_area_centroid` refuses anything else), so a stable descending
 /// sort visits components in exactly that preference order and the first
 /// surface point found is the answer; smaller components are never scanned.
-fn aggregate_point_on_surface(polygons: &[RelationPolygon]) -> Option<Point> {
-    let mut by_area: Vec<(f64, &RelationPolygon)> = polygons
+///
+/// A single polygon is scanned directly: ranking has nothing to choose, and a
+/// self-crossing way ring with zero net area (a symmetric bow tie) still has
+/// scanline intervals to label.
+fn aggregate_point_on_surface(polygons: &[LabelPolygon]) -> Option<Point> {
+    if let [polygon] = polygons {
+        return geometry::surface::point_on_surface_with_holes(&polygon.outer, &polygon.holes);
+    }
+    let mut by_area: Vec<(f64, &LabelPolygon)> = polygons
         .iter()
         .filter_map(|polygon| Some((planar_area(&polygon.outer, &polygon.holes)?, polygon)))
         .collect();
