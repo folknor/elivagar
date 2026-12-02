@@ -114,7 +114,11 @@ ba65b91, so re-measure at HEAD. Now that raw node blocks run on a pool,
 the capacity it overlapped on extracts is no longer idle either (the
 module doc says the contention was never measured). First step: a `*_ns`
 busy counter for the prepass, then a profile deciding whether boundary
-metadata should come from the main pass or a projection.
+metadata should come from the main pass or a projection. That profile
+should also show whether `relation_tags` spills (relations over 16 tags
+heap-allocate, 1 KiB first, doubling after) are visible in the prepass;
+the bound at its doc says about 0.1 s per planet pass at a denmark-like
+spill fraction.
 
 ## `routed_kind` walks every relation block because elivagar is pinned to pbfhogg 0.6.0
 
@@ -374,15 +378,3 @@ tail survives there was not checked. First step: read the sidecar samples
 of a current world ocean-build for the same pattern at the phase end, and
 if present, time the ocean spill flush and sink writes with temporary
 timers.
-
----
-
-# Small local changes
-
-## PERF-044 - Relations with over 16 tags allocate a tag vector
-
-Local, unmeasured. The way path now reuses a block-scoped scratch like the
-node worker. `relation_tags` (`pipeline/relations.rs`) collects into a
-`SmallVec` with 16 inline slots, so only relations with more tags allocate,
-once in the prepass and again in `relation_job`. How often that happens
-is unmeasured; thread a reused buffer through only if a profile shows it.
