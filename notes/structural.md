@@ -54,19 +54,6 @@ path stays on pbfhogg's ordered reader for the sorted node store; raw input
 now reads through elivagar's own ordered block source and builds the store
 on a worker pool. Either correct both or retire the sections.
 
-## reference/performance.md does not describe the host most cells run on
-
-Filed by the spar accountant from the spill-lanes scout's report. The
-"Hosts" section lists plantasjen and dm6 only, yet the recent denmark
-cells, the planet sections and the spill-lanes and sort-seam sections are
-all measured on bygg. The one description of bygg, at the head of "Planet
-phase12 way-index faults", says "24 threads, 28 GB RAM", while the stored
-bygg cells of 2026-12-01 record `res_threads` 32 and the newer section
-headers say "bygg 32 threads". A reader comparing figures across sections
-cannot tell which host shape produced them. Add bygg to "Hosts" with its
-current shape, and date the older thread count where it is quoted rather
-than restating it as current.
-
 ## docs/guide/install.md claims madvise and fadvise I/O hints the code no longer has
 
 Filed by the spar accountant from the partition-merge scout's report. The

@@ -36,6 +36,13 @@ landing the post-change numbers are recorded here the same way.
 - 32 GB DDR4, everything on NVMe
 - Denmark: ~45s total (26s pbf, 8s ocean, 0.7s sort, 5s assemble)
 
+**bygg**
+- Source, data, scratch and target share one WD_BLACK SN850X 4 TB NVMe
+  (`brokkr.d/hosts/bygg.toml`).
+- The 2026-12-01 Denmark and planet cells (`064303a5`, `fea81ac9`)
+  record a 32-thread pipeline budget (`res_threads`). For the memory
+  available at measurement time, see the cell's `brokkr results` entry.
+
 ## Baselines (plantasjen, clean bench mode)
 
 | dataset | commit | run | wall | phase12 | ocean | sort | assemble | reader | peak RSS | output |
@@ -1319,7 +1326,9 @@ of its section prefix. The layout is documented in
 
 ## Planet phase12 way-index faults (2026-11-16, bygg, script bench)
 
-bygg: 24 threads, 28 GB RAM, one NVMe; kernel 7.2.14 (7.1.4 in August).
+The 2026-11-16 control `b23cccaf` records a 32-thread pipeline budget
+and kernel 7.2.14. The 2026-08-07 typed run `4994452d` records kernel
+7.1.4.
 Planet locations, `brokkr bench --iterations 1 tilegen --dataset planet
 --variant locations`, the bench store's first planet rows.
 
