@@ -1,6 +1,6 @@
 # Architecture
 
-Elivagar is a single-pass tile generator: it reads an OpenStreetMap PBF
+Elivagar is a tile generator that reads an OpenStreetMap PBF
 file, matches features against the Shortbread schema, sorts them by tile
 ID, and assembles MVT protobuf tiles into a PMTiles v3 archive. The entire
 pipeline runs in four sequential phases, designed so that memory usage stays
@@ -14,9 +14,9 @@ bounded regardless of input size.
                     ┌─────────────────────┤
                     ▼                     ▼
             ┌──────────────┐     ┌──────────────────┐
-            │  Node Index  │     │    Way Index      │
-            │  (mmap, flat │     │  (mmap, offsets + │
-            │   96 GB max) │     │   packed coords)  │
+            │  Node Store  │     │    Way Index      │
+            │  (raw input) │     │  (mmap, offsets + │
+            │              │     │ compressed ways)  │
             └──────┬───────┘     └────────┬──────────┘
                    │                      │
                    └──────────┬───────────┘
@@ -27,7 +27,7 @@ bounded regardless of input size.
               │  (tag match → project →       │
               │   simplify → clip → encode)   │
               │                               │
-              │  Rayon batches: ways + rels   │
+              │  Rayon: ways and relations    │
               └───────────────┬───────────────┘
                               │ sort records
                               ▼
@@ -80,51 +80,28 @@ Sutherland-Hodgman polygon clipping to tile boundaries, and MVT command
 encoding. The output is a stream of sort records written to chunk files
 on disk.
 
-### Single-pass PBF read
+### PBF read
 
-OSM PBF files contain three element types in a fixed order: nodes first,
-then ways, then relations. Elivagar reads the file exactly once. Nodes are
-stored in the node index as they arrive. When the first way element
-appears, the node index is finalized and converted to a read-only view.
-Ways reference nodes by ID to resolve their coordinates, and relations
-reference ways to assemble multipolygon geometry.
+The main pass reads nodes, ways and relations. For raw input, Elivagar's
+ordered block source feeds a node worker pool. Workers prepare node
+segments and an ordered assembler builds the node store, which is sealed
+before ways resolve node references. With LocationsOnWays, ways carry
+their coordinates and processing skips the node store. See the
+[input contract](../reference/cli.md) for node store selection.
 
-This single-pass design avoids re-reading the PBF (which can be 73 GB at
-planet scale), at the cost of requiring the node and way indices on disk
-during processing.
-
-### Node index
-
-The node index (`NodeIndex` / `NodeIndexReader`) is a flat memory-mapped
-file addressed directly by OSM node ID. Each entry is 8 bytes: 4 bytes
-latitude + 4 bytes longitude, both as E7 integers. The file grows in 1 GB
-increments via `mmap`.
-
-At planet scale, OSM has roughly 8.5 billion nodes with IDs up to about
-12 billion, so the index file reaches approximately 96 GB. This exceeds
-typical server RAM, making it the single largest I/O bottleneck. The kernel
-page cache handles the working set transparently -- geographic locality in
-the PBF means that ways within a blob tend to reference nearby nodes, giving
-decent cache hit rates even when the index is larger than RAM.
-
-A two-level index (blocks of 4096 nodes) was considered and rejected: with
-12 billion possible IDs distributed fairly continuously, a block index
-would be nearly the same size as the flat index while adding indirection
-overhead.
-
-Stored coordinates are XORed with a mask (`0x55555555`) so that the
-all-zeros pattern on disk means "no node here" rather than representing
-latitude 0, longitude 0.
+A separate relation prepass supplies boundary metadata before way
+processing. If membership is injected, ways use their per-block
+membership bitmap. Otherwise the same prepass also collects member way
+IDs.
 
 ### Way index
 
-The way index (`WayIndex`) stores resolved way geometries for relation
-processing. It consists of two files: an offset index (keyed by way ID,
-12 bytes per entry: 8-byte data offset + 4-byte coordinate count) and a
-packed coordinate data file (sequential pairs of E7 lat/lon). During the
-way phase, coordinates are appended to the data file via buffered writes.
-Before relation processing begins, the data file is finalized and
-memory-mapped for random reads.
+The way index stores resolved member ways for the relation tail. Its data
+file stores zigzag varints for the endpoint node IDs, a coordinate count,
+the first E7 coordinate pair, and zigzag varints for subsequent coordinate
+deltas. Before the relation tail begins, the offset file is externally
+sorted by way ID. The reader memory-maps both files and binary-searches
+the offsets to locate way data.
 
 ### Tag matching
 
@@ -146,11 +123,10 @@ of millions at planet scale) and the most expensive to process, because
 each way requires resolving node coordinates, projecting to Mercator,
 simplifying at multiple zoom levels, and clipping to tile boundaries.
 
-The main PBF read thread collects ways into batches of 8192. Each batch is
-dispatched to rayon for parallel processing (`flush_raw_way_batch`). Within
-rayon, each way independently:
+A dispatcher admits whole way blocks to Rayon. Within a block task, way
+processing:
 
-1. Resolves node coordinates from the read-only `NodeIndexReader`
+1. Resolves coordinates from the node store or reads inline coordinates
 2. Matches tags against the Shortbread schema
 3. Projects coordinates from WGS84 E7 to Mercator [0,1] space
 4. For each zoom level (z14 down to z_min), runs Douglas-Peucker
@@ -160,9 +136,10 @@ rayon, each way independently:
 7. Encodes as MVT geometry commands
 8. Serializes the feature data into the wire format and emits sort records
 
-Relation batches (1024 elements) follow the same pattern: the main thread
-resolves way geometries from the way index, then dispatches to rayon for
-multipolygon assembly and per-zoom processing.
+After the way index is finalized, the relation tail streams jobs from
+buffered relation blocks or replays recorded relation frames if the buffer
+spilled. Rayon workers look up member geometry, assemble multipolygons,
+and emit features.
 
 ### Wire format
 
@@ -334,15 +311,6 @@ and benefit most from dedup.
 
 ## Key Design Decisions
 
-### Single-pass PBF read
-
-Reading the PBF file once is a hard constraint for performance. At
-planet scale, the PBF is 73 GB. A two-pass approach (first pass to build
-indices, second pass to process features) would double I/O time.
-Elivagar's single-pass design exploits the PBF's guaranteed element
-ordering: all nodes before all ways before all relations. The node index
-is built during the node section and sealed before way processing begins.
-
 ### External merge sort over in-memory sort
 
 Sorting happens after feature processing rather than during it. Each
@@ -356,13 +324,9 @@ RAM or a fundamentally different architecture.
 
 ### Memory-mapped node and way indices
 
-Using `mmap` for the node and way indices lets the operating system
-manage the working set. When the index fits in RAM (64 GB machine
-processing Denmark), pages stay resident and lookups are fast. When it
-exceeds RAM (96 GB index on a 32 GB machine), the kernel pages data in
-and out transparently. This scales from small extracts to planet without
-code changes, at the cost of I/O-dominated performance when RAM is
-insufficient.
+Memory mapping lets the operating system page index data in as needed.
+When the working set exceeds available RAM, random member lookups can
+require disk reads.
 
 The madvise hints (`MADV_RANDOM`, `MADV_HUGEPAGE`, `MADV_POPULATE_READ`)
 are conditional on system RAM: `MADV_RANDOM` activates when the index

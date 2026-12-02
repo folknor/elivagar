@@ -209,31 +209,6 @@ spills (`sort/write.rs`); radix sort for large spill batches.
 
 # The polygon engine
 
-## PERF-048 - Rectangle fallbacks rebuild subject segments for each cut
-
-Measured 2026-12-02 with temporary timers (hotpath `f05282ad`, denmark raw,
-default block, bygg): `intersect_rect_into` 6,340 calls, 2.20 thread-s,
-346 us each, half of all rect-clip time; 6,298 of those calls are pyramid
-wrapper fallbacks (`intersect_shapes_with_rect` refusals, 6,185 OSM and 113
-ocean), the rest direct callers. Each call clears the overlay and rebuilds
-the subject's segments. Unknown, and to be measured before any design: how
-often one parent shape is refused by several children (repeat uploads of
-one subject), weighted by subject vertices, and how the 346 us splits
-between upload, overlay and output cleanup. A reuse design must keep each
-cut's input segment order (the engine's tie rule depends on it) and give
-each rect its own mutable working state; sharing noding across cuts needs
-its own correctness argument.
-
-## PERF-049 - World ocean-build under hotpath is killed in assemble on bygg
-
-`brokkr bench --hotpath --iterations 1 ocean-build` (`4eaaa908`, 2026-12-02,
-bygg, 29 GB available) finished the ocean phase in 46.4 s and was killed by
-signal 9 after ASSEMBLE_START, so no hotpath report was written. Cause not
-confirmed (no kernel or cgroup evidence read); earlier failed ocean-build
-cells `255fef9d` and `4fd11af1` were not examined. Until it runs, the world
-artifact build has no per-function profile, and descent and rect-clip cost
-on it is unpriced.
-
 ## PERF-050 - Pyramid scratch pools keep every capacity they ever held
 
 Memory policy, partly measured. Found while moving ocean passes onto a job
@@ -310,15 +285,30 @@ descent's rect clip, a pre-cut source) changes output, since the pyramid's
 root choice depends on each piece's clipped extent; first step is a
 per-record timer to see whether one record is the stage's tail.
 
-## The low-pass job tree spends 374 ms emitting 124 band features
+## The low pass cuts its largest pieces' siblings serially on one worker
 
-Unattributed. Same timing as above.
+Partly attributed on world, unattributed on denmark.
 
-On denmark the low pass's job tree runs 374 ms wall to emit 124 features
-from 444 unioned shapes; the largest shape has 153,759 vertices and is the
-leading suspect for the tail, but the timer covers root normalization,
-clipping, simplification, emission and spill together. First step: count
-jobs per piece and time the largest piece's root preparation.
+Denmark (same timing as above): the low pass's job tree runs 374 ms wall to
+emit 124 features from 444 unioned shapes; the largest shape has 153,759
+vertices, but the timer covers root normalization, clipping,
+simplification, emission and spill together.
+
+World ocean-build (2026-12-02, 7d128f1, bygg, temporary timers logging
+every boolean rect fallback over 50 ms with its start time; 17.8 s wall):
+one 1,681,041-vertex low-pass piece is refused by the fast clip and cut
+through the overlay four times strictly back to back on one worker (427,
+402, 370, 369 ms, ~1.57 s), then an 838,744-vertex piece four times
+(~205 ms each). Nothing else in the low pass exceeds ~100 ms. Sibling cuts
+in `pyramid.rs` run inline on the worker holding the parent batch. Cutting
+the siblings of an oversized parent concurrently, each on private scratch
+with results carried forward in the existing traversal order, is
+byte-identical and would shorten the first chain to ~0.43 s if workers are
+free (ideal saving ~1.1 s, ~0.6 s for the second). Unknown: worker
+occupancy during those chains, whether the two chains depend on each other,
+and how much of either holds the pass end. Price on world wall and peak RSS
+(four concurrent million-vertex working sets); output gate is `regress
+--raw-exact` on computed and artifact-backed builds.
 
 ## Low and high ocean passes run one after the other
 

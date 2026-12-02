@@ -173,6 +173,31 @@ pub(super) fn intersect_rect<Sp: SpaceTag>(
     out.into_iter().map(Polygon::into_storage).collect()
 }
 
+/// Intersects one shape with one rect through the overlay, re-uploading the
+/// whole subject on every call.
+///
+/// Reusing a subject across the sibling cuts of one parent batch (pyramid
+/// fallbacks, where each child that refuses the same shape uploads it again)
+/// was priced and refused, 2026-12-02 at 7d128f1 with temporary timers.
+/// World ocean-build (17.8 s wall, 32 threads): 37,500 calls, 34.6 thread-s;
+/// subject upload 0.56 s, initial segment sort and merge 3.2 s, splitter
+/// 17.6 s, graph build and extraction 12.3 s, output cleanup 0.17 s. Repeat
+/// refusals of a parent already refused by a sibling are 31% of calls and 43%
+/// of uploaded vertices. Denmark with the artifact: about 3,500 calls, 50
+/// thread-ms in all. So keeping uploaded segments saves at most the upload
+/// share (~0.24 thread-s world); sharing the initial sort is byte-identical
+/// (sort keys and merged winding counts do not depend on the clip edges added
+/// later) but is worth a vertex-weighted ~1.4 thread-s. Reusing first-pass
+/// subject/subject split marks could also be byte-identical, but only if each
+/// cut reproduces the combined pair discovery, fragment grid and round flag;
+/// its payoff is unmeasured. Noding the subject once and the rect against it
+/// changes the engine's segment order and tie rule, an output change that
+/// belongs to exact clip state through descent. Reopen only on measured
+/// reusable work on a limiting resource: CPU in a saturated phase, or wall on
+/// a serial chain. The one serial chain seen (a world low-pass piece of 1.68M
+/// vertices cut four times back to back on one worker, ~1.57 s) is a
+/// scheduling question - cut the siblings on private scratch in parallel -
+/// not a reuse one.
 #[hotpath::measure]
 pub(crate) fn intersect_rect_into<Sp: SpaceTag>(
     scratch: &mut IntEmitScratch,

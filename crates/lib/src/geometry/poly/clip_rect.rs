@@ -40,8 +40,9 @@ use crate::geometry::polygon::{Area, Area2x};
 /// in peak live or retained bytes; pool lifetime changes raised RSS before),
 /// cached bounds (bounded by the same 2.25 s), and one shared cut for the
 /// ring-cap bisection (rare, and the engine's tie rule depends on segment
-/// order, so byte identity is unproven). The world ocean artifact build has
-/// no per-function profile and stays unpriced. Path-dependent four-pass
+/// order, so byte identity is unproven). Reusing a refused shape's overlay
+/// work across sibling cuts was priced and refused too (see
+/// `intersect_rect_into`). Path-dependent four-pass
 /// rounding is not to be frozen into a new shared representation: exact clip
 /// state through descent, rounding at emission, is the structural fix and an
 /// output change.

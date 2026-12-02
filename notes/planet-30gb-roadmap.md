@@ -64,7 +64,7 @@ single-threaded seconds at extract bbox. At world bounds it really is
 0 (planet measured `ocean_ms=0`), so the planet projection is unharmed,
 but "the artifact deletes the phase" is now true only at world bounds.
 And **`prepass_join` costs 6.55s at NA on bygg**, the H2 re-enrichment
-item's price on this host.
+baseline on this host. It includes any remaining wait for boundary metadata.
 
 Current frontier, post-planet: phase12 is still the biggest phase
 everywhere (61% of planet wall even after the way-budget landing), and
@@ -139,8 +139,11 @@ bounded, was 90 MB at NA); `missing_way_node_refs=0`,
 `missing_relation_way_refs=0`; `ring_cap_partitions=30` /
 `ring_cap_pieces=530` (OCEAN_POLICY_VERSION v4 partitioning at planet);
 `way_pins_marked=2,163,374,442` and `way_members_marked=37,214,953` from
-the injected prepass, with `relation_plan_needed_ways=0` confirming the
-runtime prepass never ran.
+the injected bitmaps. With injected membership, `relation_plan_needed_ways`
+stays at zero because the runtime prepass skips member collection. The
+prepass still scans relation blobs to gather boundary metadata. Later
+planet runs at and after f117beb waited about 29 s for that scan at the
+first way block (cells `fea81ac9` and `a5dd9362`).
 
 **H3's open dedup-cap pricing item now has its number**: the 1M cap
 skipped **51,182,158** inserts - i.e. all but 1M of the 52.2M unique
@@ -235,10 +238,10 @@ NA ways (1.1B vs 209M), unique tiles 3-4x NA at 60-70M.
    counts identical to the plain-altw file, `0 missing locations`. The
    90 GB input assumption above was a good guess. NOTE the older
    `planet-20260223-altw.osm.pbf` in pbfhogg/data carries NEITHER injected
-   feature - it is the plain arm, and pointing a run at it silently buys
-   back the runtime prepass. H2's NA re-enrichment reading is still
-   pending and no longer rides this decision; NA locations is confirmed
-   prepass-free by its header.
+   feature, so the runtime prepass also collects member way IDs on that
+   input. H2's NA re-enrichment reading is a separate measurement. Check
+   the NA input header to establish which membership and pin sources the
+   run uses.
 2. RESOLVED 2026-07-31 for bygg: the H9 step-3 disk audit. 2.3T free on
    the single root NVMe against input 90 GB (landed) + scratch ~100-130 GB
    with lz4 + output ~60-70 GB. The old 607 GB figure was plantasjen's
@@ -325,20 +328,23 @@ SpillCoalescer with the drain reduced to way_index puts) plus the
 follow-ups (task-side way counting, dedicated node workers, the
 relation-block buffer capped at 1 GB with a verified BlobFilter
 re-read spill) took NA phase12 from 283s to ~155s and germany/norway
-wall down 26-35%. Locations mode now reads via UnorderedBlockSource
-(one reader thread, N decode workers, bounded channels, NO reorder
-buffer); the raw path stays on the ordered reader for the sorted node
-store. Full shard-by-shard history: git log 1ad1d66..69c0f18 and the
-H1 sections in this file's history.
+wall down 26-35%. In the current main pass, Elivagar's block source
+delivers locations blocks as decoding finishes and raw blocks in file
+order. Raw node blocks are processed by a worker pool and assembled into
+the node store in order. If relation buffering spills, the tail replays
+only the recorded relation frames on either path. Full shard-by-shard
+history: git log 1ad1d66..69c0f18 and the H1 sections in this file's
+history.
 
-### H2: pbfhogg enrichment as elivagar's free prepass
+### H2: pbfhogg enrichment for way membership and shared-node pins
 
 (a) injected relation plan and (b) exact shared-node pins LANDED
-2026-07-11 (paired pbfhogg change, their `29e4eabd`): the relation-plan
-prepass runs only on non-enriched input, the global shared-node prepass
-is deleted, exact pins read from the injected per-way bitmap. Fallbacks
-(block-local pins, runtime relation plan) remain first-class for raw
-input.
+2026-07-11 (paired pbfhogg change, their `29e4eabd`). Every input runs
+the relations-only prepass for boundary metadata. It also collects member
+way IDs when membership is absent from the input. The global shared-node
+prepass was removed. Pinning uses the injected per-way bitmap when
+available and falls back to block-local pins on input without the injected
+pin feature.
 
 Open: **(c) Shortbread relevance masks** - altw marks blobs/elements
 that cannot match any layer; bounded win since post-altw node blobs are
@@ -354,14 +360,13 @@ add-locations-to-ways --index-type external --inject-prepass
 --compression zlib:6`), register in brokkr.toml, then one `brokkr
 tilegen --bench --dataset north-america --variant locations` plus
 sidecar readings (`--human`, `--stalls`, `--counters`). Numbers that
-feed the H3 ledger: phase12 s/GB with the prepass deleted,
-`way_index_data_bytes` under superset membership at NA scale,
-`way_members_marked` vs the old `relation_plan_needed_ways`, peak RSS
-with the `needed_ways` stock gone. Priced 2026-07-15 (NA `52cc955a`):
-the runtime prepass costs 14.7s of `prepass_join` wait at NA, 5.8% of
-wall - the NA input predates prepass injection (provenance shows
-`way members relation_scan, pins block_local`), so the re-enrichment
-buys a measured ~15s at NA and proportionally more at planet.
+feed the H3 ledger: phase12 s/GB and prepass join wait with injected
+membership, `way_index_data_bytes` at NA scale, membership counters for
+each input, and peak RSS. Baseline from 2026-07-15 (NA `52cc955a`):
+that NA run spent 14.7s in `prepass_join` wait, 5.8% of wall. Its input
+predates injection (provenance shows `way members relation_scan, pins
+block_local`). Measure the enriched run's remaining boundary-metadata
+wait before attributing any of that baseline wait to member collection.
 
 ### H3: The planet RAM ledger
 

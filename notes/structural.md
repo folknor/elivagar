@@ -42,31 +42,6 @@ that fails on its final flush must surface the error from `finish` and
 publish no chunk; the spar partner asked for a test of it, and none was
 written because no fault-injection hook exists to drive a failing flush.
 
-## Two notes documents describe phase12 shapes that no longer exist
-
-Filed by the spar accountant from the relation-plan and node-store scouts'
-reports. `notes/website-architecture.md` "Way index" describes 12-byte
-entries carrying a count and packed E7 pairs, and relation batches of 1024
-resolved on the main thread; the index now stores zigzag endpoint refs and
-delta varints behind an externally sorted offset file, and relations
-resolve on Rayon workers. `notes/planet-30gb-roadmap.md` H1 says the raw
-path stays on pbfhogg's ordered reader for the sorted node store; raw input
-now reads through elivagar's own ordered block source and builds the store
-on a worker pool. Either correct both or retire the sections.
-
-## The planet roadmap says the runtime relation prepass is skipped on injected input
-
-Filed by the spar accountant from the relation-prepass scout's report.
-`notes/planet-30gb-roadmap.md` says the relation-plan prepass "runs only
-on non-enriched input" (H2) and reads `relation_plan_needed_ways=0` as
-the runtime prepass never running (planet run record, resolved item 1).
-The prepass thread runs on every input: under injected membership it
-skips only member collection and still reads every relation blob to fold
-boundary metadata, which on planet gates the way phase by about 29 s.
-`crates/datasets/src/pbf.rs` made the same claim and has been corrected;
-the roadmap has not. Correct the three passages or mark them as
-describing membership only.
-
 ---
 
 # Follow-ups from relation assembly

@@ -527,6 +527,42 @@ phase everywhere; the shared-node prepass is 7-79s of pure serial latency
 scaling with way volume; the ocean phase itself is flat (11-16s) at every
 scale measured.
 
+## World ocean-build hotpath profile (2026-12-02, bygg 32 threads, 7d128f1)
+
+`brokkr bench --hotpath --iterations 1 ocean-build`, run `40e46166`, clean
+tree, completed with its report captured: 18.9 s instrumented wall. It ranks
+the world artifact build after the ocean job tree and full-fill spans
+landed. Thread-seconds, inclusive timers:
+
+| function | calls | thread-s |
+|---|---|---|
+| ocean_range_job | 57,766 | 221.7 |
+| simplify_pinned_vw | 22.35M | 65.5 |
+| ocean_piece_job | 16,799 | 57.7 |
+| normalize_into | 2.56M | 53.3 |
+| intersect_rect_into | 37,775 | 35.4 |
+| simplify_pinned_dp | 22.34M | 16.8 |
+| encode_tile_into | 11.64M | 3.9 |
+
+The job timers include the clipping, simplification and emission inside
+them, so they give no exclusive descent cost. `intersect_rect_into` sums
+every route that calls it; it is not the price of the boolean fallback
+alone. The older world profile `436adaac` (plantasjen, before the job tree
+and spans) is the pre-span comparison.
+
+An earlier attempt, `4eaaa908` at `7040cf8` (before both changes), was
+killed by signal 9 in assemble and wrote no report. Its last live sample
+held 23.5 GB resident and 31.6 GB swapped, against the host's 32 GB RAM
+and 32.7 GB swap partition, and swap was already near 21 GB when the ocean
+phase ended. The clean same-era timing cell `782a9cf4` peaked at 18.2 GB in
+ocean with no swap. That is consistent with the kernel OOM killer; no
+kernel log was readable, and the source of the extra memory is
+unattributed. It did not recur at `7d128f1`. If a hotpath run swaps again,
+a shorter `HOTPATH_DRAIN_INTERVAL_MS` is a diagnostic experiment for a
+lagging hotpath consumer, not a measurement of one; total call count alone
+does not predict it (the run above made as many simplify calls without
+swapping).
+
 ## E1 normalize fast-path close (2026-07-13, commit 65ae629, norway locations)
 
 E1 added a strictly-convex/CCW/non-self-intersecting screen
