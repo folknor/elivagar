@@ -779,6 +779,26 @@ fn push_quantized_pieces<const G: u8>(
         return;
     }
 
+    // A protruding polygon goes through the general overlay, and stays there.
+    // Measured on artifact-active denmark locations (bygg, 32 threads,
+    // 2026-12-02, temporary per-clip timers): the high pass clips 21
+    // polygons for about 713 ms of summed CPU, but four of 0.37 to 0.57M
+    // vertices take 128 to 150 ms each in parallel, so the slowest single
+    // overlay is about 150 ms of a 167 ms parse stage. The low pass clips
+    // sum about 11 ms. Running the parse while the low pass's job tree runs
+    // can hide that tail without touching geometry or piece ids.
+    //
+    // Other routes were weighed and refused. The descent's fast rect clip
+    // (`clip_rect.rs`) takes a normalized fragment, and its snap certificate
+    // does not repair the self-intersections this overlay resolves under
+    // nonzero fill in a freshly quantized shape; it also rounds corner
+    // crossings differently. No cheap byte-exact bypass was found: edges
+    // inside the rect still node against each other, and the flattened
+    // piece order assigns feature ids, so equal coverage is not equal
+    // bytes. Any route change here is an output change for extracts, and for
+    // the world artifact too: the reader accepts sources in [-1, 2], which
+    // the world rect clips, so changing those bytes bumps
+    // OCEAN_POLICY_VERSION.
     let mut clipped = Vec::new();
     intersect_rect_into(scratch, &shape, data_rect, Area::ZERO, &mut clipped);
     pieces.extend(clipped.into_iter().map(OceanSource::Normalized));
