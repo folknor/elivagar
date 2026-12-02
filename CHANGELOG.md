@@ -36,7 +36,10 @@
 - Polygon snapping changed: vertices move by about one unit where
   outlines cross.
 - Rect-clip fixes for holes, overlapping pieces and self-crossings.
-  Ocean policy is v14; rebuild the ocean artifact.
+  A cut that splits a polygon keeps its holes on the fast clip when
+  each hole's owner is certified, so fewer cuts reach the exact
+  boolean and polygon bytes move. Ocean policy is v15; rebuild the
+  ocean artifact.
 
 ### Breaking
 

@@ -131,24 +131,29 @@ repair, and the boolean dominated descent before the fast path), and a
 corner-mismatch counter as a gate on the fix (misses suppressed crossings,
 ties and incidence changes).
 
-## Three ocean-changing rect-clip landings have had no visual check
+## Four ocean-changing rect-clip landings have had no visual check
 
 The human visual check is one of the two standing ocean gates (AGENTS.md
-"Oracles"), and none of the three rect-clip landings that bumped
+"Oracles"), and none of the rect-clip landings that bumped
 OCEAN_POLICY_VERSION has had it: 868d534 (v12, hole ownership deferred to
-the boolean), 4f4a038 (v13, per-pass snap certificate) and 7514b47 (v14,
-one-sided sweep base). Each rebuilt the world artifact and rotated the
+the boolean), 4f4a038 (v13, per-pass snap certificate), 7514b47 (v14,
+one-sided sweep base) and the v15 landing (split holes attached by
+checked separation). Each rebuilt the world artifact and rotated the
 denmark corpus on earcut, ring-cap and regress evidence alone; the regress
-reads were 373 tiles for v12, and 15,878 and 15,511 tiles with about
-18,000 structural moves each for v13 and v14, mostly ocean, with ocean displacements up to
-about 4300 units at z12 to z14 and tens of ocean features unmatched. The
+reads were 373 tiles for v12, 15,878 and 15,511 tiles with about
+18,000 structural moves each for v13 and v14, and 6,056 tiles with 7,689
+structural moves for v15, mostly ocean, with ocean displacements up to
+about 4300 units at z12 to z14 and tens of ocean features unmatched. Two
+v15 unmatched features were read and are benign (a sliver regrouped into
+its neighbour of the same id, a buffer sliver split off). The
 debt was recorded only in the untracked spar session ledger, so nothing in
 the repository or bz carried it. elivagar#6 is the open visual check of the
 wave 7 band change, a different change, and does not mention these.
 
 To check: render the most-moved ocean tiles of the current denmark build
-against a surviving archive from before each change (the v13 world
-artifact is retained beside the current one; older ones are not) with `brokkr run elivagar -- svg`, ocean layer, and look for seam
+against a surviving archive from before each change (only the previous
+world artifact generation is retained beside the current one) with
+`brokkr run elivagar -- svg`, ocean layer, and look for seam
 wedges, holes poking out of shells, lost or doubled fill at cut lines.
 `regress --overlay` with `overlay-rank.mjs` ranks the pairs.
 

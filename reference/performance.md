@@ -1886,7 +1886,34 @@ refusals only from 42,217 to 41,963; with the exemption they fall to 846
 (OSM 11,023 to 175) on the computed run and from 254 to 4 on the
 artifact-active band. `refused_split_holes` rises (ocean 4,905 to
 10,752) because passes now get further. The world artifact build was not
-re-timed.
+re-timed in this pass; the v14 world cells came later (plantasjen hotpath
+`436adaac`, bygg `782a9cf4` and `f1f3076b`).
+
+### Split holes on the fast path (policy v15, 2026-12-02, bygg)
+
+Under v14 a fast cut that split the outer while any hole survived went to
+the boolean: 10,752 of 14,694 ocean refusals on computed denmark and
+72,410 of 105,949 on the world build. v15 attaches each such hole
+to one outer when separation is checked exactly: the hole's trace meets
+no other outer's trace, and the signed winding of the hole around every
+other outer, and of every other outer around the hole, is zero. A hole
+whose box meets exactly one outer's box, which holds it, passes on boxes
+alone; the rest take the exact tests.
+
+| Run | Block | Tree | Result | Ocean split-hole refusals |
+|---|---|---|---|---|
+| `7514c78b` | shapefiles (computed) | `813e017` clean | 6.5 s | 10,752 |
+| `6887e18f` | shapefiles | per-hole scans, no boxes | 12.5 s | 0 |
+| `ab7dc3a6` | shapefiles | box culling | 7.6 s | 0 |
+| `88cdb7dc` | shapefiles | box fast-accept (landed) | 5.2 s | 0 |
+| `f820775d` | shapefiles | box fast-accept only, rest refused | 5.3 s | 1,093 |
+| `d463ed2d` | world ocean-build | landed, 1 iteration | 73.8 s | 0 |
+
+The decision itself is where the cost hides: ocean shapes carry thousands
+of island holes, and testing each against whole outers by point and
+winding scans is quadratic and cost more than the boolean it replaced. The
+world ocean phase went from 21.1 s (`f1f3076b`, v14, dirty) to 16.9 s.
+Dirty cells, no clean A/B.
 
 ## Pruned artifact directory load (2026-11-29, plantasjen, denmark locations)
 

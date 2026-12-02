@@ -288,23 +288,6 @@ Price it first: count ways with more than one polygon match, and time
 quantization plus root normalization per extra match against phase12 read
 CPU, as was done for line sharing.
 
-## PERF-042 - Split-hole deferrals are now the largest rect-cut refusal
-
-Measured. Once the v14 certificate stopped refusing holes cut on the
-outer's bridge (reference/performance.md, "Pricing and narrowing the
-certificate"), `rect_clip_ocean_refused_split_holes` became the dominant
-fallback: 10,752 of 14,694 ocean refusals on a computed denmark run (up
-from 4,905), 129 of 191 in the artifact-active band. Each sends the whole
-shape to the boolean because several outers survive with a hole and no
-point probe may assign it. Computed denmark still sits at 15.7 s against
-14.9 s before policy v12/v13. Candidate: decide ownership from the pass's
-own bridge structure (which outer's bridge interval covers the hole's
-on-line run, or which outer's chains enclose an uncut hole), refusing only
-where that is ambiguous. Unpriced; changes routes and so bytes. Also open:
-why the world build refused snaps at 1.0 percent against 12.4 percent on
-the extract was not settled, and the world ocean-build was not re-timed
-under v14.
-
 ---
 
 # Ocean
@@ -430,6 +413,23 @@ dissolving arbitrary batches and descending them separately reintroduces the
 seams. Replacing low topology may change contour decomposition or feature
 identity at equal coverage, which is observable and needs separate
 adjudication.
+
+## The end of the world ocean phase once ran near idle while writes climbed
+
+Unattributed, one cell. Found by a scout reading process-wide sidecar
+samples.
+
+World `ocean-build` `592067d1` (plantasjen, 1e05b8a9c-dirty, wall 237 s,
+ocean phase 0.008 to 56.565 s) ran at 0.08 to 0.25 cores from about 47.5 s
+to 56.5 s of the ocean phase while the process's written bytes rose from
+11.5 to 15.6 GB. That is about 9 s of a 56 s phase spent waiting on
+something, most likely spill writes or their flush, but the samples are
+process-wide and no counter attributes it. The cell predates the ocean
+job tree (3ba1db7), which moved the phase to 21.1 s on bygg; whether the
+tail survives there was not checked. First step: read the sidecar samples
+of a current world ocean-build for the same pattern at the phase end, and
+if present, time the ocean spill flush and sink writes with temporary
+timers.
 
 ---
 

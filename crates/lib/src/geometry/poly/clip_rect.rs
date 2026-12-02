@@ -1,14 +1,15 @@
 //! Rectangle clipping for pyramid descent. The integer fast path reconnects
 //! multiple crossings along each cut and attaches clipped holes to the sole
-//! surviving outer. Ambiguous cuts, passes whose rounded crossings the snap
-//! certificate cannot clear, and splits that leave several outers with
-//! holes fall back to the general overlay.
+//! surviving outer, or across several outers where separation is checked.
+//! Ambiguous cuts, passes whose rounded crossings the snap certificate
+//! cannot clear, and holes whose owner is not certified fall back to the
+//! general overlay.
 
 use super::boolean::intersect_rect_into;
 use super::frame::SpaceTag;
 use super::polygon::Rect;
 use super::polygon::{Fragment, Polygon, RingRole, into_fragments};
-use super::ring::{orient_ring, signed_area_2x};
+use super::ring::{orient_ring, point_in_contour, signed_area_2x};
 use super::space::{Axis, crossing_point};
 use super::{Contour, IntEmitScratch, IntPoint};
 use crate::geometry::polygon::{Area, Area2x};
@@ -117,7 +118,8 @@ pub(crate) struct RectClipTally {
     pub refused_chain: u64,
     /// Fast path refused by the snap certificate.
     pub refused_snap: u64,
-    /// Fast path refused because several outers kept a hole.
+    /// Fast path refused because several outers kept a hole whose owner
+    /// separation could not certify.
     pub refused_split_holes: u64,
 }
 
@@ -166,7 +168,8 @@ enum FastRefusal {
 /// components, possibly none, appended to `out`); false means the caller
 /// must run the exact boolean instead. Holes are clipped ring by ring and
 /// attach to the sole surviving outer; when the outer splits into several
-/// components and any hole survives, the exact boolean decides ownership.
+/// components, each hole attaches only where [`separated_owner`] certifies
+/// it, and otherwise the exact boolean decides ownership.
 /// Hole runs coincident with the outer along a cut line are legal here -
 /// emission-time normalization resolves tangencies, exactly as it does for
 /// the boolean's output.
@@ -176,9 +179,10 @@ enum FastRefusal {
 /// vertex of its own ring (a notch tip), leave a hole outside the snapped
 /// shell, or make two split outers overlap. Every pass is therefore
 /// certified by [`snap_is_certified`]; an uncertified pass sends the whole
-/// shape to the boolean. A certified pass keeps the input invariant (rings
-/// weakly simple, holes weakly inside their outer, outers interior-disjoint),
-/// so fragments handed to descendants carry it too.
+/// shape to the boolean. A certified pass deforms the exact half-plane clip
+/// without changing its topology. That certifies rounding, not hole
+/// ownership: a hole walk may still lie under several split outers, which
+/// [`separated_owner`] checks before any hole is attached across a split.
 fn clip_shape_rect_fast<Sp: SpaceTag>(
     shape: &Polygon<Sp, Fragment>,
     rect: Rect<Sp>,
@@ -256,22 +260,141 @@ fn clip_shape_rect_fast<Sp: SpaceTag>(
         return FastClip::Handled;
     }
 
-    // Several outers and at least one hole: ownership is undecidable here.
-    // Outers and holes snap their crossings independently, so two snapped
-    // outers can overlap in their interiors even though their bridges are
-    // disjoint and every crossing guard passed. A hole vertex can then lie
-    // strictly inside both, and a point probe (first vertex, any vertex, or
-    // a unique strict hit) attaches it to whichever outer it tries first.
-    // The exact boolean nodes outers and holes jointly and binds by sweep.
-    if !holes.is_empty() {
-        return FastClip::Refused(FastRefusal::SplitHoles);
+    // Several outers and at least one hole. A point probe cannot decide
+    // ownership: the certificate preserves the exact clip's topology but
+    // proves nothing about which outer a whole hole walk lies under, and a
+    // hole of two lobes pinched at a vertex the outers share can sit under
+    // two of them. Each hole is instead attached only where checked
+    // separation makes the split equivalent to independent sole-outer
+    // components; anything else goes to the exact boolean.
+    let outer_boxes: Vec<(P, P)> = outers.iter().map(ring_box).collect();
+    let mut owner_of = Vec::with_capacity(holes.len());
+    for hole in &holes {
+        match separated_owner(hole, &outers, &outer_boxes) {
+            Some(owner) => owner_of.push(owner),
+            None => return FastClip::Refused(FastRefusal::SplitHoles),
+        }
     }
-    out.extend(
-        outers
-            .into_iter()
-            .map(|outer| Polygon::from_clipped_outer(shape.space(), outer, 0)),
-    );
+    let mut hole_counts = vec![0usize; outers.len()];
+    for &owner in &owner_of {
+        hole_counts[owner] += 1;
+    }
+    let mut components: Vec<Polygon<Sp, Fragment>> = outers
+        .into_iter()
+        .zip(hole_counts)
+        .map(|(outer, count)| Polygon::from_clipped_outer(shape.space(), outer, count))
+        .collect();
+    for (hole, owner) in holes.into_iter().zip(owner_of) {
+        components[owner].push_clipped_hole(hole);
+    }
+    out.extend(components);
     FastClip::Handled
+}
+
+/// The outer a clipped hole may be attached to when a cut leaves several
+/// outers, or `None` when ownership is not certified.
+///
+/// When exactly one outer's box meets the hole's box and holds it, that
+/// outer is the owner with no point test. Otherwise the owner is the first
+/// outer whose box holds the hole's box and whose closed fill holds a hole
+/// vertex. Neither is proof of containment; both only select. It is
+/// accepted when, for
+/// every other outer `B`: the closed traces of the hole and `B` are
+/// disjoint, the hole's signed winding at a vertex of `B` is zero, and
+/// `B`'s signed winding at a vertex of the hole is zero. The traces are
+/// connected, so each winding value holds along the whole opposite trace,
+/// and a path from infinity cannot enter a region where both windings are
+/// nonzero without crossing one trace where the other winding already is.
+/// So the hole cancels no fill of `B` under nonzero, and the components
+/// emit exactly as independent sole-outer fragments would; whatever the
+/// sole-outer branch risks about a hole's fit in its own outer, this branch
+/// risks the same and nothing more.
+///
+/// Boxes carry most of the work: only an outer whose box holds the hole's
+/// box can own it, and an outer whose box misses the hole's box passes all
+/// three tests (each test point lies outside the other ring's box).
+/// `outer_boxes` are the outers' [`ring_box`]es.
+fn separated_owner(hole: &Contour, outers: &[Contour], outer_boxes: &[(P, P)]) -> Option<usize> {
+    let hole_box = ring_box(hole);
+    let holds = |b: (P, P)| {
+        b.0.0 <= hole_box.0.0
+            && b.0.1 <= hole_box.0.1
+            && b.1.0 >= hole_box.1.0
+            && b.1.1 >= hole_box.1.1
+    };
+    // Fast accept: one outer's box holds the hole's box and every other box
+    // misses it, so all three tests pass on boxes alone and the hole sits
+    // under that outer as the sole-outer branch assumes of its holes.
+    let mut meeting = (0..outers.len()).filter(|&o| boxes_meet(hole_box, outer_boxes[o]));
+    if let (Some(o), None) = (meeting.next(), meeting.next())
+        && holds(outer_boxes[o])
+    {
+        return Some(o);
+    }
+    let candidate =
+        |o: usize, p: IntPoint| holds(outer_boxes[o]) && point_in_contour(p.x, p.y, &outers[o]);
+    let owner = (0..outers.len())
+        .find(|&o| candidate(o, hole[0]))
+        .or_else(|| (0..outers.len()).find(|&o| hole[1..].iter().any(|&p| candidate(o, p))))?;
+    for (b, other) in outers.iter().enumerate() {
+        if b == owner || !boxes_meet(hole_box, outer_boxes[b]) {
+            continue;
+        }
+        if traces_meet(hole, hole_box, other, outer_boxes[b])
+            || winding(pt(other[0]), hole) != 0
+            || winding(pt(hole[0]), other) != 0
+        {
+            return None;
+        }
+    }
+    Some(owner)
+}
+
+/// Closed intersection of two ring traces, segment by segment, given their
+/// [`ring_box`]es.
+fn traces_meet(a: &Contour, a_ring_box: (P, P), b: &Contour, b_box: (P, P)) -> bool {
+    let (na, nb) = (a.len(), b.len());
+    if !boxes_meet(a_ring_box, b_box) {
+        return false;
+    }
+    // Only segments of `b` near `a` can meet it; gather them once.
+    let near: Vec<(P, P, (P, P))> = (0..nb)
+        .filter_map(|j| {
+            let (b0, b1) = (pt(b[j]), pt(b[(j + 1) % nb]));
+            let seg_box = points_box(&[b0, b1]);
+            boxes_meet(seg_box, a_ring_box).then_some((b0, b1, seg_box))
+        })
+        .collect();
+    if near.is_empty() {
+        return false;
+    }
+    (0..na).any(|i| {
+        let (a0, a1) = (pt(a[i]), pt(a[(i + 1) % na]));
+        let a_box = points_box(&[a0, a1]);
+        boxes_meet(a_box, b_box)
+            && near.iter().any(|&(b0, b1, seg_box)| {
+                boxes_meet(a_box, seg_box) && segments_meet(a0, a1, b0, b1)
+            })
+    })
+}
+
+/// Signed winding number of `ring` around `p`, which must lie off the
+/// ring's trace. Retraced runs cancel.
+fn winding(p: P, ring: &Contour) -> i64 {
+    let n = ring.len();
+    let mut w = 0i64;
+    for i in 0..n {
+        let a = pt(ring[i]);
+        let b = pt(ring[(i + 1) % n]);
+        if a.1 <= p.1 {
+            if b.1 > p.1 && orient(a, b, p) > 0 {
+                w += 1;
+            }
+        } else if b.1 <= p.1 && orient(a, b, p) < 0 {
+            w -= 1;
+        }
+    }
+    w
 }
 
 /// Half-plane clip of one simple ring with multi-crossing reconnection:
@@ -851,7 +974,8 @@ mod tests {
 
     /// Snapping the two inner edges at x = 0 makes the two surviving arms
     /// overlap near x = 27, where the hole's first vertex is strictly inside
-    /// both. The fast path must not pick an owner; the boolean does.
+    /// both. The snap certificate refuses the pass before ownership is
+    /// asked, with or without the hole.
     #[test]
     fn fast_clip_defers_hole_ownership_when_outer_splits() {
         let raw = vec![
@@ -888,10 +1012,11 @@ mod tests {
         assert!(fragments.is_empty());
     }
 
-    /// Every crossing here is integral, so only the ownership guard can
-    /// refuse: the U splits into two arms and a hole survives in one.
+    /// Every crossing here is integral: the U splits into two arms and a
+    /// hole survives in the right one, separated from the left. The hole
+    /// attaches to its arm and the result matches the exact boolean.
     #[test]
-    fn fast_clip_ownership_guard_refuses_exact_split_with_hole() {
+    fn fast_clip_attaches_separated_hole_when_outer_splits() {
         let raw = vec![
             vec![
                 IntPoint::new(-10, 0),
@@ -917,13 +1042,93 @@ mod tests {
         let mut fragments = Vec::new();
         assert_eq!(
             super::clip_shape_rect_fast(&fragment(&raw), rect, &mut fragments),
-            FastClip::Refused(FastRefusal::SplitHoles)
-        );
-        assert_eq!(
-            super::clip_shape_rect_fast(&fragment(&raw[..1].to_vec()), rect, &mut fragments),
             FastClip::Handled
         );
-        assert_eq!(fragments.len(), 2);
+        let [first, second] = fragments.as_slice() else {
+            panic!("two arms")
+        };
+        let holed: Vec<_> = [first, second]
+            .into_iter()
+            .filter(|c| !c.holes().is_empty())
+            .collect();
+        let [arm] = holed.as_slice() else {
+            panic!("exactly one arm owns the hole")
+        };
+        assert!(arm.outer().iter().all(|p| p.x >= 20 || p.x == 0));
+        assert!(arm.outer().iter().any(|p| p.x == 30));
+        let mut scratch = IntEmitScratch::new();
+        let mut exact = Vec::new();
+        intersect_rect_into(&mut scratch, &fragment(&raw), rect, Area::ZERO, &mut exact);
+        let result: Shapes = fragments
+            .into_iter()
+            .flat_map(|p| super::super::boolean::normalize(p.into_storage(), Area::ZERO))
+            .collect();
+        let exact: Shapes = exact.into_iter().map(Polygon::into_storage).collect();
+        assert_eq!(xor_shapes_area(&result, &exact), 0);
+    }
+
+    /// A hole of two lobes pinched at a vertex both split outers pass
+    /// through lies under both; no single owner is right, so the cut goes
+    /// to the boolean.
+    #[test]
+    fn fast_clip_refuses_hole_touching_two_split_outers() {
+        let raw = vec![
+            vec![
+                IntPoint::new(-4, -6),
+                IntPoint::new(4, -6),
+                IntPoint::new(4, 0),
+                IntPoint::new(-2, -3),
+                IntPoint::new(-2, 3),
+                IntPoint::new(4, 0),
+                IntPoint::new(4, 6),
+                IntPoint::new(-4, 6),
+            ],
+            vec![
+                IntPoint::new(4, 0),
+                IntPoint::new(2, 3),
+                IntPoint::new(3, 2),
+                IntPoint::new(4, 0),
+                IntPoint::new(3, -2),
+                IntPoint::new(2, -3),
+            ],
+        ];
+        let rect = Rect::new(GRID.space(), 0, -7, 5, 7);
+        let mut fragments = Vec::new();
+        assert_eq!(
+            super::clip_shape_rect_fast(&fragment(&raw), rect, &mut fragments),
+            FastClip::Refused(FastRefusal::SplitHoles)
+        );
+        assert!(fragments.is_empty());
+    }
+
+    /// Signed winding: a foreign outer fully inside a hole, or a hole fully
+    /// inside a foreign outer, refuses even with disjoint traces.
+    #[test]
+    fn separated_owner_checks_both_windings() {
+        let square = |x0: i32, y0: i32, x1: i32, y1: i32| {
+            vec![
+                IntPoint::new(x0, y0),
+                IntPoint::new(x1, y0),
+                IntPoint::new(x1, y1),
+                IntPoint::new(x0, y1),
+            ]
+        };
+        let owner = |hole: &Contour, outers: &[Contour]| {
+            let boxes: Vec<_> = outers.iter().map(super::ring_box).collect();
+            super::separated_owner(hole, outers, &boxes)
+        };
+        let a = square(0, 0, 10, 10);
+        let b = square(20, 0, 30, 10);
+        let hole = square(2, 2, 6, 6);
+        assert_eq!(owner(&hole, &[a.clone(), b.clone()]), Some(0));
+        assert_eq!(owner(&hole, &[b.clone(), a.clone()]), Some(1));
+        // Owner by selection is the first outer holding a hole vertex; a
+        // second outer around the hole fails the reciprocal winding.
+        let around = square(-5, -5, 15, 15);
+        assert_eq!(owner(&hole, &[a.clone(), around]), None);
+        // A foreign outer inside the hole fails the hole's winding.
+        let inner = square(3, 3, 4, 4);
+        assert_eq!(owner(&hole, &[a, inner]), None);
     }
 
     /// The lower edge's crossing at y = -10/7 rounds to -1, and the moved

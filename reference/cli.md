@@ -187,7 +187,7 @@ Every pyramid rect cut is counted by route, per shape visit, as
 and the three reasons the exact boolean ran instead - `refused_chain` (a
 crossing walk the fast path cannot pair), `refused_snap` (the snap
 certificate refused a rounded pass), `refused_split_holes` (several outers
-kept a hole). The fallback rate of real cuts is the refusals over `fast`
+kept a hole whose owner could not be certified). The fallback rate of real cuts is the refusals over `fast`
 plus the refusals. These are diagnostics of which route ran, not of its
 cost; ring-cap partitions and the ocean data-rect clip call the boolean
 directly and are not counted. A zero tally is absent from the sidecar.
@@ -483,7 +483,10 @@ half unit on the side the crossing actually rounded toward, and lets a
 rounded crossing slide along a segment of another ring that lies on the cut
 line and covers the whole sweep base, the usual shape of a hole cut by the
 same line as its outer. Far fewer cuts go to the boolean, so ocean bytes
-change.
+change. Policy v15 keeps such a split cut on the fast path when every
+surviving hole has a certified owner: its trace touches no other outer,
+and its signed winding around every other outer, and theirs around it,
+is zero. Anything else still goes to the exact boolean.
 Artifact builds hash the opened shapefile and index buffers
 used by each pass, so replacing an input path during the build cannot attach
 another file's hash to the geometry.

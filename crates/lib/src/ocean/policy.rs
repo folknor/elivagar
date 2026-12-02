@@ -85,7 +85,11 @@ use crate::geometry::polygon::{Area2x, MIN_POLY_AREA_AREA, RENDER_PX};
 /// the rounding direction gives, and an on-line segment covering that whole
 /// base (a hole crossing on the outer's bridge) no longer refuses, so far
 /// fewer cuts go to the boolean and their bytes change.
-pub const OCEAN_POLICY_VERSION: u32 = 14;
+/// v15: a fast cut that splits the outer while holes survive keeps the fast
+/// path when every hole's owner is certified by checked separation (traces
+/// disjoint from every other outer, zero signed winding both ways), instead
+/// of always deferring to the exact boolean.
+pub const OCEAN_POLICY_VERSION: u32 = 15;
 
 // This remains 256 in doubled-area units, which is true Area(128). The
 // independent min-area drop is Area(256). The existing code and golden fix
