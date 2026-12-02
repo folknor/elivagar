@@ -34,14 +34,6 @@ with that decision in the consolidations file, now drained and deleted.
 
 Reported by every hunt.
 
-## A spill write failing on its final flush is untested
-
-Filed by the spar orchestrator from the spill-lanes landing report. The
-spill path now sorts and writes on helper lanes (`sort/lanes.rs`). A write
-that fails on its final flush must surface the error from `finish` and
-publish no chunk; the spar partner asked for a test of it, and none was
-written because no fault-injection hook exists to drive a failing flush.
-
 ---
 
 # Follow-ups from relation assembly

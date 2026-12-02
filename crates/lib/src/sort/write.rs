@@ -746,6 +746,72 @@ mod spill_tests {
         assert!(spill.finish().is_err());
     }
 
+    /// Two records in two partitions, so a chunk of them is a multi-section
+    /// file named by `multi_chunk_path`.
+    fn two_partition_records(bytes: usize) -> (Vec<PayloadRef>, Vec<u8>) {
+        let payload = vec![0x3cu8; 2 * bytes];
+        let mut records: Vec<PayloadRef> = [
+            crate::tiling::TileId::at(14, 16_000, 16_000),
+            crate::tiling::TileId::at(14, 3, 5),
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(i, tile)| PayloadRef {
+            key: SortKey::new(tile, crate::shortbread::Layer::Ocean, 0),
+            offset: i * bytes,
+            len: bytes,
+        })
+        .collect();
+        records.sort_by_key(|record| record.key.raw());
+        (records, payload)
+    }
+
+    /// The residual write inside `finish` fails after an earlier spill
+    /// succeeded: `finish` returns the write's own error, drops the earlier
+    /// path rather than publishing it, and the coalescer stays failed.
+    /// Where inside the chunk writer the error arises does not matter here;
+    /// `format.rs` tests that a failing final flush is the writer's error.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_residual_write_publishes_no_chunk() {
+        let dir = tempfile::Builder::new()
+            .prefix("spill-residual-failure")
+            .tempdir_in(".")
+            .expect("tempdir");
+        let writer = SortWriter::<ByteOrder>::new(dir.path(), 1 << 20, ChunkCompression::None)
+            .expect("writer");
+        let spill = SpillCoalescer::new(writer.chunk_sink(), 4096);
+        let (big, big_payload) = two_partition_records(4096);
+        spill.append(&big, &big_payload);
+        assert_eq!(spill.sink.chunk_count(), 1);
+        assert_eq!(spill.paths.lock().expect("paths").len(), 1);
+
+        let (small, small_payload) = two_partition_records(8);
+        spill.append(&small, &small_payload);
+        assert_eq!(
+            spill.sink.chunk_count(),
+            1,
+            "the small append stays buffered"
+        );
+        assert!(!spill.failed.load(std::sync::atomic::Ordering::Acquire));
+
+        // The residual is chunk 1; its file is the full device.
+        let residual = multi_chunk_path(dir.path(), 1);
+        std::os::unix::fs::symlink("/dev/full", &residual).expect("symlink");
+        let err = spill.finish().expect_err("the residual write fails");
+        assert_eq!(err.raw_os_error(), Some(28), "{err}");
+        assert!(spill.paths.lock().expect("paths").is_empty());
+        assert_eq!(spill.sink.chunk_count(), 2);
+
+        // With the fault gone, an append that would trip the budget is
+        // discarded, and the next finish reports the earlier failure.
+        fs::remove_file(&residual).expect("remove symlink");
+        spill.append(&big, &big_payload);
+        assert_eq!(spill.sink.chunk_count(), 2, "no write after the failure");
+        let err = spill.finish().expect_err("still failed");
+        assert!(err.to_string().contains("already failed"), "{err}");
+    }
+
     /// One spill of many partitions, with key ties, through `lanes` lanes.
     #[allow(clippy::cast_possible_truncation)]
     fn spill_bytes(compression: ChunkCompression, lanes: usize) -> Vec<u8> {

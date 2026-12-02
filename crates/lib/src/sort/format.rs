@@ -441,12 +441,12 @@ fn chunk_u32(value: impl TryInto<u32>, field: &str) -> io::Result<u32> {
 
 /// Tracks the logical file position itself, so no section or frame boundary
 /// asks the `BufWriter` for its position and forces it to flush.
-struct CountingWriter {
-    inner: BufWriter<File>,
+struct CountingWriter<W: Write> {
+    inner: BufWriter<W>,
     position: u64,
 }
 
-impl Write for CountingWriter {
+impl<W: Write> Write for CountingWriter<W> {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         let written = self.inner.write(bytes)?;
         self.position += written as u64;
@@ -553,10 +553,24 @@ fn bucket_runs<S: RecordSource + ?Sized>(
     runs
 }
 
-#[allow(clippy::too_many_lines)]
 pub(super) fn write_records<S: RecordSource + ?Sized>(
     source: &S,
     path: &Path,
+    compression: ChunkCompression,
+    order: u8,
+) -> io::Result<()> {
+    write_records_into(source, || File::create(path), compression, order)
+}
+
+/// `write_records` over whatever `open` returns, opened only after the
+/// records validate. The chunk ends with an explicit flush whose error is
+/// the write's result: dropping a `BufWriter` flushes too, but swallows the
+/// error, and a chunk whose section table never reached the disk would then
+/// be published. Tests open a writer that fails there.
+#[allow(clippy::too_many_lines)]
+fn write_records_into<S: RecordSource + ?Sized, W: Write + Seek>(
+    source: &S,
+    open: impl FnOnce() -> io::Result<W>,
     compression: ChunkCompression,
     order: u8,
 ) -> io::Result<()> {
@@ -584,7 +598,7 @@ pub(super) fn write_records<S: RecordSource + ?Sized>(
     let ranges = partition_ranges_by_key(source.len(), |index| source.record(index).0);
     let section_count = chunk_u32(ranges.len(), "section count")?;
     let mut out = CountingWriter {
-        inner: BufWriter::with_capacity(1 << 20, File::create(path)?),
+        inner: BufWriter::with_capacity(1 << 20, open()?),
         position: 0,
     };
     let mut scratch = Vec::with_capacity(if compression == ChunkCompression::None {
@@ -768,8 +782,6 @@ fn write_plain_records_lanes(
     order: u8,
     lanes: usize,
 ) -> io::Result<()> {
-    use std::os::unix::fs::FileExt;
-
     let _wait = wait_span(&WAIT.sort_chunk_write);
     chunk_u32(source.len(), "record count")?;
     for index in 0..source.len() {
@@ -837,6 +849,19 @@ fn write_plain_records_lanes(
     file.write_all_at(&tail, data_end)
 }
 
+/// Positional writes shared by every lane of one chunk. The chunk file is
+/// the only production target; tests use a target that fails a helper's
+/// write, to prove its error survives the join.
+trait PositionalWrite: Sync {
+    fn write_all_at(&self, bytes: &[u8], at: u64) -> io::Result<()>;
+}
+
+impl PositionalWrite for File {
+    fn write_all_at(&self, bytes: &[u8], at: u64) -> io::Result<()> {
+        std::os::unix::fs::FileExt::write_all_at(self, bytes, at)
+    }
+}
+
 /// Write the data region `data_start..data_end` from `lanes` lanes, each a
 /// contiguous span of records of about equal bytes, and check that every
 /// lane ended exactly where the plan put its span's end. A lane stages at
@@ -844,13 +869,12 @@ fn write_plain_records_lanes(
 /// flush, and a payload larger than the buffer is written straight from the
 /// arena.
 fn write_data_lanes(
-    file: &File,
+    file: &impl PositionalWrite,
     source: &PayloadSource<'_>,
     data_start: u64,
     data_end: u64,
     lanes: usize,
 ) -> io::Result<()> {
-    use std::os::unix::fs::FileExt;
     const LANE_BUFFER: usize = 1 << 20;
 
     let total = data_end - data_start;
@@ -2194,6 +2218,155 @@ mod tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod write_failure_tests {
+    use super::*;
+    use crate::tiling::TileId;
+    use std::cell::Cell;
+    use std::io::Cursor;
+    use std::rc::Rc;
+    use std::sync::Mutex;
+
+    const ENOSPC: i32 = 28;
+
+    fn no_space() -> io::Error {
+        io::Error::from_raw_os_error(ENOSPC)
+    }
+
+    /// Accepts everything until the writer seeks back to rewrite the section
+    /// table, then fails every write. `BufWriter` drains its buffer before
+    /// that seek, so the only bytes after it are the section table, which
+    /// stays buffered until the chunk's explicit final flush.
+    struct FailAfterTableSeek {
+        inner: Cursor<Vec<u8>>,
+        armed: bool,
+        failed_writes: Rc<Cell<usize>>,
+    }
+
+    impl Write for FailAfterTableSeek {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.armed && !bytes.is_empty() {
+                self.failed_writes.set(self.failed_writes.get() + 1);
+                return Err(no_space());
+            }
+            self.inner.write(bytes)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    impl Seek for FailAfterTableSeek {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            if to == SeekFrom::Start(SECTION_TABLE_START) {
+                self.armed = true;
+            }
+            self.inner.seek(to)
+        }
+    }
+
+    /// Small records in two partitions, sorted, so the section table is a
+    /// few dozen bytes.
+    fn two_partitions() -> (Vec<PayloadRef>, Vec<u8>) {
+        let mut payload = Vec::new();
+        let mut records = Vec::new();
+        for (i, tile) in [TileId::at(14, 16_000, 16_000), TileId::at(14, 3, 5)]
+            .into_iter()
+            .enumerate()
+        {
+            for (rank, byte) in [(0u16, 0u8), (1, 1), (2, 2)] {
+                let offset = payload.len();
+                payload.extend_from_slice(&[if i == 0 { 0xa0 } else { 0xb0 }, byte, 7]);
+                records.push(PayloadRef {
+                    key: SortKey::new(tile, crate::shortbread::Layer::Ocean, rank),
+                    offset,
+                    len: 3,
+                });
+            }
+        }
+        records.sort_by_key(|record| record.key.raw());
+        (records, payload)
+    }
+
+    #[test]
+    fn a_failing_final_flush_is_the_write_result() {
+        let (records, payload) = two_partitions();
+        let source = PayloadSource(&records, &payload);
+        assert_eq!(
+            partition_ranges_by_key(source.len(), |index| source.record(index).0).len(),
+            2
+        );
+        for compression in [ChunkCompression::None, ChunkCompression::Lz4] {
+            let failed_writes = Rc::new(Cell::new(0));
+            let open = || {
+                Ok(FailAfterTableSeek {
+                    inner: Cursor::new(Vec::new()),
+                    armed: false,
+                    failed_writes: Rc::clone(&failed_writes),
+                })
+            };
+            let err = write_records_into(&source, open, compression, ByteOrder::TAG)
+                .expect_err("the final flush fails");
+            assert_eq!(err.raw_os_error(), Some(ENOSPC), "{compression:?}");
+            assert!(failed_writes.get() > 0, "{compression:?} reached the flush");
+        }
+    }
+
+    /// Fails every non-empty write at or past `fail_from`, a helper lane's
+    /// span start.
+    struct FailFrom {
+        fail_from: u64,
+        written: Mutex<Vec<u8>>,
+    }
+
+    impl PositionalWrite for FailFrom {
+        fn write_all_at(&self, bytes: &[u8], at: u64) -> io::Result<()> {
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            if at >= self.fail_from {
+                return Err(no_space());
+            }
+            let mut written = self
+                .written
+                .lock()
+                .map_err(|_| io::Error::other("written lock poisoned"))?;
+            let at = usize::try_from(at).map_err(io::Error::other)?;
+            written[at..at + bytes.len()].copy_from_slice(bytes);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_helper_lane_write_failure_survives_the_join() {
+        const LANES: usize = 4;
+        const RECORD: u64 = RECORD_HEADER_LEN + 4;
+        let count = LANES * 16;
+        let payload = vec![0x5au8; count * 4];
+        let records: Vec<PayloadRef> = (0..count)
+            .map(|i| PayloadRef {
+                key: SortKey::tile_start(1),
+                offset: i * 4,
+                len: 4,
+            })
+            .collect();
+        let source = PayloadSource(&records, &payload);
+        let total = RECORD * count as u64;
+        let target = FailFrom {
+            fail_from: total / LANES as u64,
+            written: Mutex::new(vec![0; usize::try_from(total).expect("total")]),
+        };
+        let err = write_data_lanes(&target, &source, 0, total, LANES)
+            .expect_err("a helper lane's write fails");
+        assert_eq!(err.raw_os_error(), Some(ENOSPC));
+        // Lane 0 wrote its whole span; only the helpers failed.
+        let written = target.written.lock().expect("written lock");
+        let lane_zero = usize::try_from(total / LANES as u64).expect("span");
+        assert!(written[..lane_zero].contains(&0x5a));
     }
 }
 
