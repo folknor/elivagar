@@ -4,6 +4,13 @@
 
 ### Performance
 
+- New measurement knob `ELIVAGAR_PHASE12_READ_SPILL_LANES` caps the
+  helper lanes of phase12 sort spills that start during the main read,
+  with new counters `phase12_spill_read_*` and `phase12_spill_after_*`
+  for spills, helpers wanted and granted, spills denied helpers, and
+  spill time. On planet, keeping helpers during the read is 26 s faster
+  in phase12 than running those spills alone, so the default is
+  unchanged. Output does not depend on it.
 - The low-zoom and high-zoom ocean passes run at the same time and share
   one spill budget, and the children of a large ocean cell are cut in
   parallel rather than one after another on one worker. World

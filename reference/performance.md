@@ -1584,10 +1584,43 @@ about half sort and half serialization (`sort_chunk_write` 662 ms).
   stays serial, and on a CPU-saturated planet read it moves the same write
   CPU to another thread while holding detached GiB buffers. The reasoning
   is at the top of `sort/lanes.rs`.
-- Mid-read spills on planet run with as many helpers as the coalescer has
-  free, on cores the read already saturates. The planet cell in the next
-  section is at this landing but has no lanes-off arm, so it does not
-  price the lanes against a single-lane spill.
+- Mid-read spills on planet pay their helpers back; see "Spill lanes
+  during the planet read" below.
+
+## Spill lanes during the planet read (2026-12-02, bygg 32 threads)
+
+Most planet spills land while the read is still running, so lanes there
+compete with way tasks and decoders. `ELIVAGAR_PHASE12_READ_SPILL_LANES=1`
+runs every spill that starts before the main source joins on its producer
+alone and leaves later spills their helpers. One run per arm, planet
+locations, default tilegen block, both arms on the same uncommitted tree
+(72c37a7 plus the knob and its counters), default arm first:
+
+| | default (`fb215932`) | read cap 1 (`8bcc42db`) |
+|---|---|---|
+| wall | 425.2 s | 448.5 s |
+| phase12 | 315.3 s | 341.8 s |
+| phase12 CPU | 7235 core-s, 23.0 avg cores | 6544 core-s, 19.2 avg cores |
+| phase12 peak anon | 6.97 GB | 8.98 GB |
+| read spills, helpers wanted / granted / denied spills | 269, 8339 / 8029 / 10 | 269, 0 / 0 / 0 |
+| `phase12_spill_read_ns` | 126.7 s | 315.2 s |
+| after-read spills, `phase12_spill_after_ns` | 30, 10.06 s | 30, 10.13 s |
+| `way_budget_wait_ns` | 78.4 s | 35.9 s |
+| assemble | 108.8 s | 105.5 s |
+
+- Taking helpers away during the read saved about 690 core-seconds of
+  CPU and cost 26.5 s of phase12 and 2 GB of peak anon memory, since
+  serial spills hold their detached GiB buffers longer. A lane cap tied
+  to the read state is therefore refused. The pair does not show that
+  every intermediate cap loses.
+- One pair, run in a fixed order, is evidence from that pair, not a
+  measured noise bound. The admission-wait drop in the capped arm is an
+  observed difference only; this pair does not say where the dispatcher's
+  time went instead.
+- `phase12_spill_{read,after}_*` are summed per spill by the read state
+  sampled at spill start; `_ns` is elapsed time across overlapping spills,
+  not CPU, and `helpers_granted` counts slots, so a helper whose spawn
+  failed still counts.
 
 ## The sort seam at planet, and why it stays (2026-12-01, bygg 32 threads)
 
@@ -1610,8 +1643,9 @@ hotpath `8b24406c` on denmark, timing `fea81ac9` on planet.
   chunks never leave the page cache.
 - Planet phase12 runs at about 30 of 32 cores (`utime` samples) from 60 s
   to its end, and `read_decoded_send` waits 2337 s summed: the read is
-  CPU-bound downstream. Spill writing is about 1.4 percent of its
-  core-seconds, a few percent with the sort and helper lanes counted.
+  CPU-bound downstream. Spill writing alone (`sort_chunk_write`, which
+  opens after the sort) is about 1.4 percent of its core-seconds. What
+  the helper lanes add is priced in "Spill lanes during the planet read".
 - Planet assemble runs at about 24 cores user plus 1 system while the
   device reads 294 GB in the phase window against 290 GB of
   `sort_merge_bytes`, and writes 66 GB against 67 GB of output: each

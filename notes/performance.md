@@ -122,23 +122,6 @@ Mixed-labelled block before the tail walks it again. The fix is here: move
 to a pbfhogg release carrying `element_kinds` and replace the walk, after
 checking the release for other behaviour changes the pipeline relies on.
 
-## PERF-009 - Planet spills on helper lanes are unmeasured
-
-Spills now sort and write on their producer plus free helper lanes
-(`sort/lanes.rs`, reference/performance.md "Spill lanes"); the dedicated
-writer thread is refused there. Denmark gained 0.75 s of phase12 because
-its spills all land after the read. Planet's 290 spills (116 s of summed
-`sort_chunk_write`, cell 0d9cea4e) mostly land mid-read on saturated
-cores, where lanes add the scatter pass and compete with the read, and a
-way task still holds its admission ticket through a spill it trips. A
-planet locations run with lanes exists (`fea81ac9`, f117beb: wall 449 s,
-phase12 330 s, 299 spills, `sort_chunk_write` 116.8 s summed; see
-reference/performance.md "The sort seam at planet, and why it stays"), but
-it has no single-lane arm, so it prices neither. A lanes-off planet run at
-the same commit does; if mid-read lanes cost more than
-they save, the fix is a lane cap that depends on whether the read is still
-running, not a writer thread.
-
 ---
 
 # The sort seam

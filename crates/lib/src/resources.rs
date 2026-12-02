@@ -136,6 +136,18 @@ where
     Ok(parsed)
 }
 
+/// `ELIVAGAR_PHASE12_READ_SPILL_LANES`, in `1..=threads`.
+fn read_spill_lanes(threads: usize) -> Result<usize, PipelineError> {
+    const NAME: &str = "ELIVAGAR_PHASE12_READ_SPILL_LANES";
+    let lanes = env_integer(NAME, threads, EnvZero::Reject)?;
+    if lanes > threads {
+        return Err(PipelineError::config(format!(
+            "invalid {NAME}={lanes}: exceeds --threads {threads}"
+        )));
+    }
+    Ok(lanes)
+}
+
 fn budget(
     name: &str,
     value: Option<ByteBudget>,
@@ -199,7 +211,9 @@ impl Resources {
     /// Validate and resolve every budget and environment knob.
     ///
     /// Every knob is read here, so a malformed one fails the run up front even
-    /// when the phase that uses it would be skipped.
+    /// when the phase that uses it would be skipped. The exception is
+    /// [`Self::phase12_read_spill_lanes`], which phase12 resolves before its
+    /// read so that ocean-only builds never see it.
     pub(crate) fn resolve(config: &TilegenConfig) -> Result<Self, PipelineError> {
         Self::resolve_request(&ResourceRequest {
             threads: config.threads,
@@ -305,6 +319,18 @@ impl Resources {
             usize::try_from(self.assemble_split_target).unwrap_or(usize::MAX),
         );
         emit_counter_usize("res_assemble_park_budget", self.assemble_park_budget);
+    }
+
+    /// `ELIVAGAR_PHASE12_READ_SPILL_LANES`: most lanes, producer included,
+    /// a phase12 spill that starts while the main read runs may use; 1 runs
+    /// those spills on their producer alone. Default `threads`, the same cap
+    /// spills after the read get. A measurement knob for pricing helper
+    /// lanes on a CPU-saturated read. Resolved and reported by phase12 only,
+    /// so an ocean-only build never validates it.
+    pub(crate) fn phase12_read_spill_lanes(&self) -> Result<usize, PipelineError> {
+        let lanes = read_spill_lanes(self.threads)?;
+        emit_counter_usize("res_phase12_read_spill_lanes", lanes);
+        Ok(lanes)
     }
 }
 

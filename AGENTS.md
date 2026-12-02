@@ -274,6 +274,7 @@ outer, CCW hole).
 - A knob is a flag or an env var, never both. Env vars (`capture_env` stores
   them with the run): `ELIVAGAR_ASSEMBLE_WORKERS`,
   `ELIVAGAR_ASSEMBLE_PARK_BUDGET`, `ELIVAGAR_ASSEMBLE_SPLIT_TARGET`,
+  `ELIVAGAR_PHASE12_READ_SPILL_LANES` (spill helper cap during the read),
   `ELIVAGAR_REL_BLOCKS_CAP`, `ELIVAGAR_LAYER_STATS` (per-layer per-zoom sort
   counters; leave unset for timing).
 

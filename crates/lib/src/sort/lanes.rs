@@ -22,6 +22,16 @@
 //! at `finish` stays serial; on a CPU-saturated planet read it moves the same
 //! write CPU to another thread and keeps up to its cap of detached GiB
 //! buffers resident. The cost was the serial sort and write themselves.
+//!
+//! Also weighed and refused (2026-12-02): withholding helpers while the main
+//! read runs, on the theory that mid-read spills steal cores from a saturated
+//! read. On planet locations (bygg, 32 threads) 269 of 299 spills start
+//! during the read; running them on their producers alone saved about 690
+//! core-seconds but lengthened phase12 from 315 to 342 s and raised peak anon
+//! memory by 2 GB (one run per arm, reference/performance.md "Spill lanes
+//! during the planet read"). A producer that trips a spill also holds its way
+//! admission ticket through it, so a shorter spill frees admission sooner.
+//! `ELIVAGAR_PHASE12_READ_SPILL_LANES` repeats the experiment.
 
 use std::mem::MaybeUninit;
 use std::sync::atomic::{AtomicUsize, Ordering};

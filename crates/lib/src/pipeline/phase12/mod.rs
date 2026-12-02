@@ -571,7 +571,8 @@ pub(super) fn phase_read_and_process(
     // relation tail, so it is finished only after all three.
     let spill = Arc::new(
         SpillCoalescer::<FeatureOrder>::new(sort_writer.chunk_sink(), sort_chunk_budget)
-            .with_write_lanes(resources.threads),
+            .with_write_lanes(resources.threads)
+            .with_read_phase(resources.phase12_read_spill_lanes()?),
     );
     let missing_ref_stats = Arc::new(MissingRefStatsAtomic::default());
     let way_counters = Arc::new(WayCounters::default());
@@ -640,6 +641,10 @@ pub(super) fn phase_read_and_process(
         )?;
     }
     source.finish();
+    // The read state ends once the main source has joined its reader and
+    // decoders, before the way drain; drain and relation-tail spills count as
+    // after the read.
+    spill.end_read();
 
     let Routed {
         way_index,
@@ -709,6 +714,21 @@ pub(super) fn phase_read_and_process(
         .finish()
         .map_err(|err| PipelineError::io("sort chunk write failed", err))?;
     sort_writer.adopt_chunk_files(paths);
+    if let Some(states) = spill.spill_stats() {
+        for (state, s) in ["read", "after"].into_iter().zip(states) {
+            let emit = |field: &str, value: u64| {
+                crate::telemetry::emit_counter_u64(
+                    &format!("phase12_spill_{state}_{field}"),
+                    value,
+                );
+            };
+            emit("count", s.spills);
+            emit("helpers_wanted", s.helpers_wanted);
+            emit("helpers_granted", s.helpers_granted);
+            emit("denied", s.spills_denied);
+            emit("ns", s.spill_ns);
+        }
+    }
 
     // Drop way_index to release compressed data + index memory before
     // ocean/sort/assemble phases.

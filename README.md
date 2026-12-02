@@ -108,6 +108,7 @@ var, never both.
 | `ELIVAGAR_ASSEMBLE_WORKERS` | Assemble worker cap below `--threads` (default none). Each worker reads and encodes its own slots. |
 | `ELIVAGAR_ASSEMBLE_PARK_BUDGET` | Bytes of encoded-but-unwritten tiles workers may run ahead of the writer (default 2 GiB). The RAM ceiling on assemble. |
 | `ELIVAGAR_ASSEMBLE_SPLIT_TARGET` | Record-byte target for hot-partition splitting (default 16 MiB). Partitions over 2x this split into contiguous tile-range pieces so one dense block cannot stall the writer. |
+| `ELIVAGAR_PHASE12_READ_SPILL_LANES` | Most lanes a phase12 sort spill that starts during the main read may use (default `--threads`; 1 runs those spills on their producer alone). A measurement knob; the default is faster on planet. |
 | `ELIVAGAR_REL_BLOCKS_CAP` | Relation-block buffer cap in bytes. Past it the tail replays the recorded relation frames from the PBF instead of holding them. |
 | `ELIVAGAR_LAYER_STATS=1` | Per-layer per-zoom sort-stats firehose (~800 counters), emitted at end of run. Per-layer totals are always emitted. |
 

@@ -388,6 +388,55 @@ pub struct SpillCoalescer<O: RecordOrder = ByteOrder> {
     max_lanes: usize,
     /// Helper threads not currently lent to a spill.
     helpers: super::lanes::HelperSlots,
+    /// Set while the caller's main input read runs; see
+    /// [`Self::with_read_phase`].
+    reading: std::sync::atomic::AtomicBool,
+    /// Most lanes one spill that starts while `reading` may run on; resolved
+    /// against `max_lanes` at the spill.
+    read_lanes: usize,
+    /// Per-spill accounting, by read state at spill start (0 during the read,
+    /// 1 after). Only a caller that reports it pays for it.
+    stats: Option<[SpillCounters; 2]>,
+}
+
+/// Running totals behind [`SpillStats`].
+#[derive(Default)]
+struct SpillCounters {
+    spills: std::sync::atomic::AtomicU64,
+    helpers_wanted: std::sync::atomic::AtomicU64,
+    helpers_granted: std::sync::atomic::AtomicU64,
+    spills_denied: std::sync::atomic::AtomicU64,
+    spill_ns: std::sync::atomic::AtomicU64,
+}
+
+impl SpillCounters {
+    fn snapshot(&self) -> SpillStats {
+        use std::sync::atomic::Ordering::Relaxed;
+        SpillStats {
+            spills: self.spills.load(Relaxed),
+            helpers_wanted: self.helpers_wanted.load(Relaxed),
+            helpers_granted: self.helpers_granted.load(Relaxed),
+            spills_denied: self.spills_denied.load(Relaxed),
+            spill_ns: self.spill_ns.load(Relaxed),
+        }
+    }
+}
+
+/// Spills of one coalescer that started in one read state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct SpillStats {
+    /// Non-empty buffers written, the residual at `finish` included.
+    pub(crate) spills: u64,
+    /// Helper threads asked for, after the lane cap of the read state.
+    pub(crate) helpers_wanted: u64,
+    /// Helper slots granted. A helper whose spawn fails runs its lane on the
+    /// producer, so this can exceed the threads that actually helped.
+    pub(crate) helpers_granted: u64,
+    /// Spills that asked for helpers and were granted none.
+    pub(crate) spills_denied: u64,
+    /// Summed elapsed time of the sort, write and helper joins. Spills
+    /// overlap, so this is neither CPU time nor phase wall.
+    pub(crate) spill_ns: u64,
 }
 
 #[derive(Default)]
@@ -430,7 +479,42 @@ impl<O: RecordOrder> SpillCoalescer<O> {
             failure: std::sync::Mutex::new(SpillFailure::None),
             max_lanes: 1,
             helpers: super::lanes::HelperSlots::new(0),
+            reading: std::sync::atomic::AtomicBool::new(false),
+            read_lanes: usize::MAX,
+            stats: None,
         }
+    }
+
+    /// Mark the caller's main input read as running until [`Self::end_read`],
+    /// cap spills that start during it at `read_lanes` lanes (producer
+    /// included; 1 runs them on the producer alone), and keep [`SpillStats`]
+    /// per read state. The helper pool stays sized by
+    /// [`Self::with_write_lanes`], so spills after the read get it whole.
+    ///
+    /// This exists to price mid-read helpers on a CPU-saturated read: phase12
+    /// sets it from `ELIVAGAR_PHASE12_READ_SPILL_LANES`.
+    #[must_use]
+    pub(crate) fn with_read_phase(mut self, read_lanes: usize) -> Self {
+        self.reading = std::sync::atomic::AtomicBool::new(true);
+        self.read_lanes = read_lanes.max(1);
+        self.stats = Some(Default::default());
+        self
+    }
+
+    /// The main read is over. A spill that sampled the read state before this
+    /// keeps its read cap and is counted as a read spill.
+    pub(crate) fn end_read(&self) {
+        self.reading
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Spill accounting during and after the read, if
+    /// [`Self::with_read_phase`] asked for it. Read once every producer has
+    /// stopped and `finish` has returned.
+    pub(crate) fn spill_stats(&self) -> Option<[SpillStats; 2]> {
+        self.stats
+            .as_ref()
+            .map(|[read, after]| [read.snapshot(), after.snapshot()])
     }
 
     /// Let a spill sort and write on up to `lanes` threads: its producer
@@ -520,10 +604,34 @@ impl<O: RecordOrder> SpillCoalescer<O> {
         if buf.records.is_empty() {
             return;
         }
-        let want = super::lanes::lane_target(buf.records.len(), self.max_lanes);
+        // One load decides both the cap and the bucket; relaxed is enough,
+        // the flag publishes nothing else.
+        let reading = self.reading.load(std::sync::atomic::Ordering::Relaxed);
+        let cap = if reading {
+            self.read_lanes.min(self.max_lanes)
+        } else {
+            self.max_lanes
+        };
+        let want = super::lanes::lane_target(buf.records.len(), cap);
         let claim = self.helpers.claim(want - 1);
-        let result = write_spill(buf, &self.sink, 1 + claim.count());
+        let granted = claim.count();
+        let started = self.stats.as_ref().map(|_| std::time::Instant::now());
+        let result = write_spill(buf, &self.sink, 1 + granted);
+        let elapsed = started.map(|started| started.elapsed());
         drop(claim);
+        if let (Some(stats), Some(elapsed)) = (&self.stats, elapsed) {
+            use std::sync::atomic::Ordering::Relaxed;
+            let s = &stats[usize::from(!reading)];
+            s.spills.fetch_add(1, Relaxed);
+            let to_u64 = |n: usize| u64::try_from(n).unwrap_or(u64::MAX);
+            s.helpers_wanted.fetch_add(to_u64(want - 1), Relaxed);
+            s.helpers_granted.fetch_add(to_u64(granted), Relaxed);
+            if want > 1 && granted == 0 {
+                s.spills_denied.fetch_add(1, Relaxed);
+            }
+            let ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
+            s.spill_ns.fetch_add(ns, Relaxed);
+        }
         match result {
             Ok(paths) => self
                 .paths
@@ -874,5 +982,55 @@ mod spill_tests {
                 );
             }
         }
+    }
+
+    /// A spill that starts during the read takes the read cap and lands in
+    /// the read bucket; after `end_read` the whole helper pool is back.
+    #[test]
+    fn read_phase_caps_lanes_and_buckets_spills() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let writer = SortWriter::<ByteOrder>::new(dir.path(), 1 << 20, ChunkCompression::None)
+            .expect("writer");
+        let n = super::super::lanes::MIN_RECORDS_PER_LANE * 8;
+        // Builders in reverse of phase12's order, and a budget the read
+        // append trips, so the producer-triggered path is the one capped.
+        let spill = SpillCoalescer::<ByteOrder>::new(writer.chunk_sink(), n)
+            .with_read_phase(1)
+            .with_write_lanes(4);
+        let payload = vec![7u8; n];
+        let records: Vec<PayloadRef> = (0..n)
+            .map(|i| PayloadRef {
+                key: SortKey::from_raw(u64::try_from(i % 997).expect("small")),
+                offset: i,
+                len: 1,
+            })
+            .collect();
+        spill.append(&records, &payload);
+        assert_eq!(spill.finish().expect("read spill").len(), 1);
+        spill.end_read();
+        spill.append(&records, &payload);
+        assert_eq!(spill.finish().expect("after spill").len(), 1);
+        let [read, after] = spill.spill_stats().expect("stats requested");
+        assert_eq!(
+            (
+                read.spills,
+                read.helpers_wanted,
+                read.helpers_granted,
+                read.spills_denied
+            ),
+            (1, 0, 0, 0)
+        );
+        assert_eq!(
+            (
+                after.spills,
+                after.helpers_wanted,
+                after.helpers_granted,
+                after.spills_denied
+            ),
+            (1, 3, 3, 0)
+        );
+        assert!(read.spill_ns > 0 && after.spill_ns > 0);
+        let plain = SpillCoalescer::<ByteOrder>::new(writer.chunk_sink(), usize::MAX);
+        assert!(plain.spill_stats().is_none());
     }
 }

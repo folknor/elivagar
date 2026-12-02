@@ -801,19 +801,22 @@ was tunable from any shell and recorded nowhere.
 | `ELIVAGAR_ASSEMBLE_WORKERS` | positive decimal integer; assemble worker cap below `--threads`, default none. Each worker reads and encodes one slot at a time, so this is all of assemble's parallelism, merge included |
 | `ELIVAGAR_ASSEMBLE_PARK_BUDGET` | positive decimal integer; bytes of encoded-but-unwritten tiles workers may run ahead of the writer, default 2 GiB. The RAM ceiling on assemble, and the term the planet ledger's 6-9 GB assemble estimate is derived from |
 | `ELIVAGAR_ASSEMBLE_SPLIT_TARGET` | positive decimal integer; piece size in record bytes for hot-partition splitting, default 16 MiB; a partition over twice this splits into contiguous tile-range pieces read by independent workers (H8b - one dense z14-block partition otherwise puts hundreds of encoded MB behind one ordered slot). Output is byte-identical split or unsplit; set a tiny value to force splits on a small extract for that gate |
+| `ELIVAGAR_PHASE12_READ_SPILL_LANES` | positive decimal integer, at most `--threads`; most lanes, the producer included, a phase12 sort spill that starts while the main read runs may sort and write on, default `--threads`. 1 runs those spills on their producer alone; spills after the read keep the full helper budget. A measurement knob: on planet the default is faster (reference/performance.md, "Spill lanes during the planet read"). Chunk bytes and output do not depend on it. Resolved by phase12 when it builds its coalescer, so ocean-only builds never read it. Emits `res_phase12_read_spill_lanes` and the `phase12_spill_read_*` and `phase12_spill_after_*` counters |
 | `ELIVAGAR_REL_BLOCKS_CAP` | non-negative decimal integer; relation-block buffer cap in bytes. Past it the tail replays the recorded relation frames from the PBF instead of holding them; zero forces the spill path |
 | `ELIVAGAR_LAYER_STATS=1` | per-layer per-zoom sort-stats firehose. Counters are emitted at end of run, but collection adds per-record work (ocean included), so leave it unset for timing runs. The per-layer totals are always emitted |
 | `BROKKR_MARKER_FIFO` | set by brokkr. Phase markers and counters go here, stamped in boot-clock microseconds since process start (Linux only); unset means every counter in `crates/lib/src/telemetry/` is a silent no-op. A successful run ends with `sidecar_fifo_dropped_lines`, the lines it could not deliver |
 
-For the four integer knobs above, only an unset variable selects the default.
+For the integer knobs above, only an unset variable selects the default.
 Set values must contain only ASCII decimal digits and fit the target integer:
-`ELIVAGAR_ASSEMBLE_SPLIT_TARGET` uses `u64`; the other three use `usize`.
+`ELIVAGAR_ASSEMBLE_SPLIT_TARGET` uses `u64`; the others use `usize`.
 Empty, malformed, non-UTF-8 or overflowing values fail the run instead of
 falling back. Signs, whitespace and size suffixes are rejected: `1G` fails;
-write `1073741824` for 1 GiB. Zero fails for the three assemble knobs.
-All four are read once when the run starts, with the budgets, so a malformed
-value fails the run even when the phase that would use it is skipped by
-`--skip-to`.
+write `1073741824` for 1 GiB. Zero fails for the assemble knobs and
+`ELIVAGAR_PHASE12_READ_SPILL_LANES`. All but
+`ELIVAGAR_PHASE12_READ_SPILL_LANES` are read once when the run starts, with
+the budgets, so a malformed value fails the run even when the phase that
+would use it is skipped by `--skip-to`; that one is read by phase12 before
+its read and is ignored when phase12 is skipped.
 
 `BROKKR_MARKER_FIFO` is why a bare `elivagar run` emits no metrics at all: the
 sidecar numbers exist only for runs brokkr started with a measurement flag.
