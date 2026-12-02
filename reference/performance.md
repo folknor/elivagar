@@ -465,6 +465,11 @@ coastal-multipolygon cost is not proven on denmark alone.
 
 ### Reading sidecar counters
 
+- `ocean_input_scan_ns` measures wall time for a successful ocean input
+  capture, including file opens, alias checks, and reading and hashing
+  each distinct shapefile pair. Tilegen captures computed and artifact-backed
+  inputs during run resolution, ahead of any phase markers. In
+  `ocean-build` the capture precedes `OCEAN_START`.
 - `malloc_held_<boundary>` minus `malloc_live_<boundary>` is the number of
   bytes glibc retained for reuse at that boundary, according to `mallinfo2`.
   Historical mimalloc builds before the 2026-07-15 removal report current

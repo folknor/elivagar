@@ -236,15 +236,3 @@ fills are spans"); the partition-owned producer was refused there. What is
 left: when both grids use the same full shapefile, decode once and build
 both grids from original coordinates (deriving z7 from z14 coordinates
 double-rounds).
-
-## The ocean input scan is untimed
-
-Unattributed cost, measured once. The single scan of each distinct ocean
-shapefile pair (`OceanPlan::capture`) runs in run resolution, before
-`PHASE12_START`, and no counter covers it. Denmark artifact-active on bygg
-moved `PHASE12_START` from about 51 ms (HEAD, c7065a96) to 65-69 ms (the
-scan with block digests, 8353dc56, dirty); hashing the blocks on Rayon
-beside the whole-file digest measured slower (98-104 ms, 739bf1ca, dirty)
-and was not kept. At planet the scan is the same 1.25 GB, so it stays
-small, but a counter around the capture would make it visible instead of
-inferred from a marker offset.

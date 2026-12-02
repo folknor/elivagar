@@ -13,11 +13,13 @@
 //! ownership, and the producer all read this one table.
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use super::shapefile::{OpenedPair, ShapefileSource};
 use super::{OceanArtifactKey, OceanShapefileHashes, OceanSourceKey, ShapefilePair};
 use crate::geometry::poly::frame::grid::Grid;
 use crate::provenance::ActiveLowZoomSource;
+use crate::telemetry::BusyCounter;
 use crate::tiling::{MAX_ZOOM, ZoomRange};
 
 /// Last zoom of the low pass. The engine splits here and nowhere else.
@@ -182,6 +184,7 @@ impl OceanPlan {
     /// descriptors are open together while roles are compared, so an alias
     /// is the same two files, never a reused inode or a matching path.
     pub(crate) fn capture(&self) -> std::io::Result<OceanInputs> {
+        let start = Instant::now();
         let full = OpenedPair::open(&self.full)?;
         let simplified = self.simplified.as_ref().map(OpenedPair::open).transpose()?;
         let simplified = match simplified {
@@ -195,6 +198,8 @@ impl OceanPlan {
             SimplifiedRole::SameAsFull => SimplifiedRole::SameAsFull,
             SimplifiedRole::Distinct(opened) => SimplifiedRole::Distinct(opened.capture()?),
         };
+        BusyCounter::OCEAN_INPUT_SCAN
+            .emit(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
         Ok(OceanInputs { full, simplified })
     }
 }

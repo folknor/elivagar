@@ -139,6 +139,11 @@ The provenance contract still records the spelling's roles: the pair records
 `low_zoom_source: simplified` and simplified hashes even when both entries
 name the same file, and `z0-z14` alone records `full` and none.
 
+The benchmark sidecar reports `ocean_input_scan_ns` for a successful
+capture of the ocean inputs, including file opens, alias checks, and
+the read and hash of each distinct pair. Tile generation captures inputs
+before phase12, and `ocean-build` captures them before the ocean phase.
+
 Invalid index entries and truncated shapefile records fail the run. Selected
 polygon geometry must have finite coordinates and closed rings with at least
 four points including closure, inside normalized Mercator `[-1, 2]` and

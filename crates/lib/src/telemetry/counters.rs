@@ -354,6 +354,7 @@ impl BusyCounter {
     pub(crate) const ASSEMBLE_READER: Self = Self(counter_name!(Busy, "assemble_reader"));
     pub(crate) const ASSEMBLE_READER_TOTAL: Self =
         Self(counter_name!(Busy, "assemble_reader_total"));
+    pub(crate) const OCEAN_INPUT_SCAN: Self = Self(counter_name!(Busy, "ocean_input_scan"));
     pub(crate) const OCEAN_UNION: Self = Self(counter_name!(Busy, "ocean_union"));
     /// Wall time of the relation prepass thread, I/O and pipeline waits
     /// included. It overlaps the node phase and `prepass_join_wait_ns`.
