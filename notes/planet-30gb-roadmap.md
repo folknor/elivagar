@@ -205,9 +205,11 @@ NA ways (1.1B vs 209M), unique tiles 3-4x NA at 60-70M.
   (extrapolating 12-17 GB) - that line no longer exists. Phase12
   stocks are bounded and input-independent (~6-7 GB with headroom;
   relation blocks spill at their 1 GB cap as designed, spill path
-  verified). Assemble is claim-window bounded: 2 GiB park budget plus
-  in-flight, observed 5.1 GB peak at NA with z7 max partitions of
-  ~200 MB. Predicted planet peak stays under ~10 GB on a 27 GB host.
+  verified). The park budget bounds only charged output batches, not
+  assemble memory; observed 5.1 GB peak at NA with z7 max partitions of
+  ~200 MB. Planet assemble has since peaked at 13-15 GB RSS with one
+  worker per thread on a 32-thread host (reference/performance.md,
+  "Planet assemble memory after the change"), inside the host's RAM.
   Open risks, none load-bearing: the monster-relation transient
   (max_rel_inflight 90 MB at NA; watch it, a per-relation gate is the
   backstop), way_index page-cache competition, glibc retention

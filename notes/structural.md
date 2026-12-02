@@ -34,23 +34,15 @@ with that decision in the consolidations file, now drained and deleted.
 
 Reported by every hunt.
 
-## Decide whether to compare planet assemble peak anonymous memory
+## The 2026-11-16 planet assemble core count names the wrong host
 
-The planet locations runs for `e6c569c` and `2c93af5` cover assemble
-timing under the worker-per-slot design. The published measurements in
-`reference/performance.md` include peak anonymous memory comparisons for
-Denmark and Germany under that design. The older planet baseline used
-a different worker budget on the same host. Decide whether the project
-still needs a like-for-like planet peak anonymous memory comparison
-across the worker change.
-
-## The website architecture draft describes obsolete index advice
-
-`notes/website-architecture.md`, under "Memory-mapped node and way indices",
-attributes `MADV_RANDOM`, `MADV_HUGEPAGE`, and `MADV_POPULATE_READ` to a
-RAM threshold. The flat node map uses default advice, sorted input uses an
-in-memory node index, and the way index's map warmup uses
-`MADV_POPULATE_READ` with a `MADV_WILLNEED` fallback.
+`reference/performance.md`, "Planet assemble and close (2026-11-16, bygg,
+script bench)", says reader count is not what holds assemble at "~17.6 of
+24 cores". Those cells (`23e3f4a9`, `f5462f22`, `a2dfe2fa`) ran on bygg,
+which records `res_threads` 32, and their sidecars show no Avg Cores or
+user time, so the figure has no source in the stored cells. 24 threads is
+plantasjen's count. Find where 17.6 came from, or reword the sentence to
+drop the unsourced core count.
 
 ---
 

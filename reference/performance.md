@@ -1486,7 +1486,7 @@ Same host and spelling as the section above; one iteration per row.
 | `6330ddd5` | `3295854` jemalloc preload | 9:40 | 375.8 s | 202.2 s | 4.7 GB |
 | `6f1deeae` | `3295854` jemalloc thp:always, metadata_thp:always | 9:40 | 375.1 s | 202.9 s | 4.7 GB |
 | `23e3f4a9` | `4c73021` slab batches, glibc | 9:18 | 357.0 s | 199.7 s | 9.2 GB |
-| `f5462f22` | `4c73021`, `ELIVAGAR_ASSEMBLE_WORKERS=12` | 9:15 | - | - | - |
+| `f5462f22` | `4c73021`, `ELIVAGAR_ASSEMBLE_WORKERS=12` | 9:15 | 357.0 s | 195.8 s | 16.1 GB |
 
 - `3295854` parallel leaf directories: the window from the dedup counters
   to the directory counters fell from 9.1 s (`938a987b`) to 2.8 s.
@@ -1541,8 +1541,8 @@ and the rayon encode of 32 MiB raw batches are gone.
   of a 13.7 s assemble on batches while the readers waited 6 ms in total
   on their encoders (`5714e379`). Raising the old shape's worker cap to 24
   also helped (9.35 s, `bec8491e`) but tripped the park budget (2.5 GB
-  parked) and grew RSS by about 1 GB, because each worker kept three raw
-  slabs.
+  parked) and raised assemble peak anon from 1.53 to 4.95 GB (peak RSS
+  1.59 to 5.01 GB) against the 8-worker `835ddc10`.
 - Germany assemble reads its 13 GB of chunks from the device and is
   sensitive to page-cache state: one development build of the new shape
   measured 11.3 and 8.1 s on single back-to-back runs (`cdce2757`,
@@ -1553,6 +1553,41 @@ and the rayon encode of 32 MiB raw batches are gone.
 - Output is byte-identical: corpus check passes and raw-exact regress
   against the parent archive finds no differing tile, unsplit and with the
   split target forced to 10^6 bytes.
+
+### Planet assemble memory after the change (bygg, 32 workers)
+
+Observations, not a matched pair: no planet cell exists at `8cecd46` or
+`ff214f7`, and the cells below sit well over a hundred commits after the
+2026-11-16 planet table above. Locations, default block, one iteration,
+clean tree. Peak anon is the sidecar's process-wide peak during the
+assemble phase; `SORT_END` is the same reading for the sort phase, the
+last before assemble. Peak RSS is the process high-water mark at the end
+of assemble. Allocator figures are `malloc_*_assemble_end` snapshots.
+
+| run | commit | assemble | sort-end anon | assemble peak anon | peak RSS | parked HWM | malloc held / live at end |
+|---|---|---|---|---|---|---|---|
+| `fea81ac9` | `f117beb` | 117.9 s | 7.81 GB | 14.65 GB | 15.4 GB | 2.19 GB | 14.6 GB / 34 MB |
+| `8273bfb9` | `66576e7` | 115.2 s | 5.43 GB | 12.31 GB | 13.2 GB | 2.17 GB | 9.6 GB / 34 MB |
+
+- Against the old shape at the same host, `23e3f4a9` (8 workers) peaked at
+  9.17 GB and `f5462f22` (12 workers, same commit) at 16.13 GB. Four extra
+  old-shape workers coincided with 7 GB more peak, far beyond their
+  nominal 384 MiB of slabs, so these process-wide readings do not
+  attribute memory to an owner, and none of these rows isolates the
+  worker change.
+- The park budget charges only encoded batches awaiting or in the ordered
+  write; merge read buffers (up to `sort_merge_max_fanin` 299 sources per
+  reader at 256 KiB each), worker scratch and allocator retention sit
+  outside it, and the charged bytes themselves overshoot (2.17 GB against
+  2 GiB).
+- A like-for-like planet comparison across the worker change was judged
+  unneeded on 2026-12-02: no decision turns on it, and the host fits
+  either shape. Let the decision pick the experiment. A worker-cap default
+  or a memory target is judged on a same-revision cap sweep (for example
+  8 against 32) at the revision being shipped, reading peak RSS and wall
+  beside assemble anon. Attributing a planet memory regression to the
+  worker redesign takes the matched `8cecd46` / `ff214f7` pair at equal
+  cap and split target.
 
 ## Spill lanes (2026-12-01, bygg 32 threads, denmark locations)
 

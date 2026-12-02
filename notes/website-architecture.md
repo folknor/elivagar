@@ -167,10 +167,10 @@ There is no version byte.
 ## Ocean Phase
 
 When ocean shapefiles are provided, elivagar generates water polygon tiles
-covering the world's oceans. This phase reads ESRI shapefiles
-(`water-polygons-split-3857`) using memory-mapped I/O, filters shapes by
-bounding box intersection with the PBF data extent, and processes matching
-polygons in parallel with rayon.
+covering the world's oceans. The shapefile scan uses positional reads with
+the kernel's default readahead. This phase filters shapes by bounding box
+intersection with the PBF data extent and processes matching polygons in
+parallel with rayon.
 
 Two shapefiles can be provided: a simplified version for zoom levels 0-7
 (fewer vertices, faster processing) and a full-resolution version for z8-14.
@@ -239,8 +239,7 @@ prevent sort data from displacing hot node index pages.
 The `SortReader` opens all chunk files and primes a `BinaryHeap` with the
 first record from each. On each call to `next()`, it pops the smallest
 entry, reads the next record from that chunk, and pushes it onto the heap.
-When a chunk is fully consumed, its file descriptor is released with
-`FADV_DONTNEED`.
+Merge reads rely on kernel readahead.
 
 For Denmark, this is typically a 3-5 way merge (a few GB of chunk data).
 At planet scale, it would be a 100+ way merge, but the heap operations
@@ -324,15 +323,13 @@ RAM or a fundamentally different architecture.
 
 ### Memory-mapped node and way indices
 
-Memory mapping lets the operating system page index data in as needed.
-When the working set exceeds available RAM, random member lookups can
-require disk reads.
+The flat node index uses a file mapping with default kernel advice.
+Sorted input uses a compact in-memory node index.
 
-The madvise hints (`MADV_RANDOM`, `MADV_HUGEPAGE`, `MADV_POPULATE_READ`)
-are conditional on system RAM: `MADV_RANDOM` activates when the index
-exceeds 50% of RAM (to suppress wasteful readahead), and
-`MADV_POPULATE_READ` activates when it fits (to pre-fault all pages
-before processing begins).
+Before relation lookups, the way index warms its read-only offset and
+geometry maps. On Linux it uses `MADV_POPULATE_READ` to prefault pages,
+falling back to `MADV_WILLNEED` if the kernel returns `EINVAL`. Other
+supported platforms use `MADV_WILLNEED` directly.
 
 ### Hilbert tile ordering
 
