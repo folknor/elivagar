@@ -1,9 +1,11 @@
 //! Shared polygon emission for OSM and ocean geometry.
 //!
-//! [`emit_shape_pyramid`] starts from a quantized shape. [`root_bisect`]
-//! recursively halves the longer axis of its top-zoom tile range and clips
-//! each half to its buffered rectangle. [`split_for_parallel`] can prepare
-//! fragments for the cell entry point, [`emit_shape_pyramid_cell`]. Descent
+//! [`emit_shape_pyramid`] starts from a quantized shape and runs its whole
+//! pyramid on the calling thread. [`run_range`] recursively halves the longer
+//! axis of its top-zoom tile range and clips each half to its buffered
+//! rectangle. A parallel producer instead calls [`prepare_shape_job`] and
+//! [`run_job`], which hands range halves and large child cells back as
+//! [`PyramidJob`]s for the caller to schedule on any thread. Descent
 //! clips fragments to buffered child cells on the base grid. [`emit_cell`]
 //! (in `frame::cell`, the only place zoom-space geometry exists) rescales
 //! and emits per-zoom fragments, while [`emit_full_subtree`] handles a cell
@@ -215,6 +217,15 @@ impl<const G: u8> PyramidScratch<G> {
     }
 }
 
+/// Runs one shape's whole pyramid on the calling thread.
+///
+/// OSM ways and relations emit through here and stay one serial unit of
+/// work each; handing their subtrees out as jobs, as ocean pieces do, was
+/// weighed and refused on measurement (2026-12-02, denmark): the slowest
+/// relation emission was 39 ms and the slowest way 3.3 ms, while phase12
+/// keeps the pool busy with other features. Reopen on a profile where one
+/// feature's emission holds the end of the way phase or relation tail with
+/// workers idle; the job runner (`run_job`) already exists for it.
 pub(crate) fn emit_shape_pyramid<const G: u8>(
     shape_base: &SourcePolygonView<'_, Base<G>>,
     params: &PyramidParams<'_, G>,
@@ -231,8 +242,13 @@ pub(crate) fn emit_shape_pyramid<const G: u8>(
     }
 
     let mut stats = PyramidStats::default();
-    let roots = root_fragments(shape_base, params, scratch, &mut stats);
-    emit_roots(roots, params, scratch, sink, stats)
+    let root = prepare_root(
+        normalize_root(shape_base, scratch),
+        params,
+        scratch,
+        &mut stats,
+    );
+    run_inline(root, params, scratch, sink, stats)
 }
 
 pub(crate) fn emit_normalized_pyramid<const G: u8>(
@@ -249,197 +265,177 @@ pub(crate) fn emit_normalized_pyramid<const G: u8>(
     let mut normalized = scratch.take_batch();
     normalized.push(shape_base.copy_normalized(scratch.int.overlay.contour_pool()));
     let mut stats = PyramidStats::default();
-    let roots = place_roots(normalized, params, scratch, &mut stats);
-    emit_roots(roots, params, scratch, sink, stats)
+    let root = prepare_root(normalized, params, scratch, &mut stats);
+    run_inline(root, params, scratch, sink, stats)
 }
 
-fn emit_roots<const G: u8>(
-    roots: Vec<(Cell<G>, Vec<Polygon<Base<G>, Fragment>>)>,
+/// Runs a prepared root on the scratch that prepared it, every subtree on
+/// this thread in depth-first order.
+fn run_inline<const G: u8>(
+    root: Option<PyramidJob<G>>,
     params: &PyramidParams<'_, G>,
     scratch: &mut PyramidScratch<G>,
     sink: PyramidSink<'_>,
     mut stats: PyramidStats,
 ) -> PyramidEmission<()> {
-    let mut roots = roots.into_iter();
-    while let Some((cell, frag)) = roots.next() {
-        if let Err(err) = descend(cell, frag, params, scratch, sink, &mut stats) {
-            for (_, frag) in roots {
-                scratch.return_batch(frag);
-            }
-            #[cfg(debug_assertions)]
-            scratch.finish_fragments(0);
-            return PyramidEmission {
-                result: Err(err),
-                stats,
-            };
-        }
-    }
-    #[cfg(debug_assertions)]
-    scratch.finish_fragments(0);
-    PyramidEmission {
-        result: Ok(()),
-        stats,
-    }
-}
-
-pub(crate) struct FrontierItem<const G: u8> {
-    cell: Cell<G>,
-    fragments: Vec<Polygon<Base<G>, Fragment>>,
-}
-
-pub(crate) fn emit_shape_pyramid_cell<const G: u8>(
-    item: FrontierItem<G>,
-    params: &PyramidParams<'_, G>,
-    scratch: &mut PyramidScratch<G>,
-    sink: PyramidSink<'_>,
-) -> PyramidEmission<()> {
-    let FrontierItem {
-        cell,
-        fragments: frag,
-    } = item;
-    let mut stats = PyramidStats::default();
-    // This fragment enters from the parallel frontier and is now ours to recycle.
-    #[cfg(debug_assertions)]
-    scratch.track_fragment();
-    let result = if cell.z() < params.zooms.top() || cell.z() > params.zooms.bottom() {
-        scratch.return_batch(frag);
-        Ok(())
-    } else {
-        descend(cell, frag, params, scratch, sink, &mut stats)
+    let result = match root {
+        Some(job) => run_range(
+            job.range,
+            job.fragments,
+            params,
+            scratch,
+            sink,
+            &mut stats,
+            None,
+        ),
+        None => Ok(()),
     };
     #[cfg(debug_assertions)]
     scratch.finish_fragments(0);
     PyramidEmission { result, stats }
 }
 
-pub(crate) fn split_for_parallel<const G: u8>(
-    shape_base: &SourcePolygonView<'_, Base<G>>,
-    params: &PyramidParams<'_, G>,
-    target_items: usize,
-    scratch: &mut PyramidScratch<G>,
-    sink: PyramidSink<'_>,
-) -> PyramidEmission<Vec<FrontierItem<G>>> {
-    let mut stats = PyramidStats::default();
-    if shape_base.outer.is_empty() {
-        #[cfg(debug_assertions)]
-        scratch.finish_fragments(0);
-        return PyramidEmission {
-            result: Ok(Vec::new()),
-            stats,
-        };
+/// A subtree of one shape's pyramid that can run on any thread: a range of
+/// cells at one zoom (a single cell when the range is a singleton) and the
+/// shape's fragments clipped to the range's buffered rect. The fragments are
+/// owned, so a job can leave the scratch that cut it.
+///
+/// A job's output does not depend on where or when it runs. Every cut reads
+/// the batch of its parent range or cell, the same batch whether the child
+/// is descended inline or handed out, and records are ordered by the sort,
+/// not by emission. Running a shape as jobs therefore emits the same records
+/// as running it inline.
+pub(crate) struct PyramidJob<const G: u8> {
+    range: CellRange<G>,
+    fragments: Vec<Polygon<Base<G>, Fragment>>,
+}
+
+impl<const G: u8> PyramidJob<G> {
+    /// Vertices in the job's fragments, a proxy for its retained geometry.
+    pub(crate) fn vertex_count(&self) -> usize {
+        shapes_vertices(&self.fragments)
     }
 
-    let target = target_items.max(1);
-    let mut items = root_fragments(shape_base, params, scratch, &mut stats);
-    // Expand items one level at a time - largest fragment first - until
-    // the pool is large enough for the parallel fan-out AND no item is
-    // oversized. Expansion emits the expanded cell (and resolves
-    // full/empty subtrees inline), so the returned items' subtrees are
-    // disjoint and complete. The oversize rule exists for the straggler
-    // tail: one dense-coastline cell must not become a near-second work
-    // item while every other worker idles.
-    const OVERSIZED_FRAGMENT_VERTICES: usize = 8192;
-    loop {
-        let need_count = items.len() < target;
-        let Some(idx) = items
-            .iter()
-            .enumerate()
-            .filter(|(_, (c, frag))| {
-                c.z() < params.zooms.bottom()
-                    && (need_count || shapes_vertices(frag) > OVERSIZED_FRAGMENT_VERTICES)
-            })
-            .max_by_key(|(_, (_, frag))| shapes_vertices(frag))
-            .map(|(i, _)| i)
-        else {
-            break;
-        };
-        let (cell, frag) = items.swap_remove(idx);
-        if !cell_is_owned(cell, params) {
-            scratch.return_batch(frag);
-            continue;
-        }
-        if is_full_buffered_cell(&frag, params.grid, cell) {
-            stats.full_fill_subtrees += 1;
-            emit_full_subtree(cell, params, scratch, sink, &mut stats);
-            scratch.return_batch(frag);
-            continue;
-        }
-        if let Err(err) = emit_cell(cell, &frag, params, scratch, sink, &mut stats) {
-            scratch.return_batch(frag);
-            for (_, frag) in items {
-                scratch.return_batch(frag);
-            }
-            #[cfg(debug_assertions)]
-            scratch.finish_fragments(0);
-            return PyramidEmission {
-                result: Err(err),
-                stats,
-            };
-        }
-        for child in cell.children().expect("descent stays within the base grid") {
-            // An unowned cell emits nothing and prunes its subtree, so its
-            // fragment is never clipped. Skipping one sibling leaves the
-            // others' clip inputs, routes and result order unchanged.
-            if !cell_is_owned(child, params) {
-                continue;
-            }
-            let mut child_frag = scratch.take_batch();
-            intersect_shapes_with_rect(
-                &mut scratch.int,
-                &frag,
-                params.grid.buffered_rect(child),
-                &mut child_frag,
-                &mut stats.rect_clip,
-            );
-            if child_frag.is_empty() {
-                scratch.return_batch(child_frag);
-            } else {
-                items.push((child, child_frag));
-            }
-        }
-        scratch.return_batch(frag);
+    /// True while the job still covers more than one cell, so running it
+    /// means bisecting a range rather than descending a cell.
+    pub(crate) fn is_range(&self) -> bool {
+        self.range.singleton().is_none()
     }
+}
+
+/// A child cell whose fragments exceed this many vertices is handed out as
+/// its own job instead of being descended inline; range halves are always
+/// handed out. Smaller cells descend inline: their subtrees are cheap enough
+/// that a job would cost more in scheduling than it returns in balance.
+pub(crate) const HANDOFF_CELL_VERTICES: usize = 8192;
+
+/// Normalizes a source shape and places it on its top-zoom root range. The
+/// returned job is detached from `scratch`; run it with [`run_job`] on any
+/// scratch.
+pub(crate) fn prepare_shape_job<const G: u8>(
+    shape_base: &SourcePolygonView<'_, Base<G>>,
+    params: &PyramidParams<'_, G>,
+    scratch: &mut PyramidScratch<G>,
+) -> PyramidEmission<Option<PyramidJob<G>>> {
+    let mut stats = PyramidStats::default();
+    let root = if shape_base.outer.is_empty() {
+        None
+    } else {
+        prepare_root(
+            normalize_root(shape_base, scratch),
+            params,
+            scratch,
+            &mut stats,
+        )
+    };
     #[cfg(debug_assertions)]
-    scratch.finish_fragments(items.len());
+    scratch.finish_fragments(usize::from(root.is_some()));
     PyramidEmission {
-        result: Ok(items
-            .into_iter()
-            .map(|(cell, fragments)| FrontierItem { cell, fragments })
-            .collect()),
+        result: Ok(root),
         stats,
     }
 }
 
-/// Normalize a source view and place it on the root cells.
+/// Where a job's descent puts the subtrees it hands out.
+struct Handoff<'h, const G: u8> {
+    jobs: &'h mut Vec<PyramidJob<G>>,
+    /// A child cell is handed out only above this many vertices.
+    cell_vertices: usize,
+}
+
+/// Runs one detached job on `scratch`. Range halves, and child cells over
+/// `cell_vertices` (production passes [`HANDOFF_CELL_VERTICES`]), are pushed
+/// to `jobs` instead of being run here; the caller schedules them. On error
+/// the jobs this call handed out are recycled into `scratch` and removed.
+///
+/// Nothing in here calls back into a thread pool, so a caller may check a
+/// thread-local scratch out for the duration of the call.
+pub(crate) fn run_job<const G: u8>(
+    job: PyramidJob<G>,
+    params: &PyramidParams<'_, G>,
+    scratch: &mut PyramidScratch<G>,
+    sink: PyramidSink<'_>,
+    jobs: &mut Vec<PyramidJob<G>>,
+    cell_vertices: usize,
+) -> PyramidEmission<()> {
+    let mut stats = PyramidStats::default();
+    // The job's fragments were cut on another scratch (or detached from this
+    // one) and are now ours to recycle.
+    #[cfg(debug_assertions)]
+    scratch.track_fragment();
+    let start = jobs.len();
+    let result = run_range(
+        job.range,
+        job.fragments,
+        params,
+        scratch,
+        sink,
+        &mut stats,
+        Some(&mut Handoff {
+            jobs: &mut *jobs,
+            cell_vertices,
+        }),
+    );
+    if result.is_err() {
+        for job in jobs.drain(start..) {
+            scratch.return_batch(job.fragments);
+        }
+    }
+    #[cfg(debug_assertions)]
+    scratch.finish_fragments(jobs.len() - start);
+    PyramidEmission { result, stats }
+}
+
+/// Normalize a source view before it is placed on its root range.
 ///
 /// Ocean union and exact-clip pieces arrive here already normalized
 /// (`OceanSource::Normalized`) and are normalized again. Routing them
-/// through `place_roots` directly was weighed and refused: it is 68 ms of
+/// through `prepare_root` directly was weighed and refused: it is 68 ms of
 /// ocean piece emission on denmark (2026-12-02), and a rebuilt ring's
 /// second pass may restart or reorder rings, which would change the
 /// durable ocean artifact and need its own world-build evidence first.
-fn root_fragments<const G: u8>(
+fn normalize_root<const G: u8>(
     shape_base: &SourcePolygonView<'_, Base<G>>,
-    params: &PyramidParams<'_, G>,
     scratch: &mut PyramidScratch<G>,
-    stats: &mut PyramidStats,
-) -> Vec<(Cell<G>, Vec<Polygon<Base<G>, Fragment>>)> {
+) -> Vec<Polygon<Base<G>, Normalized>> {
     let mut normalized = scratch.take_batch();
     let root_shape = Polygon::copy_from_view(shape_base, scratch.int.overlay.contour_pool());
     normalize_into(&mut scratch.int, root_shape, Area::ZERO, &mut normalized);
-    place_roots(normalized, params, scratch, stats)
+    normalized
 }
 
-fn place_roots<const G: u8>(
+/// Places a normalized batch on the cell range covering it at the top zoom.
+/// None when nothing owned remains.
+fn prepare_root<const G: u8>(
     normalized: Vec<Polygon<Base<G>, Normalized>>,
     params: &PyramidParams<'_, G>,
     scratch: &mut PyramidScratch<G>,
     stats: &mut PyramidStats,
-) -> Vec<(Cell<G>, Vec<Polygon<Base<G>, Fragment>>)> {
+) -> Option<PyramidJob<G>> {
     // An empty batch is the only way to have no bbox.
     let Some(bbox) = batch_bbox(&normalized) else {
         scratch.return_batch(normalized);
-        return Vec::new();
+        return None;
     };
     let mut normalized = into_fragments(normalized);
     let grid = params.grid;
@@ -450,7 +446,7 @@ fn place_roots<const G: u8>(
     if let Some(cell) = range.singleton() {
         if !cell_is_owned(cell, params) {
             scratch.return_batch(normalized);
-            return Vec::new();
+            return None;
         }
         // Bisection will emit this root without a cut. World-clamped tile
         // indices can hide coordinates beyond the root's buffered bounds.
@@ -472,9 +468,14 @@ fn place_roots<const G: u8>(
             normalized = clipped;
         }
     }
-    let mut roots = Vec::new();
-    root_bisect(range, normalized, params, scratch, &mut roots, stats);
-    roots
+    if normalized.is_empty() {
+        scratch.return_batch(normalized);
+        return None;
+    }
+    Some(PyramidJob {
+        range,
+        fragments: normalized,
+    })
 }
 
 /// Recursive quadrant bisection of the top-zoom cell range: cuts the shape set
@@ -482,23 +483,30 @@ fn place_roots<const G: u8>(
 /// O(V log cells) total noding instead of the O(V x cells) of clipping the
 /// whole shape once per root cell. The cut identity holds because a child
 /// range's buffered rect is a subset of its parent's (same buffer, subset
-/// range), same argument as the per-cell descent.
-fn root_bisect<const G: u8>(
+/// range), same argument as the per-cell descent. A singleton range is a
+/// root cell and descends.
+///
+/// With a `handoff`, every nonempty half is handed out, so each root becomes
+/// runnable as soon as its range path is cut. Without one, each half is
+/// bisected and descended before the next half is cut, which visits root
+/// cells in the order the earlier collect-then-descend traversal did.
+fn run_range<const G: u8>(
     range: CellRange<G>,
     frag: Vec<Polygon<Base<G>, Fragment>>,
     params: &PyramidParams<'_, G>,
     scratch: &mut PyramidScratch<G>,
-    out: &mut Vec<(Cell<G>, Vec<Polygon<Base<G>, Fragment>>)>,
+    sink: PyramidSink<'_>,
     stats: &mut PyramidStats,
-) {
+    mut handoff: Option<&mut Handoff<'_, G>>,
+) -> Result<(), RingCapError> {
     if frag.is_empty() {
         scratch.return_batch(frag);
-        return;
+        return Ok(());
     }
     if let Some(cell) = range.singleton() {
-        out.push((cell, frag));
-        return;
+        return descend(cell, frag, params, scratch, sink, stats, handoff);
     }
+    let mut result = Ok(());
     for half in range.bisect() {
         if half
             .singleton()
@@ -514,9 +522,29 @@ fn root_bisect<const G: u8>(
             &mut half_frag,
             &mut stats.rect_clip,
         );
-        root_bisect(half, half_frag, params, scratch, out, stats);
+        match handoff.as_deref_mut() {
+            Some(out) if !half_frag.is_empty() => out.jobs.push(PyramidJob {
+                range: half,
+                fragments: half_frag,
+            }),
+            _ => {
+                result = run_range(
+                    half,
+                    half_frag,
+                    params,
+                    scratch,
+                    sink,
+                    stats,
+                    handoff.as_deref_mut(),
+                );
+                if result.is_err() {
+                    break;
+                }
+            }
+        }
     }
     scratch.return_batch(frag);
+    result
 }
 
 fn descend<const G: u8>(
@@ -526,6 +554,7 @@ fn descend<const G: u8>(
     scratch: &mut PyramidScratch<G>,
     sink: PyramidSink<'_>,
     stats: &mut PyramidStats,
+    mut handoff: Option<&mut Handoff<'_, G>>,
 ) -> Result<(), RingCapError> {
     if frag.is_empty() {
         scratch.return_batch(frag);
@@ -562,9 +591,34 @@ fn descend<const G: u8>(
                 &mut child_frag,
                 &mut stats.rect_clip,
             );
-            result = descend(child, child_frag, params, scratch, sink, stats);
-            if result.is_err() {
-                break;
+            match handoff.as_deref_mut() {
+                Some(out)
+                    if !child_frag.is_empty()
+                        && shapes_vertices(&child_frag) > out.cell_vertices =>
+                {
+                    out.jobs.push(PyramidJob {
+                        range: CellRange::inclusive(
+                            child.z(),
+                            (child.tx(), child.tx()),
+                            (child.ty(), child.ty()),
+                        ),
+                        fragments: child_frag,
+                    });
+                }
+                _ => {
+                    result = descend(
+                        child,
+                        child_frag,
+                        params,
+                        scratch,
+                        sink,
+                        stats,
+                        handoff.as_deref_mut(),
+                    );
+                    if result.is_err() {
+                        break;
+                    }
+                }
             }
         }
     }
@@ -693,15 +747,53 @@ mod tests {
         point_bbox(Grid::<0>::new().space(), shape.iter().flatten())
     }
 
-    fn frontier_fixture<const G: u8>(cell: Cell<G>, raw: Shapes) -> FrontierItem<G> {
+    fn cell_job<const G: u8>(cell: Cell<G>, raw: Shapes) -> PyramidJob<G> {
         let normalized = raw
             .into_iter()
             .map(|raw| Polygon::from_cleaned(Grid::<G>::new().space(), raw))
             .collect();
-        FrontierItem {
-            cell,
+        PyramidJob {
+            range: CellRange::inclusive(cell.z(), (cell.tx(), cell.tx()), (cell.ty(), cell.ty())),
             fragments: into_fragments(normalized),
         }
+    }
+
+    #[derive(Default)]
+    struct QueueRun {
+        stats: PyramidStats,
+        /// Jobs handed out after the first: multi-cell ranges, root cells
+        /// (singleton range halves) and child cells below the root zoom.
+        ranges: usize,
+        roots: usize,
+        cells: usize,
+    }
+
+    /// Runs `job` and everything it hands out on `scratch`, as one worker
+    /// draining the job tree would.
+    fn run_queue<const G: u8>(
+        job: PyramidJob<G>,
+        params: &PyramidParams<'_, G>,
+        scratch: &mut PyramidScratch<G>,
+        sink: PyramidSink<'_>,
+        cell_vertices: usize,
+    ) -> QueueRun {
+        let mut queue = vec![job];
+        let mut run = QueueRun::default();
+        let mut first = true;
+        while let Some(job) = queue.pop() {
+            if !first {
+                match job.range.singleton() {
+                    None => run.ranges += 1,
+                    Some(cell) if cell.z() == params.zooms.top() => run.roots += 1,
+                    Some(_) => run.cells += 1,
+                }
+            }
+            first = false;
+            let emission = run_job(job, params, scratch, &mut *sink, &mut queue, cell_vertices);
+            emission.result.expect("job emits");
+            run.stats += emission.stats;
+        }
+        run
     }
 
     use super::super::Contour;
@@ -1238,8 +1330,8 @@ mod tests {
         let mut left = BTreeMap::new();
         let mut right = BTreeMap::new();
         let mut ps = PyramidScratch::new();
-        emit_shape_pyramid_cell(
-            frontier_fixture(
+        run_queue(
+            cell_job(
                 Grid::<1>::new().cell(1, 0, 0).expect("fixture cell"),
                 left_frag,
             ),
@@ -1248,11 +1340,10 @@ mod tests {
             &mut |TileAddr { z, tx, ty }, geom, _kind| {
                 left.insert((z, tx, ty), crate::test_support::view_words(geom));
             },
-        )
-        .result
-        .expect("emission succeeds");
-        emit_shape_pyramid_cell(
-            frontier_fixture(
+            HANDOFF_CELL_VERTICES,
+        );
+        run_queue(
+            cell_job(
                 Grid::<1>::new().cell(1, 1, 0).expect("fixture cell"),
                 right_frag,
             ),
@@ -1261,9 +1352,8 @@ mod tests {
             &mut |TileAddr { z, tx, ty }, geom, _kind| {
                 right.insert((z, tx, ty), crate::test_support::view_words(geom));
             },
-        )
-        .result
-        .expect("emission succeeds");
+            HANDOFF_CELL_VERTICES,
+        );
 
         let window = Rect::new(
             Grid::<0>::new().space(),
@@ -1329,8 +1419,8 @@ mod tests {
         let mut left = BTreeMap::new();
         let mut right = BTreeMap::new();
         let mut ps = PyramidScratch::new();
-        emit_shape_pyramid_cell(
-            frontier_fixture(
+        run_queue(
+            cell_job(
                 Grid::<1>::new().cell(1, 0, 0).expect("fixture cell"),
                 left_frag,
             ),
@@ -1339,11 +1429,10 @@ mod tests {
             &mut |TileAddr { z, tx, ty }, geom, _kind| {
                 left.insert((z, tx, ty), crate::test_support::view_words(geom));
             },
-        )
-        .result
-        .expect("emission succeeds");
-        emit_shape_pyramid_cell(
-            frontier_fixture(
+            HANDOFF_CELL_VERTICES,
+        );
+        run_queue(
+            cell_job(
                 Grid::<1>::new().cell(1, 1, 0).expect("fixture cell"),
                 right_frag,
             ),
@@ -1352,9 +1441,8 @@ mod tests {
             &mut |TileAddr { z, tx, ty }, geom, _kind| {
                 right.insert((z, tx, ty), crate::test_support::view_words(geom));
             },
-        )
-        .result
-        .expect("emission succeeds");
+            HANDOFF_CELL_VERTICES,
+        );
 
         let window = Rect::new(
             Grid::<0>::new().space(),
@@ -1374,32 +1462,110 @@ mod tests {
         );
     }
 
+    type RecordSet = Vec<((u8, u32, u32), Vec<u32>, bool)>;
+
+    /// Emits `source` inline and again as a job tree - prepared on one
+    /// scratch, every job run on a second - and asserts both emit the same
+    /// records and stats. Returns the inline stats and the job-tree counts.
+    fn assert_jobs_match_inline<const G: u8>(
+        source: &SourcePolygonView<'_, Base<G>>,
+        params: &PyramidParams<'_, G>,
+        cell_vertices: usize,
+    ) -> (PyramidStats, QueueRun) {
+        fn collect(
+            records: &mut RecordSet,
+        ) -> impl FnMut(TileAddr, GeomView<'_>, PyramidEmitKind) + '_ {
+            move |TileAddr { z, tx, ty }, geom, kind| {
+                records.push((
+                    (z, tx, ty),
+                    crate::test_support::view_words(geom),
+                    kind == PyramidEmitKind::FullFill,
+                ));
+            }
+        }
+        let mut inline_records = Vec::new();
+        let inline = emit_shape_pyramid(
+            source,
+            params,
+            &mut PyramidScratch::new(),
+            &mut collect(&mut inline_records),
+        );
+        inline.result.expect("inline emission succeeds");
+
+        let mut job_records = Vec::new();
+        let mut prep_scratch = PyramidScratch::new();
+        let prepared = prepare_shape_job(source, params, &mut prep_scratch);
+        let root = prepared
+            .result
+            .expect("preparation succeeds")
+            .expect("the shape has an owned root");
+        let mut worker_scratch = PyramidScratch::new();
+        let mut run = run_queue(
+            root,
+            params,
+            &mut worker_scratch,
+            &mut collect(&mut job_records),
+            cell_vertices,
+        );
+        run.stats += prepared.stats;
+        assert!(
+            !worker_scratch.batch_pool.is_empty(),
+            "the worker recycles foreign fragments"
+        );
+
+        // Inline order is depth-first; the job tree runs in queue order.
+        // The sort orders records, so compare them as a multiset.
+        inline_records.sort();
+        job_records.sort();
+        assert_eq!(job_records, inline_records);
+        assert_eq!(run.stats, inline.stats);
+        (inline.stats, run)
+    }
+
     #[test]
-    fn ring_cap_stats_match_whole_and_split_traversals() {
+    fn ring_cap_stats_match_inline_and_job_traversals() {
         let source = Polygon::<Base<1>, Normalized>::from_cleaned(
             Grid::<1>::new().space(),
             super::super::frame::cell::holed_fixture(600),
         );
-        let params = params::<0, 1>(0, 1);
-        let mut scratch = PyramidScratch::new();
-        let mut sink = |_, _: GeomView<'_>, _| {};
-        let whole = emit_shape_pyramid(&source.source_view(), &params, &mut scratch, &mut sink);
-        whole.result.expect("whole pyramid emission succeeds");
-        assert_eq!(whole.stats.ring_cap_partitions, 2);
-        assert_eq!(whole.stats.ring_cap_pieces, 4);
+        let (stats, run) =
+            assert_jobs_match_inline(&source.source_view(), &params::<0, 1>(0, 1), 0);
+        assert_eq!(stats.ring_cap_partitions, 2);
+        assert_eq!(stats.ring_cap_pieces, 4);
         // The z0 root takes no cut; its four z1 children each cut the shape.
-        assert!(whole.stats.rect_clip.visits() >= 4);
+        assert!(stats.rect_clip.visits() >= 4);
+        assert!(run.cells > 0, "child cells were handed out");
+    }
 
-        let frontier =
-            split_for_parallel(&source.source_view(), &params, 2, &mut scratch, &mut sink);
-        let mut combined = frontier.stats;
-        assert_eq!(combined.ring_cap_partitions, 1, "the root partitions");
-        for item in frontier.result.expect("frontier preparation succeeds") {
-            let worker = emit_shape_pyramid_cell(item, &params, &mut scratch, &mut sink);
-            worker.result.expect("frontier emission succeeds");
-            combined += worker.stats;
-        }
-        assert_eq!(combined, whole.stats);
+    #[test]
+    fn range_and_cell_handoffs_emit_the_inline_records() {
+        // Spans the 2x2 z1 roots of a z2 grid, so root placement bisects a
+        // range and every half is handed out; a notch keeps the shape from
+        // filling whole cells.
+        let source = shape(
+            &[
+                (300, 300),
+                (15800, 300),
+                (15800, 15800),
+                (9000, 15800),
+                (8100, 7000),
+                (7200, 15800),
+                (300, 15800),
+            ],
+            &[],
+        );
+        let typed = fixture(Grid::<2>::new().space(), source).expect("outer");
+        let (_, run) = assert_jobs_match_inline(&typed.source_view(), &params::<0, 2>(1, 2), 0);
+        assert!(run.ranges > 0, "range halves were handed out");
+        assert_eq!(run.roots, 4, "every root was handed out");
+        assert!(run.cells > 0, "child cells were handed out");
+        // At the production size this shape's cells stay inline.
+        let (_, run) = assert_jobs_match_inline(
+            &typed.source_view(),
+            &params::<0, 2>(1, 2),
+            HANDOFF_CELL_VERTICES,
+        );
+        assert_eq!(run.cells, 0);
     }
 
     #[test]
@@ -1446,40 +1612,6 @@ mod tests {
     }
 
     #[test]
-    fn parallel_frontier_can_return_fragments_to_another_scratch() {
-        let source = shape(&[(600, 600), (1200, 600), (1200, 1200), (600, 1200)], &[]);
-        let params = params::<0, 1>(0, 1);
-        let mut emitted = BTreeMap::new();
-        let mut sink = |cell: TileAddr, geom: GeomView<'_>, _| {
-            emitted.insert(
-                (cell.z, cell.tx, cell.ty),
-                crate::test_support::view_words(geom),
-            );
-        };
-        let mut prep_scratch = PyramidScratch::new();
-        let typed = fixture(params.grid.space(), source.clone()).expect("outer");
-        let frontier = split_for_parallel(
-            &typed.source_view(),
-            &params,
-            2,
-            &mut prep_scratch,
-            &mut sink,
-        )
-        .result
-        .expect("frontier preparation succeeds");
-        assert_eq!(frontier.len(), 1);
-
-        let mut worker_scratch = PyramidScratch::new();
-        for item in frontier {
-            emit_shape_pyramid_cell(item, &params, &mut worker_scratch, &mut sink)
-                .result
-                .expect("frontier emission succeeds");
-        }
-        assert!(!worker_scratch.batch_pool.is_empty());
-        assert_eq!(emitted, collect_pyramid(&source, &params));
-    }
-
-    #[test]
     fn singleton_world_edge_root_clips_before_emission() {
         let source = shape(&[(-600, 500), (700, 500), (700, 1400), (-600, 1400)], &[]);
         let emitted = collect_pyramid(&source, &params::<0, 2>(1, 1));
@@ -1498,42 +1630,30 @@ mod tests {
         let source = shape(&[(7800, 500), (8100, 500), (8100, 1400), (7800, 1400)], &[]);
         let mut scratch = PyramidScratch::new();
         let typed = fixture(Grid::<2>::new().space(), source.clone()).expect("outer");
-        let mut stats = PyramidStats::default();
-        let roots = root_fragments(
-            &typed.source_view(),
-            &params::<0, 2>(1, 1),
-            &mut scratch,
-            &mut stats,
-        );
+        let prepared = prepare_shape_job(&typed.source_view(), &params::<0, 2>(1, 1), &mut scratch);
         // A contained singleton root takes no cut.
-        assert_eq!(stats.rect_clip.visits(), 0);
+        assert_eq!(prepared.stats.rect_clip.visits(), 0);
+        let root = prepared
+            .result
+            .expect("preparation succeeds")
+            .expect("one owned root");
         // The uncut root keeps the normal-form certificate of its perfect
         // single-contour normalization.
-        let seen: Vec<_> = roots
+        let frag: Vec<_> = root
+            .fragments
             .iter()
-            .map(|(cell, frag)| {
-                let frag: Vec<_> = frag
-                    .iter()
-                    .map(|p| (p.is_normal_form(), p.clone().into_storage()))
-                    .collect();
-                (*cell, frag)
-            })
+            .map(|p| (p.is_normal_form(), p.clone().into_storage()))
             .collect();
-        for (_, frag) in roots {
-            scratch.return_batch(frag);
-        }
         assert_eq!(
-            seen,
-            vec![(
-                Grid::<2>::new().cell(1, 0, 0).expect("fixture cell"),
+            (root.range.singleton(), frag),
+            (
+                Some(Grid::<2>::new().cell(1, 0, 0).expect("fixture cell")),
                 normalize(source, Area::ZERO)
                     .into_iter()
                     .map(|raw| (true, raw))
                     .collect::<Vec<_>>(),
-            )],
+            ),
         );
-        #[cfg(debug_assertions)]
-        scratch.finish_fragments(0);
     }
 
     #[test]

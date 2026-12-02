@@ -86,6 +86,10 @@
   about 4.1 s instead of 5.7 s, output unchanged. `node_index` gains
   `NodeSegment`, `NodeSegmentBuilder`, `NodeStore::segment_builder` and
   `NodeStore::apply_segment`.
+- Computed ocean spreads one large coastline piece's pyramid across all
+  threads instead of preparing it on one. The world `ocean-build` ocean
+  phase drops by about a fifth and its peak memory by about 30%; output,
+  including the ocean artifact, is unchanged.
 
 ## 0.2.0 - 2026-11-15
 

@@ -240,32 +240,39 @@ cells `255fef9d` and `4fd11af1` were not examined. Until it runs, the world
 artifact build has no per-function profile, and descent and rect-clip cost
 on it is unpriced.
 
-## PERF-028 - Large polygons stay one serial unit of work
+## PERF-050 - Pyramid scratch pools keep every capacity they ever held
 
-Scheduling rewrite with payoff in long tails. Reported by the pyramid and
-relations hunters.
+Unmeasured memory policy. Found while moving ocean passes onto a job tree.
 
-`root_fragments` materializes all roots before descent; `split_for_parallel`
-expands fragments and emits expanded cells synchronously; ocean preparation
-collects all prepared items before processing; OSM polygon descent stays in
-the worker handling that way or relation. `split_for_parallel` and
-`emit_shape_pyramid_cell` exist and ocean uses them; relation emission does
-not. Use a bounded queue of polygon-region jobs over shared geometry: roots
-yield jobs incrementally, workers spill expensive descendants as jobs and
-keep small ones, full coverage yields the symbolic full-fill spans of
-PERF-031. Task-local output must avoid a shared mutable sink; jobs bounded
-by retained geometry and estimated work. Determinism holds through the sort's
-total order. Does not parallelize one enormous normalization. The relations
-hunter's emission handoff: an immutable prepared polygon per component and
-world copy (wrapped source geometry where labels or measurements need it, one
-checked integer base shape, aligned pins, bounds and cached measurements, the
-layer-specific requests), built once and borrowed by every polygon emission
-instead of cloning and unwrapping rings per match and component
-(`relations.rs`) and requantizing per match (`emit.rs`); oriented float rings
-do not let integer orientation checks be skipped. The pyramid hunter's
-version of the same sharing: prepare wrapped, quantized source geometry once
-across compatible layer matches, sharing emitted geometry only where the full
-policy (root zoom, caps, area, tolerance) matches.
+`PyramidScratch` batch pools and the overlay `ContourPool` recycle every
+buffer they are given and never shrink (`pyramid.rs` `return_batch`,
+`polygon.rs` `recycle_contour`). `take_vec_with_capacity` hands out any
+pooled buffer at least as large as asked for, so a small fragment cut on a
+scratch that once held a million-vertex piece can carry that capacity to
+another worker. Ocean workers park their scratch in a thread-local for the
+whole process. The job tree runs range jobs and cells over the handoff size
+on a scratch of their own to limit this, and world ocean-build peak RSS
+fell from 18.3 to 13.0 GB with it, but nothing bounds what a parked pool
+retains. Fix candidates: cap retained capacity at park-back or pool
+admission, or size-class the pools (overlaps PERF-029's local step on
+`take_vec_with_capacity`). Measure retained capacity per worker after a
+world build first.
+
+## PERF-028 - Way polygons re-quantize and re-normalize per layer match
+
+Unpriced sharing question. Reported by the pyramid hunter.
+
+`emit_polygon_feature` (`emit.rs`) quantizes a closed way's coordinates for
+every polygon layer match, and `emit_shape_pyramid` normalizes the root
+again for each one. Relation components already go through one prepared
+`BasePolygon` borrowed by every match, via `emit_normalized_pyramid`, but
+that path still copies the polygon into its working batch, and shifted
+world copies are rebuilt per match. Proposal: quantize and normalize a way
+polygon once and borrow it across its matches, and share emitted geometry
+only where the full policy (root zoom, caps, area, tolerance) matches.
+Price it first: count ways with more than one polygon match, and time
+quantization plus root normalization per extra match against phase12 read
+CPU, as was done for line sharing.
 
 ## PERF-029 - Overlay backend keeps nine representations of one boundary
 
@@ -366,9 +373,9 @@ artifact rebuild per policy bump or shapefile refresh, and runs that compute
 ocean deliberately (dm6's default block, any MLT block - PERF-047).
 
 Beyond the full-fill expansion, each ocean polygon becomes a
-generic sort payload via `ocean_sink`. The high pass collects every parsed
-piece, then every prepared frontier, then another work vector before
-processing, keeping all source geometry alive (`ocean/emit.rs`). Replace with
+generic sort payload via `ocean_sink`. Each pass collects every parsed
+piece before its job tree runs, keeping all source geometry alive for the
+pass (`ocean/emit.rs`). Replace with
 a producer owned by output partition: the partition gets its prepared source
 geometry, partial cells produce deterministic ocean features or encoded layer
 fields, full subtrees produce spans referencing a canonical full-water layer,
@@ -377,8 +384,9 @@ assembly combines them with its PBF tile stream, ocean-only spans go to
 compression. A bounded producer assigns deterministic piece identities through
 an ordered coordinator without retaining all geometry. Writing a temporary
 ocean archive and rereading it keeps the seam. Requests to siblings: the
-pyramid yields full subtrees symbolically, takes owned normalized fragments,
-generates tasks lazily with ownership checks before clipping; assembly gets a
+pyramid yields full subtrees symbolically (it already takes owned fragments
+and hands out jobs as it cuts, with ownership checked before clipping);
+assembly gets a
 partition-local ocean provider returning sparse layer data and runs.
 Correctness: gather all contributions per tile, keep separate ocean features
 (assembly keeps ocean features as separate singletons) and full-fill

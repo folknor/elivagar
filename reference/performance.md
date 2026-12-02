@@ -629,6 +629,49 @@ that arrive normalized are re-normalized at the root, which costs 68 ms
 on denmark, and skipping that pass could restart rings in the durable
 artifact.
 
+## Ocean pyramid job tree (2026-12-02, bygg 32 threads)
+
+Each ocean pass used to run in two stages. A preparation stage took each
+piece of 1024 or more vertices on one worker, placed it on its roots, and
+expanded cells largest-first, aiming at 16 items with no cell above the
+bottom zoom holding more than 8192 vertices, emitting every expanded cell
+as it went. The
+collected items then went to a parallel stage. Temporary timers on
+computed-ocean denmark (`--tilegen shapefiles`, 9.2 s wall with timers)
+showed that the preparation stage was the critical path, not the descent.
+High pass: preparation 3.81 s wall for 49.5 core-s summed, the slowest
+piece (1.02M vertices) alone 3.81 s, of which root placement was 1.32 s
+(normalize 0.52 s, range bisection about 0.8 s). The parallel stage that
+followed took 0.65 s (20.5 core-s, longest item 25 ms). Low pass: one
+153,759-vertex unioned shape took 796 ms in preparation, 33 ms of it
+root placement, and the rest of the pass took 15 ms. In the same run the
+slowest single OSM relation emission was 39 ms (25,370 relations, 2.9 s
+summed) and the slowest way 3.3 ms, so no OSM polygon makes a tail.
+
+Each pass is now one job tree in a `rayon::scope`. A piece's first job
+places it on its root range. From there, every range half and every
+child cell over 8192 vertices is handed out as its own job, spawned when
+the job that cut it finishes. Smaller cells descend inline. Output is
+unchanged because every cut reads the batch of its parent, inline or
+handed out, and the sort orders records. The scratch is chosen by a job's
+input: whole small pieces and cells within the handoff size use the
+worker's parked pool, while root placement, range jobs and larger cells
+run on a scratch dropped with the job, as the old preparation's scratch
+was. OSM emission runs the same traversal with handoff off, in its old
+visit order, and no longer collects every root before descending.
+
+Before and after, best of 3, computed-ocean denmark: 7949 ms at b951c9a
+(`ee4609bc`) and 6455 ms with the job tree (`3d6b475b`, dirty tree), peak
+RSS 4.91 to 3.75 GB. World `ocean-build`, one iteration: ocean phase 27.2
+to 21.1 s, wall 84.7 to 78.6 s, peak RSS 18.3 to 13.0 GB (`782a9cf4`,
+`f1f3076b`). The rewrite both drops the collected frontier of every piece
+and changes which scratch holds what, so the memory fall is measured, not
+attributed. The job queue has no budget. `regress
+--raw-exact` found no differing tile on computed denmark or on the rebuilt
+world artifact, so `OCEAN_POLICY_VERSION` did not move. What remains
+serial is one piece's normalization and the cuts on its deepest range
+path.
+
 ## E3 rect-clip pooling close (2026-07-13, REVERTED, denmark locations)
 
 E3 pooled the descent rect clip (`clip_shape_rect_fast` /

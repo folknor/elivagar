@@ -65,7 +65,7 @@ fn wrap_unit_x(x: f64) -> f64 {
 enum CopyReach {
     /// Fills need the open world interior: MapLibre clips fills at tile
     /// edges, so a copy meeting the world only in a tile buffer adds no
-    /// visible fill (the same policy as `place_roots` in the pyramid).
+    /// visible fill (the same policy as `prepare_root` in the pyramid).
     Interior,
     /// Lines need the closed world grown by this many base units on every
     /// side, so a line near the antimeridian also reaches the buffer of the

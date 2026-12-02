@@ -26,8 +26,8 @@ use crate::geometry::poly::frame::{
 };
 use crate::geometry::poly::polygon::{Draft, Normalized, Polygon, Rect, SourcePolygonView};
 use crate::geometry::poly::pyramid::{
-    FrontierItem, PyramidEmitKind, PyramidParams, PyramidScratch, PyramidZooms, TileAddr,
-    emit_shape_pyramid, emit_shape_pyramid_cell, split_for_parallel,
+    HANDOFF_CELL_VERTICES, PyramidEmission, PyramidEmitKind, PyramidJob, PyramidParams,
+    PyramidScratch, PyramidZooms, TileAddr, emit_shape_pyramid, prepare_shape_job, run_job,
 };
 use crate::geometry::polygon::Area;
 use crate::geometry::projection::{MercBbox, Point};
@@ -38,7 +38,8 @@ use crate::sort::{self, FeatureOrder, SortWriter};
 use crate::telemetry::{PyramidProducer, record_pyramid_stats};
 use crate::wire_format::{append_feature, encode_attrs_bytes};
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread::LocalKey;
 
 // ---------------------------------------------------------------------------
@@ -227,26 +228,46 @@ struct ParsedOceanRecord<const G: u8> {
     shapes_hit: u64,
 }
 
-// Both emission entry points balance fragment accounting before returning.
+// Every emission entry point balances fragment accounting before returning.
 // The worker keeps the empty fragment buffers, including those returned by
-// frontier cells, until the thread exits. One pool serves both passes: it is
-// parked on a fixed grid and regridded to the pass's grid around each item
-// (only empty buffers cross), so the high pass starts warm from the low pass
-// and a worker never holds a pool per grid.
+// jobs cut on other scratches, until the thread exits. One pool serves both
+// passes: it is parked on a fixed grid and regridded to the pass's grid
+// around each job (only empty buffers cross), so the high pass starts warm
+// from the low pass and a worker never holds a pool per grid.
 type ParkedScratch = PyramidScratch<0>;
 
 thread_local! {
     static OCEAN_SCRATCH: RefCell<ParkedScratch> = RefCell::new(PyramidScratch::new());
 }
 
-enum OceanWorkKind<const G: u8> {
-    Whole(usize),
-    Cell(FrontierItem<G>),
+/// What every job of one pass shares.
+struct OceanJobCtx<'a, const G: u8> {
+    worker_scratch: &'static LocalKey<RefCell<ParkedScratch>>,
+    pieces: &'a [OceanSource<G>],
+    params: &'a PyramidParams<'a, G>,
+    attrs_bytes: &'a [u8],
+    first_emitted: u8,
+    spill: &'a sort::SpillCoalescer<FeatureOrder>,
+    chunk_size: usize,
+    /// Records flushed by finished jobs. Meaningful only once the spill
+    /// has finished without error.
+    count: AtomicU64,
+    /// Set by the first failing job; later jobs return without work.
+    failed: AtomicBool,
+    error: Mutex<Option<RingCapError>>,
 }
 
-struct OceanWorkItem<const G: u8> {
-    feature_id: u64,
-    kind: OceanWorkKind<G>,
+impl<const G: u8> OceanJobCtx<'_, G> {
+    fn fail(&self, err: RingCapError) {
+        self.failed.store(true, Ordering::Relaxed);
+        let mut slot = self
+            .error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(err);
+        }
+    }
 }
 
 struct OceanAcc {
@@ -601,7 +622,6 @@ fn process_pass<const G: u8>(
     )
     .with_write_lanes(spill_lanes);
     let chunk_size = sort_writer.chunk_size_bytes().min(OCEAN_CHUNK_SIZE_LIMIT);
-    let flush_if_full = |acc: &mut OceanAcc| acc.flush_if_full(&spill, chunk_size);
 
     // The traversal filter is band ownership only. The emission window must
     // not join it: a pruned cell loses its whole subtree, so filtering zooms
@@ -613,96 +633,45 @@ fn process_pass<const G: u8>(
         .expect("a pass window lies inside its pass grid");
     let params = ocean_params(grid, zooms, tile_filter_dyn);
     let first_emitted = window.zooms().first();
-    // Per-piece item target for the parallel frontier. Root cells of a
-    // large piece usually exceed this on their own (the frontier loop is
-    // then a no-op); it only forces expansion for single-root ranges.
-    const SPLIT_ITEMS_PER_PIECE: usize = 16;
-    // Flush above-frontier records on the worker so the collected results
-    // carry only remaining work and record counts.
-    let piece_prep = pieces
-        .par_iter()
-        .enumerate()
-        .map(|(piece_idx, piece)| {
-            let feature_id = piece_idx as u64;
-            if piece.vertex_count() < LARGE_PIECE_VERTICES {
-                return Ok((
-                    vec![OceanWorkItem {
-                        feature_id,
-                        kind: OceanWorkKind::Whole(piece_idx),
-                    }],
-                    0,
-                ));
-            }
-            let mut acc = OceanAcc::new();
-            let cells = {
-                let mut scratch = PyramidScratch::new();
-                let mut sink = ocean_sink(
-                    feature_id,
-                    &empty_attrs_bytes,
-                    first_emitted,
-                    &mut acc,
-                    flush_if_full,
-                );
-                let emission = split_for_parallel(
-                    &piece.view(),
-                    &params,
-                    SPLIT_ITEMS_PER_PIECE,
-                    &mut scratch,
-                    &mut sink,
-                );
-                record_pyramid_stats(PyramidProducer::Ocean, emission.stats);
-                emission.result?
-            };
-            acc.flush(&spill);
-            let items = cells
-                .into_iter()
-                .map(|item| OceanWorkItem {
-                    feature_id,
-                    kind: OceanWorkKind::Cell(item),
-                })
-                .collect();
-            Ok((items, acc.count))
-        })
-        .collect::<Result<Vec<_>, RingCapError>>()?;
-
-    let mut work_items = Vec::with_capacity(pieces.len());
-    let mut split_count = 0;
-    for (items, count) in piece_prep {
-        work_items.extend(items);
-        split_count += count;
+    let ctx = OceanJobCtx {
+        worker_scratch,
+        pieces: &pieces,
+        params: &params,
+        attrs_bytes: &empty_attrs_bytes,
+        first_emitted,
+        spill: &spill,
+        chunk_size,
+        count: AtomicU64::new(0),
+        failed: AtomicBool::new(false),
+        error: Mutex::new(None),
+    };
+    // One job tree per pass. Every piece starts as a job; a large piece's
+    // job places it on its root range, and from there range halves and large
+    // child cells are spawned as they are cut, so the pyramid of one big
+    // coastline piece spreads across the pool instead of running on the
+    // worker that drew it. The scope drains every job, including those left
+    // after a failure, before the pass reads the verdict; records already
+    // spilled then belong to a run that is returning an error.
+    rayon::scope(|scope| {
+        let ctx = &ctx;
+        for piece_idx in 0..pieces.len() {
+            scope.spawn(move |scope| ocean_piece_job(scope, ctx, piece_idx));
+        }
+    });
+    let OceanJobCtx { count, error, .. } = ctx;
+    if let Some(err) = error
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+    {
+        return Err(err.into());
     }
-
-    // A failed item fails the pass: try_fold stops scheduling new items, and
-    // records already spilled belong to a run that is returning an error.
-    let descent_count = work_items
-        .into_par_iter()
-        .try_fold(OceanAcc::new, |mut acc, item| {
-            emit_ocean_piece(
-                worker_scratch,
-                item,
-                &pieces,
-                &params,
-                &empty_attrs_bytes,
-                first_emitted,
-                &mut acc,
-                flush_if_full,
-            )?;
-            Ok::<_, RingCapError>(acc)
-        })
-        .map(|result| {
-            result.map(|mut acc| {
-                acc.flush(&spill);
-                acc.count
-            })
-        })
-        .try_reduce(|| 0, |a, b| Ok(a + b))?;
 
     // Every producer above has completed, so the verdict is final.
     let paths = spill
         .finish()
         .map_err(|err| PipelineError::io("ocean sort chunk write failed", err))?;
     sort_writer.adopt_chunk_files(paths);
-    let count = split_count + descent_count;
+    let count = count.into_inner();
 
     eprintln!("  {poly_count} polygons, {count} features");
     Ok((count, hashes))
@@ -786,41 +755,137 @@ fn ocean_sink<'a>(
     }
 }
 
-#[hotpath::measure]
-#[allow(clippy::too_many_arguments)]
-fn emit_ocean_piece<const G: u8>(
+/// Runs `f` on this worker's parked scratch, regridded to the pass grid.
+///
+/// The scratch is moved out of the thread-local and the borrow released
+/// before `f` runs, then put back. `f` must not wait on the thread pool:
+/// a worker that waits may run another job, which would find an empty
+/// placeholder here and have its pool overwritten on the way out. Pyramid
+/// jobs only cut, emit and append to the spill coalescer, whose write lanes
+/// are OS threads.
+fn with_parked_scratch<const G: u8, R>(
     worker_scratch: &'static LocalKey<RefCell<ParkedScratch>>,
-    item: OceanWorkItem<G>,
-    pieces: &[OceanSource<G>],
-    params: &PyramidParams<'_, G>,
-    attrs_bytes: &[u8],
-    first_emitted: u8,
-    acc: &mut OceanAcc,
-    after_record: impl FnMut(&mut OceanAcc),
-) -> Result<(), RingCapError> {
-    worker_scratch.with(|parked| {
-        let mut parked = parked.borrow_mut();
-        let mut scratch: PyramidScratch<G> =
-            std::mem::replace(&mut *parked, PyramidScratch::new()).regrid();
-        let mut sink = ocean_sink(
-            item.feature_id,
-            attrs_bytes,
-            first_emitted,
+    f: impl FnOnce(&mut PyramidScratch<G>) -> R,
+) -> R {
+    let parked = worker_scratch
+        .with(|parked| std::mem::replace(&mut *parked.borrow_mut(), PyramidScratch::new()));
+    let mut scratch: PyramidScratch<G> = parked.regrid();
+    let result = f(&mut scratch);
+    worker_scratch.with(|parked| *parked.borrow_mut() = scratch.regrid());
+    result
+}
+
+/// Folds a finished job's verdict into the pass. A successful job flushes
+/// its remaining records; a failed one signals cancellation first and drops
+/// them, since the pass is returning an error.
+fn finish_ocean_job<const G: u8, T>(
+    ctx: &OceanJobCtx<'_, G>,
+    mut acc: OceanAcc,
+    emission: PyramidEmission<T>,
+) -> Option<T> {
+    record_pyramid_stats(PyramidProducer::Ocean, emission.stats);
+    match emission.result {
+        Ok(value) => {
+            acc.flush(ctx.spill);
+            ctx.count.fetch_add(acc.count, Ordering::Relaxed);
+            Some(value)
+        }
+        Err(err) => {
+            ctx.fail(err);
+            None
+        }
+    }
+}
+
+/// The first job of one piece. A small piece runs its whole pyramid on the
+/// parked scratch. A large piece is normalized and placed on its root range
+/// on a scratch of its own, dropped with the job, so the pool that held the
+/// whole piece does not outlive it on a worker; the root range then runs as
+/// a job of its own.
+#[hotpath::measure]
+fn ocean_piece_job<'s, const G: u8>(
+    scope: &rayon::Scope<'s>,
+    ctx: &'s OceanJobCtx<'s, G>,
+    piece_idx: usize,
+) {
+    if ctx.failed.load(Ordering::Relaxed) {
+        return;
+    }
+    let piece = &ctx.pieces[piece_idx];
+    let mut acc = OceanAcc::new();
+    if piece.vertex_count() < LARGE_PIECE_VERTICES {
+        let emission = with_parked_scratch(ctx.worker_scratch, |scratch| {
+            let mut sink = ctx.sink(piece_idx, &mut acc);
+            emit_shape_pyramid(&piece.view(), ctx.params, scratch, &mut sink)
+        });
+        finish_ocean_job(ctx, acc, emission);
+        return;
+    }
+    let mut scratch = PyramidScratch::new();
+    let emission = prepare_shape_job(&piece.view(), ctx.params, &mut scratch);
+    drop(scratch);
+    if let Some(Some(job)) = finish_ocean_job(ctx, acc, emission) {
+        scope.spawn(move |scope| ocean_range_job(scope, ctx, piece_idx, job));
+    }
+}
+
+/// One subtree of a large piece. Range halves and large child cells come
+/// back as new jobs and are spawned once this one has finished, released its
+/// scratch and flushed. The scratch is chosen by the job's input: range jobs
+/// and cells over the handoff size run on a scratch of their own, dropped
+/// with the job; cells within it run on the parked scratch. That keeps whole
+/// pieces and root ranges out of the parked pools, but does not bound them:
+/// a parked cell can still cut a child above the handoff size before
+/// handing it out.
+#[hotpath::measure]
+fn ocean_range_job<'s, const G: u8>(
+    scope: &rayon::Scope<'s>,
+    ctx: &'s OceanJobCtx<'s, G>,
+    piece_idx: usize,
+    job: PyramidJob<G>,
+) {
+    if ctx.failed.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut acc = OceanAcc::new();
+    let mut handoff = Vec::new();
+    let own_scratch = job.is_range() || job.vertex_count() > HANDOFF_CELL_VERTICES;
+    let run = |scratch: &mut PyramidScratch<G>| {
+        let mut sink = ctx.sink(piece_idx, &mut acc);
+        run_job(
+            job,
+            ctx.params,
+            scratch,
+            &mut sink,
+            &mut handoff,
+            HANDOFF_CELL_VERTICES,
+        )
+    };
+    let emission = if own_scratch {
+        run(&mut PyramidScratch::new())
+    } else {
+        with_parked_scratch(ctx.worker_scratch, run)
+    };
+    finish_ocean_job(ctx, acc, emission);
+    for job in handoff {
+        scope.spawn(move |scope| ocean_range_job(scope, ctx, piece_idx, job));
+    }
+}
+
+impl<'a, const G: u8> OceanJobCtx<'a, G> {
+    fn sink<'b>(
+        &'b self,
+        piece_idx: usize,
+        acc: &'b mut OceanAcc,
+    ) -> impl FnMut(TileAddr, GeomView<'_>, PyramidEmitKind) + 'b {
+        ocean_sink(
+            piece_idx as u64,
+            self.attrs_bytes,
+            self.first_emitted,
             acc,
-            after_record,
-        );
-        let emission = match item.kind {
-            OceanWorkKind::Whole(piece_idx) => {
-                emit_shape_pyramid(&pieces[piece_idx].view(), params, &mut scratch, &mut sink)
-            }
-            OceanWorkKind::Cell(item) => {
-                emit_shape_pyramid_cell(item, params, &mut scratch, &mut sink)
-            }
-        };
-        *parked = scratch.regrid();
-        record_pyramid_stats(PyramidProducer::Ocean, emission.stats);
-        emission.result
-    })
+            |acc: &mut OceanAcc| acc.flush_if_full(self.spill, self.chunk_size),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -871,8 +936,19 @@ mod tests {
         u64::from_le_bytes(data[0..8].try_into().expect("record osm_id"))
     }
 
+    /// Records as a sorted multiset of (key, payload bytes): jobs emit in
+    /// schedule order, the sort orders them.
+    fn record_set(payload: &[u8], records: &[sort::PayloadRef]) -> Vec<(sort::SortKey, Vec<u8>)> {
+        let mut set: Vec<_> = records
+            .iter()
+            .map(|r| (r.key, payload[r.offset..r.offset + r.len].to_vec()))
+            .collect();
+        set.sort();
+        set
+    }
+
     #[test]
-    fn ocean_worker_reuses_scratch_across_whole_and_frontier_items() {
+    fn ocean_worker_reuses_scratch_across_whole_pieces_and_jobs() {
         // The square fits inside z1/0/0 and is 300 units wide at z0,
         // above the ocean minimum area at both zooms.
         let pieces = [draft_source(Grid::<1>::new())(vec![vec![
@@ -888,46 +964,50 @@ mod tests {
         );
         let mut attrs = Vec::new();
         encode_attrs_bytes(&mut attrs, &[], 1);
-        let emit = |kind| {
+        let whole = || {
             let mut acc = OceanAcc::new();
-            let item = OceanWorkItem {
-                feature_id: 77,
-                kind,
-            };
-            emit_ocean_piece(
-                &TEST_SCRATCH,
-                item,
-                &pieces,
-                &params,
-                &attrs,
-                0,
-                &mut acc,
-                |_| {},
-            )
-            .expect("ocean item emits");
-            // The no-op spill callback leaves emitted records buffered.
-            assert!(!acc.records.is_empty(), "ocean item must emit records");
-            (acc.payload, acc.records)
+            with_parked_scratch(&TEST_SCRATCH, |scratch| {
+                // The no-op spill callback leaves emitted records buffered.
+                let mut sink = ocean_sink(77, &attrs, 0, &mut acc, |_| {});
+                emit_shape_pyramid(&pieces[0].view(), &params, scratch, &mut sink)
+                    .result
+                    .expect("whole piece emits");
+            });
+            assert!(!acc.records.is_empty(), "ocean piece must emit records");
+            record_set(&acc.payload, &acc.records)
         };
-        let frontier = || {
-            let mut scratch = PyramidScratch::new();
-            let item = split_for_parallel(
-                &pieces[0].view(),
-                &params,
-                1,
-                &mut scratch,
-                &mut |_, _, _| {},
-            )
-            .result
-            .expect("frontier succeeds")
-            .pop()
-            .expect("one item");
-            OceanWorkKind::Cell(item)
+        let jobs = || {
+            let mut acc = OceanAcc::new();
+            let mut queue: Vec<_> =
+                prepare_shape_job(&pieces[0].view(), &params, &mut PyramidScratch::new())
+                    .result
+                    .expect("preparation succeeds")
+                    .into_iter()
+                    .collect();
+            let mut ran = 0;
+            while let Some(job) = queue.pop() {
+                ran += 1;
+                with_parked_scratch(&TEST_SCRATCH, |scratch| {
+                    let mut sink = ocean_sink(77, &attrs, 0, &mut acc, |_| {});
+                    run_job(
+                        job,
+                        &params,
+                        scratch,
+                        &mut sink,
+                        &mut queue,
+                        HANDOFF_CELL_VERTICES,
+                    )
+                    .result
+                    .expect("job emits");
+                });
+            }
+            assert_eq!(ran, 1, "a small piece is one root job");
+            record_set(&acc.payload, &acc.records)
         };
-        let whole = emit(OceanWorkKind::Whole(0));
-        let cell = emit(frontier());
-        assert_eq!(emit(OceanWorkKind::Whole(0)), whole);
-        assert_eq!(emit(frontier()), cell);
+        let first = whole();
+        assert_eq!(jobs(), first);
+        assert_eq!(whole(), first);
+        assert_eq!(jobs(), first);
     }
 
     fn sink_fixture() -> crate::geometry::tile_geom::TileGeomBuf {
