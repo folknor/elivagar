@@ -720,6 +720,16 @@ fn process_pass<const G: u8>(
     }
 
     // Every producer above has completed, so the verdict is final.
+    //
+    // The residual write here is the last thing the ocean phase does. On the
+    // world build at the bounded-pool tree it wrote about 1 GB on helper lanes
+    // in about 0.2 s of a 13.3 s phase, kernel-copy bound, with no near-idle
+    // stretch before OCEAN_END. A multi-second near-idle end once seen on a
+    // pre-lane, pre-job-tree build was several budget spills on a device
+    // averaging ~29 ms write wait, not this residual. Timing only this call
+    // would miss such a tail: if one recurs, time the budget spills and this
+    // residual together. Overlapping it with SORT gains nothing, since SORT
+    // needs the finished chunk files.
     let paths = spill
         .finish()
         .map_err(|err| PipelineError::io("ocean sort chunk write failed", err))?;

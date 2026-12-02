@@ -75,30 +75,17 @@ Run with `scripts/bench-pmtiles.sh [tiles] [runs]`.
 
 ### Memory allocator
 
-The `mimalloc` global allocator replaces the system allocator. This is
-critical for rayon-based parallel workloads -- mimalloc's thread-local
-heaps and size-class sharding eliminate contention that would otherwise
-serialize allocations across worker threads.
+Production builds use the system allocator. In the allocator comparison,
+it finished faster than mimalloc on Germany and North America. Allocation
+profiling wraps the system allocator to count allocations. See
+`reference/performance.md` for the measurements.
 
-### Per-worker scratch pools
+### Scratch buffer reuse
 
-Geometry processing functions reuse pre-allocated buffers instead of
-allocating per call:
-
-- **Polygon clipping** -- `clip_polygon_into()` takes reusable
-  double-buffers, avoiding per-call `Vec` allocation across 8.9M clipping
-  operations.
-- **Douglas-Peucker simplification** -- the integer line simplifier reuses
-  keep-array and result buffers (`LineScratch`), hoisted outside the zoom
-  loop instead of re-allocating per level.
-- **Feature assembly** -- per-rayon-worker `Vec` pools for geometry commands
-  and tag lists, reclaimed after MVT encoding.
-- **Geometry merging** -- `MergeScratch` hoists `HashMap` and geometry
-  buffers, reused across tiles within each worker thread.
-
-These pools are managed via `rayon::ThreadLocal` and the `map_init` pattern
-in `encode_tile_batch`, so each worker thread gets its own scratch space
-with no cross-thread synchronization.
+The integer line simplifier reuses buffers across zoom levels. In ocean
+generation, small jobs reuse per-worker scratch owned by the ocean pass.
+Large pieces, range jobs and large cells use job-owned scratch. The contour
+and shell caches each cap retained buffer count and total capacity.
 
 ### External merge sort
 

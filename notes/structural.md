@@ -42,39 +42,6 @@ that fails on its final flush must surface the error from `finish` and
 publish no chunk; the spar partner asked for a test of it, and none was
 written because no fault-injection hook exists to drive a failing flush.
 
-## The website performance draft still describes a mimalloc allocator
-
-Filed by the spar accountant from the scratch-pool scout. The draft
-`notes/website-performance.md`, section on memory, says "The `mimalloc`
-global allocator replaces the system allocator" and describes per-worker
-scratch pools through `rayon::ThreadLocal` and `map_init`. mimalloc was
-removed on 2026-07-15 (system allocator by measurement, recorded in the
-header of `crates/cli/src/main.rs` and in AGENTS.md "Conventions"), and the
-ocean worker scratch is now owned by its pass, not a thread-local. The
-draft must not reach the site in this form.
-
-## The roadmap says instrumented builds OOM at germany scale on this host
-
-Filed by the spar accountant from the world ocean-build hotpath scout.
-`notes/planet-30gb-roadmap.md`, "Measurement discipline for NA-and-larger
-inputs", says hotpath and alloc builds "OOM at germany scale and above on
-this host", and later recommends `perf record` for anything bigger than
-norway for the same reason. The text predates the current hosts and does
-not say which host it means. Counter-evidence: `reference/performance.md`
-"Reference profiles" lists a completed germany hotpath cell, and world
-ocean-build hotpath cells completed on plantasjen (`436adaac`) and bygg
-(`40e46166`). The claim needs a host and date or removal.
-
-## A world ocean-build peak RSS figure is quoted as 12.7 GB
-
-Filed by the spar accountant from the world ocean-build hotpath scout.
-`reference/performance.md`, section on ocean full fills as spans, gives
-"peak RSS 12.7 to 8.1 GB (`be785542`, `f0fea55a`)". The sidecar phase
-peaks of `be785542` are 12,637,456 kB in ocean and 10,317,444 kB in
-assemble, so 12.6 GB; 12.7 GB is the ocean peak of the probe cell
-`d463ed2d` (12,693,524 kB). The figure or the cited cell should be
-corrected.
-
 ---
 
 # Follow-ups from relation assembly

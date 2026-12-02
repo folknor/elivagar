@@ -309,20 +309,3 @@ beside the whole-file digest measured slower (98-104 ms, 739bf1ca, dirty)
 and was not kept. At planet the scan is the same 1.25 GB, so it stays
 small, but a counter around the capture would make it visible instead of
 inferred from a marker offset.
-
-## The end of the world ocean phase once ran near idle while writes climbed
-
-Unattributed, one cell. Found by a scout reading process-wide sidecar
-samples.
-
-World `ocean-build` `592067d1` (plantasjen, 1e05b8a9c-dirty, wall 237 s,
-ocean phase 0.008 to 56.565 s) ran at 0.08 to 0.25 cores from about 47.5 s
-to 56.5 s of the ocean phase while the process's written bytes rose from
-11.5 to 15.6 GB. That is about 9 s of a 56 s phase spent waiting on
-something, most likely spill writes or their flush, but the samples are
-process-wide and no counter attributes it. The cell predates the ocean
-job tree (3ba1db7), which moved the phase to 21.1 s on bygg; whether the
-tail survives there was not checked. First step: read the sidecar samples
-of a current world ocean-build for the same pattern at the phase end, and
-if present, time the ocean spill flush and sink writes with temporary
-timers.

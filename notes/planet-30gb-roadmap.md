@@ -309,10 +309,9 @@ compares aggregate counts, proves nothing about bytes).
 **Measurement discipline for NA-and-larger inputs:** `--bench 1`, not
 best-of-3 (an NA best-of-3 is ~18 minutes of machine time for variance
 data the ladder does not need). Best-of-3 stays standard for
-extract-scale runs and for record-claim runs (H10). Instrumented
-(hotpath/alloc) builds OOM at germany scale and above on this host:
-the planet instruments are the sidecar (OOM-surviving by design) and
-sampling profilers (`perf record`). Note for bisects: `brokkr tilegen
+extract-scale runs and for record-claim runs (H10). For planet measurement,
+use the sidecar, which preserves data if the process is killed, and a
+sampling profiler such as `perf record`. Note for bisects: `brokkr tilegen
 --commit <hash>` cannot straddle the ocean-CLI rework commit
 (`38250b9`) - it builds old code but passes one flag dialect.
 
@@ -797,7 +796,7 @@ pathological features.
 
 The ladder: (1) NA locations re-baseline - DONE, multiple times; the
 current constants are the go/no-go's. (2) `perf record` sampling for
-anything bigger than norway - hotpath/alloc builds OOM there. (3)
+planet profiling. (3)
 Planet enriched artifact + disk audit (scratch ~100-130 GB with lz4 +
 output ~60-70 GB + input ~90 GB against 607 GB free) - pending the
 artifact existing. (4) First planet run only after the ledger predicts

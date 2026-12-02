@@ -744,8 +744,8 @@ sort records.
 
 Best of one, HEAD `c0f2d0f` against the dirty tree, world `ocean-build`:
 73.9 s to 18.0 s wall, ocean phase 16.9 to 13.5 s, assemble 56.8 to 4.4 s,
-peak RSS 12.7 to 8.1 GB (`be785542`, `f0fea55a`). Computed denmark, best of
-3: 5.11 to 4.81 s, assemble 768 to 514 ms, ocean phase unchanged at 2.9 s
+sampled peak RSS 12.6 to 8.1 GB (`be785542`, `f0fea55a`). Computed denmark,
+best of 3: 5.11 to 4.81 s, assemble 768 to 514 ms, ocean phase unchanged at 2.9 s
 (`6ed4e19f`, `f751fa99`). The rebuilt world artifact is byte-identical to
 the one before (`cmp`), `regress --raw-exact` finds no differing tile on
 computed denmark, and the standing gate passes, so `OCEAN_POLICY_VERSION`
