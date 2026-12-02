@@ -120,6 +120,7 @@ pub(super) fn ocean_params<'a, const G: u8>(
         policy: &OceanPolicy,
         pins: None,
         tile_filter,
+        symbolic_fills: true,
     }
 }
 

@@ -51,6 +51,10 @@ pub(crate) struct PyramidParams<'a, const G: u8> {
     /// Ocean supplies this ownership predicate so artifact-interior cells are
     /// pruned before geometry work. OSM leaves it unset.
     pub tile_filter: Option<&'a (dyn Fn(Cell<G>) -> bool + Sync)>,
+    /// Report a full subtree as [`PyramidEmitKind::FullSubtree`] instead of
+    /// one full-tile emission per descendant. Ocean sets it; OSM full fills
+    /// are too rare to pay for a second path.
+    pub symbolic_fills: bool,
 }
 
 /// The zooms one pyramid run works over on the `Grid<G>` base grid: roots
@@ -95,6 +99,12 @@ impl<const G: u8> PyramidZooms<G> {
 pub(crate) enum PyramidEmitKind {
     Fragment,
     FullFill,
+    /// Under [`PyramidParams::symbolic_fills`]: the tile and every
+    /// descendant through zoom `bottom` is a full tile with the geometry
+    /// given.
+    FullSubtree {
+        bottom: u8,
+    },
 }
 
 /// Receives each emitted tile's encoded geometry. The tile travels as a
@@ -626,14 +636,18 @@ fn descend<const G: u8>(
     result
 }
 
-/// Expands a full buffered cell into one full-tile emission per owned
-/// descendant. Keeping the subtree symbolic through sort and assembly was
-/// weighed and refused as a shared rewrite: measured 2026-11-29, OSM full
-/// fills are 0.015 percent of denmark's sort records and almost all are z14
-/// leaves, and artifact-active runs emit no ocean full fills. The volume is
-/// ocean-only - about 90 percent of the world artifact build's records - so
-/// any symbolic form belongs in the ocean producer. The
-/// `full_fill_{osm,ocean}_*` counters keep the split visible.
+/// Emits a full buffered cell and its owned descendants as full tiles.
+///
+/// Without `symbolic_fills` (OSM) each owned descendant is one
+/// [`PyramidEmitKind::FullFill`] emission. With it (the ocean producer) an
+/// unfiltered subtree is one [`PyramidEmitKind::FullSubtree`] emission for
+/// the whole subtree, and under a tile filter every owned descendant is a
+/// subtree of one tile, pruned exactly where the per-tile walk prunes. OSM
+/// keeps the per-tile form: measured 2026-11-29, OSM full fills are 0.015
+/// percent of denmark's sort records and almost all are z14 leaves, while
+/// ocean fills are about 90 percent of the world artifact build's records.
+/// The `full_fill_{osm,ocean}_*` counters keep the split visible, and
+/// `full_fill_tiles` counts every tile of the subtree in either form.
 fn emit_full_subtree<const G: u8>(
     cell: Cell<G>,
     params: &PyramidParams<'_, G>,
@@ -644,7 +658,19 @@ fn emit_full_subtree<const G: u8>(
     if !cell_is_owned(cell, params) {
         return;
     }
-    stats.full_fill_tiles += 1;
+    let bottom = params.zooms.bottom();
+    let whole_subtree = params.symbolic_fills && params.tile_filter.is_none();
+    let kind = if whole_subtree {
+        stats.full_fill_tiles += full_subtree_tiles(cell.z(), bottom);
+        PyramidEmitKind::FullSubtree { bottom }
+    } else {
+        stats.full_fill_tiles += 1;
+        if params.symbolic_fills {
+            PyramidEmitKind::FullSubtree { bottom: cell.z() }
+        } else {
+            PyramidEmitKind::FullFill
+        }
+    };
     emit_full_tile(
         cell.tx(),
         cell.ty(),
@@ -657,15 +683,33 @@ fn emit_full_subtree<const G: u8>(
                     ty: out_ty,
                 },
                 geom,
-                PyramidEmitKind::FullFill,
+                kind,
             );
         },
     );
-    if cell.z() < params.zooms.bottom() {
+    if !whole_subtree && cell.z() < bottom {
         for child in cell.children().expect("descent stays within the base grid") {
             emit_full_subtree(child, params, scratch, sink, stats);
         }
     }
+}
+
+/// Tiles of a full subtree rooted at zoom `z` through `bottom`, every zoom
+/// counted: what the expanding walk visits without a tile filter.
+pub(crate) fn full_subtree_tiles(z: u8, bottom: u8) -> u64 {
+    (z..=bottom).map(|zoom| 1_u64 << (2 * (zoom - z))).sum()
+}
+
+/// Runs `f` on the geometry every full-tile emission carries, for a consumer
+/// that stands a full tile in for a [`PyramidEmitKind::FullSubtree`].
+pub(crate) fn with_full_tile_geometry<R>(f: impl FnOnce(GeomView<'_>) -> R) -> R {
+    let mut scratch = IntEmitScratch::new();
+    let mut f = Some(f);
+    let mut out = None;
+    emit_full_tile(0, 0, &mut scratch, &mut |_, _, geom| {
+        out = f.take().map(|f| f(geom));
+    });
+    out.expect("full-tile synthesis emits once")
 }
 
 fn cell_is_owned<const G: u8>(cell: Cell<G>, params: &PyramidParams<'_, G>) -> bool {
@@ -835,6 +879,7 @@ mod tests {
             policy: &const { dp_policy(TOL, Area::ZERO) },
             pins: None,
             tile_filter: None,
+            symbolic_fills: false,
         }
     }
 
@@ -978,6 +1023,7 @@ mod tests {
                 policy: &policy,
                 pins: None,
                 tile_filter: None,
+                symbolic_fills: false,
             };
             let hole_count = if case == OVER_CAP_CASE {
                 501

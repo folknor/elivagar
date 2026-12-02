@@ -299,7 +299,10 @@ item's remaining scope is z8-z14 only. 2026-07-24: the re-price gate
 (after P1/P3) is satisfied, and H5 demotes this further - an
 artifact-active run emits ocean sort records only for the bbox boundary
 band, so the 59% share applies to artifact-absent runs and to
-`ocean-build` itself. Not scheduled.
+`ocean-build` itself. Not scheduled. 2026-12-02: full fills, 90 percent of
+artifact-absent ocean records, are now spans outside the sort (world
+`ocean-build` assemble 56.8 s to 4.4 s), so what this item could still
+remove is the fragment records alone.
 
 ### Item 23: durable/cached ocean tile source - LANDED as H5 (2026-07-12)
 
@@ -315,8 +318,9 @@ incident history: roadmap H5.
 ### Item 11: memoize the canonical full-tile record
 
 `emit_full_tile` re-encodes constant bytes per call: measured 0.13s DK /
-1.7s NO thread-time. A drive-by inside a P1 or P4 landing, never its own
-change.
+1.7s NO thread-time. Ocean full fills no longer call it per tile (they
+are spans, encoded once per zoom and copy count), so only the few OSM
+full fills remain. A drive-by, never its own change.
 
 ---
 

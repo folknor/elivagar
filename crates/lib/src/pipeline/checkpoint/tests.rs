@@ -80,7 +80,7 @@ fn chunk_completion_roundtrips_every_ocean_identity() {
         },
     ] {
         let dir = tempfile::tempdir().expect("create tempdir");
-        let saved = ChunkCompletion::new(17, ocean);
+        let saved = ChunkCompletion::new(17, ocean, FillSpansRecord::none());
         saved.save(dir.path()).expect("save completion");
         assert_eq!(
             ChunkCompletion::load(dir.path()).expect("load completion"),
@@ -158,7 +158,7 @@ fn ocean_resume_admits_a_changed_ocean() {
     test_pbf_checkpoint(ChunkCompression::None)
         .save(dir.path())
         .expect("save");
-    ChunkCompletion::new(50, computed_chunks())
+    ChunkCompletion::new(50, computed_chunks(), FillSpansRecord::none())
         .save(dir.path())
         .expect("save");
     let resume = admit(
@@ -177,7 +177,7 @@ fn sort_resume_refuses_a_changed_ocean() {
     test_pbf_checkpoint(ChunkCompression::None)
         .save(dir.path())
         .expect("save");
-    ChunkCompletion::new(50, computed_chunks())
+    ChunkCompletion::new(50, computed_chunks(), FillSpansRecord::none())
         .save(dir.path())
         .expect("save");
     for skip in [SkipTo::Sort, SkipTo::Assemble] {
@@ -276,12 +276,41 @@ fn missing_or_malformed_completion_refuses_sort_resume() {
 #[test]
 fn clearing_the_completion_record_refuses_later_sort_resumes() {
     let dir = tempfile::tempdir().expect("create tempdir");
-    ChunkCompletion::new(17, OceanChunks::None)
+    ChunkCompletion::new(17, OceanChunks::None, FillSpansRecord::none())
         .save(dir.path())
         .expect("save");
     ChunkCompletion::clear(dir.path()).expect("clear");
     assert!(ChunkCompletion::load(dir.path()).is_err());
     ChunkCompletion::clear(dir.path()).expect("clearing an absent record is fine");
+}
+
+/// The completion record names its fill span file by count and digest, so a
+/// resume reads back exactly the spans the ocean phase saved, and refuses a
+/// missing or altered file rather than serve the wrong fills.
+#[test]
+fn fill_span_file_round_trips_and_refuses_a_missing_or_altered_file() {
+    use crate::ocean::fills::{FillRange, FillSpans};
+    let dir = tempfile::tempdir().expect("create tempdir");
+    let mut ranges = Vec::new();
+    crate::ocean::fills::push_subtree_ranges(&mut ranges, 9, 300, 170, 9, 12);
+    crate::ocean::fills::push_subtree_ranges(&mut ranges, 10, 600, 340, 10, 11);
+    let fills = FillSpans::from_ranges(ranges);
+    assert!(!fills.is_empty());
+    let record = FillSpansRecord::save(dir.path(), &fills).expect("save spans");
+    assert_eq!(record.load(dir.path()).expect("load spans"), fills);
+
+    std::fs::write(
+        dir.path().join(FILL_SPANS_FILE),
+        FillSpans::from_ranges(Vec::<FillRange>::new()).to_bytes(),
+    )
+    .expect("overwrite spans");
+    let error = record.load(dir.path()).expect_err("altered file refused");
+    assert_eq!(
+        error.resume_refusal(),
+        Some(&crate::ResumeRefusal::MalformedCompletion)
+    );
+    std::fs::remove_file(dir.path().join(FILL_SPANS_FILE)).expect("remove spans");
+    assert!(record.load(dir.path()).is_err(), "missing file refused");
 }
 
 /// The chunks encode the producer config, so a resume must reject a changed

@@ -501,6 +501,7 @@ fn osm_pyramid_params<'a>(
         policy,
         pins,
         tile_filter: None,
+        symbolic_fills: false,
     }
 }
 

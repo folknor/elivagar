@@ -338,52 +338,13 @@ would let the tails overlap without changing any tile; it costs holding
 both passes' pieces at once, which is small for an extract and must be
 priced for world ocean-build.
 
-## PERF-031 - Ocean records go through the generic sort
+## PERF-031 - Both ocean grids decode the same shapefile separately
 
-Rewrite; strongest for artifact-absent runs and `ocean-build`. Reported by
-the ocean hunter; overlaps backlog item 19.
-
-Full fills dominate the artifact-absent ocean volume. `emit_full_subtree`
-(`geometry/poly/pyramid.rs`) expands a full buffered cell into one
-full-tile record per owned descendant (1 + 4 + ... + 4^d). The
-`full_fill_{osm,ocean}_{subtrees,tiles}` counters (tiles = owned sink visits,
-before `ocean_sink`'s first-emitted zoom filter) measured on plantasjen at
-`1e05b8a`-dirty, 2026-11-29: world `ocean-build` `592067d1` 200,750,758
-full-fill tiles from 9,728,966 subtrees of about 223M ocean records, OCEAN
-56.6 s, ASSEMBLE 179.8 s, wall 3m57s; denmark `computed` block `9044f94f`
-1,122,602 of 1,420,522 ocean records, ocean phase 8.5 s; denmark default
-(artifact-active) `b37f7f4b` 0 ocean full fills and 2,407 OSM full-fill tiles
-from 2,259 subtrees out of 15,963,073 sort records. OSM full fills are
-negligible, so symbolic fills are an ocean-producer concern, not a shared
-pyramid/sort/assembly rewrite. Order is easy: `FeatureOrder` puts feature id
-first and `FULL_FILL_FEATURE_ID` is `u64::MAX`, so k fill copies follow the
-fragments of a tile. Hard parts: ownership and first-emitted zoom must match,
-overlap multiplicity, and `add_run` placement versus repeated `add_tile_id`
-past the dedup cap (storage layout, not decoded bytes). Payoff is the
-artifact rebuild per policy bump or shapefile refresh, and runs that compute
-ocean deliberately (dm6's default block, any MLT block - PERF-047).
-
-Beyond the full-fill expansion, each ocean polygon becomes a
-generic sort payload via `ocean_sink`. Each pass collects every parsed
-piece before its job tree runs, keeping all source geometry alive for the
-pass (`ocean/emit.rs`). Replace with
-a producer owned by output partition: the partition gets its prepared source
-geometry, partial cells produce deterministic ocean features or encoded layer
-fields, full subtrees produce spans referencing a canonical full-water layer,
-assembly combines them with its PBF tile stream, ocean-only spans go to
-`add_run` and mixed tiles append the ocean layer before their single
-compression. A bounded producer assigns deterministic piece identities through
-an ordered coordinator without retaining all geometry. Writing a temporary
-ocean archive and rereading it keeps the seam. Requests to siblings: the
-pyramid yields full subtrees symbolically (it already takes owned fragments
-and hands out jobs as it cuts, with ownership checked before clipping);
-assembly gets a
-partition-local ocean provider returning sparse layer data and runs.
-Correctness: gather all contributions per tile, keep separate ocean features
-(assembly keeps ocean features as separate singletons) and full-fill
-multiplicity, follow the logical record order. When both grids use the same full shapefile, decode
-once and build both grids from original coordinates (deriving z7 from z14
-coordinates double-rounds).
+Narrowed: full fills are spans now (reference/performance.md, "Ocean full
+fills are spans"); the partition-owned producer was refused there. What is
+left: when both grids use the same full shapefile, decode once and build
+both grids from original coordinates (deriving z7 from z14 coordinates
+double-rounds).
 
 ## PERF-032 - Ocean shapefiles are hashed two or three times per run
 

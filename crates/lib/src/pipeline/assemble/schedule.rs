@@ -1,5 +1,5 @@
-//! Partition scheduling: the union of sort partitions and artifact-only
-//! ranges, hot-partition pieces, the claim budget, the workers that each
+//! Partition scheduling: the union of sort partitions and ocean-only
+//! ranges (artifact runs, computed full fills), hot-partition pieces, the claim budget, the workers that each
 //! read and encode one slot at a time, and the ordered writer that drains
 //! them.
 
@@ -13,17 +13,21 @@ use crate::telemetry::{WAIT, wait_span};
 use crate::tiling::TileId;
 
 use super::super::{PipelineError, TileContract};
-use super::artifact::{
-    ArtifactCursor, ArtifactPartitionCtx, artifact_run_copy_items, plan_artifact_items,
-};
+use super::artifact::ArtifactPartitionCtx;
 #[cfg(test)]
 use super::encode::encode_partition_batch;
 use super::encode::{check_contract, encode_pending_tile};
+use super::gaps::{
+    FillPayloads, GapCursor, GapSources, append_fills, fill_features, fill_tile_bytes,
+    max_fill_run_tile_bytes, plan_gap_items,
+};
 use super::report::{RunCopy, RunCopyCoalescer, WriteTally};
-use super::{EncodedTile, PartitionItem, RawBatch};
+use super::{EncodedTile, PartitionItem, RawBatch, RunPayload};
+use crate::ocean::fills::{FillCursor, FillSpans};
 
-/// Partition scheduling is the union of ordinary sort sources and durable
-/// ocean-only ranges. The latter deliberately avoids creating an empty merge
+/// Partition scheduling is the union of ordinary sort sources and
+/// ocean-only ranges, served from the artifact and the computed full-fill
+/// spans. The latter deliberately avoids creating an empty merge
 /// heap for copy-only work. Hot sort partitions are replaced by consecutive
 /// `SortPiece` entries (contiguous tile-id sub-ranges of one partition), so
 /// the ordered writer sees them as ordinary extra order slots and drains
@@ -31,7 +35,7 @@ use super::{EncodedTile, PartitionItem, RawBatch};
 enum UnionPartition<'a> {
     Sort(&'a sort::SortPartition<FeatureOrder>),
     SortPiece(SortPiece),
-    ArtifactOnly { start: u64, end: u64 },
+    GapOnly { start: u64, end: u64 },
 }
 
 struct SortPiece {
@@ -379,21 +383,28 @@ fn batch_storage_bytes(batch: &PartitionBatch) -> usize {
         + payload_capacity
 }
 
-/// Write one maximal artifact run, reading its payload from the artifact.
+/// Write one maximal run, reading an artifact payload from the artifact.
 fn write_run(
     tally: &mut WriteTally,
     pmtiles: &mut PmtilesWriter,
     ocean: Option<&crate::ocean::OceanTiles>,
+    fill_payloads: &FillPayloads,
     run: RunCopy,
 ) -> Result<(), PipelineError> {
-    let ocean = ocean
-        .ok_or_else(|| PipelineError::internal("artifact run copy without an ocean artifact"))?;
-    tally.write_run_copy(
-        pmtiles,
-        run.tile_id,
-        run.run_length,
-        &ocean.raw_blob(run.blob)?,
-    )
+    match run.payload {
+        RunPayload::Artifact(blob) => {
+            let ocean = ocean.ok_or_else(|| {
+                PipelineError::internal("artifact run copy without an ocean artifact")
+            })?;
+            tally.write_run_copy(pmtiles, run.tile_id, run.run_length, &ocean.raw_blob(blob)?)
+        }
+        RunPayload::Fill { copies } => tally.write_run_copy(
+            pmtiles,
+            run.tile_id,
+            run.run_length,
+            fill_payloads.get(run.tile_id, copies)?,
+        ),
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -404,12 +415,20 @@ pub(super) fn phase_assemble_partitions(
     compression: sort::ChunkCompression,
     resources: &crate::resources::Resources,
     ocean: Option<&crate::ocean::OceanTiles>,
+    fills: &FillSpans,
 ) -> Result<AssembleCore, PipelineError> {
     use std::collections::BTreeMap;
 
     let split_target = resources.assemble_split_target;
     let park_budget = resources.assemble_park_budget;
-    let union = partition_union(partitions, ocean);
+    let artifact_ctx = ocean.map(ArtifactPartitionCtx::new).transpose()?;
+    let gaps = GapSources {
+        artifact: artifact_ctx.as_ref(),
+        fills,
+    };
+    let fill_record = crate::ocean::fills::full_fill_record();
+    let fill_payloads = FillPayloads::encode(fills, contract, &fill_record)?;
+    let union = partition_union(partitions, &gaps);
     // H8b: split hot partitions into tile-range pieces. The z7 partition
     // scheme bounds MOST partitions well, but one dense z14-block prefix
     // can put hundreds of encoded MB behind a single ordered slot and one
@@ -468,8 +487,6 @@ pub(super) fn phase_assemble_partitions(
     let claims = &claims;
     let (tx, rx) = mpsc::channel::<PartitionResult<'_>>();
 
-    let artifact_ctx = ocean.map(ArtifactPartitionCtx::new).transpose()?;
-
     let mut features_read: u64 = 0;
     let mut tally = WriteTally::default();
     let mut max_tile_bytes: usize = 0;
@@ -495,7 +512,8 @@ pub(super) fn phase_assemble_partitions(
         let _stop_on_unwind = StopClaimsOnUnwind(claims);
         for _ in 0..worker_count {
             let tx = tx.clone();
-            let artifact_ctx = artifact_ctx.as_ref();
+            let gaps = &gaps;
+            let fill_record = fill_record.as_slice();
             let union_ref = &union;
             s.spawn(move || {
                 // A panic can leave a batch missing. Wake parked workers so
@@ -517,7 +535,8 @@ pub(super) fn phase_assemble_partitions(
                                         reader,
                                         sort::partition_tile_range(partition.index),
                                         contract,
-                                        artifact_ctx,
+                                        gaps,
+                                        fill_record,
                                         &tx,
                                         claims,
                                         &mut tile,
@@ -538,7 +557,8 @@ pub(super) fn phase_assemble_partitions(
                                     reader,
                                     (piece.start_tile, piece.end_tile),
                                     contract,
-                                    artifact_ctx,
+                                    gaps,
+                                    fill_record,
                                     &tx,
                                     claims,
                                     &mut tile,
@@ -546,14 +566,8 @@ pub(super) fn phase_assemble_partitions(
                                 )
                             })
                         }
-                        UnionPartition::ArtifactOnly { start, end } => artifact_ctx
-                            .ok_or_else(|| {
-                                PipelineError::internal(
-                                    "artifact-only partition without an ocean artifact",
-                                )
-                            })
-                            .and_then(|artifact| {
-                                let items = artifact_run_copy_items(*start, *end, artifact)?;
+                        UnionPartition::GapOnly { start, end } => {
+                            gaps.items(*start, *end).and_then(|items| {
                                 send_partition_batch(
                                     &tx,
                                     claims,
@@ -561,13 +575,17 @@ pub(super) fn phase_assemble_partitions(
                                         order,
                                         batch_index: 0,
                                         is_last: true,
-                                        features_read: 0,
-                                        max_tile_bytes: 0,
+                                        features_read: fill_features(&items),
+                                        max_tile_bytes: max_fill_run_tile_bytes(
+                                            &items,
+                                            fill_record,
+                                        ),
                                         reader_ns: 0,
                                         items,
                                     },
                                 )
-                            }),
+                            })
+                        }
                     };
                     if let Err(err) = result {
                         claims.stop_and_notify();
@@ -646,7 +664,13 @@ pub(super) fn phase_assemble_partitions(
                         match item {
                             PartitionItem::Encoded(tile) => {
                                 if let Some(run) = runs.take() {
-                                    write_run(&mut tally, &mut pmtiles, ocean, run)?;
+                                    write_run(
+                                        &mut tally,
+                                        &mut pmtiles,
+                                        ocean,
+                                        &fill_payloads,
+                                        run,
+                                    )?;
                                 }
                                 current_partition_encoded +=
                                     std::mem::size_of::<EncodedTile>() + tile.compressed.len();
@@ -655,14 +679,20 @@ pub(super) fn phase_assemble_partitions(
                             PartitionItem::RunCopy {
                                 tile_id,
                                 run_length,
-                                blob,
+                                payload,
                             } => {
                                 if let Some(run) = runs.push(RunCopy {
                                     tile_id,
                                     run_length,
-                                    blob,
+                                    payload,
                                 }) {
-                                    write_run(&mut tally, &mut pmtiles, ocean, run)?;
+                                    write_run(
+                                        &mut tally,
+                                        &mut pmtiles,
+                                        ocean,
+                                        &fill_payloads,
+                                        run,
+                                    )?;
                                 }
                             }
                         }
@@ -703,7 +733,7 @@ pub(super) fn phase_assemble_partitions(
                 )));
             }
             if let Some(run) = runs.take() {
-                write_run(&mut tally, &mut pmtiles, ocean, run)?;
+                write_run(&mut tally, &mut pmtiles, ocean, &fill_payloads, run)?;
             }
             writer_end_ns = elapsed_ns(phase_started);
             Ok(())
@@ -774,7 +804,8 @@ fn assemble_slot<'a>(
     mut reader: sort::SortPartitionReader<FeatureOrder>,
     tile_range: (u64, u64),
     contract: TileContract,
-    artifact: Option<&ArtifactPartitionCtx<'_>>,
+    gaps: &GapSources<'_>,
+    fill_record: &[u8],
     tx: &mpsc::Sender<PartitionResult<'a>>,
     claims: &'a ClaimGate,
     tile: &mut RawBatch,
@@ -782,14 +813,16 @@ fn assemble_slot<'a>(
 ) -> Result<(), PipelineError> {
     let mut chunk = SlotChunk::default();
     add_reader_elapsed(&mut chunk.reader_ns, opened);
+    let artifact = gaps.artifact;
     check_contract(contract, artifact)?;
     // For a whole partition this is its tile range; for a piece, the piece's
-    // sub-range - artifact gap filling covers exactly this span, so pieces
-    // of one partition tile-partition its artifact coverage too.
-    let mut artifact_cursor = ArtifactCursor {
+    // sub-range - gap filling covers exactly this span, so pieces of one
+    // partition tile-partition its artifact and fill coverage too.
+    let mut gap_cursor = GapCursor {
         next: tile_range.0,
         end: tile_range.1,
     };
+    let mut fill_cursor = FillCursor::starting_at(gaps.fills, tile_range.0);
     let mut batch_index = 0usize;
     loop {
         let read_started = std::time::Instant::now();
@@ -810,6 +843,9 @@ fn assemble_slot<'a>(
             tile.push_feature_range(layer, key.rank(), range)?;
             chunk.features_read += 1;
         }
+        let fills = append_fills(tile, gaps.fills, &mut fill_cursor, tile_id, fill_record)?;
+        chunk.features_read += u64::from(fills);
+        tile_bytes += fill_tile_bytes(fills, fill_record);
         add_reader_elapsed(&mut chunk.reader_ns, read_started);
         chunk.max_tile_bytes = chunk.max_tile_bytes.max(32 + tile_bytes);
 
@@ -818,13 +854,20 @@ fn assemble_slot<'a>(
             chunk.tiles.push(encoded);
         }
         if chunk.encoded_bytes >= CHUNK_ENCODED_BYTES || chunk.tiles.len() >= CHUNK_ITEMS {
-            let batch = chunk.take(order, batch_index, false, artifact, &mut artifact_cursor)?;
+            let batch = chunk.take(
+                order,
+                batch_index,
+                false,
+                gaps,
+                &mut gap_cursor,
+                fill_record,
+            )?;
             send_partition_batch(tx, claims, batch)?;
             batch_index += 1;
         }
     }
     // End of input is confirmed: the final chunk closes the slot.
-    let batch = chunk.take(order, batch_index, true, artifact, &mut artifact_cursor)?;
+    let batch = chunk.take(order, batch_index, true, gaps, &mut gap_cursor, fill_record)?;
     send_partition_batch(tx, claims, batch)
 }
 
@@ -839,42 +882,29 @@ struct SlotChunk {
 }
 
 impl SlotChunk {
-    /// Plan the gathered tiles against the artifact and empty the chunk.
+    /// Plan the gathered tiles against the gap sources and empty the chunk.
     fn take(
         &mut self,
         order: usize,
         batch_index: usize,
         is_last: bool,
-        artifact: Option<&ArtifactPartitionCtx<'_>>,
-        cursor: &mut ArtifactCursor,
+        gaps: &GapSources<'_>,
+        cursor: &mut GapCursor,
+        fill_record: &[u8],
     ) -> Result<PartitionBatch, PipelineError> {
         let chunk = std::mem::take(self);
-        let items = plan_items(chunk.tiles, artifact, cursor, is_last)?;
+        let items = plan_gap_items(gaps, cursor, chunk.tiles, is_last)?;
         Ok(PartitionBatch {
             order,
             batch_index,
             is_last,
-            features_read: chunk.features_read,
-            max_tile_bytes: chunk.max_tile_bytes,
+            features_read: chunk.features_read + fill_features(&items),
+            max_tile_bytes: chunk
+                .max_tile_bytes
+                .max(max_fill_run_tile_bytes(&items, fill_record)),
             reader_ns: chunk.reader_ns,
             items,
         })
-    }
-}
-
-fn plan_items(
-    encoded_tiles: Vec<EncodedTile>,
-    artifact: Option<&ArtifactPartitionCtx<'_>>,
-    artifact_cursor: &mut ArtifactCursor,
-    is_last: bool,
-) -> Result<Vec<PartitionItem>, PipelineError> {
-    if let Some(artifact) = artifact {
-        plan_artifact_items(artifact, artifact_cursor, encoded_tiles, is_last)
-    } else {
-        Ok(encoded_tiles
-            .into_iter()
-            .map(PartitionItem::Encoded)
-            .collect())
     }
 }
 
@@ -884,10 +914,14 @@ fn encode_partition_output(
     meta: &PartitionBatchMeta,
     pending_tiles: &RawBatch,
     artifact: Option<&ArtifactPartitionCtx<'_>>,
-    artifact_cursor: &mut ArtifactCursor,
+    gap_cursor: &mut GapCursor,
 ) -> Result<PartitionBatch, PipelineError> {
     let encoded_tiles = encode_partition_batch(pending_tiles, contract, artifact)?;
-    let items = plan_items(encoded_tiles, artifact, artifact_cursor, meta.is_last)?;
+    let gaps = GapSources {
+        artifact,
+        fills: &FillSpans::EMPTY,
+    };
+    let items = plan_gap_items(&gaps, gap_cursor, encoded_tiles, meta.is_last)?;
     Ok(PartitionBatch {
         order: meta.order,
         batch_index: meta.batch_index,
@@ -906,20 +940,22 @@ pub(super) fn encode_and_send_partition_batch(
     meta: &PartitionBatchMeta,
     pending_tiles: &RawBatch,
     artifact: Option<&ArtifactPartitionCtx<'_>>,
-    artifact_cursor: &mut ArtifactCursor,
+    gap_cursor: &mut GapCursor,
 ) -> Result<(), PipelineError> {
-    let batch = encode_partition_output(contract, meta, pending_tiles, artifact, artifact_cursor)?;
+    let batch = encode_partition_output(contract, meta, pending_tiles, artifact, gap_cursor)?;
     tx.send(Ok(batch))
         .map_err(|_| PipelineError::failed("assemble partition receiver stopped"))
 }
 
+/// Every sort partition, plus a gap-only slot for each partition range with
+/// no sort records that the artifact or the computed fills reach.
 fn partition_union<'a>(
     partitions: &'a [sort::SortPartition<FeatureOrder>],
-    ocean: Option<&crate::ocean::OceanTiles>,
+    gaps: &GapSources<'_>,
 ) -> Vec<UnionPartition<'a>> {
-    let Some(ocean) = ocean else {
+    if gaps.artifact.is_none() && gaps.fills.is_empty() {
         return partitions.iter().map(UnionPartition::Sort).collect();
-    };
+    }
     let mut by_index = std::collections::BTreeMap::new();
     for partition in partitions {
         by_index.insert(partition.index, partition);
@@ -929,8 +965,8 @@ fn partition_union<'a>(
         let (start, end) = sort::partition_tile_range(index);
         if let Some(partition) = by_index.get(&index) {
             union.push(UnionPartition::Sort(partition));
-        } else if !ocean.runs_in(start, end).is_empty() {
-            union.push(UnionPartition::ArtifactOnly { start, end });
+        } else if gaps.meets(start, end) {
+            union.push(UnionPartition::GapOnly { start, end });
         }
     }
     union
@@ -975,10 +1011,10 @@ mod tests {
             PartitionItem::RunCopy {
                 tile_id: TileId::at(1, 1, 0),
                 run_length: 1,
-                blob: crate::archive::BlobRef {
+                payload: RunPayload::Artifact(crate::archive::BlobRef {
                     offset: 0,
                     length: 1_000,
-                },
+                }),
             },
         ];
         items.reserve(3);
@@ -1138,7 +1174,11 @@ mod tests {
             source,
             sort::partition_tile_range(partition.index),
             contract,
-            None,
+            &GapSources {
+                artifact: None,
+                fills: &FillSpans::EMPTY,
+            },
+            &[],
             &tx,
             &claims,
             &mut RawBatch::default(),

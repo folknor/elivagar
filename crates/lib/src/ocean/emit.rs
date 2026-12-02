@@ -9,6 +9,7 @@
 //! and vertex counts, and output shape and vertex counts.
 
 use super::band::{self, OceanBand, data_clip_rect, rect_contains};
+use super::fills::{FillRange, FillSpans, compact_ranges, push_subtree_ranges};
 use super::key::OceanShapefileHashes;
 #[cfg(test)]
 use super::plan::OceanPass;
@@ -66,6 +67,9 @@ struct OceanStats {
     shapefile_bytes: AtomicU64,
     records: AtomicU64,
     payload_bytes: AtomicU64,
+    /// Full-fill tiles kept as spans, one per copy, and the span count.
+    fill_tiles: AtomicU64,
+    fill_spans: AtomicU64,
     zoom_records: [AtomicU64; ZOOM_COUNT],
     zoom_payload_bytes: [AtomicU64; ZOOM_COUNT],
 }
@@ -77,6 +81,8 @@ static OCEAN_STATS: OceanStats = OceanStats {
     shapefile_bytes: AtomicU64::new(0),
     records: AtomicU64::new(0),
     payload_bytes: AtomicU64::new(0),
+    fill_tiles: AtomicU64::new(0),
+    fill_spans: AtomicU64::new(0),
     zoom_records: [const { AtomicU64::new(0) }; ZOOM_COUNT],
     zoom_payload_bytes: [const { AtomicU64::new(0) }; ZOOM_COUNT],
 };
@@ -96,6 +102,8 @@ pub(crate) fn reset_ocean_counters() {
         &OCEAN_STATS.shapefile_bytes,
         &OCEAN_STATS.records,
         &OCEAN_STATS.payload_bytes,
+        &OCEAN_STATS.fill_tiles,
+        &OCEAN_STATS.fill_spans,
     ]
     .into_iter()
     .chain(OCEAN_STATS.zoom_records.iter())
@@ -118,6 +126,8 @@ pub(crate) fn emit_ocean_counters() {
     let shapefile_bytes = OCEAN_STATS.shapefile_bytes.swap(0, Ordering::Relaxed);
     let records = OCEAN_STATS.records.swap(0, Ordering::Relaxed);
     let payload_bytes = OCEAN_STATS.payload_bytes.swap(0, Ordering::Relaxed);
+    let fill_tiles = OCEAN_STATS.fill_tiles.swap(0, Ordering::Relaxed);
+    let fill_spans = OCEAN_STATS.fill_spans.swap(0, Ordering::Relaxed);
     let zoom_records: [u64; ZOOM_COUNT] =
         std::array::from_fn(|z| OCEAN_STATS.zoom_records[z].swap(0, Ordering::Relaxed));
     let zoom_payload_bytes: [u64; ZOOM_COUNT] =
@@ -129,6 +139,10 @@ pub(crate) fn emit_ocean_counters() {
     emit_counter_u64("ocean_shapes_hit", shapes_hit);
     emit_counter_u64("ocean_pieces", pieces);
     emit_counter_u64("ocean_shapefile_bytes", shapefile_bytes);
+    if fill_spans > 0 {
+        emit_counter_u64("ocean_fill_tiles", fill_tiles);
+        emit_counter_u64("ocean_fill_spans", fill_spans);
+    }
 
     if records == 0 {
         return;
@@ -260,6 +274,8 @@ struct OceanJobCtx<'a, const G: u8> {
     /// Records flushed by finished jobs. Meaningful only once the spill
     /// has finished without error.
     count: AtomicU64,
+    /// Full-fill ranges of finished jobs, swept into spans after the pass.
+    fills: Mutex<Vec<FillRange>>,
     /// Set by the first failing job; later jobs return without work.
     failed: AtomicBool,
     error: Mutex<Option<RingCapError>>,
@@ -282,6 +298,8 @@ struct OceanAcc {
     records: Vec<sort::PayloadRef>,
     payload: Vec<u8>,
     count: u64,
+    /// Full-fill subtree ranges, handed to the pass when the job finishes.
+    fills: Vec<FillRange>,
 }
 
 impl OceanAcc {
@@ -290,7 +308,20 @@ impl OceanAcc {
             records: Vec::new(),
             payload: Vec::new(),
             count: 0,
+            fills: Vec::new(),
         }
+    }
+
+    /// Moves this job's fill ranges into the pass, compacted first: one
+    /// piece's subtrees are mostly Hilbert neighbours.
+    fn hand_over_fills(&mut self, pass: &Mutex<Vec<FillRange>>) {
+        if self.fills.is_empty() {
+            return;
+        }
+        compact_ranges(&mut self.fills);
+        pass.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .append(&mut self.fills);
     }
 
     fn flush(&mut self, spill: &sort::SpillCoalescer<FeatureOrder>) {
@@ -335,6 +366,10 @@ impl OceanAcc {
 // Entry point
 // ---------------------------------------------------------------------------
 
+/// Features emitted (full fills included, one per copy), the source hashes
+/// when captured, and the full-fill spans that stand in for fill records.
+type PassOutput = (u64, Option<OceanShapefileHashes>, FillSpans);
+
 /// Process synthetic test inputs without a pre-resolved source key. The
 /// window must lie inside one pass.
 #[cfg(test)]
@@ -348,12 +383,26 @@ pub(crate) fn process_ocean_shapefile(
     sort_writer: &mut SortWriter<FeatureOrder>,
     band: Option<&OceanBand>,
 ) -> Result<u64, PipelineError> {
+    process_ocean_shapefile_fills(path, data_bounds, min_zoom, max_zoom, sort_writer, band)
+        .map(|(count, _)| count)
+}
+
+/// [`process_ocean_shapefile`], also returning the pass's full-fill spans.
+#[cfg(test)]
+pub(crate) fn process_ocean_shapefile_fills(
+    path: &std::path::Path,
+    data_bounds: &MercBbox,
+    min_zoom: u8,
+    max_zoom: u8,
+    sort_writer: &mut SortWriter<FeatureOrder>,
+    band: Option<&OceanBand>,
+) -> Result<(u64, FillSpans), PipelineError> {
     let window = crate::tiling::ZoomRange::new(min_zoom, max_zoom)
         .and_then(|zooms| OceanPass::for_zoom(min_zoom).emission(zooms))
         .filter(|window| window.zooms().last() == max_zoom)
         .expect("test window lies inside one ocean pass");
     process_ocean_shapefile_inner(path, data_bounds, window, sort_writer, band, false, None, 1)
-        .map(|(count, _)| count)
+        .map(|(count, _, fills)| (count, fills))
 }
 
 /// Process a shapefile and return hashes of the source buffers used.
@@ -364,8 +413,8 @@ pub(crate) fn process_ocean_shapefile_with_hashes(
     window: PassWindow,
     sort_writer: &mut SortWriter<FeatureOrder>,
     spill_lanes: usize,
-) -> Result<(u64, OceanShapefileHashes), PipelineError> {
-    let (count, hashes) = process_ocean_shapefile_inner(
+) -> Result<(u64, OceanShapefileHashes, FillSpans), PipelineError> {
+    let (count, hashes, fills) = process_ocean_shapefile_inner(
         path,
         data_bounds,
         window,
@@ -378,7 +427,7 @@ pub(crate) fn process_ocean_shapefile_with_hashes(
     let hashes = hashes.ok_or_else(|| {
         PipelineError::failed("ocean shapefile processing did not capture source hashes")
     })?;
-    Ok((count, hashes))
+    Ok((count, hashes, fills))
 }
 
 /// Process a shapefile only if the buffers opened for this pass match the
@@ -394,8 +443,8 @@ pub(crate) fn process_ocean_shapefile_checked(
     band: Option<&OceanBand>,
     expected_hashes: OceanShapefileHashes,
     spill_lanes: usize,
-) -> Result<u64, PipelineError> {
-    let (count, _) = process_ocean_shapefile_inner(
+) -> Result<(u64, FillSpans), PipelineError> {
+    let (count, _, fills) = process_ocean_shapefile_inner(
         path,
         data_bounds,
         window,
@@ -405,7 +454,7 @@ pub(crate) fn process_ocean_shapefile_checked(
         Some(expected_hashes),
         spill_lanes,
     )?;
-    Ok(count)
+    Ok((count, fills))
 }
 
 /// Run one ocean pass over one shapefile.
@@ -430,10 +479,10 @@ fn process_ocean_shapefile_inner(
     capture_hashes: bool,
     expected_hashes: Option<OceanShapefileHashes>,
     spill_lanes: usize,
-) -> Result<(u64, Option<OceanShapefileHashes>), PipelineError> {
+) -> Result<PassOutput, PipelineError> {
     if band.is_some_and(OceanBand::is_empty) {
         eprintln!("  Ocean band is empty; skipping shapefile geometry");
-        return Ok((0, None));
+        return Ok((0, None, FillSpans::default()));
     }
     eprintln!("  Opening {}", path.display());
 
@@ -512,7 +561,7 @@ fn process_pass<const G: u8>(
     sort_writer: &mut SortWriter<FeatureOrder>,
     hashes: Option<OceanShapefileHashes>,
     spill_lanes: usize,
-) -> Result<(u64, Option<OceanShapefileHashes>), PipelineError> {
+) -> Result<PassOutput, PipelineError> {
     let pass = window.pass();
     let shape_count = shapefile.records().len();
     let data_rect = data_clip_rect(grid, data_bounds);
@@ -650,6 +699,7 @@ fn process_pass<const G: u8>(
         spill: &spill,
         chunk_size,
         count: AtomicU64::new(0),
+        fills: Mutex::new(Vec::new()),
         failed: AtomicBool::new(false),
         error: Mutex::new(None),
     };
@@ -666,7 +716,12 @@ fn process_pass<const G: u8>(
             scope.spawn(move |scope| ocean_piece_job(scope, ctx, piece_idx));
         }
     });
-    let OceanJobCtx { count, error, .. } = ctx;
+    let OceanJobCtx {
+        count,
+        error,
+        fills,
+        ..
+    } = ctx;
     if let Some(err) = error
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -679,10 +734,27 @@ fn process_pass<const G: u8>(
         .finish()
         .map_err(|err| PipelineError::io("ocean sort chunk write failed", err))?;
     sort_writer.adopt_chunk_files(paths);
-    let count = count.into_inner();
+    let records = count.into_inner();
+    let fills = FillSpans::from_ranges(
+        fills
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    let fill_tiles = fills.fill_tiles();
+    OCEAN_STATS
+        .fill_tiles
+        .fetch_add(fill_tiles, Ordering::Relaxed);
+    OCEAN_STATS
+        .fill_spans
+        .fetch_add(fills.len() as u64, Ordering::Relaxed);
+    // Features count every fill copy, as when each was a sort record.
+    let count = records + fill_tiles;
 
-    eprintln!("  {poly_count} polygons, {count} features");
-    Ok((count, hashes))
+    eprintln!(
+        "  {poly_count} polygons, {count} features ({fill_tiles} full fills in {} spans)",
+        fills.len()
+    );
+    Ok((count, hashes, fills))
 }
 
 fn push_quantized_pieces<const G: u8>(
@@ -733,7 +805,15 @@ fn record_wanted(
 }
 
 /// The record sink for one piece. Zooms shallower than `first_emitted`, the
-/// window's first zoom, are constructed but not written.
+/// window's first zoom, are constructed but not written. A full subtree
+/// becomes fill ranges (`super::fills`), never sort records; a full fill
+/// arriving as a tile is written as a record like any fragment.
+///
+/// Fragments stay sort records by measurement: with fills out of the sort,
+/// world `ocean-build` spends about 4.4 s of 18 s in sort and assembly, and
+/// a producer owned by output partition would repeat a piece's descent for
+/// every partition it reaches (reference/performance.md, "Ocean full fills
+/// are spans, not sort records").
 fn ocean_sink<'a>(
     feature_id: u64,
     attrs_bytes: &'a [u8],
@@ -742,6 +822,19 @@ fn ocean_sink<'a>(
     mut after_record: impl FnMut(&mut OceanAcc) + 'a,
 ) -> impl FnMut(TileAddr, GeomView<'_>, PyramidEmitKind) + 'a {
     move |cell: TileAddr, geom: GeomView<'_>, kind: PyramidEmitKind| {
+        if let PyramidEmitKind::FullSubtree { bottom } = kind {
+            if bottom >= first_emitted {
+                push_subtree_ranges(
+                    &mut acc.fills,
+                    cell.z,
+                    cell.tx,
+                    cell.ty,
+                    first_emitted,
+                    bottom,
+                );
+            }
+            return;
+        }
         if cell.z < first_emitted {
             return;
         }
@@ -798,6 +891,7 @@ fn finish_ocean_job<const G: u8, T>(
     match emission.result {
         Ok(value) => {
             acc.flush(ctx.spill);
+            acc.hand_over_fills(&ctx.fills);
             ctx.count.fetch_add(acc.count, Ordering::Relaxed);
             Some(value)
         }
@@ -1133,14 +1227,46 @@ mod tests {
         drop(fill_sink);
 
         assert!(fragment_kinds.contains(&PyramidEmitKind::Fragment));
-        assert!(fill_kinds.contains(&PyramidEmitKind::FullFill));
+        assert!(fill_kinds.contains(&PyramidEmitKind::FullSubtree { bottom: 8 }));
         let id_for_tile = |acc: &OceanAcc| {
             acc.records.iter().find_map(|r| {
                 (r.key.tile() == tile_id).then(|| record_osm_id(r.bytes(&acc.payload)))
             })
         };
         assert_eq!(id_for_tile(&fragment_acc), Some(0));
-        assert_eq!(id_for_tile(&fill_acc), Some(FULL_FILL_FEATURE_ID));
+        // The fill is a span, not a record; assembly gives it the canonical
+        // fill record, whose id differs from piece zero's.
+        assert_eq!(id_for_tile(&fill_acc), None);
+        let spans = FillSpans::from_ranges(fill_acc.fills.clone());
+        assert_eq!(
+            spans
+                .clipped(tile_id.raw(), tile_id.raw() + 1)
+                .next()
+                .map(|s| s.copies),
+            Some(1)
+        );
+        assert_eq!(
+            record_osm_id(&super::super::fills::full_fill_record()),
+            FULL_FILL_FEATURE_ID
+        );
+    }
+
+    /// Assembly stands `full_fill_record` in for every tile of a fill span,
+    /// so it must be byte for byte the record the sink writes for a full
+    /// tile.
+    #[test]
+    fn the_canonical_fill_record_is_the_sink_s_full_tile_record() {
+        let mut acc = OceanAcc::new();
+        let mut attrs = Vec::new();
+        encode_attrs_bytes(&mut attrs, &[], 14);
+        crate::geometry::poly::pyramid::with_full_tile_geometry(|geom| {
+            let mut sink = ocean_sink(5, &attrs, 0, &mut acc, |_| {});
+            sink(Z0_CELL, geom, PyramidEmitKind::FullFill);
+        });
+        assert_eq!(
+            acc.records[0].bytes(&acc.payload),
+            super::super::fills::full_fill_record().as_slice()
+        );
     }
 
     #[test]
@@ -1524,42 +1650,62 @@ mod tests {
             max_x: 1.0,
             max_y: 1.0,
         };
+        // Records and full fills, each fill as (tile id, copies).
         let run_window = |dir: &Path, min_zoom: u8, max_zoom: u8| {
-            sorted_records(dir, |writer| {
+            let mut fills = FillSpans::default();
+            let records = sorted_records(dir, |writer| {
                 for pass in OceanPass::ALL {
                     let zooms =
                         crate::tiling::ZoomRange::new(min_zoom, max_zoom).expect("test window");
                     if let Some(window) = pass.emission(zooms) {
-                        process_ocean_shapefile_inner(
+                        let (_, _, pass_fills) = process_ocean_shapefile_inner(
                             &shp_path, &bounds, window, writer, None, false, None, 1,
                         )
                         .unwrap();
+                        fills = std::mem::take(&mut fills).merge(pass_fills);
                     }
                 }
-            })
+            });
+            let fills: Vec<(u64, u32)> = fills
+                .spans()
+                .iter()
+                .flat_map(|span| (span.start..span.end()).map(move |id| (id, span.copies)))
+                .collect();
+            (records, fills)
         };
-        let full = run_window(&dir.path().join("full"), 0, crate::tiling::MAX_ZOOM);
+        let in_window = |id: u64, min_zoom: u8, max_zoom: u8| {
+            let zoom = crate::tiling::TileId::new(id).unwrap().zoom();
+            min_zoom <= zoom && zoom <= max_zoom
+        };
+        let (full, full_fills) = run_window(&dir.path().join("full"), 0, crate::tiling::MAX_ZOOM);
+        assert!(!full_fills.is_empty(), "the fixture has full tiles");
         for (min_zoom, max_zoom) in [(3, 5), (0, 9), (6, 12), (10, 14), (5, 5)] {
-            let narrowed = run_window(
+            let (narrowed, narrowed_fills) = run_window(
                 &dir.path().join(format!("w{min_zoom}-{max_zoom}")),
                 min_zoom,
                 max_zoom,
             );
             let restricted: Vec<_> = full
                 .iter()
-                .filter(|(key, _)| {
-                    let zoom = key.tile().zoom();
-                    min_zoom <= zoom && zoom <= max_zoom
-                })
+                .filter(|(key, _)| in_window(key.tile().raw(), min_zoom, max_zoom))
                 .cloned()
                 .collect();
+            let restricted_fills: Vec<_> = full_fills
+                .iter()
+                .filter(|(id, _)| in_window(*id, min_zoom, max_zoom))
+                .copied()
+                .collect();
             assert!(
-                !narrowed.is_empty(),
+                !narrowed.is_empty() || !narrowed_fills.is_empty(),
                 "window z{min_zoom}-z{max_zoom} emits ocean"
             );
             assert_eq!(
                 narrowed, restricted,
                 "window z{min_zoom}-z{max_zoom} must equal the full build there"
+            );
+            assert_eq!(
+                narrowed_fills, restricted_fills,
+                "window z{min_zoom}-z{max_zoom} fills must equal the full build there"
             );
         }
     }
@@ -1700,7 +1846,7 @@ mod tests {
         let window = OceanPass::Low
             .emission(crate::tiling::ZoomRange::new(0, 0).unwrap())
             .unwrap();
-        let (_, hashes) =
+        let (_, hashes, _) =
             process_ocean_shapefile_with_hashes(&shp_path, &world(), window, &mut sort_writer, 1)
                 .unwrap();
         assert_eq!(hashes.shp_xxh128, Xxh128::hash_file(&shp_path).unwrap().0);

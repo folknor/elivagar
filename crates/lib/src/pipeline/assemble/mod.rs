@@ -8,9 +8,12 @@
 //!   exit and worker panic wake waiting claimers before the threads join.
 //! - `encode` turns a batch of pending tiles into compressed payloads,
 //!   including the artifact ocean layer for tiles the artifact owns.
-//! - `artifact` plans the artifact's run copies between encoded tiles and
-//!   extracts its ocean layer field. Admission, directory access and band
-//!   ownership stay in `crate::ocean`.
+//! - `artifact` lists the artifact's run copies over a range and extracts
+//!   its ocean layer field. Admission, directory access and band ownership
+//!   stay in `crate::ocean`.
+//! - `gaps` plans the runs between encoded tiles from the artifact and the
+//!   computed full-fill spans, appends fills to the tiles it encodes inside
+//!   a span, and holds the fill-only payloads.
 //! - `report` tallies what the writer accepted and prints the per-zoom table.
 //!
 //! This file holds the shared tile and item types, archive setup and
@@ -18,6 +21,7 @@
 
 mod artifact;
 mod encode;
+mod gaps;
 mod report;
 mod schedule;
 
@@ -196,14 +200,22 @@ pub(in crate::pipeline) struct EncodedTile {
 const _: () = assert!(std::mem::size_of::<EncodedTile>() == 32);
 
 /// Ordered work scheduled into the single PMTiles writer. `RunCopy` keeps a
-/// shared artifact payload out of worker batches until the writer needs it.
+/// shared payload out of worker batches until the writer needs it.
 enum PartitionItem {
     Encoded(EncodedTile),
     RunCopy {
         tile_id: TileId,
         run_length: u32,
-        blob: BlobRef,
+        payload: RunPayload,
     },
+}
+
+/// The one payload every address of a run holds: an artifact blob, or the
+/// fill-only tile with `copies` full fills at the run's zoom.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RunPayload {
+    Artifact(BlobRef),
+    Fill { copies: u32 },
 }
 
 pub(in crate::pipeline) const LAYER_COUNT: usize = Layer::count();
@@ -330,9 +342,18 @@ pub(in crate::pipeline) struct AssembleSpec<'a> {
     output_path: &'a std::path::Path,
     in_memory: bool,
     role: ArchiveRole<'a>,
+    /// Computed ocean full fills, served beside the sort records.
+    fills: crate::ocean::fills::FillSpans,
 }
 
 impl<'a> AssembleSpec<'a> {
+    /// The run's computed ocean full fills, which the ocean passes kept out
+    /// of the sort chunks.
+    pub(in crate::pipeline) fn with_fills(mut self, fills: crate::ocean::fills::FillSpans) -> Self {
+        self.fills = fills;
+        self
+    }
+
     #[cfg(test)]
     pub(in crate::pipeline) fn tileset(
         config: &'a super::RunPlan,
@@ -396,6 +417,7 @@ impl<'a> AssembleSpec<'a> {
                 ocean_tiles,
                 provenance,
             },
+            fills: crate::ocean::fills::FillSpans::default(),
         })
     }
 
@@ -430,6 +452,7 @@ impl<'a> AssembleSpec<'a> {
             output_path,
             in_memory: false,
             role: ArchiveRole::OceanArtifact { key },
+            fills: crate::ocean::fills::FillSpans::default(),
         })
     }
 }
@@ -521,6 +544,7 @@ pub(in crate::pipeline) fn phase_assemble_with_ocean(
         spec.chunk_compression,
         resources,
         ocean_tiles,
+        &spec.fills,
     )?;
     eprintln!(
         "  Assemble partition readers: {} partitions, {} workers, max {:.1}s, total {:.1}s",

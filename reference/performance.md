@@ -672,6 +672,45 @@ world artifact, so `OCEAN_POLICY_VERSION` did not move. What remains
 serial is one piece's normalization and the cuts on its deepest range
 path.
 
+## Ocean full fills are spans, not sort records (2026-12-02, bygg 32 threads)
+
+An ocean cell whose buffered rect a piece covers completely makes the cell
+and every descendant to the pass bottom a full tile, and every full tile
+carries the same record: the buffered square, the canonical fill id, no
+attributes. These were one sort record per tile. On world `ocean-build`
+they were 200.74M of 223M ocean records (3.82M spans once swept), and on
+computed denmark 1.12M of 1.42M (34,031 spans). Each was spilled, merged,
+encoded and compressed one tile at a time, and almost all of them encode to
+the same payload per zoom.
+
+The ocean pass now reports a full subtree as one tile-id range per zoom (the
+PMTiles Hilbert curve is hierarchical, so a cell's descendants at each
+deeper zoom are one contiguous block) and sweeps the ranges into disjoint
+spans with a copy count. Assembly serves the spans beside the sort records,
+as it serves artifact runs: it appends the copies to each tile it encodes
+inside a span, after every drained record (ocean is the last layer and the
+fill sorts last in it), and writes the rest of each span as runs of a
+fill-only payload encoded once per zoom and copy count by the run's own
+encoder. OSM full fills stay per-tile records: 0.015 percent of denmark's
+sort records.
+
+Best of one, HEAD `c0f2d0f` against the dirty tree, world `ocean-build`:
+73.9 s to 18.0 s wall, ocean phase 16.9 to 13.5 s, assemble 56.8 to 4.4 s,
+peak RSS 12.7 to 8.1 GB (`be785542`, `f0fea55a`). Computed denmark, best of
+3: 5.11 to 4.81 s, assemble 768 to 514 ms, ocean phase unchanged at 2.9 s
+(`6ed4e19f`, `f751fa99`). The rebuilt world artifact is byte-identical to
+the one before (`cmp`), `regress --raw-exact` finds no differing tile on
+computed denmark, and the standing gate passes, so `OCEAN_POLICY_VERSION`
+did not move. Past the dedup cap a fill-only payload is stored once per run
+rather than once per tile; the world artifact never meets that case.
+
+What the ocean phase now costs is pyramid geometry, which no change to how
+its output travels removes. Moving the fragment records out of the sort as
+well, into a producer owned by output partition, was refused: after this
+the world build's sort and assembly together are 4.4 s, and sort partitions
+are contiguous tile-id ranges, mostly within one zoom, so a per-partition
+producer would repeat a piece's descent for every partition it reaches.
+
 ## Where overlay engine memory sits (2026-12-02, bygg 32 threads, 3ba1db7)
 
 The overlay engine keeps segments, split marks and fragments, fill bytes,

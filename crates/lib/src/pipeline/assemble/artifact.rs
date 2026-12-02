@@ -1,13 +1,14 @@
 //! Consumer half of the durable ocean artifact: which addresses take a run
 //! copy, which encoded tiles take the artifact's ocean layer, and the
-//! extraction of that layer field. Ownership itself is `OceanBand`'s.
+//! extraction of that layer field. Ownership itself is `OceanBand`'s; the
+//! planning of copies between encoded tiles is `gaps`'.
 
 use crate::archive::{BlobRef, TileRun};
 use crate::shortbread::Layer;
 use crate::tiling::{MAX_ZOOM, TileId, zoom_ids};
 
 use super::super::PipelineError;
-use super::{EncodedTile, PartitionItem};
+use super::{PartitionItem, RunPayload};
 
 /// Gap planning here asks the run vector afresh for every gap between two
 /// encoded tiles: two binary searches bounding the candidate runs, then one
@@ -17,7 +18,7 @@ use super::{EncodedTile, PartitionItem};
 /// (artifact-active) planning never reached the hotpath top 40, and the run
 /// vector it searches holds only the runs meeting the extract's artifact
 /// ranges (`OceanArtifact::into_tiles`). Reopen if a profile shows
-/// `plan_artifact_items` or `artifact_run_copy_items` costing real time.
+/// `gaps::plan_gap_items` or `artifact_run_copy_items` costing real time.
 pub(super) struct ArtifactPartitionCtx<'a> {
     pub(super) ocean: &'a crate::ocean::OceanTiles,
     band_empty: bool,
@@ -143,7 +144,7 @@ fn append_artifact_run_copy(
         tile_id: artifact_tile(start)?,
         run_length: u32::try_from(end - start)
             .map_err(|_| PipelineError::internal("artifact split run length exceeds u32"))?,
-        blob,
+        payload: RunPayload::Artifact(blob),
     });
     Ok(())
 }
@@ -175,60 +176,15 @@ fn ocean_layer_field(compressed: &[u8]) -> Result<Vec<u8>, PipelineError> {
     Ok(raw)
 }
 
-/// Where artifact gap filling stands within one partition or piece: every
-/// address below `next` has been planned, and `end` is the exclusive end of
-/// the range this reader owns.
-pub(super) struct ArtifactCursor {
-    pub(super) next: u64,
-    pub(super) end: u64,
-}
-
-/// Interleave a batch's surviving encoded tiles with the artifact run copies
-/// that fill the addresses between them. Encoded tiles the artifact owns
-/// already carry its ocean layer: the encoder appended it before compressing.
-///
-/// Only encoded tiles reserve an address. A pending tile whose layers all
-/// came out empty encodes to nothing, and its address falls inside a copy
-/// range like any other gap, so a tile the artifact owns keeps its ocean
-/// whether or not OSM content survived there. On the last batch the tail up to
-/// the range end is copied and the cursor closes.
-pub(super) fn plan_artifact_items(
-    artifact: &ArtifactPartitionCtx<'_>,
-    cursor: &mut ArtifactCursor,
-    encoded: Vec<EncodedTile>,
-    is_last: bool,
-) -> Result<Vec<PartitionItem>, PipelineError> {
-    let mut items = Vec::with_capacity(encoded.len());
-    for tile in encoded {
-        let id = tile.tile_id.raw();
-        // Encoded ids come from this reader's own sorted input, so they are
-        // strictly increasing and inside its range; anything else would make
-        // the copies below overlap or reorder the writer's stream.
-        if id < cursor.next || id >= cursor.end {
-            return Err(PipelineError::internal(format!(
-                "encoded tile {id} lies outside the unplanned partition range {}..{}",
-                cursor.next, cursor.end
-            )));
-        }
-        items.extend(artifact_run_copy_items(cursor.next, id, artifact)?);
-        items.push(PartitionItem::Encoded(tile));
-        cursor.next = id + 1;
-    }
-    if is_last {
-        items.extend(artifact_run_copy_items(cursor.next, cursor.end, artifact)?);
-        cursor.next = cursor.end;
-    }
-    Ok(items)
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::super::super::{TileCompression, TileContract};
-    use super::super::RawBatch;
     use super::super::encode::encode_partition_batch;
+    use super::super::gaps::{GapCursor, GapSources, plan_gap_items};
     use super::super::report::{RunCopy, RunCopyCoalescer};
     use super::super::schedule::{PartitionBatchMeta, encode_and_send_partition_batch};
+    use super::super::{EncodedTile, PartitionItem, RawBatch, RunPayload};
     use super::*;
     use crate::archive::{self, LonLatBbox, MapCenter};
     use std::io::Write;
@@ -337,7 +293,7 @@ mod tests {
                 PartitionItem::RunCopy {
                     tile_id,
                     run_length,
-                    blob,
+                    payload,
                 } => {
                     let start = tile_id.raw();
                     for id in start..start + u64::from(run_length) {
@@ -346,7 +302,7 @@ mod tests {
                     let copy = RunCopy {
                         tile_id,
                         run_length,
-                        blob,
+                        payload,
                     };
                     out.fragments += 1;
                     if let Some(run) = out.runs.push(copy) {
@@ -406,7 +362,8 @@ mod tests {
         batch: usize,
         out: &mut Plan,
     ) {
-        let mut cursor = ArtifactCursor { next: start, end };
+        let mut cursor = GapCursor { next: start, end };
+        let gaps = GapSources::artifact(ctx);
         let tiles: Vec<u64> = encoded
             .iter()
             .copied()
@@ -422,13 +379,13 @@ mod tests {
                 .collect();
             expand(
                 ctx,
-                plan_artifact_items(ctx, &mut cursor, chunk, false).expect("plan batch"),
+                plan_gap_items(&gaps, &mut cursor, chunk, false).expect("plan batch"),
                 out,
             );
         }
         expand(
             ctx,
-            plan_artifact_items(ctx, &mut cursor, Vec::new(), true).expect("plan final batch"),
+            plan_gap_items(&gaps, &mut cursor, Vec::new(), true).expect("plan final batch"),
             out,
         );
         assert_eq!(
@@ -603,7 +560,7 @@ mod tests {
                 .is_empty()
         );
         let (tx, rx) = std::sync::mpsc::channel();
-        let mut cursor = ArtifactCursor {
+        let mut cursor = GapCursor {
             next: 0,
             end: zoom_ids(2).1,
         };
@@ -761,6 +718,72 @@ mod tests {
                 osm.tile_id.zoom()
             );
         }
+    }
+
+    /// Artifact copies and computed fill runs fill one gap together, in
+    /// address order, each source keeping its own payload.
+    #[test]
+    fn a_gap_interleaves_artifact_copies_and_fill_runs_by_address() {
+        use crate::ocean::fills::{FillSpans, push_subtree_ranges};
+        let dir = tempfile::tempdir().unwrap();
+        let artifact_tile = TileId::at(2, 1, 1);
+        let tiles = world_artifact(dir.path(), &[artifact_tile], &ocean_payload());
+        let ctx = ArtifactPartitionCtx::new(&tiles).unwrap();
+        let mut ranges = Vec::new();
+        for (x, y) in [(0, 0), (3, 3), (2, 0)] {
+            push_subtree_ranges(&mut ranges, 2, x, y, 2, 2);
+        }
+        let fills = FillSpans::from_ranges(ranges);
+        let gaps = GapSources {
+            artifact: Some(&ctx),
+            fills: &fills,
+        };
+        let (start, end) = zoom_ids(2);
+        let items = gaps.items(start, end).unwrap();
+        let mut served = Vec::new();
+        for item in &items {
+            let PartitionItem::RunCopy {
+                tile_id,
+                run_length,
+                payload,
+            } = item
+            else {
+                panic!("a gap holds runs only");
+            };
+            for id in tile_id.raw()..tile_id.raw() + u64::from(*run_length) {
+                served.push((id, matches!(payload, RunPayload::Fill { copies: 1 })));
+            }
+        }
+        let mut expected: Vec<(u64, bool)> = [(0, 0), (3, 3), (2, 0)]
+            .iter()
+            .map(|&(x, y)| (TileId::at(2, x, y).raw(), true))
+            .chain(std::iter::once((artifact_tile.raw(), false)))
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(served, expected);
+        let mut cursor = GapCursor { next: start, end };
+        let encoded = vec![EncodedTile {
+            tile_id: TileId::at(2, 3, 3),
+            compressed: Vec::new(),
+        }];
+        let planned = plan_gap_items(&gaps, &mut cursor, encoded, true).unwrap();
+        let mut addresses = Vec::new();
+        for item in &planned {
+            match item {
+                PartitionItem::Encoded(tile) => addresses.push(tile.tile_id.raw()),
+                PartitionItem::RunCopy {
+                    tile_id,
+                    run_length,
+                    ..
+                } => addresses.extend(tile_id.raw()..tile_id.raw() + u64::from(*run_length)),
+            }
+        }
+        let expected_addresses: Vec<u64> = expected.iter().map(|&(id, _)| id).collect();
+        assert_eq!(
+            addresses, expected_addresses,
+            "the encoded tile takes its address out of the fill run, once"
+        );
+        assert_eq!(cursor.next, end);
     }
 
     /// Computed ocean on an artifact-owned tile means producer and consumer

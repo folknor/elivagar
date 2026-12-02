@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Performance
+
+- Computed ocean no longer sorts one record per fully covered tile. Full
+  fills travel as tile-id spans that assembly appends to mixed tiles and
+  writes as runs elsewhere. World `ocean-build` drops from 74 s to 18 s
+  and 12.7 to 8.1 GB peak; output is byte-identical. Resume checkpoints
+  from older builds are refused. New counters `ocean_fill_tiles` and
+  `ocean_fill_spans`.
+
 ### Output changes
 
 - Output no longer depends on the host C library. Projection, inverse

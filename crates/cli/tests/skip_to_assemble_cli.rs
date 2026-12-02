@@ -48,7 +48,7 @@ fn checkpoint_json(pbf_hash: &str) -> serde_json::Value {
         polygon_simplify_factor: elivagar::SimplifyFactor::default(),
     };
     serde_json::json!({
-        "version": 22,
+        "version": 23,
         "bounds": [0.0, 0.0, 1.0, 1.0],
         "chunks": 1,
         "input_xxh3_128": pbf_hash,
@@ -63,9 +63,16 @@ fn checkpoint_json(pbf_hash: &str) -> serde_json::Value {
 }
 
 /// A completion record saying the ocean phase finished with `chunks` chunks
-/// and no ocean, matching a run that names no `--ocean`.
+/// and no ocean, matching a run that names no `--ocean`. The fill span
+/// record is never read here: chunk-state validation refuses first.
 fn completion_json(chunks: usize) -> String {
-    serde_json::json!({"version": 22, "chunks": chunks, "ocean": {"mode": "none"}}).to_string()
+    serde_json::json!({
+        "version": 23,
+        "chunks": chunks,
+        "ocean": {"mode": "none"},
+        "fill_spans": {"spans": 0, "xxh3_128": "00000000000000000000000000000000"},
+    })
+    .to_string()
 }
 
 fn write_tiny_pbf(path: &Path) {

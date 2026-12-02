@@ -60,11 +60,12 @@ pub fn ocean_build(
     .expect("the artifact zoom contract is a profile range");
     let ocean_span = PhaseSpan::enter(Phase::Ocean, &PhaseMarker::emit);
     let mut pass_hashes = Vec::with_capacity(crate::ocean::OceanPass::ALL.len());
+    let mut fills = crate::ocean::fills::FillSpans::default();
     for pass in crate::ocean::OceanPass::ALL {
         let window = pass.emission(artifact_zooms).ok_or_else(|| {
             PipelineError::internal(format!("artifact zoom range misses the {pass:?} pass"))
         })?;
-        let (_, hashes) = crate::ocean::process_ocean_shapefile_with_hashes(
+        let (_, hashes, pass_fills) = crate::ocean::process_ocean_shapefile_with_hashes(
             plan.source(pass).shp(),
             &world,
             window,
@@ -72,6 +73,7 @@ pub fn ocean_build(
             threads.get(),
         )?;
         pass_hashes.push(hashes);
+        fills = fills.merge(pass_fills);
     }
     let [low_hashes, full_hashes] = pass_hashes[..] else {
         return Err(PipelineError::internal(
@@ -113,7 +115,7 @@ pub fn ocean_build(
     // identifies its shapefile sources and policy without changing the wire
     // metadata consumed by brokkr and OceanTiles::open. Assembly counts the
     // expected absence of run-shaped provenance without opening a PBF.
-    let spec = assemble::AssembleSpec::ocean_artifact(key, output_path)?;
+    let spec = assemble::AssembleSpec::ocean_artifact(key, output_path)?.with_fills(fills);
     let assemble_span = PhaseSpan::enter(Phase::Assemble, &PhaseMarker::emit);
     let _ = assemble::phase_assemble_with_ocean(&mut reader, spec, &resources)?;
     drop(assemble_span);

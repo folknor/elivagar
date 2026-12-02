@@ -8,16 +8,15 @@ use super::super::stats::{
     OversizeTile, TILE_OVERSIZE_SEVERE_BYTES, TILE_OVERSIZE_TOP_N, TILE_OVERSIZE_WARN_BYTES,
     TileSizeDiagnostics, insert_top_oversized, record_tile_size_diagnostics,
 };
-use super::EncodedTile;
-use crate::archive::BlobRef;
+use super::{EncodedTile, RunPayload};
 
-/// One artifact run copy as the ordered writer issues it: `run_length`
-/// addresses from `tile_id`, all holding the artifact payload `blob`.
+/// One run as the ordered writer issues it: `run_length` addresses from
+/// `tile_id`, all holding `payload`, an artifact blob or a fill-only tile.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RunCopy {
     pub(super) tile_id: TileId,
     pub(super) run_length: u32,
-    pub(super) blob: BlobRef,
+    pub(super) payload: RunPayload,
 }
 
 impl RunCopy {
@@ -27,15 +26,17 @@ impl RunCopy {
 }
 
 /// Folds the ordered copy stream into maximal runs: contiguous, one
-/// artifact payload, one zoom. Every reader clips artifact runs to its own
-/// tile range, so a source run reaches the writer cut at each partition,
-/// hot-partition piece and batch edge. Past the dedup cap each `add_run`
-/// of a payload the index lacks stores the blob again, so those cuts would
-/// leave the archive bytes depending on where the split target put piece
-/// edges. The maximal form is unique for a given address-to-blob mapping,
-/// which is what keeps a split archive byte-identical to the unsplit one.
+/// payload source, one zoom. Every reader clips artifact runs and fill spans
+/// to its own tile range, so a source run reaches the writer cut at each
+/// partition, hot-partition piece and batch edge. Past the dedup cap each
+/// `add_run` of a payload the index lacks stores the blob again, so those
+/// cuts would leave the archive bytes depending on where the split target
+/// put piece edges. The maximal form is unique for a given
+/// address-to-payload mapping, which is what keeps a split archive
+/// byte-identical to the unsplit one. A fill payload is named by its copy
+/// count; with the zoom edge kept, that names one payload.
 /// Non-contiguous repeats of one blob still reach the writer as separate
-/// copies and are matched by content, not by `blob`; why the writer does
+/// copies and are matched by content, not by `payload`; why the writer does
 /// not key them by source identity is recorded at `PmtilesWriter::add_run`.
 /// Zoom edges stay because the per-zoom tally attributes a run to its
 /// first tile's zoom; a whole zoom fits `u32` addresses, so a merged run
@@ -49,7 +50,7 @@ impl RunCopyCoalescer {
     /// Absorb `next`, returning the maximal run it closes, if any.
     pub(super) fn push(&mut self, next: RunCopy) -> Option<RunCopy> {
         if let Some(run) = self.pending.as_mut()
-            && run.blob == next.blob
+            && run.payload == next.payload
             && run.end() == next.tile_id.raw()
             && run.tile_id.zoom() == next.tile_id.zoom()
             && let Some(length) = run.run_length.checked_add(next.run_length)
@@ -162,7 +163,7 @@ mod tests {
         RunCopy {
             tile_id: TileId::new(start).expect("test tile id"),
             run_length,
-            blob: BlobRef { offset, length: 9 },
+            payload: RunPayload::Artifact(crate::archive::BlobRef { offset, length: 9 }),
         }
     }
 

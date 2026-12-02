@@ -194,9 +194,21 @@ directly and are not counted. A zero tally is absent from the sidecar.
 
 Full-fill subtrees are counted as `full_fill_osm_*` and `full_fill_ocean_*`:
 `subtrees` (owned cells whose fragment is exactly the buffered cell rect)
-and `tiles` (the owned full-tile emissions their expansion made, roots
-included; the ocean sink can still drop one before a piece's first emitted
-zoom, so it bounds the records from above).
+and `tiles` (the owned full tiles of those subtrees, roots included, through
+the pass's last zoom; zooms before a window's first emitted zoom count here
+but emit nothing, so it bounds the emitted fills from above).
+
+OSM full fills become one sort record per tile. Ocean full fills do not: an
+ocean pass keeps each full subtree as one tile-id range per zoom and sweeps
+them into disjoint spans that carry how many fills overlap there. Assembly
+appends that many copies of the one canonical fill record to every tile it
+encodes inside a span, and writes the span's addresses that no sort record
+reaches as runs of one fill-only payload per zoom and copy count, encoded
+once by the run's own encoder. The decoded tiles are those the per-tile
+records made. The sidecar carries `ocean_fill_tiles` (fills the spans stand
+for, copies counted) and `ocean_fill_spans`; `sort_layer_ocean_records`
+counts only the records that do go through the sort, while `ocean_features`
+and `features` still count every fill.
 
 **The `.pmtiles` artifact is a cache over the shapefiles, not a substitute for
 them**, and is rejected on its own. Two things force this. An extract still
@@ -282,7 +294,11 @@ computed from a shapefile source, or the boundary band of an artifact-served
 run, each with the source's content hashes, zoom span and ocean policy
 version. A missing, unreadable, or invalid record refuses the resume because
 the chunk set may be partial, and an ocean identity that differs from this
-run's refuses it because those resumes reuse the ocean chunks.
+run's refuses it because those resumes reuse the ocean chunks. The record
+also names the ocean full-fill span file (`ocean_fill_spans.bin`, written
+before the record) by span count and digest; a missing span file or one that
+does not match refuses the resume the same way, after the chunk set itself
+has been checked.
 
 Resuming at `ocean` rebuilds the ocean, so it may name a different ocean
 input than the run that built the chunks, or none. It clears any previous

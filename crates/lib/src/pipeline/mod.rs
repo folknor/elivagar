@@ -928,6 +928,8 @@ struct OceanReport {
     elapsed: Duration,
     features: u64,
     peak_rss: Option<u64>,
+    /// Both passes' full fills, which assembly serves instead of records.
+    fills: crate::ocean::fills::FillSpans,
 }
 
 fn process_ocean(
@@ -949,6 +951,7 @@ fn process_ocean(
     let ocean_start = Instant::now();
     eprintln!("--- Ocean shapefile ---");
     let mut ocean_features: u64 = 0;
+    let mut fills = crate::ocean::fills::FillSpans::default();
     for pass in crate::ocean::OceanPass::ALL {
         let Some(window) = pass.emission(window) else {
             continue;
@@ -960,7 +963,7 @@ fn process_ocean(
             window.zooms().last(),
             source.shp().display()
         );
-        ocean_features += crate::ocean::process_ocean_shapefile_checked(
+        let (features, pass_fills) = crate::ocean::process_ocean_shapefile_checked(
             source.shp(),
             data_bounds,
             window,
@@ -970,6 +973,8 @@ fn process_ocean(
                 .map_err(PipelineError::internal)?,
             spill_lanes,
         )?;
+        ocean_features += features;
+        fills = fills.merge(pass_fills);
     }
 
     let elapsed = ocean_start.elapsed();
@@ -978,6 +983,7 @@ fn process_ocean(
         elapsed,
         features: ocean_features,
         peak_rss: peak_rss_kb(),
+        fills,
     }))
 }
 
@@ -1063,7 +1069,7 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
         }
     };
 
-    let (ocean_band, ocean_report) = if let Some(ref mut writer) = sort_writer {
+    let (ocean_band, mut ocean_report) = if let Some(ref mut writer) = sort_writer {
         let band = OceanBand::for_bounds(&pbf.bounds);
         // Bench setup uses this boundary to stop after the PBF checkpoint,
         // including when there are no ocean inputs.
@@ -1104,8 +1110,16 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
     let sort_chunks = sort_writer
         .as_ref()
         .map(sort::SortWriter::<FeatureOrder>::chunk_count);
+    // The full fills this run produced. A resume past the ocean reads them
+    // back below, once the chunk set itself has been validated.
+    let mut fills = ocean_report
+        .as_mut()
+        .map(|report| std::mem::take(&mut report.fills))
+        .unwrap_or_default();
     if let Some(count) = sort_chunks {
-        checkpoint::ChunkCompletion::new(count, ocean.chunks()).save(&config.tmp_dir)?;
+        let fill_record = checkpoint::FillSpansRecord::save(&config.tmp_dir, &fills)?;
+        checkpoint::ChunkCompletion::new(count, ocean.chunks(), fill_record)
+            .save(&config.tmp_dir)?;
     }
     let expected_sort_chunks = sort_chunks.or(resumed_sort_chunks);
     let phase3_start = time_sort.then(Instant::now);
@@ -1125,6 +1139,17 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
             config.compress_sort_chunks,
         )?
     };
+    if let Start::ResumeSort(resume) | Start::ResumeAssemble(resume) = &start {
+        fills = resume
+            .checkpoint
+            .completion
+            .as_ref()
+            .ok_or_else(|| {
+                PipelineError::internal("a post-ocean resume without its completion record")
+            })?
+            .fill_spans
+            .load(&config.tmp_dir)?;
+    }
     let phase3_elapsed = phase3_start.map(|start| start.elapsed());
     let sort_rss = sort_span.and_then(|span| {
         let rss = peak_rss_kb();
@@ -1168,7 +1193,8 @@ fn run_inner(config: &TilegenConfig) -> Result<(), PipelineError> {
                 ocean_mode: ocean_mode.clone(),
                 low_zoom_source,
             },
-        )?,
+        )?
+        .with_fills(fills),
         resources,
     )?;
     // Drop the reader so every chunk reader flushes its byte tally before we
@@ -1366,7 +1392,11 @@ mod phase_marker_tests {
 
     #[test]
     fn sort_resume_marks_sort_and_assemble() {
-        let completion = checkpoint::ChunkCompletion::new(0, checkpoint::OceanChunks::None);
+        let completion = checkpoint::ChunkCompletion::new(
+            0,
+            checkpoint::OceanChunks::None,
+            checkpoint::FillSpansRecord::none(),
+        );
         assert_eq!(
             sequence(&Start::ResumeSort(resume_input(Some(completion)))),
             ["SORT_START", "SORT_END", "ASSEMBLE_START", "ASSEMBLE_END"],
@@ -1375,7 +1405,11 @@ mod phase_marker_tests {
 
     #[test]
     fn assemble_resume_marks_assemble() {
-        let completion = checkpoint::ChunkCompletion::new(0, checkpoint::OceanChunks::None);
+        let completion = checkpoint::ChunkCompletion::new(
+            0,
+            checkpoint::OceanChunks::None,
+            checkpoint::FillSpansRecord::none(),
+        );
         assert_eq!(
             sequence(&Start::ResumeAssemble(resume_input(Some(completion)))),
             ["ASSEMBLE_START", "ASSEMBLE_END"],

@@ -10,7 +10,8 @@
 //!   ocean input, so no ocean identity belongs here.
 //! - [`ChunkCompletion`] (`chunks_complete.json`) is written after the ocean
 //!   phase and the final flush. It proves the chunk set is complete and
-//!   records what produced the ocean chunks.
+//!   records what produced the ocean chunks, and names the ocean full-fill
+//!   span file (`ocean_fill_spans.bin`) by span count and digest.
 //!
 //! Every resume is admitted against the PBF record. `--skip-to ocean`
 //! re-runs the ocean, so it may change the ocean freely: it clears the
@@ -26,12 +27,14 @@ use serde::{Deserialize, Serialize};
 
 use super::{PipelineError, ResumeRefusal, SkipTo};
 use crate::geometry::projection::MercBbox;
+use crate::ocean::fills::FillSpans;
 use crate::ocean::{OceanSourceKey, Xxh128};
 use crate::sort::ChunkCompression;
 use crate::telemetry::emit_counter;
 
 const CHECKPOINT_FILE: &str = "checkpoint.txt";
 const COMPLETION_FILE: &str = "chunks_complete.json";
+const FILL_SPANS_FILE: &str = "ocean_fill_spans.bin";
 
 /// v16 changes no field, only what a recorded fanout cap means: the cap is
 /// evaluated once per polygon match over the union of every world copy and
@@ -100,7 +103,12 @@ const COMPLETION_FILE: &str = "chunks_complete.json";
 /// (`geometry::math`) instead of the host C library. Older chunks hold
 /// projected coordinates, `way_area` bits and area-derived label zooms
 /// computed by whatever libm the producing host had.
-pub(super) const CHECKPOINT_VERSION: u32 = 22;
+///
+/// v23: ocean full fills leave the sort chunks for a span file beside them
+/// (`ocean_fill_spans.bin`), which the completion record names by span count
+/// and digest. Older ocean chunks hold the fills as records and have no
+/// span file.
+pub(super) const CHECKPOINT_VERSION: u32 = 23;
 
 /// What produced the PBF chunks, and what phase12 derived from the input.
 ///
@@ -205,6 +213,86 @@ pub(crate) enum OceanChunks {
     Band { source_key: OceanSourceKey },
 }
 
+/// The ocean full-fill span file a completion record vouches for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct FillSpansRecord {
+    spans: usize,
+    xxh3_128: Xxh128,
+}
+
+impl FillSpansRecord {
+    /// The record of a run with no full fills.
+    #[cfg(test)]
+    pub(crate) fn none() -> Self {
+        Self {
+            spans: 0,
+            xxh3_128: Xxh128::from_bytes(&[]),
+        }
+    }
+
+    /// Writes `fills` beside the chunks and returns the record naming it.
+    /// Called before the completion record is saved, so a completion never
+    /// names a span file that is not on disk.
+    pub(crate) fn save(
+        tmp_dir: &std::path::Path,
+        fills: &FillSpans,
+    ) -> Result<Self, PipelineError> {
+        let bytes = fills.to_bytes();
+        let path = tmp_dir.join(FILL_SPANS_FILE);
+        std::fs::write(&path, &bytes).map_err(|error| {
+            PipelineError::io(format!("could not write {}", path.display()), error)
+        })?;
+        Ok(Self {
+            spans: fills.len(),
+            xxh3_128: Xxh128::from_bytes(&bytes),
+        })
+    }
+
+    /// Reads the span file back, refusing one that is not the file this
+    /// record names.
+    pub(crate) fn load(self, tmp_dir: &std::path::Path) -> Result<FillSpans, PipelineError> {
+        let path = tmp_dir.join(FILL_SPANS_FILE);
+        let refuse = |detail: String| {
+            emit_counter("resume_refusal_fill_spans", 1);
+            PipelineError::resume(
+                ResumeRefusal::MalformedCompletion,
+                format!(
+                    "ocean fill span file {}: {detail}; --skip-to sort or assemble is unsafe; \
+                     rerun from --skip-to ocean or do a full tilegen",
+                    path.display()
+                ),
+            )
+        };
+        // A missing file refuses the resume; any other read failure is the
+        // OS's, and says nothing about whether the file is sound.
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Err(refuse("it is missing".into()));
+            }
+            Err(error) => {
+                return Err(PipelineError::io(
+                    format!("could not read {}", path.display()),
+                    error,
+                ));
+            }
+        };
+        if Xxh128::from_bytes(&bytes) != self.xxh3_128 {
+            return Err(refuse(
+                "its digest does not match the completion record".into(),
+            ));
+        }
+        let fills = FillSpans::from_bytes(&bytes).map_err(|error| refuse(error.to_string()))?;
+        if fills.len() != self.spans {
+            return Err(refuse(
+                "its span count does not match the completion record".into(),
+            ));
+        }
+        Ok(fills)
+    }
+}
+
 /// Proof that the ocean phase and the final flush completed, and over what.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -213,14 +301,18 @@ pub(crate) struct ChunkCompletion {
     /// Total chunks, PBF and ocean, checked against the directory scan.
     pub(crate) chunks: usize,
     pub(crate) ocean: OceanChunks,
+    /// The ocean full fills, which live beside the chunks rather than in
+    /// them.
+    pub(crate) fill_spans: FillSpansRecord,
 }
 
 impl ChunkCompletion {
-    pub(crate) fn new(chunks: usize, ocean: OceanChunks) -> Self {
+    pub(crate) fn new(chunks: usize, ocean: OceanChunks, fill_spans: FillSpansRecord) -> Self {
         Self {
             version: CHECKPOINT_VERSION,
             chunks,
             ocean,
+            fill_spans,
         }
     }
 
