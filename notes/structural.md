@@ -67,17 +67,6 @@ boundary metadata, which on planet gates the way phase by about 29 s.
 the roadmap has not. Correct the three passages or mark them as
 describing membership only.
 
-## AGENTS.md says the bench store is not in git, but results.db is tracked
-
-Filed by the spar accountant from the ordered-writer scout's report.
-AGENTS.md "Benchmarks" says "The bench store is not in git, so copy numbers
-a spec cites into the spec or `reference/performance.md`", while
-`.brokkr/results.db` is tracked and CLAUDE.md has it ride along with every
-commit. The advice to copy numbers still holds for another reason: brokkr
-plans to stop reading results.db and sidecar.db on or after 2026-12-10,
-after which stored sidecar counters are unreadable. Reword the AGENTS.md
-sentence to give that reason rather than a false one.
-
 ## README.md gives the wrong range and codec for --compression-level
 
 Filed by the spar accountant from the brotli-encoder scout's report. The

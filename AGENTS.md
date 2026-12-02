@@ -279,9 +279,11 @@ outer, CCW hole).
 
 ## Benchmarks
 
-Numbers, machines and reading discipline: `reference/performance.md`. The
-bench store is not in git, so copy numbers a spec cites into the spec or
-`reference/performance.md`.
+Numbers, machines and reading discipline: `reference/performance.md`.
+`brokkr bench` stores runs outside git in the configured results server or
+the per-user `bench.db`. The tracked `.brokkr/results.db` holds legacy
+typed-command history, and brokkr plans to retire its reader. Copy numbers
+a spec cites into the spec or `reference/performance.md`.
 
 ```
 brokkr bench tilegen --dataset denmark
