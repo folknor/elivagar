@@ -130,14 +130,13 @@ fn choose_bucket_cuts(
 /// entries it is routed by.
 fn plan_pieces<O: sort::RecordOrder>(
     partition: &sort::SortPartition<O>,
-    compression: sort::ChunkCompression,
     target_bytes: u64,
 ) -> Result<Option<Vec<SortPiece>>, sort::ChunkStoreError> {
     let geometry = sort::BucketGeometry::of(partition.index);
     if geometry.end - geometry.start < 2 || target_bytes == 0 {
         return Ok(None);
     }
-    let directories = partition.directories(compression)?;
+    let directories = partition.directories()?;
     let mut bucket_bytes = vec![0u64; geometry.count];
     for directory in &directories {
         for (bucket, bytes) in directory.bucket_bytes() {
@@ -170,17 +169,17 @@ fn plan_pieces<O: sort::RecordOrder>(
 
 type PiecePlan = Result<Option<Vec<SortPiece>>, sort::ChunkStoreError>;
 
-/// Plan every hot partition's pieces, keyed by union index. Planning opens
-/// and reads one bucket directory per source (hundreds per partition at
-/// planet), so it runs on up to the assemble worker count of scoped threads
-/// rather than serially before the workers start: done serially, it held
-/// planet assemble at one core for about six seconds. Every partition is
-/// planned independently of the others and every directory read opens its
-/// own file, so the plans equal the serial planner's; the caller takes the
-/// first error in union order.
+/// Plan every hot partition's pieces, keyed by union index. Planning reads
+/// one bucket directory per source (hundreds per partition at planet), so
+/// it runs on up to the assemble worker count of scoped threads rather than
+/// serially before the workers start: done serially, it held planet
+/// assemble at one core for about six seconds. Every partition is planned
+/// independently of the others and every directory read is a positional
+/// read of its chunk's shared handle, with no cursor to share, so the plans
+/// equal the serial planner's; the caller takes the first error in union
+/// order.
 fn plan_hot_partitions(
     union: &[UnionPartition<'_>],
-    compression: sort::ChunkCompression,
     split_target: u64,
     resources: &crate::resources::Resources,
 ) -> std::collections::BTreeMap<usize, PiecePlan> {
@@ -211,7 +210,7 @@ fn plan_hot_partitions(
                         let Some(&(index, partition)) = hot.get(i) else {
                             return plans;
                         };
-                        plans.push((index, plan_pieces(partition, compression, split_target)));
+                        plans.push((index, plan_pieces(partition, split_target)));
                     }
                 })
             })
@@ -412,7 +411,6 @@ pub(super) fn phase_assemble_partitions(
     partitions: &[sort::SortPartition<FeatureOrder>],
     mut pmtiles: PmtilesWriter,
     contract: TileContract,
-    compression: sort::ChunkCompression,
     resources: &crate::resources::Resources,
     ocean: Option<&crate::ocean::OceanTiles>,
     fills: &FillSpans,
@@ -440,7 +438,7 @@ pub(super) fn phase_assemble_partitions(
     // pieces; the target is overridable for A/Bs and for forcing splits on
     // small extracts (the bit-identity gate builds denmark split and
     // unsplit and compares archives with cmp).
-    let mut plans = plan_hot_partitions(&union, compression, split_target, resources);
+    let mut plans = plan_hot_partitions(&union, split_target, resources);
     let mut split_partitions = 0usize;
     let mut split_pieces = 0usize;
     let mut split_union = Vec::with_capacity(union.len());
@@ -522,12 +520,12 @@ pub(super) fn phase_assemble_partitions(
                 // The worker's one-tile buffer, recycled across its slots.
                 let mut tile = RawBatch::default();
                 while let Some(order) = claims.claim(partition_count) {
-                    // Reader setup (opens, prefix replay, priming the merge)
-                    // counts as reader time, seeded into the slot's tally.
+                    // Reader setup (prefix replay, priming the merge) counts
+                    // as reader time, seeded into the slot's tally.
                     let opened = std::time::Instant::now();
                     let result = match &union_ref[order] {
                         UnionPartition::Sort(partition) => {
-                            sort::SortPartitionReader::<FeatureOrder>::open(partition, compression)
+                            sort::SortPartitionReader::<FeatureOrder>::open(partition)
                                 .map_err(PipelineError::from)
                                 .and_then(|reader| {
                                     assemble_slot(
@@ -547,7 +545,6 @@ pub(super) fn phase_assemble_partitions(
                         UnionPartition::SortPiece(piece) => {
                             sort::SortPartitionReader::<FeatureOrder>::open_slices(
                                 &piece.sources,
-                                compression,
                                 (piece.start_tile, piece.end_tile),
                             )
                             .map_err(PipelineError::from)
@@ -1158,11 +1155,7 @@ mod tests {
         let mut reader = writer.finish().unwrap();
         let partitions = reader.take_partitions();
         let partition = &partitions[0];
-        let source = sort::SortPartitionReader::<FeatureOrder>::open(
-            partition,
-            sort::ChunkCompression::None,
-        )
-        .unwrap();
+        let source = sort::SortPartitionReader::<FeatureOrder>::open(partition).unwrap();
         let claims = ClaimGate::new(1 << 20);
         let (tx, _rx) = mpsc::channel();
         let contract = TileContract::Mvt {
@@ -1266,7 +1259,7 @@ mod tests {
             let mut whole = Vec::new();
             let mut whole_bytes = 0u64;
             let mut whole_reader =
-                sort::SortPartitionReader::<sort::ByteOrder>::open(target, compression).unwrap();
+                sort::SortPartitionReader::<sort::ByteOrder>::open(target).unwrap();
             while let Some(record) = whole_reader.next().unwrap() {
                 whole_bytes += 12 + record.data.len() as u64;
                 whole.push((record.key, record.data));
@@ -1277,7 +1270,7 @@ mod tests {
                 "record bytes are decoded bytes under every codec"
             );
 
-            let pieces = plan_pieces(target, compression, 8 * 1024)
+            let pieces = plan_pieces(target, 8 * 1024)
                 .unwrap()
                 .expect("fixture is large enough to split");
             assert!(pieces.len() >= 2, "got {} pieces", pieces.len());
@@ -1295,7 +1288,6 @@ mod tests {
                 prev_end = piece.end_tile;
                 let mut piece_reader = sort::SortPartitionReader::<sort::ByteOrder>::open_slices(
                     &piece.sources,
-                    compression,
                     (piece.start_tile, piece.end_tile),
                 )
                 .unwrap();
@@ -1357,18 +1349,10 @@ mod tests {
             .iter()
             .find(|partition| partition.index == z14_key.partition())
             .unwrap();
-        assert!(
-            plan_pieces(z7_partition, sort::ChunkCompression::None, 1)
-                .unwrap()
-                .is_none()
-        );
+        assert!(plan_pieces(z7_partition, 1).unwrap().is_none());
 
         assert!(choose_bucket_cuts(&[0, 0], 1, MAX_PIECES).is_none());
-        assert!(
-            plan_pieces(z14_partition, sort::ChunkCompression::None, 0)
-                .unwrap()
-                .is_none()
-        );
+        assert!(plan_pieces(z14_partition, 0).unwrap().is_none());
     }
 
     #[test]

@@ -88,9 +88,19 @@
 - `verify::PaintOrderError::UnknownStreetKind` is removed.
 - Sort chunk and checkpoint formats changed; `--skip-to` refuses older
   ones.
+- `sort::SortPartitionReader::open` takes no `ChunkCompression`: every
+  reader decodes with the codec its chunk's header was checked against
+  when the `SortReader` was opened.
 
 ### Other
 
+- Assembly opens each sort chunk once and reads every section through
+  that handle, so it holds one file descriptor per chunk instead of one
+  per merge source of every slot in flight. At planet the sort sources
+  alone could reach about 9,600 descriptors, far past the common 1,024
+  soft limit; they now take one per chunk, about 300. A store with more
+  chunks than the descriptor limit still fails, naming the chunk it
+  could not open. The denmark corpus is unchanged, split and unsplit.
 - A PBF whose blob index data labels a relation block as another element
   kind is refused (exit 65). The relation prepass trusts that index and
   skipped such a block, so its boundary members silently lost their

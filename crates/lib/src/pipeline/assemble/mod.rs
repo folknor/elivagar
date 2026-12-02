@@ -338,7 +338,6 @@ enum ArchiveRole<'a> {
 pub(in crate::pipeline) struct AssembleSpec<'a> {
     tile: super::TileContract,
     zooms: crate::tiling::ZoomRange,
-    chunk_compression: sort::ChunkCompression,
     output_path: &'a std::path::Path,
     in_memory: bool,
     role: ArchiveRole<'a>,
@@ -406,7 +405,6 @@ impl<'a> AssembleSpec<'a> {
         Ok(Self {
             tile: config.contract.tile,
             zooms: config.window,
-            chunk_compression: config.compress_sort_chunks,
             output_path: &config.output_path,
             in_memory: config.in_memory,
             role: ArchiveRole::Tileset {
@@ -422,8 +420,8 @@ impl<'a> AssembleSpec<'a> {
     }
 
     /// The world-ocean artifact. Its whole tile contract follows from the
-    /// key: MVT + gzip at the key's level over the artifact zoom range, from
-    /// uncompressed chunks, streamed to disk. A key naming another level or
+    /// key: MVT + gzip at the key's level over the artifact zoom range,
+    /// streamed to disk. A key naming another level or
     /// zoom range would describe tiles this build does not write, so it is
     /// refused.
     pub(in crate::pipeline) fn ocean_artifact(
@@ -448,7 +446,6 @@ impl<'a> AssembleSpec<'a> {
             },
             zooms: crate::tiling::ZoomRange::new(first, last)
                 .expect("the artifact zoom contract is a profile range"),
-            chunk_compression: sort::ChunkCompression::None,
             output_path,
             in_memory: false,
             role: ArchiveRole::OceanArtifact { key },
@@ -541,7 +538,6 @@ pub(in crate::pipeline) fn phase_assemble_with_ocean(
         &partitions,
         pmtiles,
         spec.tile,
-        spec.chunk_compression,
         resources,
         ocean_tiles,
         &spec.fills,

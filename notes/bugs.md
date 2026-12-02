@@ -65,6 +65,28 @@ part of the same decision.
 
 ---
 
+# Sort chunks
+
+## Compressed-chunk decoder rejections may classify as I/O, and an LZ4 frame may accept stray bytes before its EndMark
+
+Reported by a design review of the shared chunk handle change (2026-12-02),
+from source reading; not reproduced. `ChunkStoreError::read` in
+`sort/error.rs` classifies only errno-free `UnexpectedEof` and
+`InvalidData` as `Corrupt`. The review says the snap frame decoder wraps
+its errors as `ErrorKind::Other`, and lz4_flex does so for some
+rejections, so a corrupt compressed chunk met on a resume would be a
+generic failure rather than a chunk-store resume refusal (on a fresh run
+both land in the generic failure class).
+It also says the LZ4 decoder can consume a 1 to 3 byte partial block
+header and return EOF, so the end-of-frame check in `finish_frame`
+(`sort/format.rs`), which accepts `rest.limit() == 0` plus a valid
+EndMark, could accept stray bytes just before the mark. Check both
+against the pinned decoder versions; a fix classifies the decoders'
+typed causes explicitly and checks frame termination on consumed bytes.
+No host block writes compressed chunks today.
+
+---
+
 # Emission and lines
 
 ## Point-on-surface breaks scanline ties toward the polygon's north edge

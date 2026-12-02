@@ -106,7 +106,7 @@ impl<O: RecordOrder> SortWriter<O> {
         }
 
         // Validate retained headers before deleting leftovers or writing new chunks.
-        let _ = SortReader::<O>::new(&chunk_paths, compression)?;
+        SortReader::<O>::validate(&chunk_paths, compression)?;
 
         // Delete leftover chunks from a previous run. Scan beyond gaps to
         // catch stale chunks that would otherwise contaminate a later sort.

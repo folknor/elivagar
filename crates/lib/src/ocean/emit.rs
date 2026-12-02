@@ -1708,11 +1708,7 @@ mod tests {
         let mut reader = sort_writer.finish().unwrap();
         let mut count = 0u64;
         for partition in reader.take_partitions() {
-            let mut pr = sort::SortPartitionReader::<FeatureOrder>::open(
-                &partition,
-                sort::ChunkCompression::None,
-            )
-            .unwrap();
+            let mut pr = sort::SortPartitionReader::<FeatureOrder>::open(&partition).unwrap();
             while pr.next().unwrap().is_some() {
                 count += 1;
             }
@@ -1804,11 +1800,7 @@ mod tests {
         let mut reader = sort_writer.finish().unwrap();
         let mut records = Vec::new();
         for partition in reader.take_partitions() {
-            let mut pr = sort::SortPartitionReader::<FeatureOrder>::open(
-                &partition,
-                sort::ChunkCompression::None,
-            )
-            .unwrap();
+            let mut pr = sort::SortPartitionReader::<FeatureOrder>::open(&partition).unwrap();
             while let Some(record) = pr.next().unwrap() {
                 records.push((record.key, record.data));
             }
@@ -1954,14 +1946,11 @@ mod tests {
             .into_iter()
             .next()
             .expect("expected at least one partition");
-        let rec = sort::SortPartitionReader::<FeatureOrder>::open(
-            &partition,
-            sort::ChunkCompression::None,
-        )
-        .unwrap()
-        .next()
-        .unwrap()
-        .expect("expected at least one record");
+        let rec = sort::SortPartitionReader::<FeatureOrder>::open(&partition)
+            .unwrap()
+            .next()
+            .unwrap()
+            .expect("expected at least one record");
         let rings = crate::wire_format::FeatureRecord::read(&rec.data)
             .unwrap()
             .geom

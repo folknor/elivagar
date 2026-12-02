@@ -187,10 +187,16 @@ slots that govern completion are held by request latency, aggregate device
 bandwidth (the merge pulls about 2.8 GB/s alongside output writes), or
 their own serial work; the writer's batch wait cannot say which. Whole-extent
 `POSIX_FADV_WILLNEED` was inconclusive in two single runs (`598a69f1`,
-`7b3437a7`). Candidates once that is split: a bounded next-extent prefetch
-or asynchronous reads for latency; shared file handles per chunk to drop the
-per-slot open, magic check and seek (127293 slots, fan-in up to 299);
-compressed chunks for bandwidth, at their phase12 and decode cost. No host
+`7b3437a7`). Shared chunk handles landed (one descriptor per chunk,
+positional reads, codec owned by the chunk): planet assemble 115.2 to
+108.2 s in one clean-against-dirty pair (`8273bfb9`, `119e158f`), inside
+the earlier spread, so not a settled speedup; `sort_merge_read_wait_ns`
+no longer includes opens, so it does not compare across that change.
+Candidates: a bounded lookahead at fixed worker count, prioritising the
+slots the writer waits on, for latency (oversubscribing workers was
+weighed and rejected as a discriminator: it also changes CPU contention,
+claim run-ahead and park overshoot); compressed chunks for bandwidth, at
+their phase12 and decode cost. No host
 tilegen block sets `compress_sort_chunks`, so the compressed path has no
 bench cell. Germany cells are cache-state dominated (`cdce2757` 11.3 s
 against `fd752341` 8.1 s assemble, same binary, reader total 109.5 s

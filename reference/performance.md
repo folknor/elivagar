@@ -1665,11 +1665,34 @@ and descheduling inside those calls.
   the unhinted run. It was not kept. The merge pulls about 2.8 GB/s from
   the device, alongside the output writes.
 
+Shared chunk handles (2026-12-02, same host and block, clean 66576e7
+against its dirty shared-handle tree). Each merge source used to open its chunk, read the magic and
+seek, once per slot: up to fan-in times workers descriptors, about 9,600
+at planet. Each chunk is now opened once when the store is indexed and
+read positionally by every directory and merge reader, so the descriptor
+count is the chunk count. `sort_merge_read_wait_ns` lost the open, magic
+read and seek with it, so its values across this change do not compare.
+
+| run | assemble | `assemble_reader_total` | `sort_merge_read_wait` | device reads |
+|---|---|---|---|---|
+| `8273bfb9` (66576e7, per-slot opens) | 115.2 s | 1571 s | 1210 s | 293 GB |
+| `119e158f` (shared handles, dirty) | 108.2 s | 1343 s | 993 s | 295 GB |
+
+Assemble CPU was equal (247 against 248 thousand jiffies), as were tiles,
+features and tile bytes. One pair, 6.1% faster, inside the 104 to 118 s
+spread of the earlier cells: the kernel now keeps one readahead state per
+chunk shared by its readers instead of a fresh one per reader and slot,
+and these totals cannot show whether refills on the slots that govern
+completion got slower or faster.
+
 Open: whether the slots that govern completion are delayed by request
 latency, by aggregate device bandwidth, or by their own serial work. A
-bounded next-extent prefetch or asynchronous reads test the first;
-compressed chunks, at their phase12 and decode cost, are the direct lever
-on the second.
+bounded lookahead at a fixed worker count, prioritising the slots the
+writer waits on, shows whether moving reads earlier shortens the
+writer's wait for its next slot and assemble wall, though it also moves
+I/O concurrency and cache residency; compressed chunks, at their phase12 and
+decode cost, are the direct lever on the second. Running more workers
+than threads changes too much at once to separate the two.
 
 ## The ordered writer is off the critical path (2026-12-02, bygg 32 threads, planet locations)
 

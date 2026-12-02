@@ -38,9 +38,11 @@ use lz4_flex::frame::{FrameDecoder, FrameEncoder};
 // is dropped. `sort_chunks` already reports the chunk count.
 //
 // `sort_merge_read_wait_ns` is the elapsed time, summed over every merge
-// reader, spent inside the synchronous file calls beneath the read buffers:
-// each reader's open, magic check and seek, and every underlying `read`
-// (buffer refills, compressed-prefix replay, frame headers). It counts kernel
+// reader, spent inside the synchronous positional reads beneath the read
+// buffers (buffer refills, compressed-prefix replay, frame headers). Chunks
+// are opened and their magic checked once, when the store is indexed, outside
+// it; before that change it also held a per-reader open, magic read and
+// seek, so values across the change do not compare. It counts kernel
 // work, page-cache copies, device stalls and descheduling inside those calls,
 // so it is an upper bound on refill stalls, not a measure of them, and it
 // says nothing about merge CPU: decode, validation, heap and slab copies all

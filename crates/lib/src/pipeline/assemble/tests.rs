@@ -57,11 +57,8 @@ fn tile_features_ordered_by_paint_rank() {
     grouped.begin_tile(tile_id).expect("open tile");
     let mut observed = Vec::new();
     for partition in reader.take_partitions() {
-        let mut reader = sort::SortPartitionReader::<FeatureOrder>::open(
-            &partition,
-            sort::ChunkCompression::None,
-        )
-        .expect("open sort partition");
+        let mut reader = sort::SortPartitionReader::<FeatureOrder>::open(&partition)
+            .expect("open sort partition");
         while let Some(record) = reader.next().expect("read sorted record") {
             assert_eq!(record.key.tile(), tile_id);
             assert_eq!(record.key.layer(), Some(Layer::Land));

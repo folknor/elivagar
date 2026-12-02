@@ -943,10 +943,39 @@ pub(super) fn write_payload_chunk_records_presorted(
 // Section table
 // ---------------------------------------------------------------------------
 
-/// One section of one chunk file: what the merge opens.
+/// One chunk file, opened once when its section table is read and shared by
+/// every directory and merge reader of its sections through positional reads.
+///
+/// Assembly therefore holds one descriptor per chunk, whatever the worker
+/// count and fan-in. Each merge source once opened its own descriptor (with
+/// a magic read and a seek) per slot: at planet, 32 workers over 299 chunks
+/// held up to ~9.6k descriptors, past the common 1024 soft limit. Reading
+/// tables, directories and records through the one handle also ties every
+/// validated offset to the bytes it describes, even if a path is replaced
+/// underneath the run. Completed chunks are never rewritten in place.
+///
+/// The kernel keeps readahead state per open file, so readers of one chunk
+/// now share it where each had a fresh one per slot; the planet measurement
+/// is in reference/performance.md, "Where planet assemble waits".
+#[derive(Debug)]
+pub(super) struct ChunkFile {
+    pub(super) path: PathBuf,
+    file: File,
+    /// The codec the magic was checked against; every reader of this file
+    /// decodes with it, never with one supplied separately.
+    pub(super) compression: ChunkCompression,
+}
+
+impl ChunkFile {
+    fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> io::Result<()> {
+        std::os::unix::fs::FileExt::read_exact_at(&self.file, buf, offset)
+    }
+}
+
+/// One section of one chunk file: what the merge reads.
 #[derive(Clone, Debug)]
 pub(super) struct SectionSource {
-    pub(super) path: PathBuf,
+    pub(super) chunk: Arc<ChunkFile>,
     pub(super) section: SectionEntry,
 }
 
@@ -955,7 +984,7 @@ pub(super) struct SectionSource {
 /// This in-file table is the only section index. There is deliberately no
 /// persisted chunk-store manifest duplicating it: reopening every chunk
 /// header at SortReader::new measured 1.6 s of a ~600 s planet build (290
-/// chunks), assembly opens each section by offset either way, and a key's
+/// chunks), assembly reads each section by offset either way, and a key's
 /// valid tile range already follows from the section's partition id. The
 /// table is validated against what the writer produces rather than trusted:
 /// partitions strictly increase, sections and directories lie back to back
@@ -967,8 +996,8 @@ pub(super) fn read_sections(
     path: &Path,
     compression: ChunkCompression,
     order: u8,
-) -> Result<Vec<SectionEntry>, ChunkStoreError> {
-    let mut file = File::open(path).map_err(ChunkStoreError::open)?;
+) -> Result<(Arc<ChunkFile>, Vec<SectionEntry>), ChunkStoreError> {
+    let mut file = File::open(path).map_err(|error| ChunkStoreError::open_path(path, error))?;
     check_magic(&mut file, path, compression, order)?;
     let invalid = |what: String| {
         corrupt(format!(
@@ -1071,7 +1100,12 @@ pub(super) fn read_sections(
             "directories end at {directory_at} in a {file_len}-byte file"
         )));
     }
-    Ok(sections)
+    let chunk = Arc::new(ChunkFile {
+        path: path.to_path_buf(),
+        file,
+        compression,
+    });
+    Ok((chunk, sections))
 }
 
 // ---------------------------------------------------------------------------
@@ -1101,7 +1135,6 @@ struct OwnedBucket {
 /// hot enough to split.
 pub(crate) struct SectionDirectory {
     source: SectionSource,
-    compression: ChunkCompression,
     geometry: BucketGeometry,
     entries: Vec<DirectoryEntry>,
     /// Compressed only: the frame group of each entry.
@@ -1110,13 +1143,10 @@ pub(crate) struct SectionDirectory {
 }
 
 #[allow(clippy::too_many_lines)]
-pub(super) fn read_directory(
-    source: &SectionSource,
-    compression: ChunkCompression,
-    order: u8,
-) -> Result<SectionDirectory, ChunkStoreError> {
+pub(super) fn read_directory(source: &SectionSource) -> Result<SectionDirectory, ChunkStoreError> {
+    let compression = source.chunk.compression;
     let section = source.section;
-    let path = &source.path;
+    let path = &source.chunk.path;
     let invalid = |what: String| {
         corrupt(format!(
             "corrupt bucket directory for partition {} in {}: {what}",
@@ -1124,12 +1154,13 @@ pub(super) fn read_directory(
             path.display()
         ))
     };
-    let mut file = File::open(path).map_err(ChunkStoreError::open)?;
-    check_magic(&mut file, path, compression, order)?;
-    file.seek(SeekFrom::Start(section.directory_offset))?;
-    // At most MAX_BUCKETS entries, checked with the section table.
+    // At most MAX_BUCKETS entries, checked with the section table, which was
+    // read through this same handle with its magic.
     let mut bytes = vec![0u8; section.directory_count as usize * DIRECTORY_ENTRY_LEN];
-    file.read_exact(&mut bytes).map_err(ChunkStoreError::read)?;
+    source
+        .chunk
+        .read_exact_at(&mut bytes, section.directory_offset)
+        .map_err(ChunkStoreError::read)?;
     let geometry = BucketGeometry::of(section.partition);
     let entries: Vec<DirectoryEntry> = bytes
         .as_chunks::<DIRECTORY_ENTRY_LEN>()
@@ -1224,7 +1255,6 @@ pub(super) fn read_directory(
     }
     Ok(SectionDirectory {
         source: source.clone(),
-        compression,
         geometry,
         entries,
         entry_frame,
@@ -1261,7 +1291,7 @@ impl SectionDirectory {
             .collect();
         let take_records = owned.iter().map(|entry| entry.records).sum();
         let first = owned[0];
-        let (end, frames) = if self.compression == ChunkCompression::None {
+        let (end, frames) = if self.source.chunk.compression == ChunkCompression::None {
             let last = owned[owned.len() - 1];
             (last.offset + last.raw_bytes, Vec::new())
         } else {
@@ -1302,26 +1332,32 @@ pub(crate) struct SortSourceSlice {
 /// never fetches a neighbour's bytes and small sections get small buffers.
 type BoundedInput = BufReader<io::Take<TimedFile>>;
 
-/// A merge reader's file, timing every synchronous call beneath the read
-/// buffer and flushing the total to `sort_merge_read_wait_ns` on drop (see
-/// the counter's doc in `sort/mod.rs` for what it does and does not mean).
+/// A merge reader's cursor over its shared chunk file: positional reads from
+/// its own offset, each timed beneath the read buffer, the total flushed to
+/// `sort_merge_read_wait_ns` on drop (see the counter's doc in `sort/mod.rs`
+/// for what it does and does not mean).
 struct TimedFile {
-    file: File,
+    chunk: Arc<ChunkFile>,
+    offset: u64,
     wait_ns: u64,
-}
-
-impl TimedFile {
-    fn charge(&mut self, started: std::time::Instant) {
-        let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        self.wait_ns = self.wait_ns.saturating_add(ns);
-    }
 }
 
 impl Read for TimedFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let started = std::time::Instant::now();
-        let result = self.file.read(buf);
-        self.charge(started);
+        // Retried here, at the syscall, so an interruption never surfaces
+        // through a frame decoder that has already consumed part of a header.
+        let result = loop {
+            match std::os::unix::fs::FileExt::read_at(&self.chunk.file, buf, self.offset) {
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                result => break result,
+            }
+        };
+        let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.wait_ns = self.wait_ns.saturating_add(ns);
+        if let Ok(read) = result {
+            self.offset += read as u64;
+        }
         result
     }
 }
@@ -1374,7 +1410,7 @@ struct PiecePlan {
 
 pub(super) struct ChunkReader {
     compression: ChunkCompression,
-    path: PathBuf,
+    chunk: Arc<ChunkFile>,
     /// The bounded file, except while a compressed frame's decoder holds it.
     input: Option<BoundedInput>,
     frame: Option<ActiveFrame>,
@@ -1400,24 +1436,17 @@ impl Drop for ChunkReader {
 
 // Merge reads rely on kernel readahead. Whole-extent WILLNEED was tried
 // and dropped, as described in reference/performance.md.
-fn bounded_input(
-    path: &Path,
-    compression: ChunkCompression,
-    order: u8,
-    start: u64,
-    end: u64,
-) -> Result<BoundedInput, ChunkStoreError> {
-    let started = std::time::Instant::now();
-    let mut file = File::open(path).map_err(ChunkStoreError::open)?;
-    check_magic(&mut file, path, compression, order)?;
-    file.seek(SeekFrom::Start(start))?;
-    let mut file = TimedFile { file, wait_ns: 0 };
-    file.charge(started);
+fn bounded_input(chunk: &Arc<ChunkFile>, start: u64, end: u64) -> BoundedInput {
+    let file = TimedFile {
+        chunk: Arc::clone(chunk),
+        offset: start,
+        wait_ns: 0,
+    };
     let extent = end - start;
     let capacity = usize::try_from(extent).map_or(READ_BUFFER_BYTES, |extent| {
         extent.clamp(1, READ_BUFFER_BYTES)
     });
-    Ok(BufReader::with_capacity(capacity, file.take(extent)))
+    BufReader::with_capacity(capacity, file.take(extent))
 }
 
 fn input_position(input: &BoundedInput, extent_end: u64) -> u64 {
@@ -1425,17 +1454,11 @@ fn input_position(input: &BoundedInput, extent_end: u64) -> u64 {
 }
 
 impl ChunkReader {
-    fn new(
-        source: &SectionSource,
-        compression: ChunkCompression,
-        order: u8,
-        (start, end): (u64, u64),
-        tile_range: (u64, u64),
-    ) -> Result<Self, ChunkStoreError> {
-        Ok(Self {
-            compression,
-            path: source.path.clone(),
-            input: Some(bounded_input(&source.path, compression, order, start, end)?),
+    fn new(source: &SectionSource, (start, end): (u64, u64), tile_range: (u64, u64)) -> Self {
+        Self {
+            compression: source.chunk.compression,
+            chunk: Arc::clone(&source.chunk),
+            input: Some(bounded_input(&source.chunk, start, end)),
             frame: None,
             extent_end: end,
             remaining: source.section.records,
@@ -1446,25 +1469,14 @@ impl ChunkReader {
             tie_buffer: Vec::new(),
             tile_range,
             plan: None,
-        })
+        }
     }
 
     /// A reader of one whole section, validating the stream against the
     /// section table and ignoring the directory.
-    pub(super) fn open_section(
-        source: &SectionSource,
-        compression: ChunkCompression,
-        tile_range: (u64, u64),
-        order: u8,
-    ) -> Result<Self, ChunkStoreError> {
+    pub(super) fn open_section(source: &SectionSource, tile_range: (u64, u64)) -> Self {
         let section = source.section;
-        Self::new(
-            source,
-            compression,
-            order,
-            (section.data_offset, section.data_end),
-            tile_range,
-        )
+        Self::new(source, (section.data_offset, section.data_end), tile_range)
     }
 
     /// A reader of a file's only section, with the section's partition range.
@@ -1474,7 +1486,7 @@ impl ChunkReader {
         compression: ChunkCompression,
         order: u8,
     ) -> Result<Self, ChunkStoreError> {
-        let sections = read_sections(path, compression, order)?;
+        let (chunk, sections) = read_sections(path, compression, order)?;
         let [section] = sections.as_slice() else {
             return Err(corrupt(format!(
                 "sort chunk {} holds {} sections, expected one",
@@ -1483,32 +1495,26 @@ impl ChunkReader {
             )));
         };
         let source = SectionSource {
-            path: path.to_path_buf(),
+            chunk,
             section: *section,
         };
-        Self::open_section(
+        Ok(Self::open_section(
             &source,
-            compression,
             partition_tile_range(section.partition),
-            order,
-        )
+        ))
     }
 
     /// A reader of one piece slice: replay the in-frame prefix, then read
     /// exactly the owned buckets, all within `tile_range`.
     pub(super) fn open_slice(
         slice: &SortSourceSlice,
-        compression: ChunkCompression,
         tile_range: (u64, u64),
-        order: u8,
     ) -> Result<Self, ChunkStoreError> {
         let mut reader = Self::new(
             &slice.source,
-            compression,
-            order,
             (slice.start, slice.end),
             partition_tile_range(slice.source.section.partition),
-        )?;
+        );
         reader.remaining = slice.take_records;
         reader.raw_left = slice.skip_bytes
             + slice
@@ -1550,7 +1556,7 @@ impl ChunkReader {
     }
 
     fn corrupt(&self, what: impl std::fmt::Display) -> ChunkStoreError {
-        corrupt(format!("sort chunk {}: {what}", self.path.display()))
+        corrupt(format!("sort chunk {}: {what}", self.chunk.path.display()))
     }
 
     /// Enter the next compressed frame if none is open, checking its inline
@@ -1872,11 +1878,12 @@ mod tests {
     ];
 
     fn sources(path: &Path, compression: ChunkCompression) -> Vec<SectionSource> {
-        read_sections(path, compression, ByteOrder::TAG)
-            .expect("read section table")
+        let (chunk, sections) =
+            read_sections(path, compression, ByteOrder::TAG).expect("read section table");
+        sections
             .into_iter()
             .map(|section| SectionSource {
-                path: path.to_path_buf(),
+                chunk: Arc::clone(&chunk),
                 section,
             })
             .collect()
@@ -1891,22 +1898,14 @@ mod tests {
         Ok(out)
     }
 
-    fn read_section(
-        source: &SectionSource,
-        compression: ChunkCompression,
-    ) -> Result<Vec<(SortKey, Vec<u8>)>, ChunkStoreError> {
-        let mut reader = ChunkReader::open_section(
-            source,
-            compression,
-            partition_tile_range(source.section.partition),
-            ByteOrder::TAG,
-        )?;
+    fn read_section(source: &SectionSource) -> Result<Vec<(SortKey, Vec<u8>)>, ChunkStoreError> {
+        let mut reader =
+            ChunkReader::open_section(source, partition_tile_range(source.section.partition));
         drain(&mut reader)
     }
 
     fn read_slice(
         directory: &SectionDirectory,
-        compression: ChunkCompression,
         cut_start: usize,
         cut_end: usize,
     ) -> Result<Vec<(SortKey, Vec<u8>)>, ChunkStoreError> {
@@ -1919,12 +1918,7 @@ mod tests {
         } else {
             geometry.tiles(cut_end).0
         };
-        let mut reader = ChunkReader::open_slice(
-            &slice,
-            compression,
-            (geometry.tiles(cut_start).0, end),
-            ByteOrder::TAG,
-        )?;
+        let mut reader = ChunkReader::open_slice(&slice, (geometry.tiles(cut_start).0, end))?;
         drain(&mut reader)
     }
 
@@ -2005,13 +1999,52 @@ mod tests {
                 .expect("write sort chunk records");
             let mut read = Vec::new();
             for source in sources(&path, compression) {
-                read.extend(read_section(&source, compression).expect("read section"));
+                read.extend(read_section(&source).expect("read section"));
             }
             assert_eq!(read.len(), records.len());
             for ((key, data), expected) in read.iter().zip(&records) {
                 assert_eq!(*key, expected.key);
                 assert_eq!(data.as_slice(), expected.data.as_ref());
             }
+
+            // Every section's reader at once over the one shared handle,
+            // advanced round-robin: each positional cursor is its own.
+            let sources = sources(&path, compression);
+            assert!(sources.len() > 1, "fixture spans several sections");
+            assert!(
+                sources
+                    .windows(2)
+                    .all(|pair| Arc::ptr_eq(&pair[0].chunk, &pair[1].chunk)),
+                "sections of one file share its handle"
+            );
+            let mut readers: Vec<ChunkReader> = sources
+                .iter()
+                .map(|source| {
+                    ChunkReader::open_section(
+                        source,
+                        partition_tile_range(source.section.partition),
+                    )
+                })
+                .collect();
+            let mut per_section = vec![Vec::new(); readers.len()];
+            // One buffer per reader: each reader gets its previous payload
+            // back, as its equal-key ordering check requires.
+            let mut bufs = vec![Vec::new(); readers.len()];
+            let mut live = readers.len();
+            while live > 0 {
+                live = 0;
+                for ((reader, out), buf) in readers.iter_mut().zip(&mut per_section).zip(&mut bufs)
+                {
+                    if let Some((key, len)) = reader
+                        .read_record_into::<ByteOrder>(buf)
+                        .expect("interleaved read")
+                    {
+                        out.push((key, buf[..len].to_vec()));
+                        live += 1;
+                    }
+                }
+            }
+            assert_eq!(per_section.concat(), read);
         }
     }
 
@@ -2028,10 +2061,9 @@ mod tests {
             write_records(records.as_slice(), &path, compression, ByteOrder::TAG)
                 .expect("write chunk");
             let [source] = sources(&path, compression).try_into().expect("one section");
-            let whole = read_section(&source, compression).expect("read whole section");
+            let whole = read_section(&source).expect("read whole section");
             assert_eq!(whole.len(), records.len());
-            let directory =
-                read_directory(&source, compression, ByteOrder::TAG).expect("read directory");
+            let directory = read_directory(&source).expect("read directory");
             if compression != ChunkCompression::None {
                 assert!(directory.frames.len() > 2, "fixture spans several frames");
             }
@@ -2050,9 +2082,7 @@ mod tests {
             ] {
                 let mut concat = Vec::new();
                 for pair in cuts.windows(2) {
-                    concat.extend(
-                        read_slice(&directory, compression, pair[0], pair[1]).expect("read piece"),
-                    );
+                    concat.extend(read_slice(&directory, pair[0], pair[1]).expect("read piece"));
                 }
                 assert_eq!(concat, whole, "{compression:?} cuts {cuts:?}");
             }
@@ -2083,10 +2113,9 @@ mod tests {
             bytes[at + DIRECTORY_ENTRY_LEN + 4..at + DIRECTORY_ENTRY_LEN + 8]
                 .copy_from_slice(&(second - 1).to_le_bytes());
             fs::write(&path, &bytes).expect("write corrupt directory");
-            let directory = read_directory(&source, compression, ByteOrder::TAG);
-            let verdict = directory.and_then(|directory| {
-                read_slice(&directory, compression, 0, directory.geometry.count)
-            });
+            let directory = read_directory(&source);
+            let verdict =
+                directory.and_then(|directory| read_slice(&directory, 0, directory.geometry.count));
             assert_eq!(
                 verdict.expect_err("bucket counts disagree").kind(),
                 ChunkStoreErrorKind::Corrupt,
@@ -2115,7 +2144,7 @@ mod tests {
             let good = fs::read(&path).expect("read chunk");
             let all = sources(&path, compression);
             let source = &all[0];
-            assert!(read_section(source, compression).is_ok());
+            assert!(read_section(source).is_ok());
             let header = usize::try_from(source.section.data_offset).expect("offset");
             let mut patches = vec![(header + 16, 2u32.to_le_bytes().to_vec())];
             if compression == ChunkCompression::Lz4 {
@@ -2127,7 +2156,7 @@ mod tests {
                 bytes[at..at + patch.len()].copy_from_slice(&patch);
                 fs::write(&path, &bytes).expect("write corrupt frame");
                 assert_eq!(
-                    read_section(source, compression)
+                    read_section(source)
                         .expect_err("refuse a damaged frame")
                         .kind(),
                     ChunkStoreErrorKind::Corrupt,

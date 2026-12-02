@@ -57,6 +57,14 @@ impl ChunkStoreError {
         result
     }
 
+    /// Opening a chunk file, naming it: assembly holds every chunk open at
+    /// once, so a descriptor limit below the chunk count fails here.
+    pub(super) fn open_path(path: &std::path::Path, error: io::Error) -> Self {
+        let mut result = Self::open(error);
+        result.0.message = format!("opening sort chunk {}", path.display());
+        result
+    }
+
     #[must_use]
     pub fn kind(&self) -> ChunkStoreErrorKind {
         self.0.kind

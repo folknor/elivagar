@@ -461,11 +461,8 @@ fn sum_geometry_cmd_words(mut reader: sort::SortReader<FeatureOrder>) -> (u64, u
     let mut records = 0u64;
     let mut words = 0u64;
     for partition in reader.take_partitions() {
-        let mut reader = sort::SortPartitionReader::<FeatureOrder>::open(
-            &partition,
-            sort::ChunkCompression::None,
-        )
-        .expect("open sort partition");
+        let mut reader = sort::SortPartitionReader::<FeatureOrder>::open(&partition)
+            .expect("open sort partition");
         while let Some(rec) = reader.next().expect("read sort record") {
             records += 1;
             let record = crate::wire_format::FeatureRecord::read(&rec.data).expect("valid feature");
@@ -544,11 +541,8 @@ fn area_yes_plaza_layers(refs: &[i64]) -> Vec<crate::shortbread::Layer> {
     let mut reader = writer.finish().expect("finish plaza sort");
     let mut layers = Vec::new();
     for partition in reader.take_partitions() {
-        let mut reader = sort::SortPartitionReader::<FeatureOrder>::open(
-            &partition,
-            sort::ChunkCompression::None,
-        )
-        .expect("open sort partition");
+        let mut reader = sort::SortPartitionReader::<FeatureOrder>::open(&partition)
+            .expect("open sort partition");
         while let Some(rec) = reader.next().expect("read sort record") {
             layers.push(rec.key.layer().expect("profile layer"));
         }
