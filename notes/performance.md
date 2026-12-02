@@ -292,30 +292,51 @@ CPU, as was done for line sharing.
 
 # Ocean
 
-## PERF-030 - The world artifact does not carry what the band needs
+The three entries below come from one timing of the artifact-active denmark
+band (edc1233, bygg, 2026-12-02): production cell `585c15ab`, ocean phase
+861 ms of 2.7 s wall, then temporary per-stage timers in `process_pass`
+(cell `73c31b20`, dirty, timers removed). Low pass: open and hash 1 ms,
+parse 5 ms, union 56 ms, job tree 374 ms. High pass: hash 33 ms, parse
+167 ms, job tree 213 ms.
 
-Rewrite; high for the architecture, medium for replacing the low union
-exactly. Reported by the ocean hunter.
+## The high-pass extract clip runs protruding records through the general boolean
 
-The artifact serves finished interior tiles but the band goes back to the
-shapefiles. The record filter checks source bboxes at the pass's first zoom
-(z0 low, z8 high, `band.rs`), so for a regional extract the low pass's z0 root
-is computed-owned and every overlapping record survives, and high-pass
-accepted records are parsed and clipped whole before deeper traversal finds
-the narrow band. Put a versioned auxiliary representation inside the
-explicitly named artifact (no sibling-file discovery, no CLI change): source
-rings grouped, projected and quantized on their canonical grids, spatial
-indexes over records, components and coastline edges, prepared low-grid
-topology with source-cell seams resolved, and lineage for clipping, feature
-identity and order. The band queries it per computed-owned cell; production
-can happen as assembly requests each partition. Removes recurring shapefile
-decode, projection, quantization, coarse scanning and possibly low-grid
-dissolution. Limits: low-zoom band cells can cover most of the extract, so
-broad queries must be efficient; cropping finished world tiles is not
-equivalent (today's order is quantize, extract clip, low union, tile build,
-simplify, area filter). Moving low union before extract clipping needs
-equivalence evidence; keeping original contributions indexed lets hard cases
-be reproduced.
+Unmeasured beyond the stage timer. Found while pricing the artifact
+auxiliary representation (refused, reasoning at `pass_owns_root_range`).
+
+In `push_quantized_pieces` (`ocean/emit.rs`), a polygon from an accepted
+record whose quantized bbox protrudes beyond the extract's data rect is
+clipped whole by `intersect_rect_into`, the general overlay: every subject
+ring becomes segments, sorted, noded and extracted, against a rectangle.
+On denmark the high-pass parse stage is 167 ms wall, of which summed clip
+CPU is 712 ms and quantize 14 ms; 38 records accepted, largest resulting
+piece 507,266 vertices. The stage bounds the wall saving at 167 ms and no
+per-record timing exists. Any route other than the current overlay (the
+descent's rect clip, a pre-cut source) changes output, since the pyramid's
+root choice depends on each piece's clipped extent; first step is a
+per-record timer to see whether one record is the stage's tail.
+
+## The low-pass job tree spends 374 ms emitting 124 band features
+
+Unattributed. Same timing as above.
+
+On denmark the low pass's job tree runs 374 ms wall to emit 124 features
+from 444 unioned shapes; the largest shape has 153,759 vertices and is the
+leading suspect for the tail, but the timer covers root normalization,
+clipping, simplification, emission and spill together. First step: count
+jobs per piece and time the largest piece's root preparation.
+
+## Low and high ocean passes run one after the other
+
+Unmeasured. Same timing as above.
+
+`pipeline/mod.rs` runs the two passes serially. Their geometry is
+independent, their emitted zooms are disjoint (so their sort keys never
+tie), and both end in a tail with idle workers (374 ms and 213 ms job trees
+above). Running them concurrently with a shared spill and bounded scratch
+would let the tails overlap without changing any tile; it costs holding
+both passes' pieces at once, which is small for an extract and must be
+priced for world ocean-build.
 
 ## PERF-031 - Ocean records go through the generic sort
 
@@ -383,36 +404,6 @@ cost sits outside `ocean_ms` (admission precedes the ocean section), so phase
 timings omit it. Local step: `read_ring_points`
 (`shapefile.rs`) allocates a fresh 64 KiB buffer per ring; read records or
 bounded windows instead (backlog item 8).
-
-## PERF-033 - The low-zoom union dissolves source-cell seams from scratch every time
-
-Algorithm rewrite, medium conviction. Reported by the ocean and overlay
-hunters.
-
-`union_pieces` streams contours in their original traversal order into serial
-NonZero normalization. Root construction then copies and normalizes each
-`Polygon<Normalized>` again.
-Source-cell boundaries are rediscovered and dissolved globally on each run.
-The ocean hunter: spatially organized mosaic topology that reconciles shared
-chains, dissolves artificial seams, keeps component and hole relations and
-answers spatial queries; built once into the artifact (PERF-030), or in
-bounded spatial groups with deterministic boundary reconciliation for full
-computation. The overlay hunter: a specialized mosaic assembler that keeps
-piece identity and source-border relations, normalizes local defects, splits
-differently segmented shared borders into common intervals, cancels interior
-intervals and stitches the surviving boundary in parallel. A parallel general
-splitter was refused on measurement (reasoning at `SplitSolver::process`): the
-whole union is 68 ms of a 7.1 s denmark run and 1.16 s of a 237 s world
-ocean-build, which bounds this item's payoff too. Both note that `SplitSolver::split_segments`
-already sorts and merges coincident (including opposite) segments, so a
-cancellation table feeding the same global machinery would duplicate work; the
-redesign must avoid global arrangement, reuse topology across queries, or
-shrink the edge set. Risks: partial shared chains, different segmentation,
-integer snapping, point contacts, holes crossing cells, contour order;
-dissolving arbitrary batches and descending them separately reintroduces the
-seams. Replacing low topology may change contour decomposition or feature
-identity at equal coverage, which is observable and needs separate
-adjudication.
 
 ## The end of the world ocean phase once ran near idle while writes climbed
 

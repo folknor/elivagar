@@ -300,6 +300,19 @@ fn contained_axis_end(inner_max: i32, cell: i64, buffer: i64, limit: i64, side: 
 
 /// Check the same root range as the pyramid using the shapefile record bbox.
 /// Rounded vertex bounds are enclosed by the rounded header bbox.
+///
+/// Serving the band from a prepared source representation carried inside
+/// the artifact (quantized rings, record and edge indexes, a pre-dissolved
+/// low-grid topology) was weighed and refused on measurement (denmark
+/// artifact-active, 2026-12-02, ocean phase 861 ms of 2.7 s): decode,
+/// projection and quantization are about 15 ms CPU and the shapefile hash
+/// stays because the cache contract revalidates the key. Everything heavy -
+/// the extract clip, the low union of the clipped pieces, descent over band
+/// cells - takes the extract bbox as input under today's order, and the
+/// pyramid's root choice depends on each piece's clipped extent, so
+/// precomputing any of it changes output. Prepared overlay segments for the
+/// clip would be byte-exact but freeze the engine's segment stream into the
+/// durable artifact to save part of one 167 ms stage.
 pub(super) fn pass_owns_root_range(
     min: Point,
     max: Point,

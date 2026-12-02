@@ -204,6 +204,14 @@ impl<const G: u8> OceanSource<G> {
 /// The overlay runs serially on the calling thread while the pool waits.
 /// Parallelizing the splitter inside it was refused on measurement; the
 /// reasoning and reopen condition sit on `SplitSolver::process`.
+///
+/// A specialized mosaic assembler (stitch shared source-cell borders instead
+/// of a general overlay, or reuse a dissolved topology across runs) was
+/// refused on the same measurement: the whole union is 56 ms of a 2.7 s
+/// artifact-active denmark run and 0.83 s of a 74 s world ocean-build
+/// (2026-12-02), and a different contour decomposition at equal coverage
+/// changes emitted bytes. `SplitSolver::split_segments` already merges
+/// coincident opposite segments, so the seams cost little here.
 fn union_pieces<const G: u8>(pieces: Vec<OceanSource<G>>) -> Vec<OceanSource<G>> {
     if pieces.len() <= 1 {
         return pieces;
@@ -685,6 +693,9 @@ fn push_quantized_pieces<const G: u8>(
     grid: Grid<G>,
     data_rect: Rect<Base<G>>,
 ) {
+    // Quantization is cheap (about 15 ms CPU per denmark run); the clip
+    // below is not, and it depends on the extract. Why neither moves into
+    // the artifact is on `band::pass_owns_root_range`.
     let Some(shape) = grid.quantize_ocean(outer, inners) else {
         return;
     };
