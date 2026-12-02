@@ -1,4 +1,5 @@
-//! One ocean pass over one shapefile into sort chunks, with emission counters.
+//! The ocean passes, run joined, each over its own shapefile source into
+//! shared sort chunks, with emission counters.
 //!
 //! Reads through [`super::shapefile`], selects records by bounds and band,
 //! quantizes on the pass grid and clips to the data bounds. The low-zoom pass
@@ -583,6 +584,27 @@ fn run_joined<T: Sync, R: Send>(inputs: &[T], f: &(dyn Fn(&T) -> R + Sync)) -> V
 /// stops at the window's last zoom, which cannot change a shallower zoom, and
 /// the sink drops zooms shallower than its first. `band`,
 /// when an artifact serves the run, prunes the cells the artifact owns.
+///
+/// Each pass reads its own selected records, even when both passes were
+/// handed one source (`z0-z14:<f>`, or the split pair naming one file):
+/// capture is shared then, parsing is not. A fused reader that decodes a
+/// shared record once for both grids was weighed and refused on payoff.
+/// The production pair uses distinct files, so nothing is read twice there,
+/// and on world ocean-build (bygg, 32 threads, 2026-12-02, cell 1e6903ba,
+/// temporary timers) the full-file pass's whole parse stage took 110 ms
+/// elapsed of a 13.3 s build. Verified reads, framing, projection, ring
+/// grouping and hole validation summed about 2 s of per-record elapsed time,
+/// excluding quantization and clipping. Revisit only if that work is
+/// material in a representative shared-source build.
+///
+/// A fused reader must keep both selection bits through the decode and fan
+/// each polygon out only to the passes that selected the record. It applies
+/// the zero-area outer exception on each selecting grid separately, keeps
+/// each pass's record and piece order (they assign feature ids and the
+/// low-zoom union order), and reports failures low before high. Both grids
+/// quantize from the original normalized f64 coordinates, never z7 from z14
+/// coordinates: that double-rounds. At 0.499 of a z7 grid unit, direct
+/// rounding gives 0, while z14 rounding gives 64 and then 1 at z7.
 #[hotpath::measure]
 fn process_ocean_pass_into(
     input: &OceanPassInput<'_>,

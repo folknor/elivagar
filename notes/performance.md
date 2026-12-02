@@ -224,15 +224,3 @@ only where the full policy (root zoom, caps, area, tolerance) matches.
 Price it first: count ways with more than one polygon match, and time
 quantization plus root normalization per extra match against phase12 read
 CPU, as was done for line sharing.
-
----
-
-# Ocean
-
-## PERF-031 - Both ocean grids decode the same shapefile separately
-
-Narrowed: full fills are spans now (reference/performance.md, "Ocean full
-fills are spans"); the partition-owned producer was refused there. What is
-left: when both grids use the same full shapefile, decode once and build
-both grids from original coordinates (deriving z7 from z14 coordinates
-double-rounds).
