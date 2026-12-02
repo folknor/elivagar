@@ -57,8 +57,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 // accumulator byte budget also includes PayloadRef storage and is not a
 // comparable measure. The input side records how many shapefile shapes were
 // read, how many overlapped the data bounds, how many polygon pieces they
-// parsed into, and how many shapefile bytes were mapped. Ocean is ~30% of wall
-// and a top allocator, so this is the phase most worth a look.
+// parsed into, and how many shapefile bytes were mapped. See
+// reference/performance.md for ocean timings and memory measurements by workload.
 
 struct OceanStats {
     shapes: AtomicU64,
