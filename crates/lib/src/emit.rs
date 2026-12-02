@@ -1079,6 +1079,20 @@ fn emit_line_feature(
             // at the first (finest) of them: level `k` is zoom `z_lo + k`,
             // and a coarser zoom extracts only the vertices whose whole
             // ancestor path beat its tolerance.
+            //
+            // Other line matches of the same way rebuild this for their own
+            // window. At a common shift and zoom they get identical geometry
+            // (same source, pins, closure and start policy; a level is a
+            // tolerance, which is a function of the absolute zoom), so a
+            // way-local cache of base line and subdivision would be exact.
+            // Refused on price (bygg, denmark locations hotpath, 2026-12):
+            // `build_levels` summed 265 ms gross, 0.84% of `process_way_into`,
+            // and this whole function 1.82 s, a gross envelope for any
+            // sharing inside it; caller bbox and shift setup is unpriced but
+            // a linear scan. Reopen only on a profile where line emission is
+            // a material share of read CPU, after instrumenting
+            // `quantize_line` and `build_levels` and counting line matches
+            // per way with shared shifts and overlapping zooms.
             if !built {
                 let mut tols = [0; MAX_ZOOM as usize];
                 let levels = (z_lo..=z)

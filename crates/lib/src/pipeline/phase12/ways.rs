@@ -917,6 +917,11 @@ fn process_way_into<'block>(
             polygon_simplify_factor: ctx.polygon_simplify_factor,
         };
         let mut records = acc.sink.feature();
+        // Each match emits on its own, so a way with several line matches
+        // (a named road: streets, street labels, maybe boundaries) repeats
+        // quantization and DP per match. A way-local cache would be exact
+        // (see the subdivision note in `emit_line_feature`) but was refused
+        // on price: see that note for the measurement and reopen condition.
         for m in &matches {
             emit_match(
                 osm_id,

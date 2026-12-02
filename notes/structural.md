@@ -104,6 +104,16 @@ plans to stop reading results.db and sidecar.db on or after 2026-12-10,
 after which stored sidecar counters are unreadable. Reword the AGENTS.md
 sentence to give that reason rather than a false one.
 
+## README.md gives the wrong range and codec for --compression-level
+
+Filed by the spar accountant from the brotli-encoder scout's report. The
+README usage table lists `--compression-level 0-10` as "Gzip compression
+level (default: 6)". `reference/cli.md` documents `<0-11>` as the MVT base
+level for either codec, validated per codec by the library (gzip 0-9,
+Brotli 0-11), and the CHANGELOG records gzip above 9 as a config error and
+brotli 11 as accepted. The 0-10 range dates from when one range mapped to
+both codecs. Correct the README row to match `reference/cli.md`.
+
 ---
 
 # Follow-ups from relation assembly

@@ -213,25 +213,6 @@ spills (`sort/write.rs`); radix sort for large spill batches.
 
 ---
 
-# Matching and emission
-
-## PERF-023 - Line Douglas-Peucker repeats per match of one way
-
-Residue. Each line copy now builds one DP subdivision for all its zooms
-(`build_levels`/`extract` in `geometry/line/simplify.rs`). `ways.rs` still
-dispatches matches separately, so a road and its label, or a waterway and
-its label, rebuild the same tree. Every match of one way passes the same
-pins, `line_start_required`, `closed` and `crosses_seam`, so a way-local
-cache keyed by world shift, built through the finest zoom any match needs,
-would be exact; copy reach, zoom windows and size filters only change which
-shifts and levels are consumed. Claim no speedup without an isolating
-hotpath run: the per-copy landing (ebe9a32) measured denmark locations wall
-7247.2 ms (a28da375, parent 7817154) against 7206.0 ms (2d546353), and
-`emit_line_feature` 3.03 s (e987363b) against 2.98 s (f0fd69eb) summed,
-both within noise, so line DP is not a denmark cost.
-
----
-
 # The polygon engine
 
 ## PERF-025 - Pyramid descent copies whole fragments at every level
