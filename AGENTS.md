@@ -268,7 +268,7 @@ outer, CCW hole).
 - System allocator, by measurement (`crates/cli/src/main.rs`); no allocator
   dependency without a fresh A/B.
 - No `.unwrap()`; strict cast lints, annotate with `#[allow(clippy::cast_*)]`.
-- Shortbread spec fixtures: `tests/fixtures/` (YAML).
+- Shortbread spec fixtures: `crates/lib/tests/fixtures/` (YAML).
 - Test geometry must fit in one tile at the test zoom; a world-spanning
   polygon at z14 iterates 268M tiles and OOMs the machine.
 - A knob is a flag or an env var, never both. Env vars (`capture_env` stores

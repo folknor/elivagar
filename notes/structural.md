@@ -67,16 +67,6 @@ boundary metadata, which on planet gates the way phase by about 29 s.
 the roadmap has not. Correct the three passages or mark them as
 describing membership only.
 
-## AGENTS.md names the Shortbread fixtures at a path that does not exist
-
-Filed by the spar accountant from the POI label scout's report. AGENTS.md
-"Conventions" says "Shortbread spec fixtures: `tests/fixtures/` (YAML)",
-but there is no repository-root `tests/`: the fixtures moved with the
-workspace split and live in `crates/lib/tests/fixtures/` (`shortbread.yml`,
-`shortbread.spec.yml`). The doc comment in `shortbread/types.rs` that names
-`tests/fixtures/shortbread.yml` is crate-relative and correct. Give the
-AGENTS.md line the crate path.
-
 ---
 
 # Follow-ups from relation assembly
