@@ -44,7 +44,7 @@ rustc-hash = "2"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-mlt-core = { version = "0.24.0", optional = true }
+mlt-core = { version = "0.25.0", optional = true }
 libc = "0.2"
 
 [dev-dependencies]
