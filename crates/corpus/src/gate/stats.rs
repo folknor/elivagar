@@ -17,15 +17,15 @@ use crate::output;
 struct ZoomStats {
     tile_count: u64,
     // Only its size is read, so the hasher cannot affect output.
-    unique_offsets: FxHashSet<(u64, u32)>,
-    min_length: Option<u32>,
-    max_length: u32,
+    unique_offsets: FxHashSet<(u64, u64)>,
+    min_length: Option<u64>,
+    max_length: u64,
     total_length: u64,
 }
 
 impl ZoomStats {
     fn record(&mut self, entry: &RawDirEntry) {
-        let tiles = u64::from(entry.run_length);
+        let tiles = entry.run_length;
         self.tile_count = self.tile_count.saturating_add(tiles);
         self.unique_offsets.insert((entry.offset, entry.length));
         if entry.length > 0 {
@@ -36,7 +36,7 @@ impl ZoomStats {
             self.max_length = self.max_length.max(entry.length);
             self.total_length = self
                 .total_length
-                .saturating_add(u64::from(entry.length).saturating_mul(tiles));
+                .saturating_add(entry.length.saturating_mul(tiles));
         }
     }
 }
@@ -79,8 +79,8 @@ pub(crate) fn run(path: &Path) -> Result<(), DevError> {
     output::plain("  Per-zoom tiles:");
 
     let mut total_tiles = 0u64;
-    let mut global_min: Option<u32> = None;
-    let mut global_max = 0u32;
+    let mut global_min: Option<u64> = None;
+    let mut global_max = 0u64;
     let mut global_total_length = 0u64;
     for (zoom, stats) in &zoom_stats {
         total_tiles = total_tiles.saturating_add(stats.tile_count);
@@ -106,8 +106,8 @@ pub(crate) fn run(path: &Path) -> Result<(), DevError> {
     if let Some(average) = global_total_length.checked_div(total_tiles) {
         output::plain(&format!(
             "  Tile sizes: min {} bytes, max {} bytes, avg {} bytes",
-            fmt_int(u64::from(global_min.unwrap_or(0))),
-            fmt_int(u64::from(global_max)),
+            fmt_int(global_min.unwrap_or(0)),
+            fmt_int(global_max),
             fmt_int(average),
         ));
     }

@@ -30,14 +30,14 @@
 
 use super::OceanArtifactKey;
 use super::band::OceanBand;
-use crate::archive::{Archive, BlobRef, MapSource, TileRun, TileRuns};
+use crate::archive::{Archive, BlobRef, MemSource, TileRun, TileRuns};
 use crate::pipeline::{ArtifactRefusal, KeyMismatch, PipelineError};
 use crate::shortbread::Layer;
 use crate::tiling::TileId;
 
 /// The artifact is mapped, not read, so assembly borrows its tile blobs
 /// without copying them.
-type ArchiveView = Archive<MapSource>;
+type ArchiveView = Archive<MemSource<memmap2::Mmap>>;
 
 fn open_view(path: &std::path::Path) -> Result<ArchiveView, crate::DecodeError> {
     // SAFETY: this assumes nothing modifies or truncates the artifact's inode

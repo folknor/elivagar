@@ -90,10 +90,10 @@ fn addressed_runs(archive: &ArchiveView, path: &str) -> Result<(ZoomRuns, u64), 
     for run in runs {
         let run_end = run
             .tile_id
-            .checked_add(u64::from(run.run_length))
+            .checked_add(run.run_length)
             .ok_or_else(|| DevError::Verify("directory run end overflows".into()))?;
         addressed = addressed
-            .checked_add(u64::from(run.run_length))
+            .checked_add(run.run_length)
             .ok_or_else(|| DevError::Verify("addressed tile count overflows".into()))?;
         let blob = run.blob();
         let mut start = run.tile_id;

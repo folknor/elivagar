@@ -78,7 +78,9 @@ fn synthetic_ocean_archive_matches_policy_golden() {
             .read_tile(run.blob())
             .expect("decompress tile payload");
         folded.extend_from_slice(&run.start().raw().to_le_bytes());
-        folded.extend_from_slice(&run.run_length().get().to_le_bytes());
+        // Folded as four bytes, the width the golden was recorded at.
+        let run_length = u32::try_from(run.run_length().get()).expect("run fits u32");
+        folded.extend_from_slice(&run_length.to_le_bytes());
         folded.extend_from_slice(
             &u64::try_from(tile.len())
                 .expect("len fits u64")

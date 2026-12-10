@@ -346,8 +346,8 @@ pub fn verify_opts_unique(
     let mut tile_error_count = 0_u64;
     let mut layers_observed: BTreeSet<String> = BTreeSet::new();
     let mut stats: Option<GeometryStats> = geometry_stats.then(GeometryStats::default);
-    let mut seen_payloads: FxHashSet<(u64, u32, ValidationClass)> = FxHashSet::default();
-    let mut unique_blobs: FxHashSet<(u64, u32)> = FxHashSet::default();
+    let mut seen_payloads: FxHashSet<(u64, u64, ValidationClass)> = FxHashSet::default();
+    let mut unique_blobs: FxHashSet<(u64, u64)> = FxHashSet::default();
     let mut addressed_per_zoom = [0_u64; ARCHIVE_ZOOM_COUNT];
 
     for run in runs.as_slice() {

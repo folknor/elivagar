@@ -77,7 +77,7 @@ fn archive_runs(archive: &ArchiveView) -> io::Result<Vec<TileRun>> {
         .map(|entry| {
             let end = entry
                 .tile_id
-                .checked_add(u64::from(entry.run_length))
+                .checked_add(entry.run_length)
                 .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "tile run overflows"))?;
             Ok(TileRun {
                 start: entry.tile_id,

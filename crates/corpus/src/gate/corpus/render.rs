@@ -329,7 +329,7 @@ pub fn dump_ring_grouping(archive: &ArchiveView, out: &mut dyn Write) -> io::Res
     for run in archive.read_all_runs()? {
         let raw = archive.read_tile(run.blob())?;
         let summaries = ring_grouping_for_blob(&raw)?;
-        for tile_id in run.tile_id..run.tile_id + u64::from(run.run_length) {
+        for tile_id in run.tile_id..run.tile_id + run.run_length {
             let (z, x, y) = tile_id_to_zxy(tile_id);
             for (name, feature, group) in &summaries {
                 writeln!(out, "{z}/{x}/{y} {name} {feature} {group}")?;

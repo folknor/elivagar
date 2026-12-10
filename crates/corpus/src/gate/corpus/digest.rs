@@ -78,6 +78,9 @@ pub struct Digest {
 }
 
 /// A maximal same-zoom span of tile ids that share one semantic hash.
+/// `run_length` stays `u32` although the archive reader is full-width: the
+/// corpus gates this project's own z0-z14 output, where a whole zoom fits,
+/// and a wider span is refused by checked conversion where spans are built.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeafRun {
     pub tile_id: u64,

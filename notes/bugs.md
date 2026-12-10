@@ -58,20 +58,6 @@ housenumber as an integer where upstream now quotes a string, which
 `check_spec_attrs` special-cases. Re-vendoring from a named upstream
 commit, recording it, would let the harness carry these instead.
 
-## BUG-086 - Whether to move to Shortbread 1.1 is undecided
-
-Shortbread 1.1 (released 2026-08-17) adds `amenity=fuel` and
-`leisure=park` to `pois`, moves `playground` and `dog_park` to `leisure`,
-changes `streets` access attributes and `name_<lang>` handling, and
-narrows disputed boundaries. planetiler-shortbread produces 1.0 by default
-and 1.1 behind a flag; shortbread-tilemaker main is 1.1. The comparison
-bench pins a 1.1-line shortbread-tilemaker (`crates/tools/src/tilemaker.rs`)
-against this 1.0 profile, so POI and street counts there are not
-like for like. Opt-in extensions (peaks with `ele` as a separate layer,
-3D building heights, charging stations), which planetiler-shortbread
-carries as named experiments, would be designed together with any version
-switch, including how they route addresses.
-
 ---
 
 # Tooling

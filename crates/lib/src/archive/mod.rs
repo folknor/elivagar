@@ -19,7 +19,7 @@ pub use header::{
     Clustering, Compression, E7Bbox, E7Center, HEADER_LEN, Header, LonLatBbox, MapCenter, Section,
     TileDecoder, TileType,
 };
-pub use reader::{Archive, FileSource, MapSource, Source};
+pub use reader::{Archive, FileSource, MemSource, Source};
 pub use writer::{
     DEFAULT_DEDUP_CAP, DedupStats, PmtilesConfig, PmtilesWriter, TileDataCompression,
     TileDataFormat, Tileset, VectorLayer,

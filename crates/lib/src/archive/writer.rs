@@ -462,7 +462,9 @@ impl LeafSet {
                     for pointer in pair {
                         let raw =
                             super::gzip_decompress(self.leaf(pointer)).map_err(io::Error::other)?;
-                        entries.extend(decode_directory(&raw).map_err(io::Error::other)?);
+                        for decoded in decode_directory(&raw).map_err(io::Error::other)? {
+                            entries.push(WireEntry::try_from(decoded)?);
+                        }
                     }
                     Ok((
                         pair[0].tile_id,

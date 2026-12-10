@@ -112,6 +112,16 @@
 
 ### Breaking
 
+- `archive::Archive::new` builds an archive over any `Source`, and
+  `FileSource::new(File)` and `MemSource::new` build the shipped sources
+  over a file or bytes the caller already holds (a memory map, say), so a
+  server can keep every read of one archive on one inode. `MapSource` is
+  gone: `MemSource<Mmap>` replaces it and keeps `memmap2` out of the API.
+  `FileSource` reads by position, with no lock serialising reads.
+- `BlobRef::length` is a `u64` and `TileRun::run_length` a `NonZeroU64`:
+  the reader keeps directory lengths at the spec's full varint width
+  instead of refusing anything past `u32`.
+
 - The binary is the `elivagar-cli` crate (still installs `elivagar`);
   the `elivagar` crate is the library alone.
 - `--assemble-budget` and the `assemble_budget` tilegen key are removed.
@@ -130,6 +140,14 @@
   when the `SortReader` was opened.
 
 ### Other
+
+- `archive::Archive::locate` answers one tile id from the cached root and
+  the leaves on its path, validating each directory it visits and that the
+  returned payload lies inside the source; the run's blob is relative to
+  the tile data section, ready for the caller's own read.
+- The reader decodes every gzip member of a directory or the metadata and
+  refuses bytes left after a directory's last column. Tile payloads still
+  decode their first member only.
 
 - pbfhogg 0.7.0. A node or inline way location whose exact coordinate
   does not fit 32-bit E7 is now refused as input rather than wrapped,

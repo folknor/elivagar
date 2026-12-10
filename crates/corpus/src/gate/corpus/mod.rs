@@ -202,7 +202,7 @@ pub fn compute(
             length: r.length,
         }];
         let mut at = r.tile_id;
-        let end = at + u64::from(r.run_length);
+        let end = at + r.run_length;
         while at < end {
             let n = end.min(next_zoom_boundary(at));
             let length =

@@ -160,8 +160,8 @@ impl<'a> Cursor<'a> {
 pub struct RawDirEntry {
     pub tile_id: u64,
     pub offset: u64,
-    pub length: u32,
-    pub run_length: u32,
+    pub length: u64,
+    pub run_length: u64,
 }
 
 impl RawDirEntry {
@@ -179,11 +179,11 @@ impl RawDirEntry {
 pub fn find_entry(runs: &[RawDirEntry], tile_id: u64) -> Option<RawDirEntry> {
     let index = runs.partition_point(|run| run.tile_id <= tile_id);
     let run = *runs.get(index.checked_sub(1)?)?;
-    (tile_id - run.tile_id < u64::from(run.run_length)).then_some(run)
+    (tile_id - run.tile_id < run.run_length).then_some(run)
 }
 
 /// Panic-contained facade over elivagar's archive reader. It reads by
-/// position into owned buffers, so a file truncated under it is an I/O error
+/// position (`pread`) into owned buffers, so a file truncated under it is an I/O error
 /// rather than a SIGBUS.
 pub struct ArchiveView(Archive);
 

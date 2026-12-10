@@ -744,7 +744,9 @@ its report.
 
 What elivagar exposes instead is a library surface: the pmtiles reader
 (`archive::Archive`, including run-level raw payload access over validated
-directory runs, and the losslessly decoded `archive::Header`), the
+directory runs, single-tile `locate`, construction over a caller-held file
+or memory map through `archive::Source`, and the losslessly decoded
+`archive::Header`), the
 `tile_detail` wire-order MVT
 decoder with selectable unknown-field strictness (strict is the gate's mode -
 foreign wire fields error; tolerant skips them, for cross-producer

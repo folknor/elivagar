@@ -210,13 +210,14 @@ fn try_rewrite_metadata_json_in_place(path: &Path, json: &str) -> io::Result<()>
         ));
     }
 
+    // The section shrinks to the replacement: the reader decodes every gzip
+    // member of an internal section, so padding after it would be refused.
+    let mut header = *reader.header();
+    header.metadata.length = replacement.len() as u64;
     let mut file = OpenOptions::new().read(true).write(true).open(path)?;
+    file.write_all(&header.encode())?;
     file.seek(SeekFrom::Start(metadata_offset))?;
     file.write_all(&replacement)?;
-    let pad = metadata_length as usize - replacement.len();
-    if pad > 0 {
-        file.write_all(&vec![0u8; pad])?;
-    }
     Ok(())
 }
 

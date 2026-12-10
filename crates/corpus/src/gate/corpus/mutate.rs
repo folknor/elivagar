@@ -70,9 +70,7 @@ pub fn mutate(
     writer.set_metadata_verbatim(archive.metadata()?);
     for run in archive.read_all_runs()? {
         let is_target = op != MutationOp::Regzip
-            && target_id.is_some_and(|id| {
-                id >= run.tile_id && id < run.tile_id + u64::from(run.run_length)
-            });
+            && target_id.is_some_and(|id| id >= run.tile_id && id < run.tile_id + run.run_length);
         if is_target {
             found = true;
             let Some(id) = target_id else {
@@ -102,20 +100,16 @@ pub fn mutate(
                 &archive,
                 run,
                 after,
-                run.tile_id + u64::from(run.run_length) - after,
+                run.tile_id + run.run_length - after,
             )?;
         } else if op == MutationOp::Regzip {
             let raw = archive.raw_blob(run.blob())?;
             let recompressed = regzip(&raw)?;
-            writer.add_run(archive_tile_id(run.tile_id)?, run.run_length, &recompressed)?;
+            let run_length = u32::try_from(run.run_length)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "run too long"))?;
+            writer.add_run(archive_tile_id(run.tile_id)?, run_length, &recompressed)?;
         } else {
-            copy_run(
-                &mut writer,
-                &archive,
-                run,
-                run.tile_id,
-                u64::from(run.run_length),
-            )?;
+            copy_run(&mut writer, &archive, run, run.tile_id, run.run_length)?;
         }
     }
     if !found {

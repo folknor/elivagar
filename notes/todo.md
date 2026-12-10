@@ -12,6 +12,22 @@ validator, since the MVT command grammar checks do not apply. Surfaced by the
 2026-10-28 design hunt; set aside at triage on 2026-11-04 as a new capability
 rather than a fix.
 
+## Shortbread 1.1 and opt-in extensions
+
+The profile is exact Shortbread 1.0. Shortbread 1.1 (released 2026-08-17)
+adds `amenity=fuel` and `leisure=park` to `pois`, moves `playground` and
+`dog_park` to `leisure`, changes `streets` access attributes and
+`name_<lang>` handling, and narrows disputed boundaries.
+planetiler-shortbread produces 1.0 by default and 1.1 behind a flag;
+shortbread-tilemaker main is 1.1. Opt-in extensions (peaks with `ele` as a
+separate layer, 3D building heights, charging stations), which
+planetiler-shortbread carries as named experiments, would be designed
+together with any version switch, including how they route addresses.
+
+Meanwhile the comparison bench pins a 1.1-line shortbread-tilemaker
+(`crates/tools/src/tilemaker.rs`) against this 1.0 profile, so POI and
+street counts there are not like for like.
+
 # Leftovers from moving the elivagar tooling out of brokkr
 
 Small items left after the in-tree crates took over from brokkr's elivagar

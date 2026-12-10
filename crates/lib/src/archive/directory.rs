@@ -2,14 +2,17 @@
 //! reader hands out.
 //!
 //! On the wire a directory entry with run length zero is a pointer to a leaf
-//! directory. The codec, reader traversal and writer spill use the internal
-//! `WireEntry` representation for that sentinel. Archive consumers see
+//! directory. The decoder yields full-width `DirEntry`s, every field a `u64`
+//! as the spec's unbounded varints are, so the reader accepts any run or
+//! payload length a conforming archive carries. The writer encodes from its
+//! own narrower `WireEntry`, 24 bytes, since it holds entries in bulk and
+//! never emits a run or payload past `u32`. Archive consumers see
 //! [`TileRun`]s whose run lengths are nonzero by type, and [`TileRuns`] for
 //! run lookup.
 
 use crate::{DecodeError, DecodeErrorKind};
 use std::io;
-use std::num::NonZeroU32;
+use std::num::NonZeroU64;
 
 use protohoggr::{Cursor, encode_varint};
 
@@ -22,21 +25,21 @@ use crate::tiling::{ARCHIVE_ID_END, TileId};
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub struct BlobRef {
     pub offset: u64,
-    pub length: u32,
+    pub length: u64,
 }
 
 /// One run of consecutive tile ids sharing one payload.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TileRun {
     start: TileId,
-    run_length: NonZeroU32,
+    run_length: NonZeroU64,
     blob: BlobRef,
 }
 
 impl TileRun {
     /// A run whose ids all lie below the first z32 id, or `None`.
-    pub fn new(start: TileId, run_length: NonZeroU32, blob: BlobRef) -> Option<Self> {
-        let end = start.raw().checked_add(u64::from(run_length.get()))?;
+    pub fn new(start: TileId, run_length: NonZeroU64, blob: BlobRef) -> Option<Self> {
+        let end = start.raw().checked_add(run_length.get())?;
         (end <= ARCHIVE_ID_END).then_some(Self {
             start,
             run_length,
@@ -51,10 +54,10 @@ impl TileRun {
     /// Exclusive end id. A raw `u64`: the end of the last run may be the
     /// first id past z31, which is not an address.
     pub fn end(&self) -> u64 {
-        self.start.raw() + u64::from(self.run_length.get())
+        self.start.raw() + self.run_length.get()
     }
 
-    pub fn run_length(&self) -> NonZeroU32 {
+    pub fn run_length(&self) -> NonZeroU64 {
         self.run_length
     }
 
@@ -130,7 +133,8 @@ impl TileRuns {
     }
 }
 
-/// One directory entry as encoded: run length zero is a leaf pointer.
+/// One directory entry as the writer holds and encodes it: run length zero
+/// is a leaf pointer. Narrow by design (see the module doc).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct WireEntry {
     pub(crate) tile_id: u64,
@@ -139,14 +143,47 @@ pub(crate) struct WireEntry {
     pub(crate) run_length: u32,
 }
 
-impl From<TileRun> for WireEntry {
-    fn from(run: TileRun) -> Self {
+/// One directory entry as decoded, at the spec's full width: run length
+/// zero is a leaf pointer.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct DirEntry {
+    pub(crate) tile_id: u64,
+    pub(crate) offset: u64,
+    pub(crate) length: u64,
+    pub(crate) run_length: u64,
+}
+
+impl From<WireEntry> for DirEntry {
+    fn from(entry: WireEntry) -> Self {
         Self {
-            tile_id: run.start.raw(),
-            offset: run.blob.offset,
-            length: run.blob.length,
-            run_length: run.run_length.get(),
+            tile_id: entry.tile_id,
+            offset: entry.offset,
+            length: u64::from(entry.length),
+            run_length: u64::from(entry.run_length),
         }
+    }
+}
+
+impl TryFrom<DirEntry> for WireEntry {
+    type Error = io::Error;
+
+    /// The writer's re-read of a directory it encoded itself; a field past
+    /// `u32` there is a broken writer invariant, not an input property.
+    fn try_from(entry: DirEntry) -> io::Result<Self> {
+        let narrow = |value: u64, name: &str| {
+            u32::try_from(value).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("writer directory {name} exceeds u32"),
+                )
+            })
+        };
+        Ok(Self {
+            tile_id: entry.tile_id,
+            offset: entry.offset,
+            length: narrow(entry.length, "length")?,
+            run_length: narrow(entry.run_length, "run length")?,
+        })
     }
 }
 
@@ -211,8 +248,9 @@ pub(crate) fn encode_directory(entries: &[WireEntry]) -> io::Result<Vec<u8>> {
 /// least one entry: the writer emits one for an archive with no tiles, and
 /// refusing it would make those archives unreadable. Zero-length payloads are
 /// accepted for the same reason; zero-length leaf pointers are refused by the
-/// reader's traversal, where the entry's role is known.
-pub(crate) fn decode_directory(data: &[u8]) -> Result<Vec<WireEntry>, DecodeError> {
+/// reader's traversal, where the entry's role is known. Bytes left after the
+/// offset column are refused: the data must be exactly one directory.
+pub(crate) fn decode_directory(data: &[u8]) -> Result<Vec<DirEntry>, DecodeError> {
     let invalid =
         |message: String| DecodeError::new(DecodeErrorKind::Malformed, "directory", message);
     let mut c = Cursor::new(data);
@@ -253,20 +291,20 @@ pub(crate) fn decode_directory(data: &[u8]) -> Result<Vec<WireEntry>, DecodeErro
         tile_ids.push(prev);
     }
 
-    let mut read_u32_column = |name: &str| -> Result<Vec<u32>, DecodeError> {
+    let mut read_column = |name: &str| -> Result<Vec<u64>, DecodeError> {
         let mut column = Vec::with_capacity(count);
         for _ in 0..count {
-            let value = c
-                .read_varint()
-                .map_err(|e| DecodeError::caused(format!("directory {name}"), e))?;
-            column.push(u32::try_from(value).map_err(|_| invalid(format!("{name} exceeds u32")))?);
+            column.push(
+                c.read_varint()
+                    .map_err(|e| DecodeError::caused(format!("directory {name}"), e))?,
+            );
         }
         Ok(column)
     };
-    let run_lengths = read_u32_column("run_length")?;
-    let lengths = read_u32_column("length")?;
+    let run_lengths = read_column("run_length")?;
+    let lengths = read_column("length")?;
 
-    let mut entries: Vec<WireEntry> = Vec::with_capacity(count);
+    let mut entries: Vec<DirEntry> = Vec::with_capacity(count);
     for i in 0..count {
         let v = c
             .read_varint()
@@ -279,17 +317,23 @@ pub(crate) fn decode_directory(data: &[u8]) -> Result<Vec<WireEntry>, DecodeErro
             };
             prev_entry
                 .offset
-                .checked_add(u64::from(prev_entry.length))
+                .checked_add(prev_entry.length)
                 .ok_or_else(|| invalid("offset: contiguous addition overflow".to_string()))?
         } else {
             v - 1
         };
-        entries.push(WireEntry {
+        entries.push(DirEntry {
             tile_id: tile_ids[i],
             offset,
             length: lengths[i],
             run_length: run_lengths[i],
         });
+    }
+    if c.remaining() != 0 {
+        return Err(invalid(format!(
+            "{} bytes follow the directory's last column",
+            c.remaining()
+        )));
     }
 
     Ok(entries)
@@ -337,10 +381,8 @@ mod tests {
             &bytes[..]
         );
         assert_eq!(
-            decode_directory(&bytes)
-                .expect("decode directory")
-                .as_slice(),
-            &entries[..]
+            decode_directory(&bytes).expect("decode directory"),
+            entries.map(DirEntry::from)
         );
     }
 
@@ -385,6 +427,7 @@ mod tests {
 
             let encoded = encode_directory(&entries).expect("encode generated directory");
             let decoded = decode_directory(&encoded).expect("decode generated directory");
+            let entries: Vec<DirEntry> = entries.into_iter().map(DirEntry::from).collect();
             assert_eq!(
                 decoded, entries,
                 "directory roundtrip failed in case {case}"
@@ -419,6 +462,24 @@ mod tests {
         encode_varint(&mut raw, 5);
         let err = decode_directory(&raw).expect_err("should fail on truncated directory");
         assert_eq!(err.kind(), DecodeErrorKind::Malformed);
+    }
+
+    #[test]
+    fn decode_directory_rejects_trailing_bytes() {
+        let mut raw = encode_directory_raw(&[5], &[1], &[10], &[1]);
+        assert!(decode_directory(&raw).is_ok());
+        raw.push(0);
+        let err = decode_directory(&raw).expect_err("trailing byte must fail");
+        assert!(err.to_string().contains("follow"));
+    }
+
+    #[test]
+    fn decode_directory_keeps_lengths_past_u32() {
+        let wide = u64::from(u32::MAX) + 7;
+        let raw = encode_directory_raw(&[5], &[wide], &[wide], &[1]);
+        let entries = decode_directory(&raw).expect("wide lengths are spec-valid");
+        assert_eq!((entries[0].run_length, entries[0].length), (wide, wide));
+        assert!(WireEntry::try_from(entries[0]).is_err());
     }
 
     #[test]
@@ -458,10 +519,10 @@ mod tests {
         assert!(err.to_string().contains("beyond"));
     }
 
-    fn run(start: u64, len: u32, offset: u64) -> TileRun {
+    fn run(start: u64, len: u64, offset: u64) -> TileRun {
         TileRun::new(
             TileId::new(start).expect("test value"),
-            NonZeroU32::new(len).expect("test value"),
+            NonZeroU64::new(len).expect("test value"),
             BlobRef { offset, length: 7 },
         )
         .expect("test value")
@@ -476,8 +537,8 @@ mod tests {
             offset: 0,
             length: 1,
         };
-        assert!(TileRun::new(last, NonZeroU32::new(1).expect("test value"), blob).is_some());
-        assert!(TileRun::new(last, NonZeroU32::new(2).expect("test value"), blob).is_none());
+        assert!(TileRun::new(last, NonZeroU64::new(1).expect("test value"), blob).is_some());
+        assert!(TileRun::new(last, NonZeroU64::new(2).expect("test value"), blob).is_none());
     }
 
     #[test]
