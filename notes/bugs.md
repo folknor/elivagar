@@ -20,24 +20,57 @@ that added this file. Performance findings are in `notes/performance.md`.
 
 ---
 
-# Ingest
+# Profile
 
-## BUG-070 - The POI value lists are neither Shortbread 1.0's nor recorded as a chosen extension
+The POI, building and land layers were brought to Shortbread 1.0 in one
+landing. These are the departures that work found in other layers and left
+for their own decision. Both reference generators (`research/planetiler`
+with `planetiler-shortbread`, `research/shortbread-tilemaker` at v1.0.2)
+were read for each.
 
-`shortbread/pois.rs` matches values Shortbread 1.0 does not list (amenity
-parking, bicycle_parking, bus_station, charging_station, fuel, ice_cream,
-kindergarten, swimming_pool, taxi; leisure dog_park, playground,
-miniature_golf; man_made mast, water_tower; shop car_parts, car_repair,
-confectionery, pet; tourism attraction, gallery, museum; four extra
-emergency values; natural peak, volcano and mountain passes) and misses 23
-it does (`fixture_tests.rs` `missing_poi`; amenity dog_park and playground
-are spec values under `amenity`, which the profile reads under `leisure`).
-Only charging_station is on record as a deliberate extension (eab1cb4).
-Because `would_match_poi` also excludes an element from `addresses`, each
-extension moves addresses into `pois` too. Needs an owner decision: a
-spec-exact baseline with named opt-in extensions, or the current list
-declared as the profile. The spec harness pins parking as the one example
-that exercises it.
+## BUG-083 - water_polygons emits riverbank and water where Shortbread 1.0 says river
+
+`shortbread/water.rs` emits `kind=riverbank` for `waterway=riverbank` and
+`kind=water` for `natural=water` with `water=river`. Published 1.0 gives
+`kind=river` for both, and both references emit `river`
+(planetiler-shortbread `WaterPolygons.java`, shortbread-tilemaker
+CHANGELOG 1.0.1). A test in `shortbread_tests.rs` pins `riverbank`. Fixing
+it changes output and rotates the corpus.
+
+## BUG-084 - sites omits amenity=school, and disputed boundaries ignore admin_level
+
+Both references put `amenity=school` in `sites`; the vendored
+`shortbread.yml` and `land.rs` `SITES` do not, so the vendored sample may
+be older than the published schema. Separately, `boundaries.rs` marks a
+member way disputed for any `boundary=disputed` relation, where
+planetiler-shortbread requires admin_level unset or 2 to 4 (the fixture
+itself carries a TODO for that condition). Both need the published 1.0 text
+checked before deciding.
+
+## BUG-085 - The vendored Shortbread fixture is older than upstream and lacks buildings dummy
+
+`crates/lib/tests/fixtures/shortbread.yml` and `shortbread.spec.yml` came
+from a Planetiler checkout via nidhogg and record no version or source
+commit. They define no `buildings` attribute, while published 1.0 and both
+references emit `dummy=1` (the producer now does, tested by hand in
+`shortbread_tests.rs`, not from the fixture). The spec examples quote the
+housenumber as an integer where upstream now quotes a string, which
+`check_spec_attrs` special-cases. Re-vendoring from a named upstream
+commit, recording it, would let the harness carry these instead.
+
+## BUG-086 - Whether to move to Shortbread 1.1 is undecided
+
+Shortbread 1.1 (released 2026-08-17) adds `amenity=fuel` and
+`leisure=park` to `pois`, moves `playground` and `dog_park` to `leisure`,
+changes `streets` access attributes and `name_<lang>` handling, and
+narrows disputed boundaries. planetiler-shortbread produces 1.0 by default
+and 1.1 behind a flag; shortbread-tilemaker main is 1.1. The comparison
+bench pins a 1.1-line shortbread-tilemaker (`crates/tools/src/tilemaker.rs`)
+against this 1.0 profile, so POI and street counts there are not
+like for like. Opt-in extensions (peaks with `ele` as a separate layer,
+3D building heights, charging stations), which planetiler-shortbread
+carries as named experiments, would be designed together with any version
+switch, including how they route addresses.
 
 ---
 

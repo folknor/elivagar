@@ -666,9 +666,15 @@ does not decode (referenced or not) and a tag index outside the layer's
 tables each fail the tile. `verify` is a check on elivagar's own output, so
 a foreign archive carrying extension fields fails it by design.
 Observed attribute keys must be allowed for their Shortbread layer, and
-values must match the schema, including integer versus floating-point types.
+values must match the schema's type, including integer versus
+floating-point; the check is of keys and types, not of values, so a
+`buildings` feature missing its constant `dummy=1` is not caught here.
 Each metadata `vector_layers` entry must carry the complete canonical
-`fields` map. TileJSON advertises both numeric types as `Number`.
+`fields` map. TileJSON advertises both numeric types as `Number`. The
+canonical maps follow the Shortbread 1.0 profile the producer emits, so an
+archive written before `pois` lost `natural` and `ele` and `buildings`
+traded `height`, `min_height` and `building:levels` for `dummy` fails
+against a newer `verify`.
 Within-layer order is checked where the profile defines one from output
 attributes: `land` paint ranks never decrease, and
 `water_polygons_labels` and `boundary_labels` (`way_area`) and

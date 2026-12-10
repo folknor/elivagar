@@ -513,7 +513,7 @@ define_layers! {
         tile_order = 11, min_zoom = 7, fanout_cap = true,
         keep_subpixel_lines = false,
         polygon_min_area = Standard,
-        accepts = [OpenWay, ClosedWay, MultiPolygon], polygon_point = None,
+        accepts = [ClosedWay, MultiPolygon], polygon_point = None,
         fields = [Kind],
         matcher = Matcher::Element(|tags, geom, _, _, out| land::match_land(tags, geom, out)),
         paint_order = PaintOrder::Attributes(land::recover_paint_rank),
@@ -532,7 +532,7 @@ define_layers! {
         keep_subpixel_lines = false,
         polygon_min_area = Standard,
         accepts = [ClosedWay, MultiPolygon], polygon_point = None,
-        fields = [Height, MinHeight, BuildingLevels],
+        fields = [Dummy],
         matcher = Matcher::Tags(land::match_buildings),
         paint_order = PaintOrder::Unordered,
         descending_by = None;
@@ -639,7 +639,7 @@ define_layers! {
         keep_subpixel_lines = false,
         polygon_min_area = Standard,
         accepts = [Node, ClosedWay, MultiPolygon], polygon_point = Some(PolygonPointStrategy::PointOnSurface),
-        fields = [Name, NameEn, NameDe, Housename, Housenumber, Amenity, Highway, Office, Leisure, ManMade, Tourism, Cuisine, Vending, Religion, Denomination, Sport, TowerType, Information, Shop, Emergency, Historic, Natural, Ele, Atm, RecyclingGlassBottles, RecyclingPaper, RecyclingClothes, RecyclingScrapMetal],
+        fields = [Name, NameEn, NameDe, Housename, Housenumber, Amenity, Highway, Office, Leisure, ManMade, Tourism, Cuisine, Vending, Religion, Denomination, Sport, TowerType, Information, Shop, Emergency, Historic, Atm, RecyclingGlassBottles, RecyclingPaper, RecyclingClothes, RecyclingScrapMetal],
         matcher = Matcher::Element(|tags, geom, _, _, out| pois::match_pois(tags, geom, out)),
         paint_order = PaintOrder::Unordered,
         descending_by = None;

@@ -61,7 +61,6 @@ fn input_geometry_dispatch_uses_the_layer_acceptance_declarations() {
                 Layer::DamLines,
                 Layer::PierLines,
                 Layer::Boundaries,
-                Layer::Land,
                 Layer::Streets,
                 Layer::StreetLabels,
                 Layer::Aerialways,
@@ -194,7 +193,39 @@ fn test_building_yes_matches_buildings_z14() {
         .find(|m| m.layer == Layer::Buildings)
         .expect("should match Buildings");
     assert_eq!(bldg.min_zoom, 14);
-    assert!(bldg.attrs.is_empty());
+    assert_eq!(bldg.attrs.len(), 1);
+    assert_eq!(bldg.attrs[0].0, "dummy");
+    assert_eq!(bldg.attrs[0].1, AttrValue::Int(1));
+}
+
+/// Shortbread 1.0 gives buildings only `dummy=1`; heights and levels are
+/// not emitted, for ways and multipolygons alike.
+#[test]
+fn test_building_carries_only_dummy() {
+    let tags = Tags::new(&[
+        ("building", "yes"),
+        ("height", "24.5"),
+        ("min_height", "10 ft"),
+        ("building:levels", "7"),
+    ]);
+    for geom in [OsmGeomType::ClosedWay, OsmGeomType::MultiPolygon] {
+        let matches = match_element(&tags, geom);
+        let bldg = matches
+            .iter()
+            .find(|m| m.layer == Layer::Buildings)
+            .expect("should match Buildings");
+        let keys: Vec<_> = bldg.attrs.iter().map(|(k, _, _)| *k).collect();
+        assert_eq!(keys, ["dummy"], "{geom:?}");
+        assert_eq!(bldg.attrs[0].1, AttrValue::Int(1), "{geom:?}");
+        assert_eq!(bldg.geom_expect, GeomExpect::Polygon);
+    }
+    let tileset = crate::pipeline::shortbread_tileset(&[Layer::Buildings]);
+    let fields: Vec<_> = tileset.vector_layers[0]
+        .fields
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    assert_eq!(fields, [("dummy", "Number")]);
 }
 
 #[test]
@@ -206,161 +237,10 @@ fn test_building_no_does_not_match() {
 }
 
 #[test]
-fn test_building_emits_height_level_attrs() {
-    let tags = Tags::new(&[
-        ("building", "yes"),
-        ("height", "24.5"),
-        ("min_height", "10 ft"),
-        ("building:levels", "7.5"),
-    ]);
-    let matches = match_element(&tags, OsmGeomType::ClosedWay);
-    let bldg = matches
-        .iter()
-        .find(|m| m.layer == Layer::Buildings)
-        .expect("should match Buildings");
-    assert_eq!(bldg.attrs.len(), 3);
-
-    let height = bldg
-        .attrs
-        .iter()
-        .find(|(k, _, _)| *k == "height")
-        .expect("should have height");
-    assert_eq!(height.1, AttrValue::Float(24.5));
-
-    let min_height = bldg
-        .attrs
-        .iter()
-        .find(|(k, _, _)| *k == "min_height")
-        .expect("should have min_height");
-    if let AttrValue::Float(v) = min_height.1 {
-        assert!(
-            (v - 3.048).abs() < 1e-9,
-            "expected 10 ft => 3.048 m, got {v}"
-        );
-    } else {
-        panic!("min_height should be float");
-    }
-
-    let levels = bldg
-        .attrs
-        .iter()
-        .find(|(k, _, _)| *k == "building:levels")
-        .expect("should have building:levels");
-    assert_eq!(levels.1, AttrValue::Float(7.5));
-}
-
-#[test]
-fn test_building_ignores_unparseable_height_level_attrs() {
-    let tags = Tags::new(&[
-        ("building", "yes"),
-        ("height", "unknown"),
-        ("min_height", "NaN"),
-        ("building:levels", "N/A"),
-    ]);
-    let matches = match_element(&tags, OsmGeomType::ClosedWay);
-    let bldg = matches
-        .iter()
-        .find(|m| m.layer == Layer::Buildings)
-        .expect("should match Buildings");
-    assert!(
-        bldg.attrs.is_empty(),
-        "invalid numeric tags should be ignored"
-    );
-}
-
-#[test]
-fn test_building_parses_real_world_measurement_variants() {
-    let tags = Tags::new(&[
-        ("building", "yes"),
-        ("height", "24,5 m"),
-        ("min_height", "24 meters"),
-        ("building:levels", "3,5"),
-    ]);
-    let matches = match_element(&tags, OsmGeomType::ClosedWay);
-    let bldg = matches
-        .iter()
-        .find(|m| m.layer == Layer::Buildings)
-        .expect("should match Buildings");
-
-    let height = bldg
-        .attrs
-        .iter()
-        .find(|(k, _, _)| *k == "height")
-        .expect("should have height");
-    assert_eq!(height.1, AttrValue::Float(24.5));
-
-    let min_height = bldg
-        .attrs
-        .iter()
-        .find(|(k, _, _)| *k == "min_height")
-        .expect("should have min_height");
-    assert_eq!(min_height.1, AttrValue::Float(24.0));
-
-    let levels = bldg
-        .attrs
-        .iter()
-        .find(|(k, _, _)| *k == "building:levels")
-        .expect("should have building:levels");
-    assert_eq!(levels.1, AttrValue::Float(3.5));
-}
-
-#[test]
-fn test_shared_osm_value_parser_policies() {
-    use crate::shortbread::osm_value::{parse_count, parse_int, parse_length_m};
-
-    assert_eq!(parse_length_m("12 m"), Some(12.0));
-    assert_eq!(parse_length_m("24,5 m"), Some(24.5));
-    assert_eq!(parse_length_m("1,234 m"), Some(1234.0));
-    let feet_inches = parse_length_m("5'6\"").expect("feet and inches should parse");
-    assert!((feet_inches - 1.6764).abs() < 1e-12);
-
-    assert_eq!(parse_count("3,5; 4"), Some(3.5));
-    assert_eq!(parse_count("-1"), None);
+fn test_osm_integer_parser_policy() {
+    use crate::shortbread::osm_value::parse_int;
     assert_eq!(parse_int("1,5"), Some(15));
     assert_eq!(parse_int("1.5"), None);
-}
-
-#[test]
-fn test_building_levels_policy_edges() {
-    let zero = Tags::new(&[("building", "yes"), ("building:levels", "0")]);
-    let zero_matches = match_element(&zero, OsmGeomType::ClosedWay);
-    let zero_bldg = zero_matches
-        .iter()
-        .find(|m| m.layer == Layer::Buildings)
-        .expect("should match Buildings");
-    let levels = zero_bldg
-        .attrs
-        .iter()
-        .find(|(k, _, _)| *k == "building:levels")
-        .expect("zero levels should be retained");
-    assert_eq!(levels.1, AttrValue::Float(0.0));
-
-    let negative = Tags::new(&[("building", "yes"), ("building:levels", "-1")]);
-    let negative_matches = match_element(&negative, OsmGeomType::ClosedWay);
-    let negative_bldg = negative_matches
-        .iter()
-        .find(|m| m.layer == Layer::Buildings)
-        .expect("should match Buildings");
-    assert!(
-        negative_bldg
-            .attrs
-            .iter()
-            .all(|(k, _, _)| *k != "building:levels"),
-        "negative levels should be rejected",
-    );
-
-    let fractional = Tags::new(&[("building", "yes"), ("building:levels", "7.5")]);
-    let fractional_matches = match_element(&fractional, OsmGeomType::ClosedWay);
-    let fractional_bldg = fractional_matches
-        .iter()
-        .find(|m| m.layer == Layer::Buildings)
-        .expect("should match Buildings");
-    let levels = fractional_bldg
-        .attrs
-        .iter()
-        .find(|(k, _, _)| *k == "building:levels")
-        .expect("fractional levels should be retained");
-    assert_eq!(levels.1, AttrValue::Float(7.5));
 }
 
 #[test]
@@ -590,67 +470,33 @@ fn test_pois_restaurant_cuisine() {
     assert_eq!(cuisine.1, AttrValue::Str(Cow::Borrowed("italian")));
 }
 
+/// A value beyond Shortbread 1.0 is neither a POI nor an address
+/// suppressor, on any geometry.
 #[test]
-fn test_pois_ev_charging_station() {
-    let tags = Tags::new(&[
-        ("amenity", "charging_station"),
-        ("name", "FastCharge"),
-        ("addr:housenumber", "12"),
-    ]);
-    let matches = match_element(&tags, OsmGeomType::Node);
-    let poi = matches
-        .iter()
-        .find(|m| m.layer == Layer::Pois)
-        .expect("should match Pois");
-    let amenity = poi
-        .attrs
-        .iter()
-        .find(|(k, _, _)| *k == "amenity")
-        .expect("should have amenity");
-    assert_eq!(amenity.1, AttrValue::Str(Cow::Borrowed("charging_station")));
-    assert!(
-        matches.iter().all(|m| m.layer != Layer::Addresses),
-        "recognized POI amenity should suppress address output",
-    );
-}
-
-#[test]
-fn test_pois_ev_charging_station_closed_way_and_multipolygon() {
+fn test_pois_charging_station_is_an_address_not_a_poi() {
     let tags = Tags::new(&[
         ("amenity", "charging_station"),
         ("name", "Area Charger"),
         ("addr:housenumber", "7"),
     ]);
-
-    let closed_way_matches = match_element(&tags, OsmGeomType::ClosedWay);
-    let closed_poi = closed_way_matches
-        .iter()
-        .find(|m| m.layer == Layer::Pois)
-        .expect("closed-way charging station should match POI centroid");
-    assert_eq!(closed_poi.geom_expect, GeomExpect::PolygonPointOnSurface);
-    assert!(
-        closed_way_matches
-            .iter()
-            .all(|m| m.layer != Layer::Addresses),
-        "closed-way charging station should suppress address output",
-    );
-
-    let mp_matches = match_element(&tags, OsmGeomType::MultiPolygon);
-    let mp_poi = mp_matches
-        .iter()
-        .find(|m| m.layer == Layer::Pois)
-        .expect("multipolygon charging station should match POI centroid");
-    assert_eq!(mp_poi.geom_expect, GeomExpect::PolygonPointOnSurface);
-    assert!(
-        mp_matches.iter().all(|m| m.layer != Layer::Addresses),
-        "multipolygon charging station should suppress address output",
-    );
+    for geom in [
+        OsmGeomType::Node,
+        OsmGeomType::ClosedWay,
+        OsmGeomType::MultiPolygon,
+    ] {
+        let matches = match_element(&tags, geom);
+        assert!(matches.iter().all(|m| m.layer != Layer::Pois), "{geom:?}");
+        assert!(
+            matches.iter().any(|m| m.layer == Layer::Addresses),
+            "{geom:?}"
+        );
+    }
 }
 
 #[test]
-fn test_pois_ev_charging_station_rich_tag_matrix_is_stable() {
+fn test_pois_rich_tag_matrix_is_stable() {
     let tags = Tags::new(&[
-        ("amenity", "charging_station"),
+        ("amenity", "cafe"),
         ("name", "FastCharge Downtown"),
         ("name:en", "FastCharge Downtown"),
         ("name:de", "SchnellLaden Zentrum"),
@@ -663,13 +509,13 @@ fn test_pois_ev_charging_station_rich_tag_matrix_is_stable() {
     let poi = matches
         .iter()
         .find(|m| m.layer == Layer::Pois)
-        .expect("charging station should match Pois");
+        .expect("cafe should match Pois");
     let amenity = poi
         .attrs
         .iter()
         .find(|(k, _, _)| *k == "amenity")
         .expect("should have amenity");
-    assert_eq!(amenity.1, AttrValue::Str(Cow::Borrowed("charging_station")));
+    assert_eq!(amenity.1, AttrValue::Str(Cow::Borrowed("cafe")));
     assert!(
         poi.attrs.iter().any(|(k, _, _)| *k == "name"),
         "name should be preserved on POI output"
@@ -688,120 +534,8 @@ fn test_pois_ev_charging_station_rich_tag_matrix_is_stable() {
     );
     assert!(
         matches.iter().all(|m| m.layer != Layer::Addresses),
-        "recognized charging station POI should continue suppressing address output",
+        "a POI suppresses address output",
     );
-}
-
-#[test]
-fn test_pois_peak_with_ele_meters() {
-    let tags = Tags::new(&[("natural", "peak"), ("name", "Peak One"), ("ele", "2469")]);
-    let matches = match_element(&tags, OsmGeomType::Node);
-    let poi = matches
-        .iter()
-        .find(|m| m.layer == Layer::Pois)
-        .expect("peak should match Pois");
-    let natural = poi
-        .attrs
-        .iter()
-        .find(|(k, _, _)| *k == "natural")
-        .expect("should have natural");
-    assert_eq!(natural.1, AttrValue::Str(Cow::Borrowed("peak")));
-    let ele = poi
-        .attrs
-        .iter()
-        .find(|(k, _, _)| *k == "ele")
-        .expect("should have ele");
-    assert_eq!(ele.1, AttrValue::Int(2469));
-}
-
-#[test]
-fn test_pois_peak_with_ele_feet_conversion() {
-    let tags = Tags::new(&[("natural", "peak"), ("ele", "3281 ft")]);
-    let matches = match_element(&tags, OsmGeomType::Node);
-    let poi = matches
-        .iter()
-        .find(|m| m.layer == Layer::Pois)
-        .expect("peak should match Pois");
-    let ele = poi
-        .attrs
-        .iter()
-        .find(|(k, _, _)| *k == "ele")
-        .expect("should have ele");
-    assert_eq!(ele.1, AttrValue::Int(1000));
-}
-
-#[test]
-fn test_pois_elevation_parser_format_coverage() {
-    let cases = [
-        ("1000m", Some(1000)),
-        ("1,234 m", Some(1234)),
-        ("5'6\"", Some(2)),
-        ("1000;1200", Some(1000)),
-        ("-50", Some(-50)),
-        ("-9223372036854775808", Some(i64::MIN)),
-        ("9223372036854775808", None),
-        ("bad-value", None),
-    ];
-    for (raw, expected_ele) in cases {
-        let pairs = [("natural", "peak"), ("ele", raw)];
-        let tags = Tags::new(&pairs);
-        let matches = match_element(&tags, OsmGeomType::Node);
-        let poi = matches
-            .iter()
-            .find(|m| m.layer == Layer::Pois)
-            .expect("peak should match Pois");
-        let got = poi
-            .attrs
-            .iter()
-            .find(|(k, _, _)| *k == "ele")
-            .map(|(_, v, _)| v.clone());
-        match (expected_ele, got) {
-            (Some(exp), Some(AttrValue::Int(actual))) => assert_eq!(actual, exp, "ele='{raw}'"),
-            (None, None) => {}
-            _ => panic!("unexpected ele parse outcome for '{raw}'"),
-        }
-    }
-}
-
-#[test]
-fn test_pois_volcano_and_mountain_pass_branches() {
-    let volcano_tags = Tags::new(&[("natural", "volcano"), ("ele", "2,500")]);
-    let volcano_matches = match_element(&volcano_tags, OsmGeomType::Node);
-    let volcano = volcano_matches
-        .iter()
-        .find(|m| m.layer == Layer::Pois)
-        .expect("volcano should match Pois");
-    let natural = volcano
-        .attrs
-        .iter()
-        .find(|(k, _, _)| *k == "natural")
-        .expect("volcano should have natural attr");
-    assert_eq!(natural.1, AttrValue::Str(Cow::Borrowed("volcano")));
-    let ele = volcano
-        .attrs
-        .iter()
-        .find(|(k, _, _)| *k == "ele")
-        .expect("volcano should have ele attr");
-    assert_eq!(ele.1, AttrValue::Int(2500));
-
-    let pass_tags = Tags::new(&[("mountain_pass", "yes"), ("ele", "1500")]);
-    let pass_matches = match_element(&pass_tags, OsmGeomType::Node);
-    let pass = pass_matches
-        .iter()
-        .find(|m| m.layer == Layer::Pois)
-        .expect("mountain_pass=yes should match Pois");
-    let natural = pass
-        .attrs
-        .iter()
-        .find(|(k, _, _)| *k == "natural")
-        .expect("pass should have natural attr");
-    assert_eq!(natural.1, AttrValue::Str(Cow::Borrowed("pass")));
-    let ele = pass
-        .attrs
-        .iter()
-        .find(|(k, _, _)| *k == "ele")
-        .expect("pass should have ele attr");
-    assert_eq!(ele.1, AttrValue::Int(1500));
 }
 
 #[test]
@@ -1210,16 +944,11 @@ fn spec_area_m2(outputs: &[serde_yaml::Value]) -> f64 {
 /// without an `area` tag also matches every line layer its tags select.
 /// The examples tagged `area=yes` therefore have no line extras.
 fn known_extra_spec_hits(name: &str, geom: OsmGeomType) -> &'static [(Layer, GeomExpect, u8)] {
-    use GeomExpect::{Line, PolygonPointOnSurface};
+    use GeomExpect::Line;
     match (name, geom) {
         // Closed dams and piers without an area tag are also lines.
         ("waterway=dam polygon", OsmGeomType::ClosedWay) => &[(Layer::DamLines, Line, 12)],
         ("man_made=pier polygon", OsmGeomType::ClosedWay) => &[(Layer::PierLines, Line, 12)],
-        // Parking is one of the profile's POI values beyond Shortbread 1.0
-        // (see pois.rs), so it matches both the site polygon and the POI.
-        ("amenity=parking", OsmGeomType::ClosedWay | OsmGeomType::MultiPolygon) => {
-            &[(Layer::Pois, PolygonPointOnSurface, 14)]
-        }
         // A closed pedestrian way without area=yes is also a street line.
         (
             "pedestrian polygon without area=yes gets also interpreted as an polygon",
@@ -1631,54 +1360,18 @@ fn test_b7_water_fallthrough_multi_tag() {
 }
 
 #[test]
-fn test_land_line_cliff_matches() {
-    let tags = Tags::new(&[("natural", "cliff")]);
-    let matches = match_element(&tags, OsmGeomType::OpenWay);
-    let cliff = matches
-        .iter()
-        .find(|m| m.layer == Layer::Land && m.geom_expect == GeomExpect::Line)
-        .expect("natural=cliff should match land line extension");
-    assert_eq!(cliff.min_zoom, 12);
-    let kind = cliff
-        .attrs
-        .iter()
-        .find(|(k, _, _)| *k == "kind")
-        .expect("should have kind");
-    assert_eq!(kind.1, AttrValue::Str(Cow::Borrowed("cliff")));
+fn test_cliff_is_not_a_land_feature() {
+    for geom in [OsmGeomType::OpenWay, OsmGeomType::ClosedWay] {
+        let matches = match_element(&Tags::new(&[("natural", "cliff")]), geom);
+        assert!(matches.iter().all(|m| m.layer != Layer::Land), "{geom:?}");
+    }
 }
 
 #[test]
-fn test_land_line_cliff_matches_closed_way() {
-    let tags = Tags::new(&[("natural", "cliff")]);
-    let matches = match_element(&tags, OsmGeomType::ClosedWay);
-    let cliff = matches
-        .iter()
-        .find(|m| m.layer == Layer::Land && m.geom_expect == GeomExpect::Line)
-        .expect("closed-way natural=cliff should also match land line extension");
-    assert_eq!(cliff.min_zoom, 12);
-    let kind = cliff
-        .attrs
-        .iter()
-        .find(|(k, _, _)| *k == "kind")
-        .expect("should have kind");
-    assert_eq!(kind.1, AttrValue::Str(Cow::Borrowed("cliff")));
-}
-
-#[test]
-fn test_land_line_cliff_conflict_with_highway_keeps_both_matches() {
+fn test_cliff_with_highway_is_only_a_street() {
     let tags = Tags::new(&[("natural", "cliff"), ("highway", "primary")]);
     let matches = match_element(&tags, OsmGeomType::OpenWay);
-
-    let cliff = matches
-        .iter()
-        .find(|m| m.layer == Layer::Land && m.geom_expect == GeomExpect::Line)
-        .expect("cliff line should still match alongside highway");
-    let cliff_kind = cliff
-        .attrs
-        .iter()
-        .find(|(k, _, _)| *k == "kind")
-        .expect("cliff should have kind");
-    assert_eq!(cliff_kind.1, AttrValue::Str(Cow::Borrowed("cliff")));
+    assert!(matches.iter().all(|m| m.layer != Layer::Land));
 
     let street = matches
         .iter()
@@ -1693,20 +1386,10 @@ fn test_land_line_cliff_conflict_with_highway_keeps_both_matches() {
 }
 
 #[test]
-fn test_land_line_cliff_conflict_with_waterway_keeps_both_matches() {
+fn test_cliff_with_waterway_is_only_a_water_line() {
     let tags = Tags::new(&[("natural", "cliff"), ("waterway", "stream")]);
     let matches = match_element(&tags, OsmGeomType::OpenWay);
-
-    let cliff = matches
-        .iter()
-        .find(|m| m.layer == Layer::Land && m.geom_expect == GeomExpect::Line)
-        .expect("cliff line should still match alongside waterway");
-    let cliff_kind = cliff
-        .attrs
-        .iter()
-        .find(|(k, _, _)| *k == "kind")
-        .expect("cliff should have kind");
-    assert_eq!(cliff_kind.1, AttrValue::Str(Cow::Borrowed("cliff")));
+    assert!(matches.iter().all(|m| m.layer != Layer::Land));
 
     let water = matches
         .iter()

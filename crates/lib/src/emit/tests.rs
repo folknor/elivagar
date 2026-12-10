@@ -990,7 +990,7 @@ fn emit_polygon_zoom_dependent_attrs() {
         paint_rank: 0,
         attrs: smallvec![
             Attr::for_test("kind", AttrValue::Str(Cow::Borrowed("water")), 0),
-            Attr::for_test("height", AttrValue::Float(15.0), 10),
+            Attr::for_test("way_area", AttrValue::Float(15.0), 10),
         ],
     };
     let coords_z0 = [
@@ -1034,7 +1034,7 @@ fn emit_polygon_zoom_dependent_attrs() {
         paint_rank: 0,
         attrs: smallvec![
             Attr::for_test("kind", AttrValue::Str(Cow::Borrowed("water")), 0),
-            Attr::for_test("height", AttrValue::Float(15.0), 10),
+            Attr::for_test("way_area", AttrValue::Float(15.0), 10),
         ],
     };
     let coords_z14 = [
@@ -1081,7 +1081,7 @@ fn emit_polygon_zoom_dependent_attrs() {
     let (k1, v1) = f.tags[1];
     assert_eq!(
         lb.keys()[usize::try_from(k1).expect("key index fits usize")].as_str(),
-        "height"
+        "way_area"
     );
     assert_eq!(
         lb.values()[usize::try_from(v1).expect("value index fits usize")],
@@ -2741,7 +2741,7 @@ fn zoom_gated_attr_parity() {
         paint_rank: 0,
         attrs: smallvec![
             Attr::for_test("kind", AttrValue::Str(Cow::Borrowed("water")), 0),
-            Attr::for_test("height", AttrValue::Float(12.0), 13),
+            Attr::for_test("way_area", AttrValue::Float(12.0), 13),
         ],
     };
     let mut records = Vec::new();
@@ -2784,9 +2784,9 @@ fn zoom_gated_attr_parity() {
             })
             .collect();
         if z >= 13 {
-            assert!(keys.contains(&"height"));
+            assert!(keys.contains(&"way_area"));
         } else {
-            assert!(!keys.contains(&"height"));
+            assert!(!keys.contains(&"way_area"));
         }
     }
 }

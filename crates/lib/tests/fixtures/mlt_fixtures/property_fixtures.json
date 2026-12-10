@@ -37,9 +37,8 @@
         "geometry": [9, 30, 30],
         "tags": [
           {"key": "population", "type": "int", "value": "7"},
-          {"key": "ele", "type": "int", "value": "-3"},
           {"key": "admin_level", "type": "int", "value": "-5"},
-          {"key": "height", "type": "double", "value": "12.25"},
+          {"key": "way_area", "type": "double", "value": "12.25"},
           {"key": "bridge", "type": "bool", "value": "false"}
         ]
       },
@@ -49,18 +48,16 @@
         "geometry": [9, 40, 40],
         "tags": [
           {"key": "population", "type": "int", "value": "9"},
-          {"key": "ele", "type": "int", "value": "-8"},
           {"key": "admin_level", "type": "int", "value": "-13"},
-          {"key": "height", "type": "double", "value": "7.5"},
+          {"key": "way_area", "type": "double", "value": "7.5"},
           {"key": "bridge", "type": "bool", "value": "true"}
         ]
       }
     ],
     "expected": [
       {"key": "population", "kind": "u64", "non_null": 2},
-      {"key": "ele", "kind": "i64", "non_null": 2},
       {"key": "admin_level", "kind": "i64", "non_null": 2},
-      {"key": "height", "kind": "f64", "non_null": 2},
+      {"key": "way_area", "kind": "f64", "non_null": 2},
       {"key": "bridge", "kind": "bool", "non_null": 2}
     ]
   }

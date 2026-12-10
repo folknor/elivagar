@@ -393,8 +393,8 @@ workspace and should remain untracked.
 ## Acknowledgements
 
 - [Shortbread](https://shortbread-tiles.org/) by Geofabrik is the tile schema
-  elivagar implements; `reference/` carries the spec this tree is written
-  against.
+  elivagar implements, version 1.0; the schema sample the tests check it
+  against is vendored in `crates/lib/tests/fixtures/`.
 - [PMTiles](https://github.com/protomaps/PMTiles) by Protomaps is the output
   container. The v3 writer here is hand-rolled, but the spec is theirs.
 - [pbfhogg](https://github.com/folknor/pbfhogg) is the PBF reader, and the

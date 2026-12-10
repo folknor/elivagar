@@ -134,36 +134,6 @@ fn require_layer_match(
     hit
 }
 
-// Shortbread 1.0 POI values the compiled profile does not match. Their
-// current behavior is asserted so a change to the POI lists is deliberate.
-fn missing_poi(key: &str, value: &str) -> bool {
-    matches!(
-        (key, value),
-        (
-            "amenity",
-            "car_rental"
-                | "car_wash"
-                | "dog_park"
-                | "food_court"
-                | "grave_yard"
-                | "playground"
-                | "public_building"
-        ) | ("leisure", "stadium" | "swimming_pool" | "water_park")
-            | (
-                "man_made",
-                "surveillance" | "wastewater_plant" | "water_works" | "watermill"
-            )
-            | (
-                "shop",
-                "dry_cleaning" | "general" | "newsagent" | "travel_agency" | "video"
-            )
-            | (
-                "tourism",
-                "bed_and_breakfast" | "chalet" | "theme_park" | "zoo"
-            )
-    )
-}
-
 fn has_tag(case: &[Tag<'_>], key: &str, value: &str) -> bool {
     case.iter().any(|(k, v)| *k == key && v.as_ref() == value)
 }
@@ -273,9 +243,6 @@ fn check_attribute_filters(
         let source_key = attr["tag_value"].as_str().unwrap_or(key);
         let expected_zoom = expected_attribute_zoom(layer, key, zoom.unwrap_or(0));
         for case in cases {
-            if layer == Layer::Pois && case.iter().any(|(k, v)| missing_poi(k, v)) {
-                continue; // Already checked that the feature itself is absent.
-            }
             let mut case = complete(&case, included);
             if !case.iter().any(|(k, _)| *k == source_key) {
                 case.push((source_key, Cow::Borrowed("sample")));
@@ -309,9 +276,7 @@ fn check_feature(layer: Layer, geom: OsmGeomType, feature: &Value) {
     let included = filter_cases(&feature["include_when"], false, &[]);
     assert!(!included.is_empty(), "{layer:?} has no inclusion cases");
     for case in &included {
-        let absent = layer == Layer::Pois
-            && case.iter().any(|(key, value)| missing_poi(key, value))
-            || layer == Layer::Sites && has_tag(case, "leisure", "sports_center");
+        let absent = layer == Layer::Sites && has_tag(case, "leisure", "sports_center");
         let hits = layer_matches(layer, geom, case, 0.0);
         assert_eq!(
             hits.len(),
@@ -376,6 +341,139 @@ fn profile_covers_upstream_filters_and_zoom_overrides() {
     assert!(covered.into_iter().all(|covered| covered));
 }
 
+fn fixture() -> Value {
+    serde_yaml::from_str(include_str!("../../tests/fixtures/shortbread.yml"))
+        .expect("valid Shortbread YAML")
+}
+
+/// The table the POI matcher reads is the schema's POI filter, key for key
+/// and value for value, in both directions: a value beyond the schema fails
+/// here as surely as a missing one.
+#[test]
+fn poi_category_table_is_the_schema_filter() {
+    let doc = fixture();
+    let pois = doc["layers"]
+        .as_sequence()
+        .expect("fixture layers")
+        .iter()
+        .find(|layer| layer["id"].as_str() == Some("pois"))
+        .expect("pois layer");
+    let filter = pois["features"][0]["include_when"]
+        .as_mapping()
+        .expect("pois filter");
+    let mut expected: Vec<(String, Vec<String>)> = filter
+        .iter()
+        .map(|(key, values)| {
+            let mut values: Vec<String> = values
+                .as_sequence()
+                .expect("value list")
+                .iter()
+                .map(|v| v.as_str().expect("string value").to_owned())
+                .collect();
+            values.sort();
+            (key.as_str().expect("key").to_owned(), values)
+        })
+        .collect();
+    expected.sort();
+    let mut actual: Vec<(String, Vec<String>)> = pois::CATEGORY_KEYS
+        .iter()
+        .map(|&(attr, key, values)| {
+            assert_eq!(AttrKey::from(attr).name(), key.name());
+            let mut values: Vec<String> = values.iter().map(|v| (*v).to_owned()).collect();
+            values.sort();
+            (key.name().to_owned(), values)
+        })
+        .collect();
+    actual.sort();
+    assert_eq!(actual, expected);
+    // Each pair, through dispatch: one POI carrying it, and no address.
+    for (key, values) in &expected {
+        for value in values {
+            let pairs = [(key.as_str(), value.as_str()), ("addr:housenumber", "1")];
+            for geom in [
+                OsmGeomType::Node,
+                OsmGeomType::ClosedWay,
+                OsmGeomType::MultiPolygon,
+            ] {
+                let hits = match_element(&Tags::new(&pairs), geom, None).into_provisional();
+                let poi = hits
+                    .iter()
+                    .find(|hit| hit.layer == Layer::Pois)
+                    .unwrap_or_else(|| panic!("{key}={value} {geom:?}: no POI"));
+                assert!(
+                    poi.attrs
+                        .iter()
+                        .any(|a| a.key().name() == key && a.value().as_str() == Some(value)),
+                    "{key}={value} {geom:?}"
+                );
+                assert!(
+                    hits.iter().all(|hit| hit.layer != Layer::Addresses),
+                    "{key}={value} {geom:?}: address beside a POI"
+                );
+            }
+        }
+    }
+}
+
+/// Every land value the schema lists sits at the default zoom unless an
+/// override names it. The generic harness checks overrides only; the land
+/// overrides are literal key and value pairs, so this check is exact.
+#[test]
+fn land_values_without_an_override_take_the_default_zoom() {
+    let doc = fixture();
+    let land = doc["layers"]
+        .as_sequence()
+        .expect("fixture layers")
+        .iter()
+        .find(|layer| layer["id"].as_str() == Some("land"))
+        .expect("land layer");
+    let feature = &land["features"][0];
+    let default = fixture_zoom(&feature["min_zoom"]["default_value"]).expect("default zoom");
+    let overrides = feature["min_zoom"]["overrides"]
+        .as_mapping()
+        .expect("land overrides");
+    let pairs = |filter: &Value| -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for (key, values) in filter.as_mapping().expect("literal filter") {
+            let values = values
+                .as_sequence()
+                .map_or(std::slice::from_ref(values), Vec::as_slice);
+            for value in values {
+                out.push((
+                    key.as_str().expect("key").to_owned(),
+                    value.as_str().expect("value").to_owned(),
+                ));
+            }
+        }
+        out
+    };
+    let mut zoom_of: Vec<((String, String), u8)> = Vec::new();
+    for (zoom, filter) in overrides {
+        let zoom = fixture_zoom(zoom).expect("override zoom");
+        zoom_of.extend(pairs(filter).into_iter().map(|pair| (pair, zoom)));
+    }
+    let mut defaults = 0;
+    for pair in pairs(&feature["include_when"]) {
+        let expected = zoom_of
+            .iter()
+            .find(|(p, _)| *p == pair)
+            .map_or(default, |(_, z)| *z);
+        defaults += usize::from(expected == default);
+        let tags = [(pair.0.as_str(), pair.1.as_str())];
+        let hit = require_layer_match(
+            Layer::Land,
+            OsmGeomType::ClosedWay,
+            &tags
+                .iter()
+                .map(|(k, v)| (*k, Cow::Borrowed(*v)))
+                .collect::<Vec<_>>(),
+            0.0,
+        );
+        assert_eq!(hit.min_zoom, expected, "{}={}", pair.0, pair.1);
+    }
+    assert!(defaults > 0, "the check reached no default-zoom value");
+}
+
 #[test]
 fn row_dispatch_preserves_hit_order_and_duplicate_value_policy() {
     let tags = Tags::new(&[
@@ -408,7 +506,6 @@ fn row_dispatch_preserves_hit_order_and_duplicate_value_policy() {
             (Layer::DamLines, GeomExpect::Line, 12),
             (Layer::DamPolygons, GeomExpect::Polygon, 12),
             (Layer::Land, GeomExpect::Polygon, 7),
-            (Layer::Land, GeomExpect::Line, 12),
         ],
     );
     assert_eq!(hits[0].attrs[0].value().as_str(), Some("canal"));

@@ -3,14 +3,14 @@
     "cargo_features": [
       "default"
     ],
-    "cargo_lock_xxh3_128": "a8d9dc68989262b6be9ad0c5c0e2d469",
+    "cargo_lock_xxh3_128": "8c7993983573aeaf25ee9db4b37d413e",
     "elivagar": {
-      "commit": "86f9ae23745fd89a53aee7a134c3b6e2044e5fde",
+      "commit": "c01ee2ffc30601132b492a8496040d84a5f734ea",
       "dirty": false,
-      "source_xxh3_128": "bc91e09946bc41b258067bc47b3f7d89"
+      "source_xxh3_128": "d136b56c7e63ee91c7f1444a8355c3ef"
     },
     "pbfhogg_reader": {
-      "version": "0.6.0"
+      "version": "0.7.0"
     }
   },
   "config": {
@@ -56,6 +56,6 @@
   "schema": 1,
   "style": {
     "path": "style.toml",
-    "xxh3_128": "92dc21e7783cda76886cf0a3e5639a60"
+    "xxh3_128": "b6ca7b79040de0141cb415854158c068"
   }
 }

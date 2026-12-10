@@ -86,7 +86,7 @@ fn finishing_measures_area_only_for_area_rules() {
         .find(|m| m.layer == Layer::Buildings)
         .expect("building");
     assert_eq!(building.min_zoom, 14);
-    assert!(building.attrs.is_empty());
+    assert_eq!(building.attrs.len(), 1, "only the constant dummy");
 
     let calls = std::cell::Cell::new(0);
     let label = [("boundary", "administrative"), ("admin_level", "2")];

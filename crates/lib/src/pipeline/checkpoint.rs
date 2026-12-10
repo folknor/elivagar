@@ -108,7 +108,11 @@ const FILL_SPANS_FILE: &str = "ocean_fill_spans.bin";
 /// (`ocean_fill_spans.bin`), which the completion record names by span count
 /// and digest. Older ocean chunks hold the fills as records and have no
 /// span file.
-pub(super) const CHECKPOINT_VERSION: u32 = 24;
+///
+/// v25: the profile follows Shortbread 1.0's POI, building and land
+/// definitions. Attribute key ids 47 to 51 are replaced by `dummy` at 47 and
+/// the `cliff` kind leaves the dictionary, moving `sports_center` to 129.
+pub(super) const CHECKPOINT_VERSION: u32 = 25;
 
 /// What produced the PBF chunks, and what phase12 derived from the input.
 ///

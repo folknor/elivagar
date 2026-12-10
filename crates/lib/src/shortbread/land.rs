@@ -1,8 +1,7 @@
 // Land coverage layers: land, sites, buildings, addresses.
 
-use super::attrs::{FloatKey, StrKey, attr_dyn, attr_float, attr_kind};
+use super::attrs::{IntKey, StrKey, attr_dyn, attr_int, attr_kind};
 use super::matcher::{KindRow, kind_rows};
-use super::osm_value;
 use super::tags::{Tags, k};
 use super::types::{GeomExpect, Hits, Layer, LayerMatch, OsmGeomType, RankAttributes, RankError};
 use smallvec::{SmallVec, smallvec};
@@ -60,7 +59,6 @@ wire_kinds! {
         Playground = "playground",
         MiniatureGolf = "miniature_golf",
         Forest = "forest",
-        Cliff = "cliff",
     }
 }
 
@@ -70,23 +68,15 @@ impl LandKind {
         Self::ALL.into_iter().find(|k| k.as_str() == name)
     }
 
-    /// The lowest zoom the kind is emitted at.
+    /// The lowest zoom the kind is emitted at: Shortbread 1.0's default of
+    /// 11 and its overrides of 7, 10 and 13.
     pub const fn min_zoom(self) -> u8 {
         use LandKind::*;
         match self {
             Forest => 7,
-            Residential
-            | Commercial
-            | Retail
-            | Industrial
-            | Garages
-            | Railway
-            | Brownfield
-            | Greenfield
-            | Landfill
-            | Quarry
-            | Farmyard
-            | Farmland
+            Residential | Commercial | Retail | Industrial | Garages | Railway | Brownfield
+            | Greenfield | Landfill | Farmyard | Farmland | Sand | Beach => 10,
+            Quarry
             | Meadow
             | Orchard
             | Vineyard
@@ -95,18 +85,28 @@ impl LandKind {
             | GreenhouseHorticulture
             | RecreationGround
             | VillageGreen
-            | Sand
-            | Beach => 10,
-            Park | GolfCourse | Garden | Playground | MiniatureGolf | Grass | BareRock | Scree
-            | Shingle | Grassland | Heath | Scrub | Bog | Marsh | StringBog | Swamp | WetMeadow => {
-                11
-            }
-            Cliff => 12,
+            | Park
+            | GolfCourse
+            | Garden
+            | Playground
+            | MiniatureGolf
+            | Grass
+            | BareRock
+            | Scree
+            | Shingle
+            | Grassland
+            | Heath
+            | Scrub
+            | Bog
+            | Marsh
+            | StringBog
+            | Swamp
+            | WetMeadow => 11,
             Cemetery | GraveYard => 13,
         }
     }
 
-    /// Within-layer paint rank, in seven background-first bands: smaller
+    /// Within-layer paint rank, in six background-first bands: smaller
     /// ranks are emitted first and so painted below.
     pub const fn paint_rank(self) -> u8 {
         use LandKind::*;
@@ -125,7 +125,6 @@ impl LandKind {
             | StringBog | Swamp | WetMeadow => 3,
             Grass | Garden | Playground | MiniatureGolf => 4,
             Forest => 5,
-            Cliff => 6,
         }
     }
 }
@@ -140,16 +139,14 @@ fn land_layer_match<'a>(kind: LandKind, geom_expect: GeomExpect) -> LayerMatch<'
     }
 }
 
+/// Polygons only. Shortbread has no line feature in `land`; a `natural=cliff`
+/// line this profile once added was an undocumented extension, removed so the
+/// default output is plain Shortbread.
 pub(super) fn match_land<'a>(tags: &Tags<'a>, geom: OsmGeomType, out: &mut Hits<'a>) {
     if matches!(geom, OsmGeomType::ClosedWay | OsmGeomType::MultiPolygon)
         && let Some(kind) = land_match(tags)
     {
         out.push(land_layer_match(kind, GeomExpect::Polygon));
-    }
-    if matches!(geom, OsmGeomType::OpenWay | OsmGeomType::ClosedWay)
-        && tags.has_value(k!("natural"), "cliff")
-    {
-        out.push(land_layer_match(LandKind::Cliff, GeomExpect::Line));
     }
 }
 
@@ -293,32 +290,19 @@ pub(super) const SITES: &[KindRow] = kind_rows![
 // Buildings
 // ---------------------------------------------------------------------------
 
+/// Shortbread 1.0 gives a building one attribute, the constant `dummy=1`.
+/// Heights and levels are not in the schema (the reference generators carry
+/// them only behind an opt-in), so they are not emitted.
 pub(super) fn match_buildings<'a>(tags: &Tags<'a>, out: &mut Hits<'a>) {
     if let Some(v) = tags.get(k!("building"))
         && v != "no"
     {
-        let mut attrs = SmallVec::new();
-        if let Some(height) = tags.get(k!("height")).and_then(osm_value::parse_length_m) {
-            attrs.push(attr_float(FloatKey::Height, height));
-        }
-        if let Some(min_height) = tags
-            .get(k!("min_height"))
-            .and_then(osm_value::parse_length_m)
-        {
-            attrs.push(attr_float(FloatKey::MinHeight, min_height));
-        }
-        if let Some(levels) = tags
-            .get(k!("building:levels"))
-            .and_then(osm_value::parse_count)
-        {
-            attrs.push(attr_float(FloatKey::BuildingLevels, levels));
-        }
         out.push(LayerMatch {
             layer: Layer::Buildings,
             min_zoom: Layer::Buildings.min_zoom(),
             geom_expect: GeomExpect::Polygon,
             paint_rank: 0,
-            attrs,
+            attrs: smallvec![attr_int(IntKey::Dummy, 1)],
         });
     }
 }
@@ -367,7 +351,7 @@ mod land_kind_tests {
 
     #[test]
     fn all_is_every_variant_in_order() {
-        assert_eq!(LandKind::ALL.len(), LandKind::Cliff as usize + 1);
+        assert_eq!(LandKind::ALL.len(), LandKind::Forest as usize + 1);
         for (i, kind) in LandKind::ALL.into_iter().enumerate() {
             assert_eq!(kind as usize, i);
             assert_eq!(LandKind::from_name(kind.as_str()), Some(kind));
@@ -388,19 +372,19 @@ mod land_kind_tests {
             ("brownfield", 0, 10),
             ("greenfield", 0, 10),
             ("landfill", 0, 10),
-            ("quarry", 0, 10),
+            ("quarry", 0, 11),
             ("farmyard", 0, 10),
             ("farmland", 1, 10),
-            ("meadow", 1, 10),
-            ("orchard", 1, 10),
-            ("vineyard", 1, 10),
-            ("allotments", 1, 10),
-            ("plant_nursery", 1, 10),
-            ("greenhouse_horticulture", 1, 10),
+            ("meadow", 1, 11),
+            ("orchard", 1, 11),
+            ("vineyard", 1, 11),
+            ("allotments", 1, 11),
+            ("plant_nursery", 1, 11),
+            ("greenhouse_horticulture", 1, 11),
             ("park", 2, 11),
             ("golf_course", 2, 11),
-            ("recreation_ground", 2, 10),
-            ("village_green", 2, 10),
+            ("recreation_ground", 2, 11),
+            ("village_green", 2, 11),
             ("cemetery", 2, 13),
             ("grave_yard", 2, 13),
             ("bare_rock", 3, 11),
@@ -421,7 +405,6 @@ mod land_kind_tests {
             ("playground", 4, 11),
             ("miniature_golf", 4, 11),
             ("forest", 5, 7),
-            ("cliff", 6, 12),
         ];
         assert_eq!(fixture.len(), LandKind::ALL.len());
         for (name, rank, zoom) in fixture {
@@ -434,7 +417,7 @@ mod land_kind_tests {
     #[test]
     fn land_bands_background_first() {
         use LandKind::*;
-        let bands = [Residential, Farmland, Park, Sand, Grass, Forest, Cliff];
+        let bands = [Residential, Farmland, Park, Sand, Grass, Forest];
         for pair in bands.windows(2) {
             assert!(pair[0].paint_rank() < pair[1].paint_rank());
         }

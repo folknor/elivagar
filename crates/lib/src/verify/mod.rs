@@ -726,8 +726,10 @@ mod tests {
     #[test]
     fn observed_fields_require_layer_membership_and_exact_numeric_types() {
         for (name, key, value, valid) in [
-            ("buildings", "height", Value::Double(3.0), true),
-            ("buildings", "height", Value::Int(3), false),
+            ("water_polygons", "way_area", Value::Double(3.0), true),
+            ("water_polygons", "way_area", Value::Int(3), false),
+            ("buildings", "dummy", Value::Int(1), true),
+            ("buildings", "height", Value::Double(3.0), false),
             ("place_labels", "population", Value::Int(3), true),
             ("place_labels", "population", Value::Double(3.0), false),
             ("water_lines", "bridge", Value::Bool(true), true),

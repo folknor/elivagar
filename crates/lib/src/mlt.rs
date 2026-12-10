@@ -712,7 +712,7 @@ mod tests {
         let k_name = layer.intern_key("name");
         let k_pop = layer.intern_key("population");
         let k_ratio = layer.intern_key("way_area");
-        let k_rank = layer.intern_key("ele");
+        let k_rank = layer.intern_key("admin_level");
         let k_visible = layer.intern_key("bridge");
 
         let v_kind_city = layer.intern_value(Value::String("city".to_string()));

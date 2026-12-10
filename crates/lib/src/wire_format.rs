@@ -180,9 +180,8 @@ const KIND_VALUES: &[&str] = &[
     "farm",              // 126
     "island",            // 127
     "locality",          // 128
-    // Appended: kinds the land and sites matchers emit that the table missed.
-    "cliff",         // 129
-    "sports_center", // 130
+    // Appended: a sites kind the table missed.
+    "sports_center", // 129
 ];
 const _: () = assert!(KIND_VALUES.len() <= 256, "kind value ids are u8");
 
@@ -1116,7 +1115,7 @@ mod tests {
             ("kind", AttrValue::Str(Cow::Borrowed("city")), 0),
             ("bridge", AttrValue::Bool(true), 5),
             ("admin_level", AttrValue::Int(6), 10),
-            ("height", AttrValue::Float(42.0), 10),
+            ("way_area", AttrValue::Float(42.0), 10),
         ];
 
         // Below boundary: only min_zoom <= 9 attrs survive.
@@ -1131,7 +1130,7 @@ mod tests {
         );
         assert_eq!(z9_tags.get("bridge"), Some(&Value::Bool(true)));
         assert!(!z9_tags.contains_key("admin_level"));
-        assert!(!z9_tags.contains_key("height"));
+        assert!(!z9_tags.contains_key("way_area"));
 
         // At boundary: min_zoom=10 attrs appear.
         let encoded_z10 = encode_feature_data(osm_id, geom_type, &geom_cmds, &attrs, 10);
@@ -1145,7 +1144,7 @@ mod tests {
         );
         assert_eq!(z10_tags.get("bridge"), Some(&Value::Bool(true)));
         assert_eq!(z10_tags.get("admin_level"), Some(&Value::Int(6)));
-        assert_eq!(z10_tags.get("height"), Some(&Value::Double(42.0)));
+        assert_eq!(z10_tags.get("way_area"), Some(&Value::Double(42.0)));
     }
 
     /// Test 7: Filtered attributes do not leak when the first attr in input is gated out.

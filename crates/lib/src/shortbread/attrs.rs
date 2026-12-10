@@ -185,14 +185,13 @@ attr_keys! {
         Shop = 43, "shop";
         Emergency = 44, "emergency";
         Historic = 45, "historic";
-        Natural = 51, "natural";
     }
     IntKey => Int {
         AdminLevel = 4, "admin_level";
         RefRows = 17, "ref_rows";
         RefCols = 18, "ref_cols";
         Population = 19, "population";
-        Ele = 48, "ele";
+        Dummy = 47, "dummy";
     }
     BoolKey => Bool {
         Bridge = 5, "bridge";
@@ -211,9 +210,6 @@ attr_keys! {
     }
     FloatKey => Float {
         WayArea = 46, "way_area";
-        Height = 47, "height";
-        MinHeight = 49, "min_height";
-        BuildingLevels = 50, "building:levels";
     }
 }
 
@@ -342,10 +338,6 @@ pub(crate) fn attr_kind(kind: impl WireKind) -> Attr<'static> {
 
 pub(super) fn attr_kind_id(kind: crate::wire_format::KindId) -> Attr<'static> {
     attr(AttrKey::Kind, AttrValue::Kind(kind))
-}
-
-pub(crate) fn attr_str(key: StrKey, val: &'static str) -> Attr<'static> {
-    attr(key, AttrValue::Str(Cow::Borrowed(val)))
 }
 
 /// A string attribute borrowing tag text.

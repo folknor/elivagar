@@ -1,26 +1,29 @@
-//! Point of interest tag matching for the Shortbread schema.
+//! Point of interest tag matching for the Shortbread 1.0 schema.
 //!
-//! One decision, [`poi_category`], says whether an element is a POI and of
-//! which category; the POI layer builds its attributes from that category,
-//! and the address layer asks the same decision (through
-//! [`would_match_poi`]) without building any. Value lists are searched with
-//! linear `.contains()` after the element's key is found.
+//! One decision, [`poi_categories`], reads every category key Shortbread 1.0
+//! lists for `pois`. An element is a POI when any of them carries a listed
+//! value, and each such key becomes its own attribute, so `amenity=cafe` with
+//! `shop=bakery` carries both. The address layer asks the same decision
+//! (through [`would_match_poi`]): Shortbread's `addresses` filter is the
+//! negation of the `pois` filter, so every value here decides where an
+//! address lands as well as whether a POI is drawn.
 //!
-//! The lists are not Shortbread 1.0's. They hold values the schema lacks
-//! (`amenity=parking`, `charging_station`, `fuel` and others; charging
-//! stations were added on purpose as an extension) and lack some it lists
-//! (`fixture_tests.rs` `missing_poi` names them). Because
-//! [`would_match_poi`] also removes an element from `addresses`, every
-//! value here decides where an address lands as well as whether a POI is
-//! drawn.
+//! The value lists are Shortbread 1.0's and nothing else; the spec fixture
+//! test compares [`CATEGORY_KEYS`] with the vendored schema in both
+//! directions. Values beyond the schema (peaks and passes with `ele`,
+//! charging stations, the OpenMapTiles POI classes this profile once carried)
+//! are deliberately absent: the reference generators emit plain Shortbread by
+//! default, and an extension belongs behind an explicit, documented opt-in,
+//! not in the default lists. `playground` and `dog_park` are read under
+//! `amenity`, where 1.0 lists them; 1.1 moved them to `leisure`.
+//!
+//! Every key reads its first occurrence, as the other layers do: an element
+//! tagged `office=company` then `office=diplomatic` is not a POI.
 
-use super::attrs::{
-    Attr, BoolKey, IntKey, StrKey, attr_bool, attr_dyn, attr_int, attr_str, name_attrs,
-};
-use super::osm_value;
+use super::attrs::{Attr, BoolKey, StrKey, attr_bool, attr_dyn, name_attrs};
 use super::tags::{Key, Tags, k};
 use super::types::{Hits, Layer, LayerMatch, OsmGeomType};
-use smallvec::{SmallVec, smallvec};
+use smallvec::SmallVec;
 
 // ---------------------------------------------------------------------------
 // Entry points (called from shortbread dispatch)
@@ -29,104 +32,53 @@ use smallvec::{SmallVec, smallvec};
 /// Whether the tags make a POI, which excludes the element from the address
 /// layer. Only listed values count, not bare key presence.
 pub(crate) fn would_match_poi(tags: &Tags<'_>) -> bool {
-    poi_category(tags).is_some()
+    CATEGORY_KEYS
+        .iter()
+        .any(|&(_, key, values)| listed(tags, key, values).is_some())
 }
 
 pub(super) fn match_pois<'a>(tags: &Tags<'a>, geom: OsmGeomType, out: &mut Hits<'a>) {
-    if let Some(category) = poi_category(tags) {
-        let mut attrs = category_attrs(category, tags);
-        attrs.extend(pois_common_attrs(tags));
-        out.push(LayerMatch {
-            layer: Layer::Pois,
-            min_zoom: Layer::Pois.min_zoom(),
-            geom_expect: Layer::Pois.point_geom_expect(geom),
-            paint_rank: 0,
-            attrs,
-        });
+    let categories = poi_categories(tags);
+    if categories.iter().all(Option::is_none) {
+        return;
     }
-}
-
-// ---------------------------------------------------------------------------
-// Common attrs
-// ---------------------------------------------------------------------------
-
-fn pois_common_attrs<'a>(tags: &Tags<'a>) -> SmallVec<[Attr<'a>; 8]> {
-    let mut attrs = SmallVec::new();
-    attrs.extend(name_attrs(tags));
-    if let Some(v) = tags.get(k!("addr:housename")) {
-        attrs.push(attr_dyn(StrKey::Housename, v));
-    }
-    if let Some(v) = tags.get(k!("addr:housenumber")) {
-        attrs.push(attr_dyn(StrKey::Housenumber, v));
-    }
-    attrs
+    out.push(LayerMatch {
+        layer: Layer::Pois,
+        min_zoom: Layer::Pois.min_zoom(),
+        geom_expect: Layer::Pois.point_geom_expect(geom),
+        paint_rank: 0,
+        attrs: poi_attrs(&categories, tags),
+    });
 }
 
 // ---------------------------------------------------------------------------
 // The category decision
 // ---------------------------------------------------------------------------
 
-/// What made an element a POI, carrying the matched tag value.
-#[derive(Clone, Copy)]
-enum PoiCategory<'a> {
-    Amenity(&'a str),
-    Emergency(&'a str),
-    EmergencyAccessPoint(&'a str),
-    Historic(&'a str),
-    Leisure(&'a str),
-    ManMade(&'a str),
-    /// `natural` peak or volcano.
-    Natural(&'a str),
-    /// `mountain_pass=yes`.
-    Pass,
-    /// `office=diplomatic`.
-    Diplomatic,
-    Shop(&'a str),
-    Tourism(&'a str),
-}
+/// The category keys in the schema's attribute order, the key each reads and
+/// the values Shortbread 1.0 lists for it.
+pub(super) const CATEGORY_KEYS: [(StrKey, Key, &[&str]); 9] = [
+    (StrKey::Amenity, k!("amenity"), AMENITY_VALUES),
+    (StrKey::Leisure, k!("leisure"), LEISURE_VALUES),
+    (StrKey::Tourism, k!("tourism"), TOURISM_VALUES),
+    (StrKey::Shop, k!("shop"), SHOP_VALUES),
+    (StrKey::ManMade, k!("man_made"), MAN_MADE_VALUES),
+    (StrKey::Historic, k!("historic"), HISTORIC_VALUES),
+    (StrKey::Emergency, k!("emergency"), EMERGENCY_VALUES),
+    (StrKey::Highway, k!("highway"), HIGHWAY_VALUES),
+    (StrKey::Office, k!("office"), OFFICE_VALUES),
+];
 
-/// The first category in priority order. Listed keys read their first
-/// occurrence; `mountain_pass=yes` and `office=diplomatic` match any.
-fn poi_category<'a>(tags: &Tags<'a>) -> Option<PoiCategory<'a>> {
-    use PoiCategory::*;
-    if let Some(v) = listed(tags, k!("amenity"), AMENITY_VALUES) {
-        return Some(Amenity(v));
-    }
-    if let Some(v) = listed(tags, k!("emergency"), EMERGENCY_VALUES) {
-        return Some(Emergency(v));
-    }
-    if let Some(v) = tags.get(k!("highway"))
-        && v == "emergency_access_point"
-    {
-        return Some(EmergencyAccessPoint(v));
-    }
-    if let Some(v) = listed(tags, k!("historic"), HISTORIC_VALUES) {
-        return Some(Historic(v));
-    }
-    if let Some(v) = listed(tags, k!("leisure"), LEISURE_VALUES) {
-        return Some(Leisure(v));
-    }
-    if let Some(v) = listed(tags, k!("man_made"), MAN_MADE_VALUES) {
-        return Some(ManMade(v));
-    }
-    if let Some(v) = tags.get(k!("natural"))
-        && (v == "peak" || v == "volcano")
-    {
-        return Some(Natural(v));
-    }
-    if tags.has_value(k!("mountain_pass"), "yes") {
-        return Some(Pass);
-    }
-    if tags.has_value(k!("office"), "diplomatic") {
-        return Some(Diplomatic);
-    }
-    if let Some(v) = listed(tags, k!("shop"), SHOP_VALUES) {
-        return Some(Shop(v));
-    }
-    if let Some(v) = listed(tags, k!("tourism"), TOURISM_VALUES) {
-        return Some(Tourism(v));
-    }
-    None
+const AMENITY: usize = 0;
+const LEISURE: usize = 1;
+const TOURISM: usize = 2;
+const MAN_MADE: usize = 4;
+
+type Categories<'a> = [Option<&'a str>; CATEGORY_KEYS.len()];
+
+/// Each category key's listed value, by [`CATEGORY_KEYS`] position.
+fn poi_categories<'a>(tags: &Tags<'a>) -> Categories<'a> {
+    CATEGORY_KEYS.map(|(_, key, values)| listed(tags, key, values))
 }
 
 /// The key's first value, if it is one of `allowed`.
@@ -134,132 +86,73 @@ fn listed<'a>(tags: &Tags<'a>, key: Key, allowed: &[&str]) -> Option<&'a str> {
     tags.get(key).filter(|v| allowed.contains(v))
 }
 
-/// The category attribute, then the attributes the category adds.
-fn category_attrs<'a>(category: PoiCategory<'a>, tags: &Tags<'a>) -> SmallVec<[Attr<'a>; 8]> {
-    match category {
-        PoiCategory::Amenity(v) => {
-            let mut attrs = smallvec![attr_dyn(StrKey::Amenity, v)];
-            poi_amenity_special_attrs(tags, v, &mut attrs);
-            attrs
-        }
-        PoiCategory::Emergency(v) => smallvec![attr_dyn(StrKey::Emergency, v)],
-        PoiCategory::EmergencyAccessPoint(v) => smallvec![attr_dyn(StrKey::Highway, v)],
-        PoiCategory::Historic(v) => smallvec![attr_dyn(StrKey::Historic, v)],
-        PoiCategory::Leisure(v) => {
-            let mut attrs = smallvec![attr_dyn(StrKey::Leisure, v)];
-            // pitch and sports_centre get sport attr
-            if (v == "pitch" || v == "sports_centre")
-                && let Some(s) = tags.get(k!("sport"))
-            {
-                attrs.push(attr_dyn(StrKey::Sport, s));
-            }
-            attrs
-        }
-        PoiCategory::ManMade(v) => {
-            let mut attrs = smallvec![attr_dyn(StrKey::ManMade, v)];
-            if v == "tower"
-                && let Some(tt) = tags.get(k!("tower:type"))
-            {
-                attrs.push(attr_dyn(StrKey::TowerType, tt));
-            }
-            attrs
-        }
-        PoiCategory::Natural(v) => with_ele(attr_dyn(StrKey::Natural, v), tags),
-        PoiCategory::Pass => with_ele(attr_str(StrKey::Natural, "pass"), tags),
-        PoiCategory::Diplomatic => smallvec![attr_str(StrKey::Office, "diplomatic")],
-        PoiCategory::Shop(v) => smallvec![attr_dyn(StrKey::Shop, v)],
-        PoiCategory::Tourism(v) => {
-            let mut attrs = smallvec![attr_dyn(StrKey::Tourism, v)];
-            if v == "information"
-                && let Some(i) = tags.get(k!("information"))
-            {
-                attrs.push(attr_dyn(StrKey::Information, i));
-            }
-            attrs
+/// The schema's attribute order: categories, names, address, then the
+/// attributes a category value adds.
+fn poi_attrs<'a>(categories: &Categories<'a>, tags: &Tags<'a>) -> SmallVec<[Attr<'a>; 8]> {
+    let mut attrs = SmallVec::new();
+    for (&(attr_key, _, _), value) in CATEGORY_KEYS.iter().zip(categories) {
+        if let Some(v) = value {
+            attrs.push(attr_dyn(attr_key, v));
         }
     }
-}
-
-fn with_ele<'a>(natural: Attr<'a>, tags: &Tags<'a>) -> SmallVec<[Attr<'a>; 8]> {
-    let mut attrs = smallvec![natural];
-    if let Some(ele) = tags.get(k!("ele"))
-        && let Some(meters) = parse_ele_meters(ele)
-    {
-        attrs.push(attr_int(IntKey::Ele, meters));
+    attrs.extend(name_attrs(tags));
+    if let Some(v) = tags.get(k!("addr:housename")) {
+        attrs.push(attr_dyn(StrKey::Housename, v));
+    }
+    if let Some(v) = tags.get(k!("addr:housenumber")) {
+        attrs.push(attr_dyn(StrKey::Housenumber, v));
+    }
+    let amenity = categories[AMENITY];
+    let leisure = categories[LEISURE];
+    let mut copy = |key: StrKey, tag: Key| {
+        if let Some(v) = tags.get(tag) {
+            attrs.push(attr_dyn(key, v));
+        }
+    };
+    if matches!(
+        amenity,
+        Some("restaurant" | "fast_food" | "pub" | "bar" | "cafe")
+    ) {
+        copy(StrKey::Cuisine, k!("cuisine"));
+    }
+    if matches!(leisure, Some("pitch" | "sports_centre")) {
+        copy(StrKey::Sport, k!("sport"));
+    }
+    if amenity == Some("vending_machine") {
+        copy(StrKey::Vending, k!("vending"));
+    }
+    if categories[TOURISM] == Some("information") {
+        copy(StrKey::Information, k!("information"));
+    }
+    if categories[MAN_MADE] == Some("tower") {
+        copy(StrKey::TowerType, k!("tower:type"));
+    }
+    if amenity == Some("place_of_worship") {
+        copy(StrKey::Religion, k!("religion"));
+        copy(StrKey::Denomination, k!("denomination"));
+    }
+    // The schema gives these booleans an explicit false, not an omission.
+    if amenity == Some("recycling") {
+        for (key, tag) in [
+            (
+                BoolKey::RecyclingGlassBottles,
+                k!("recycling:glass_bottles"),
+            ),
+            (BoolKey::RecyclingPaper, k!("recycling:paper")),
+            (BoolKey::RecyclingClothes, k!("recycling:clothes")),
+            (BoolKey::RecyclingScrapMetal, k!("recycling:scrap_metal")),
+        ] {
+            attrs.push(attr_bool(key, tags.has_value(tag, "yes")));
+        }
+    }
+    if amenity == Some("bank") {
+        attrs.push(attr_bool(BoolKey::Atm, tags.has_value(k!("atm"), "yes")));
     }
     attrs
 }
 
-fn poi_amenity_special_attrs<'a>(
-    tags: &Tags<'a>,
-    amenity: &str,
-    attrs: &mut SmallVec<[Attr<'a>; 8]>,
-) {
-    match amenity {
-        "restaurant" | "fast_food" | "pub" | "bar" | "cafe" => {
-            if let Some(v) = tags.get(k!("cuisine")) {
-                attrs.push(attr_dyn(StrKey::Cuisine, v));
-            }
-        }
-        "vending_machine" => {
-            if let Some(v) = tags.get(k!("vending")) {
-                attrs.push(attr_dyn(StrKey::Vending, v));
-            }
-        }
-        "place_of_worship" => {
-            if let Some(v) = tags.get(k!("religion")) {
-                attrs.push(attr_dyn(StrKey::Religion, v));
-            }
-            if let Some(v) = tags.get(k!("denomination")) {
-                attrs.push(attr_dyn(StrKey::Denomination, v));
-            }
-        }
-        "recycling" => {
-            poi_recycling_attrs(tags, attrs);
-        }
-        "bank" => {
-            let has_atm = tags.has_value(k!("atm"), "yes");
-            attrs.push(attr_bool(BoolKey::Atm, has_atm));
-        }
-        _ => {}
-    }
-}
-
-fn poi_recycling_attrs(tags: &Tags<'_>, attrs: &mut SmallVec<[Attr; 8]>) {
-    // Each attribute key is named after the OSM tag it reads.
-    for (key, tag) in [
-        (
-            BoolKey::RecyclingGlassBottles,
-            k!("recycling:glass_bottles"),
-        ),
-        (BoolKey::RecyclingPaper, k!("recycling:paper")),
-        (BoolKey::RecyclingClothes, k!("recycling:clothes")),
-        (BoolKey::RecyclingScrapMetal, k!("recycling:scrap_metal")),
-    ] {
-        attrs.push(attr_bool(key, tags.has_value(tag, "yes")));
-    }
-}
-
-fn parse_ele_meters(raw: &str) -> Option<i64> {
-    let rounded = osm_value::parse_length_m(raw)?.round();
-    if !rounded.is_finite() {
-        return None;
-    }
-    // Elevation is emitted as i64. Reject values the attribute cannot
-    // represent instead of clamping them to an elevation OSM did not supply.
-    const I64_LOWER_BOUND_INCLUSIVE: f64 = -9_223_372_036_854_775_808.0;
-    const I64_UPPER_BOUND_EXCLUSIVE: f64 = 9_223_372_036_854_775_808.0;
-    if rounded < I64_LOWER_BOUND_INCLUSIVE || rounded >= I64_UPPER_BOUND_EXCLUSIVE {
-        return None;
-    }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_possible_wrap)]
-    {
-        Some(rounded as i64)
-    }
-}
-
 // ---------------------------------------------------------------------------
-// Value lists
+// Value lists (Shortbread 1.0)
 // ---------------------------------------------------------------------------
 
 static AMENITY_VALUES: &[&str] = &[
@@ -268,48 +161,46 @@ static AMENITY_VALUES: &[&str] = &[
     "bank",
     "bar",
     "bench",
-    "bicycle_parking",
     "bicycle_rental",
     "biergarten",
-    "bus_station",
     "cafe",
+    "car_rental",
     "car_sharing",
+    "car_wash",
     "cinema",
     "clinic",
-    "charging_station",
     "college",
     "community_centre",
     "courthouse",
     "dentist",
     "doctors",
+    "dog_park",
     "drinking_water",
     "embassy",
     "fast_food",
     "fire_station",
+    "food_court",
     "fountain",
-    "fuel",
+    "grave_yard",
     "hospital",
     "hunting_stand",
-    "ice_cream",
-    "kindergarten",
     "library",
     "marketplace",
     "nightclub",
     "nursing_home",
-    "parking",
     "pharmacy",
     "place_of_worship",
+    "playground",
     "police",
     "post_box",
     "post_office",
     "prison",
     "pub",
+    "public_building",
     "recycling",
     "restaurant",
     "school",
     "shelter",
-    "swimming_pool",
-    "taxi",
     "telephone",
     "theatre",
     "toilets",
@@ -320,15 +211,9 @@ static AMENITY_VALUES: &[&str] = &[
     "waste_basket",
 ];
 
-static EMERGENCY_VALUES: &[&str] = &[
-    "defibrillator",
-    "fire_hydrant",
-    "phone",
-    "fire_extinguisher",
-    "fire_water_pond",
-    "water_tank",
-    "suction_point",
-];
+static EMERGENCY_VALUES: &[&str] = &["defibrillator", "fire_hydrant", "phone"];
+
+static HIGHWAY_VALUES: &[&str] = &["emergency_access_point"];
 
 static HISTORIC_VALUES: &[&str] = &[
     "archaeological_site",
@@ -343,23 +228,27 @@ static HISTORIC_VALUES: &[&str] = &[
 ];
 
 static LEISURE_VALUES: &[&str] = &[
-    "dog_park",
     "golf_course",
     "ice_rink",
-    "miniature_golf",
     "pitch",
-    "playground",
     "sports_centre",
+    "stadium",
+    "swimming_pool",
+    "water_park",
 ];
 
 static MAN_MADE_VALUES: &[&str] = &[
     "lighthouse",
-    "mast",
+    "surveillance",
     "tower",
-    "water_tower",
+    "wastewater_plant",
     "water_well",
+    "water_works",
+    "watermill",
     "windmill",
 ];
+
+static OFFICE_VALUES: &[&str] = &["diplomatic"];
 
 static SHOP_VALUES: &[&str] = &[
     "alcohol",
@@ -370,19 +259,17 @@ static SHOP_VALUES: &[&str] = &[
     "books",
     "butcher",
     "car",
-    "car_parts",
-    "car_repair",
     "chemist",
     "clothes",
     "computer",
-    "confectionery",
     "convenience",
     "department_store",
     "doityourself",
-    "electronics",
+    "dry_cleaning",
     "florist",
     "furniture",
     "garden_centre",
+    "general",
     "gift",
     "greengrocer",
     "hairdresser",
@@ -392,38 +279,62 @@ static SHOP_VALUES: &[&str] = &[
     "laundry",
     "mall",
     "mobile_phone",
+    "newsagent",
     "optician",
     "outdoor",
-    "pet",
     "shoes",
     "sports",
     "stationery",
     "supermarket",
     "toys",
+    "travel_agency",
+    "video",
 ];
 
 static TOURISM_VALUES: &[&str] = &[
     "alpine_hut",
     "artwork",
-    "attraction",
+    "bed_and_breakfast",
     "camp_site",
     "caravan_site",
-    "gallery",
+    "chalet",
     "guest_house",
     "hostel",
     "hotel",
     "information",
     "motel",
-    "museum",
     "picnic_site",
+    "theme_park",
     "viewpoint",
+    "zoo",
 ];
 
 #[cfg(test)]
 mod tests {
+    use super::super::attrs::AttrValue;
     use super::super::match_element;
     use super::super::types::GeomExpect;
     use super::*;
+
+    fn poi_attrs_of(pairs: &[(&str, &str)], geom: OsmGeomType) -> Option<Vec<(String, String)>> {
+        let tags = Tags::new(pairs);
+        let matches = match_element(&tags, geom, None).into_provisional();
+        let poi = matches.iter().find(|m| m.layer == Layer::Pois)?;
+        Some(
+            poi.attrs
+                .iter()
+                .map(|a| (a.key().name().to_owned(), format!("{:?}", a.value())))
+                .collect(),
+        )
+    }
+
+    fn has_address(pairs: &[(&str, &str)], geom: OsmGeomType) -> bool {
+        let tags = Tags::new(pairs);
+        match_element(&tags, geom, None)
+            .into_provisional()
+            .iter()
+            .any(|m| m.layer == Layer::Addresses)
+    }
 
     #[test]
     fn poi_dispatch_preserves_geometry_and_attribute_order() {
@@ -449,5 +360,153 @@ mod tests {
                 [("amenity", Some("school")), ("name", Some("School"))]
             );
         }
+    }
+
+    /// Every category key with a listed value is its own attribute, in the
+    /// schema's order whatever the input order, with each key's extras.
+    #[test]
+    fn every_listed_category_is_emitted_in_schema_order() {
+        let pairs = [
+            ("addr:housenumber", "5"),
+            ("addr:housename", "Hus"),
+            ("name:de", "Ort"),
+            ("name:en", "Place"),
+            ("name", "Sted"),
+            ("sport", "soccer"),
+            ("cuisine", "coffee_shop"),
+            ("office", "diplomatic"),
+            ("highway", "emergency_access_point"),
+            ("emergency", "phone"),
+            ("historic", "ruins"),
+            ("man_made", "tower"),
+            ("tower:type", "communication"),
+            ("shop", "bakery"),
+            ("tourism", "information"),
+            ("information", "board"),
+            ("leisure", "pitch"),
+            ("amenity", "cafe"),
+        ];
+        for geom in [
+            OsmGeomType::Node,
+            OsmGeomType::ClosedWay,
+            OsmGeomType::MultiPolygon,
+        ] {
+            let attrs = poi_attrs_of(&pairs, geom).expect("a POI");
+            let got: Vec<_> = attrs
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.as_str()))
+                .collect();
+            let expected: Vec<(&str, String)> = [
+                ("amenity", "cafe"),
+                ("leisure", "pitch"),
+                ("tourism", "information"),
+                ("shop", "bakery"),
+                ("man_made", "tower"),
+                ("historic", "ruins"),
+                ("emergency", "phone"),
+                ("highway", "emergency_access_point"),
+                ("office", "diplomatic"),
+                ("name", "Sted"),
+                ("name_en", "Place"),
+                ("name_de", "Ort"),
+                ("housename", "Hus"),
+                ("housenumber", "5"),
+                ("cuisine", "coffee_shop"),
+                ("sport", "soccer"),
+                ("information", "board"),
+                ("tower:type", "communication"),
+            ]
+            .into_iter()
+            .map(|(k, v)| (k, format!("{:?}", AttrValue::Str(v.into()))))
+            .collect();
+            let expected: Vec<_> = expected.iter().map(|(k, v)| (*k, v.as_str())).collect();
+            assert_eq!(got, expected, "{geom:?}");
+        }
+    }
+
+    /// A key whose value is not listed adds no attribute and does not make
+    /// the element a POI; one listed key does, and removes the address.
+    #[test]
+    fn unlisted_values_neither_emit_nor_exclude_addresses() {
+        let node = OsmGeomType::Node;
+        let mixed = [
+            ("amenity", "cafe"),
+            ("shop", "car_parts"),
+            ("addr:housenumber", "1"),
+        ];
+        let attrs = poi_attrs_of(&mixed, node).expect("cafe is a POI");
+        assert!(attrs.iter().all(|(k, _)| k != "shop"));
+        assert!(!has_address(&mixed, node));
+
+        for (key, value) in [
+            ("amenity", "charging_station"),
+            ("amenity", "parking"),
+            ("amenity", "fuel"),
+            ("leisure", "playground"),
+            ("leisure", "park"),
+            ("natural", "peak"),
+            ("mountain_pass", "yes"),
+            ("man_made", "mast"),
+            ("shop", "electronics"),
+            ("tourism", "museum"),
+            ("emergency", "suction_point"),
+        ] {
+            for addr in [("addr:housenumber", "7"), ("addr:housename", "Haus")] {
+                let pairs = [(key, value), addr];
+                for geom in [
+                    OsmGeomType::Node,
+                    OsmGeomType::ClosedWay,
+                    OsmGeomType::MultiPolygon,
+                ] {
+                    assert!(poi_attrs_of(&pairs, geom).is_none(), "{key}={value}");
+                    assert!(has_address(&pairs, geom), "{key}={value} {geom:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn playground_and_dog_park_are_amenities_in_1_0() {
+        for value in ["playground", "dog_park"] {
+            let attrs =
+                poi_attrs_of(&[("amenity", value)], OsmGeomType::Node).expect("listed amenity");
+            assert_eq!(attrs[0].0, "amenity");
+        }
+    }
+
+    /// Each key reads its first occurrence, `office` included.
+    #[test]
+    fn duplicate_keys_read_the_first_occurrence() {
+        let node = OsmGeomType::Node;
+        assert!(poi_attrs_of(&[("office", "diplomatic"), ("office", "company")], node).is_some());
+        let later = [
+            ("office", "company"),
+            ("office", "diplomatic"),
+            ("addr:housenumber", "3"),
+        ];
+        assert!(poi_attrs_of(&later, node).is_none());
+        assert!(has_address(&later, node));
+    }
+
+    /// The booleans are present with an explicit false on their own
+    /// category, and absent on any other.
+    #[test]
+    fn conditional_booleans_are_explicit_false_and_scoped() {
+        let node = OsmGeomType::Node;
+        let bank = poi_attrs_of(&[("amenity", "bank")], node).expect("bank");
+        assert!(bank.contains(&("atm".to_owned(), "Bool(false)".to_owned())));
+        assert!(bank.iter().all(|(k, _)| !k.starts_with("recycling:")));
+        let recycling = poi_attrs_of(
+            &[
+                ("amenity", "recycling"),
+                ("recycling:paper", "yes"),
+                ("atm", "yes"),
+            ],
+            node,
+        )
+        .expect("recycling");
+        assert!(recycling.contains(&("recycling:paper".to_owned(), "Bool(true)".to_owned())));
+        assert!(recycling.contains(&("recycling:clothes".to_owned(), "Bool(false)".to_owned())));
+        assert!(recycling.iter().all(|(k, _)| k != "atm"));
     }
 }

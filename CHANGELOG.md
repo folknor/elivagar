@@ -91,6 +91,24 @@
   each hole's owner is certified, so fewer cuts reach the exact
   boolean and polygon bytes move. Ocean policy is v15; rebuild the
   ocean artifact.
+- `pois` follows Shortbread 1.0's value lists exactly, and every listed
+  category key is its own attribute, so a cafe that is also a bakery
+  carries both `amenity` and `shop`. Values the schema does not list
+  no longer make a POI, so an element tagged with nothing else listed
+  keeps its address in `addresses`: among them
+  `amenity=parking`, `charging_station`, `fuel`, `kindergarten`,
+  `natural=peak`/`volcano` and `mountain_pass` (with their `natural` and
+  `ele` attributes). Values it lists that were missing are added, among
+  them `amenity=food_court`, `leisure=stadium`, `tourism=zoo`, and
+  `playground`/`dog_park` under `amenity`. Every POI key reads its first
+  occurrence: a repeated `office` key whose first value is not
+  `diplomatic` no longer makes a POI.
+- `buildings` carries Shortbread's `dummy=1` and no longer `height`,
+  `min_height` or `building:levels`.
+- `land` has no `natural=cliff` lines, and `quarry`, `meadow`,
+  `orchard`, `vineyard`, `allotments`, `plant_nursery`,
+  `greenhouse_horticulture`, `recreation_ground` and `village_green`
+  start at z11, as Shortbread 1.0 gives them.
 
 ### Breaking
 
@@ -102,6 +120,9 @@
 - `PmtilesWriter::new_streaming` takes no `tmp_dir`; `add_tile_id` is new.
 - `SortKey::new` and `SortKey::rank` use `u16`.
 - `verify::PaintOrderError::UnknownStreetKind` is removed.
+- `shortbread::LandKind::Cliff` is removed. The canonical `fields` of
+  `pois` and `buildings` changed, so `verify` refuses archives written
+  with the old maps.
 - Sort chunk and checkpoint formats changed; `--skip-to` refuses older
   ones.
 - `sort::SortPartitionReader::open` takes no `ChunkCompression`: every

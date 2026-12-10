@@ -177,10 +177,6 @@ fill = "#b5e3b5"
 key = "kind"
 value = "forest"
 fill = "#add19e"
-[[layer.match]]
-key = "kind"
-value = "cliff"
-fill = "#9a9a89"
 [[layer]]
 name = "sites"
 fill = "#e0dfcc"
