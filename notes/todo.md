@@ -28,20 +28,13 @@ Meanwhile the comparison bench pins a 1.1-line shortbread-tilemaker
 (`crates/tools/src/tilemaker.rs`) against this 1.0 profile, so POI and
 street counts there are not like for like.
 
-# Leftovers from moving the elivagar tooling out of brokkr
+## PMTiles `TileType` byte 6 for MapLibre Vector Tile
 
-Small items left after the in-tree crates took over from brokkr's elivagar
-commands.
+The PMTiles v3 spec assigns tile type byte 6 to MapLibre Vector Tile.
+`archive::TileType` has no arm for it: a spec-conforming MLT archive from
+another producer decodes as `Other(6)` (losslessly), and the writer records
+MLT as `Unknown` with a metadata marker, so adopting byte 6 would change the
+writer's output. Adding the arm would make the reader and writer claim the
+current spec revision for MLT.
 
-## serde_json feature split recompiles the library
-
-crates/corpus enables `serde_json/float_roundtrip`, while crates/lib and
-crates/cli use plain `serde_json`. Under resolver 3, a `-p elivagar-corpus`
-build (`brokkr run elivagar-corpus`) resolves serde_json with the feature
-and every product build resolves it without, so serde_json and crates/lib
-build in two variants: one extra library build when switching between the
-corpus tool and a product build, not a rebuild per call (two back-to-back
-`brokkr run elivagar-corpus` calls rebuild nothing). Fix: enable `float_roundtrip` on crates/lib's
-serde_json too, so every graph agrees. The feature changes how the library
-parses floats, so check what JSON crates/lib parses and run the corpus gate
-before landing it.
+Reported by the elivagar#7 scout.

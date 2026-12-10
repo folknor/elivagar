@@ -34,6 +34,31 @@ with that decision in the consolidations file, now drained and deleted.
 
 Reported by every hunt.
 
+## STR-048 - Root TODO.md is tracked although todos live in notes/
+
+`TODO.md` at the repository root is tracked and still holds open ideas
+(lake and river centerlines, Wikidata name enrichment, Natural Earth
+low-zoom layers, simplification-seam re-evaluation), while the document
+folder rules put todos in `notes/todo.md`. Move what is still open into
+`notes/todo.md` or the matching `notes/` document and delete the root file,
+or record why it stays.
+
+Reported by the BUG-070 scout.
+
+## STR-049 - serde_core alloc splits product and tooling builds
+
+The release fingerprints for `brokkr run tilegen --dry-run` and
+`brokkr run corpus --help` show different `elivagar` library artifacts.
+Both resolve `serde_json` with `float_roundtrip` and `raw_value` through
+`pbfhogg` 0.7.0. The corpus build also pulls in `toml`, which enables
+`serde_core/alloc`. The CLI build has only `serde_core`'s `result` and
+`std` features. The extra feature changes the `serde`, `serde_json`,
+and `pbfhogg` fingerprints that the library links against.
+
+Cargo caches both variants. Any attempt to share the library artifact
+between these builds should check the `serde_core` feature sets and the
+resulting release fingerprints.
+
 ## The 2026-11-16 planet assemble core count names the wrong host
 
 `reference/performance.md`, "Planet assemble and close (2026-11-16, bygg,
