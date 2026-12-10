@@ -20,10 +20,9 @@
 //! A sorted file keeps its relations at the end, so this is normally one
 //! contiguous run.
 
-use std::fs::File;
 use std::io::{self, Read};
-use std::os::unix::fs::FileExt;
-use std::sync::Arc;
+
+use pbfhogg::read::input::InputFile;
 
 use super::input::FrameRange;
 use crate::pipeline::PipelineError;
@@ -56,7 +55,7 @@ pub(super) fn merge_runs(mut frames: Vec<FrameRange>) -> Result<Vec<FrameRange>,
 /// never a short clean end - `BlobReader` would read that as the end of the
 /// stream and the tail would silently lose relations.
 pub(super) struct FrameRuns {
-    file: Arc<File>,
+    file: InputFile,
     runs: Vec<FrameRange>,
     /// Index of the run being read.
     run: usize,
@@ -65,7 +64,7 @@ pub(super) struct FrameRuns {
 }
 
 impl FrameRuns {
-    pub(super) fn new(file: Arc<File>, runs: Vec<FrameRange>) -> Self {
+    pub(super) fn new(file: InputFile, runs: Vec<FrameRange>) -> Self {
         let pos = runs.first().map_or(0, |run| run.start);
         Self {
             file,
@@ -94,24 +93,20 @@ impl Read for FrameRuns {
             return Ok(0);
         }
         let remaining = run.end - self.pos;
-        let want = usize::try_from(remaining).map_or(buf.len(), |r| r.min(buf.len()));
-        let got = loop {
-            match self.file.read_at(&mut buf[..want], self.pos) {
-                Ok(0) => {
-                    return Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        format!(
-                            "relation replay: input ended at byte {} inside a recorded \
-                             frame run ending at {}",
-                            self.pos, run.end
-                        ),
-                    ));
-                }
-                Ok(n) => break n,
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(e),
-            }
-        };
+        let got = usize::try_from(remaining).map_or(buf.len(), |r| r.min(buf.len()));
+        // The read never passes the run's end, so a short file is an error
+        // from the exact read, kept as `UnexpectedEof`.
+        if let Err(e) = self.file.read_exact_at(&mut buf[..got], self.pos) {
+            let e = io::Error::from(e);
+            return Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "relation replay: read at byte {} inside a recorded frame run \
+                     ending at {} failed: {e}",
+                    self.pos, run.end
+                ),
+            ));
+        }
         self.pos += got as u64;
         if self.pos == run.end {
             self.run += 1;
@@ -127,6 +122,7 @@ impl Read for FrameRuns {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::fs::File;
     use std::io::Write;
 
     fn frame(start: u64, end: u64) -> FrameRange {
@@ -156,11 +152,11 @@ mod tests {
         assert!(FrameRange::new(6, 5).is_none());
     }
 
-    fn scratch_file(dir: &tempfile::TempDir, bytes: &[u8]) -> Arc<File> {
+    fn scratch_file(dir: &tempfile::TempDir, bytes: &[u8]) -> InputFile {
         let path = dir.path().join("input.bin");
         let mut file = File::create(&path).unwrap();
         file.write_all(bytes).unwrap();
-        Arc::new(File::open(&path).expect("open replay input"))
+        InputFile::open(path.as_path()).expect("open replay input")
     }
 
     #[test]

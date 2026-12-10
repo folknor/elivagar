@@ -17,7 +17,7 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # Our PBF reader. The resolved lockfile version is read by build.rs and
 # recorded in every archive's provenance block, so a bump here flows into
 # provenance with no other edit needed.
-pbfhogg = "0.6.0"
+pbfhogg = "0.7.0"
 protohoggr = "0.5.0"
 rayon = "1.5"
 memmap2 = "0.9.11"
@@ -44,7 +44,7 @@ rustc-hash = "2"
 serde_json = "1"
 serde = { version = "1", features = ["derive"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-mlt-core = { version = "0.25.0", optional = true }
+mlt-core = { version = "0.26.0", optional = true }
 libc = "0.2"
 
 [dev-dependencies]

@@ -606,7 +606,30 @@ pub fn hash_file(path: &Path) -> io::Result<InputIdentity> {
 
 pub(crate) fn hash_input(pin: &PinnedInput) -> io::Result<InputIdentity> {
     let input = InputFile::open(pin)?;
-    hash_reader(input.file().as_ref())
+    let end = input.size()?;
+    hash_reader(PositionalReader { input, pos: 0, end })
+}
+
+/// A `Read` over a pinned input through its positional reads, up to the size
+/// the open description reported. pbfhogg exposes no descriptor, so this is
+/// how the pin's own file is streamed.
+struct PositionalReader {
+    input: InputFile,
+    pos: u64,
+    end: u64,
+}
+
+impl Read for PositionalReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let remaining = self.end - self.pos;
+        let n = usize::try_from(remaining).map_or(buf.len(), |r| r.min(buf.len()));
+        if n == 0 {
+            return Ok(0);
+        }
+        self.input.read_exact_at(&mut buf[..n], self.pos)?;
+        self.pos += n as u64;
+        Ok(n)
+    }
 }
 
 fn hash_reader(mut reader: impl Read) -> io::Result<InputIdentity> {

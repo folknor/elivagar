@@ -754,7 +754,6 @@ mod tests {
         use pbfhogg::read::input::InputFile;
         use pbfhogg::writer::{Compression, PbfWriter};
         use std::fs::File;
-        use std::os::unix::fs::MetadataExt;
 
         let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir");
         let path = dir.path().join("input.osm.pbf");
@@ -800,12 +799,16 @@ mod tests {
                     background.expect("hash pinned PBF in background"),
                     original_hash
                 );
+                // pbfhogg exposes no descriptor to compare inodes with. The
+                // foreground hash above already read the pinned content
+                // through the same open path; here the replay's size must be
+                // the pin's, and the pin must be one that reopens by procfs.
                 let replay = InputFile::open(&input.pin).expect("open pinned PBF for replay");
-                let metadata = replay.file().metadata().expect("stat replay input");
                 let pinned = input.pin.metadata().expect("stat pinned input");
-                assert_eq!(
-                    (metadata.dev(), metadata.ino()),
-                    (pinned.dev(), pinned.ino())
+                assert_eq!(replay.size().expect("size replay input"), pinned.len());
+                assert!(
+                    input.pin.reopens_through_procfs(),
+                    "a replay that survived replacement must have reopened through procfs"
                 );
             }
             Err(e) => {

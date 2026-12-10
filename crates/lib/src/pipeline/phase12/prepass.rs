@@ -155,7 +155,7 @@ fn prepass_relation_plan(
         })?;
         for rel in block.groups().flat_map(|group| group.relations()) {
             relations_seen += 1;
-            let tags = relation_tags(&rel)?;
+            let tags = relation_tags(&rel);
             let tag_helper = Tags::new(&tags);
             // Boundary metadata deliberately has no type gate: canonical
             // Shortbread resolves boundary=administrative/disputed membership

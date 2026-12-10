@@ -1148,6 +1148,20 @@ impl OverlayGraph<'_> {
         // other's line; the binder cannot order that tie and either panics or
         // attaches a hole to the wrong shape. The graph contours never contain
         // such a T-junction, so binding on them is safe.
+        //
+        // i_overlay 9.3.0 gave the binder's segment order a type parameter:
+        // `AllowOverlap` breaks an order tie between x-overlapping segments by
+        // angle, then by edge direction. Upstream uses it only for string
+        // slicing and the partition hierarchy, where two output pieces share
+        // a retained cut edge; every boolean path, which is all this port
+        // carries, keeps `NoOverlap`, the order below. Split, merged graph
+        // links never give two selected contours a shared edge, and a contour
+        // revisiting a vertex is anchored on every incident edge there, so
+        // the tie `AllowOverlap` resolves cannot reach this binder. It was
+        // examined and not ported. Its angle fallback would order the
+        // T-junction pair above, but not genuinely coincident edges, and
+        // upstream still binds before cleanup on every path, slicing
+        // included; the order here stays.
         if !self.options.preserve_output_collinear {
             buffer.simplify_bound_shapes(out);
         }

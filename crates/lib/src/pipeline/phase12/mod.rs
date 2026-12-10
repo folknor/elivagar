@@ -676,7 +676,7 @@ pub(super) fn phase_read_and_process(
             let file = InputFile::open(&pbf.pin).map_err(|e| {
                 PipelineError::failed("relation replay: failed to open PBF").with_cause(e)
             })?;
-            let runs = replay::FrameRuns::new(Arc::clone(file.file()), replay::merge_runs(frames)?);
+            let runs = replay::FrameRuns::new(file, replay::merge_runs(frames)?);
             crate::telemetry::emit_counter_u64("relation_replay_bytes", runs.total_bytes());
             crate::telemetry::emit_counter_usize("relation_replay_runs", runs.run_count());
             Box::new(RelationReplaySource {

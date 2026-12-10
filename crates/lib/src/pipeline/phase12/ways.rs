@@ -389,8 +389,13 @@ fn run_way_task(
         // there, from the one decode; the rest are read for extent alone.
         if cfg.locations_on_ways && !outcome.extent_included {
             for location in way.node_locations() {
-                acc.location_extent
-                    .include(location.decimicro_lat(), location.decimicro_lon());
+                match location_e7(way.id(), &location) {
+                    Ok(e7) => acc.location_extent.include(e7.lat, e7.lon),
+                    Err(err) => {
+                        cfg.counters.record_failure(err);
+                        return;
+                    }
+                }
             }
         }
         if let Some(put) = acc.way_puts.get(puts_before) {
@@ -562,6 +567,24 @@ pub(super) struct WayOutcome {
     pub(super) extent_included: bool,
 }
 
+/// An inline way location in E7. pbfhogg refuses one whose exact value does
+/// not fit `i32` (an offset or granularity driving it out of range).
+fn location_e7(
+    way_id: i64,
+    location: &pbfhogg::WayNodeLocation,
+) -> Result<LatLonE7, PipelineError> {
+    let refuse = |e| {
+        PipelineError::input(format!(
+            "unrepresentable inline location on PBF way {way_id}"
+        ))
+        .with_cause(e)
+    };
+    Ok(LatLonE7::new(
+        location.decimicro_lat().map_err(refuse)?,
+        location.decimicro_lon().map_err(refuse)?,
+    ))
+}
+
 /// Process one way into a task-local accumulator.
 ///
 /// `is_member` says whether the way belongs to a shortbread-matched
@@ -591,12 +614,9 @@ fn process_way_into<'block>(
     // scratch on error; the next way clears it first.
     // pbfhogg resolves each referenced string-table index to text. Matching
     // the decoded text handles duplicate entries at different indices.
+    // Block construction has validated every tag index.
     tag_buf.clear();
-    for tag in way.tags_checked() {
-        tag_buf.push(tag.map_err(|e| {
-            PipelineError::input(format!("invalid tags on PBF way {way_id}")).with_cause(e)
-        })?);
-    }
+    tag_buf.extend(way.tags());
     if tag_buf.is_empty() && !is_member && !boundary_way_meta.contains_key(&way_id) {
         return Ok(SKIPPED);
     }
@@ -692,15 +712,15 @@ fn process_way_into<'block>(
         target.reserve(locations.size_hint().0);
         if ctx.locations_on_ways {
             let extent = &mut acc.location_extent;
-            target.extend(locations.map(|loc| {
-                let (lat, lon) = (loc.decimicro_lat(), loc.decimicro_lon());
-                extent.include(lat, lon);
-                LatLonE7::new(lat, lon)
-            }));
+            for loc in locations {
+                let e7 = location_e7(way_id, &loc)?;
+                extent.include(e7.lat, e7.lon);
+                target.push(e7);
+            }
         } else {
-            target.extend(
-                locations.map(|loc| LatLonE7::new(loc.decimicro_lat(), loc.decimicro_lon())),
-            );
+            for loc in locations {
+                target.push(location_e7(way_id, &loc)?);
+            }
         }
         // pbfhogg accepts a way with refs and no location arrays at all
         // (block construction refuses only a partial or mismatched run).

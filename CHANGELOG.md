@@ -101,6 +101,11 @@
 
 ### Other
 
+- pbfhogg 0.7.0. A node or inline way location whose exact coordinate
+  does not fit 32-bit E7 is now refused as input rather than wrapped,
+  and a block with an out-of-range tag index is refused by pbfhogg when
+  the block is read rather than at the element. Denmark output is
+  unchanged.
 - A compressed sort chunk whose LZ4 or Snappy data the decoder rejects is
   now `ChunkStoreErrorKind::Corrupt`, so a `--skip-to` resume refuses it
   (exit 3) as the exit status table says, instead of failing unclassified.

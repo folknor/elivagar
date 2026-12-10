@@ -418,16 +418,16 @@ impl NodeWorker {
             match element {
                 Element::DenseNode(node) => self.handle(
                     node.id(),
-                    node.decimicro_lat(),
-                    node.decimicro_lon(),
-                    node.tags_checked(),
+                    node_e7(node.id(), node.decimicro_lat())?,
+                    node_e7(node.id(), node.decimicro_lon())?,
+                    node.tags(),
                     &mut tag_buf,
                 )?,
                 Element::Node(node) => self.handle(
                     node.id(),
-                    node.decimicro_lat(),
-                    node.decimicro_lon(),
-                    node.tags_checked(),
+                    node_e7(node.id(), node.decimicro_lat())?,
+                    node_e7(node.id(), node.decimicro_lon())?,
+                    node.tags(),
                     &mut tag_buf,
                 )?,
                 // The block was routed by its group labels, which name
@@ -449,7 +449,7 @@ impl NodeWorker {
         id: i64,
         lat_e7: i32,
         lon_e7: i32,
-        tags: impl Iterator<Item = pbfhogg::Result<(&'block str, &'block str)>>,
+        tags: impl Iterator<Item = (&'block str, &'block str)>,
         tag_buf: &mut Vec<(&'block str, &'block str)>,
     ) -> Result<(), PipelineError> {
         self.node_count += 1;
@@ -462,15 +462,10 @@ impl NodeWorker {
         }
         self.extent.include(lat_e7, lon_e7);
 
-        // Resolve every tag before matching anything: a bad tag after a valid
-        // one fails the node with nothing emitted. A valid prefix may stay in
-        // the scratch on error; the next node clears it first.
+        // pbfhogg validates every tag index when it accepts the block, so a
+        // block holding a bad one never reaches this point.
         tag_buf.clear();
-        for tag in tags {
-            tag_buf.push(tag.map_err(|e| {
-                PipelineError::input(format!("invalid tags on PBF node {id}")).with_cause(e)
-            })?);
-        }
+        tag_buf.extend(tags);
         if tag_buf.is_empty() {
             return Ok(());
         }
@@ -491,6 +486,14 @@ impl NodeWorker {
         self.features_emitted += n;
         Ok(())
     }
+}
+
+/// A node coordinate in E7. pbfhogg refuses one whose exact value does not
+/// fit `i32` (an offset or granularity driving it out of range).
+fn node_e7(id: i64, value: pbfhogg::Result<i32>) -> Result<i32, PipelineError> {
+    value.map_err(|e| {
+        PipelineError::input(format!("unrepresentable coordinate on PBF node {id}")).with_cause(e)
+    })
 }
 
 #[hotpath::measure]
@@ -526,35 +529,23 @@ pub(super) fn process_node(
 
 #[cfg(test)]
 mod tests {
-    use super::{Element, NodeWorker, PrimitiveBlock, ZoomRange};
+    use super::PrimitiveBlock;
 
     #[test]
-    fn nodes_reject_bad_tag_indices_after_a_valid_tag() {
+    fn blocks_with_bad_tag_indices_after_a_valid_tag_are_refused() {
         // String table ["", "natural", "peak"]. Both nodes start with the
         // valid natural=peak tag, and their second value is out of range.
+        // The node worker reads tags unchecked, so this refusal is the
+        // guarantee it relies on.
         let block = PrimitiveBlock::from_vec(
             b"\x0a\x11\x0a\x00\x0a\x07natural\x0a\x04peak\
               \x12\x10\x0a\x0e\x08\x02\x12\x02\x01\x01\x1a\x02\x02\x03\x40\x00\x48\x00\
               \x12\x12\x12\x10\x0a\x01\x04\x42\x01\x00\x4a\x01\x00\x52\x05\x01\x02\x01\x03\x00"
                 .to_vec(),
-        )
-        .expect("the block parser checks tag array structure");
-        let mut worker = NodeWorker::new(None, ZoomRange::new(0, 14).expect("valid zooms"));
-        let mut elements = block.elements();
-        let Some(Element::Node(node)) = elements.next() else {
-            panic!("expected a plain node");
-        };
-        let Some(Element::DenseNode(dense)) = elements.next() else {
-            panic!("expected a dense node");
-        };
-        let mut tag_buf = Vec::new();
-        let plain = worker.handle(node.id(), 0, 0, node.tags_checked(), &mut tag_buf);
-        let dense = worker.handle(dense.id(), 0, 0, dense.tags_checked(), &mut tag_buf);
-        for result in [plain, dense] {
-            let err = result.expect_err("partial tags must fail the run");
-            assert_eq!(err.kind(), crate::ErrorKind::InputRefused);
-            assert!(err.to_string().contains("invalid tags on PBF node"));
-        }
-        assert!(worker.sink.records.is_empty());
+        );
+        assert!(
+            block.is_err(),
+            "pbfhogg must refuse out-of-range tag indices"
+        );
     }
 }

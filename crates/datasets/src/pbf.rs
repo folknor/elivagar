@@ -134,10 +134,12 @@ pub(crate) fn add_locations(
         .map_err(|e| format!("{}: {e}", scratch_parent.display()))?;
     let scratch = pbfhogg::scratch::RunScratch::create(scratch_parent, &host)
         .map_err(|e| report(scratch_parent, "cannot create pbfhogg scratch", &e))?;
+    let compression =
+        Compression::zstd(1).map_err(|e| format!("zstd level 1 refused by pbfhogg: {e}"))?;
     let options = AltwOptions {
         keep_untagged_nodes: false,
         write: WriteOptions {
-            compression: Compression::Zstd(1),
+            compression,
             ..WriteOptions::default()
         },
         index_type: IndexType::External,

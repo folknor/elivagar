@@ -68,14 +68,10 @@ pub(super) struct RelationJob {
 /// priced if a prepass profile shows them. A block-scoped `Vec` is not a
 /// strict win either: it allocates once per block where small relations
 /// stay inline today, and keeps an outlier's capacity to block end.
-pub(super) fn relation_tags<'a>(
-    rel: &pbfhogg::Relation<'a>,
-) -> Result<SmallVec<[(&'a str, &'a str); 16]>, PipelineError> {
-    rel.tags_checked()
-        .collect::<pbfhogg::Result<_>>()
-        .map_err(|e| {
-            PipelineError::input(format!("invalid tags on PBF relation {}", rel.id())).with_cause(e)
-        })
+///
+/// pbfhogg validates every tag index when it accepts the block.
+pub(super) fn relation_tags<'a>(rel: &pbfhogg::Relation<'a>) -> SmallVec<[(&'a str, &'a str); 16]> {
+    rel.tags().collect()
 }
 
 /// The block-borrowing half of relation preparation, run on the serial side
@@ -100,7 +96,7 @@ pub(super) fn relation_job(
     rel: &pbfhogg::Relation<'_>,
     missing_ref_stats: &MissingRefStatsAtomic,
 ) -> Result<Option<RelationJob>, PipelineError> {
-    let tags = relation_tags(rel)?;
+    let tags = relation_tags(rel);
     let tag_helper = Tags::new(&tags);
     let bad_role = |error| {
         PipelineError::input(format!("invalid member role on PBF relation {}", rel.id()))
