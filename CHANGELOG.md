@@ -6,6 +6,10 @@
 
 - `brokkr run tilegen --skip-to` preserves the checkpoint files required
   to resume a plain dataset build.
+- A `brokkr run tilegen --skip-to` resume no longer replaces the full run
+  stored in a clean archive slot of the same commit, the only build
+  `corpus bless` admits; it is refused and left in scratch. Dirty slots
+  keep the latest build.
 
 ### Performance
 

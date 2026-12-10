@@ -23,6 +23,9 @@ clap = { version = "4.6", features = ["derive"] }
 # brokkr.toml composition and the typed tilegen block.
 toml = "1.1.3"
 serde = { version = "1", features = ["derive"] }
+# The raw resume point, read as corpus bless reads it. Features match the
+# corpus crate's, so both resolve one serde_json build.
+serde_json = { version = "1", features = ["float_roundtrip"] }
 # The registered XXH128 dataset pins.
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # uname, the hostname source brokkr itself uses.

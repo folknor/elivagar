@@ -221,7 +221,8 @@ fn run_tilegen(
         );
         // COMMIT never names a stored archive, so this is the eviction a new
         // clean slot causes; replacing an existing revision's archive evicts
-        // less, and a dirty build evicts only among dirty builds.
+        // less, a dirty build evicts only among dirty builds, and a resume
+        // refused from a clean slot holding a full run evicts nothing.
         let doomed = ArchiveStore::new(&paths.output_dir)
             .would_evict(&ArchiveKey::new(dataset, variant, "COMMIT")?)?;
         for path in &doomed {
@@ -230,6 +231,12 @@ fn run_tilegen(
                 path.display(),
                 archive_store::TILEGEN_RETENTION
             ));
+        }
+        if skip_to.is_some() && !doomed.is_empty() {
+            dry_run_msg(
+                "the eviction above assumes admission; a resume refused from a clean slot \
+                 holding a full run evicts nothing",
+            );
         }
         dry_run_msg("ok");
         return Ok(());
@@ -293,18 +300,17 @@ fn run_child(exe: &Path, args: &[String], cwd: &Path) -> Result<(), DevError> {
 /// binary. Every way of ending without a durable archive is an error, and the
 /// scratch output is left in place on each, so it can be moved by hand.
 fn admit(paths: &Paths, dataset: &str, variant: &str) -> Result<(), DevError> {
-    let scratch = paths.tilegen_scratch_output();
-    // An unknown commit is fatal rather than a `-unknown` suffix: no resolver
-    // constructs that name, so the archive would be unreachable.
-    let left = |e: DevError| match e {
-        DevError::Verify(m) => DevError::Verify(format!(
-            "{m}; output left in {}",
-            paths.scratch_dir.display()
-        )),
-        other => other,
-    };
-    let built = archive_store::built_from(&scratch).map_err(left)?;
-    let token = archive_store::slot_token(&built).map_err(left)?;
+    let store = ArchiveStore::new(&paths.output_dir);
+    let tmp_dir = paths.tilegen_tmp();
+    let admitted = store.admit(
+        &paths.tilegen_scratch_output(),
+        dataset,
+        variant,
+        &[paths.scratch_dir.as_path(), &tmp_dir],
+    )?;
+    let built = &admitted.built;
+    let key = &admitted.key;
+    let token = key.commit();
     let commit = built.commit.short();
     let head = git::head(&paths.root).ok().as_ref().map(git::Commit::short);
     if head.as_deref() != Some(commit.as_str()) {
@@ -320,15 +326,6 @@ fn admit(paths: &Paths, dataset: &str, variant: &str) -> Result<(), DevError> {
              of {commit}"
         ));
     }
-    let store = ArchiveStore::new(&paths.output_dir);
-    let key = ArchiveKey::new(dataset, variant, token)?;
-    let tmp_dir = paths.tilegen_tmp();
-    let admitted = store.admit(
-        &scratch,
-        &key,
-        &built.commit,
-        &[paths.scratch_dir.as_path(), &tmp_dir],
-    )?;
     run_msg(&format!("output: {}", admitted.path.display()));
     if admitted.replaced {
         run_msg(&format!(

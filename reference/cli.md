@@ -733,7 +733,11 @@ refused, and so is a build whose slot already holds another commit sharing
 the nine-digit name. Each refusal leaves the output in scratch. `tilegen
 --tilegen BLOCK` picks a host tilegen block other than `default`, as the
 bench does. `tilegen --skip-to ocean|sort|assemble` reuses the checkpoints
-under `data/tilegen_tmp`. A full run clears that directory. Admission prunes
+under `data/tilegen_tmp`. A full run clears that directory. A resume lands in
+the same slot as a full run of its commit, but never replaces a clean slot's
+recorded full run (an explicit null `execution.resumed_from`, the only run
+`corpus bless` admits): it is refused and left in scratch, where the next
+tilegen clears it. Dirty slots keep the latest build. Admission prunes
 the clean and the dirty builds of each dataset and variant separately, each
 to the newest `TILEGEN_RETENTION` by mtime, and
 names every archive it evicts; the dry run names them beforehand. `list

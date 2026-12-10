@@ -88,6 +88,10 @@ pub fn slot_token(built: &BuiltFrom) -> Result<String, DevError> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Admitted {
     pub path: PathBuf,
+    /// The slot the archive's own provenance named.
+    pub key: ArchiveKey,
+    /// What the admitted archive records it was built from.
+    pub built: BuiltFrom,
     /// Whether an archive already at the key was replaced.
     pub replaced: bool,
     /// Archives retention removed from the group after admission.
@@ -270,16 +274,26 @@ impl ArchiveStore {
     /// every reader resolves by revision - and each archive records the
     /// contract elivagar built it under in its own metadata.
     ///
-    /// `commit` is the full commit the incoming archive records. An archive
-    /// already at the key that records a different commit is never replaced:
-    /// two commits sharing nine digits would otherwise lose one build before
-    /// any reader could object. One that cannot be read is not replaced
-    /// either, since what it holds is unknown.
+    /// The key is derived here, from the incoming archive's own provenance
+    /// ([`slot_token`]), so the slot and the replacement policy below read
+    /// one description of one file. An archive already at the key that
+    /// records a different commit is never replaced: two commits sharing nine
+    /// digits would otherwise lose one build before any reader could object.
+    /// One that cannot be read is not replaced either, since what it holds is
+    /// unknown.
+    ///
+    /// A clean slot holding a recorded full run of its commit is not replaced
+    /// by an archive that records no full run (a `--skip-to` resume, or no
+    /// explicit null resume point): that full run is the only archive of the
+    /// revision `corpus bless` admits, and a resume would leave the revision
+    /// unblessable until a full rerun. Dirty slots stay latest-wins, as the
+    /// working-tree resolver needs the slot to hold the live tree's build and
+    /// bless admits no dirty build anyway.
     pub fn admit(
         &self,
         scratch_file: &Path,
-        key: &ArchiveKey,
-        commit: &crate::git::Commit,
+        dataset: &str,
+        variant: &str,
         protected_dirs: &[&Path],
     ) -> Result<Admitted, DevError> {
         let scratch_dir = scratch_file.parent().unwrap_or_else(|| Path::new(""));
@@ -308,7 +322,18 @@ impl ArchiveStore {
             ))
         })?;
 
-        let destination = self.path_for(key);
+        // An unknown commit or dirty flag is fatal rather than a fallback
+        // name: no resolver constructs one, so the archive would be
+        // unreachable.
+        let left = |e: DevError| match e {
+            DevError::Verify(m) => {
+                DevError::Verify(format!("{m}; output left in {}", scratch_file.display()))
+            }
+            other => other,
+        };
+        let built = built_from(scratch_file).map_err(left)?;
+        let key = ArchiveKey::new(dataset, variant, slot_token(&built).map_err(left)?)?;
+        let destination = self.path_for(&key);
         // Asked before the rename, which replaces silently. Nothing else
         // writes the store while tilegen holds the brokkr lock.
         let replaced = destination.exists();
@@ -321,7 +346,20 @@ impl ArchiveStore {
                 ))
             };
             match built_from(&destination) {
-                Ok(held) if held.commit == *commit => {}
+                Ok(held) if held.commit == built.commit => {
+                    let held_blessable = !key.is_dirty()
+                        && held.dirty == Some(false)
+                        && held.run == RecordedRun::Full;
+                    if held_blessable && built.run != RecordedRun::Full {
+                        return Err(refuse(format!(
+                            "it holds a full run of {}, and this build {}; corpus bless \
+                             admits only the full run, so the slot keeps it (the next \
+                             tilegen clears the scratch output)",
+                            held.commit.short(),
+                            built.run.describe()
+                        )));
+                    }
+                }
                 Ok(held) => {
                     return Err(refuse(format!(
                         "it holds a build of {}, a different commit with the same short name",
@@ -356,6 +394,8 @@ impl ArchiveStore {
             .unwrap_or_default();
         Ok(Admitted {
             path: destination,
+            key,
+            built,
             replaced,
             evicted,
         })
@@ -554,6 +594,51 @@ pub struct BuiltFrom {
     pub dirty: Option<bool>,
     /// `source_xxh3_128`, the stamp recipe's digest of the compiled tree.
     pub source: Option<String>,
+    /// Whether the archive records a full run.
+    pub run: RecordedRun,
+}
+
+/// What an archive records about how its run began
+/// (`elivagar.execution.resumed_from`). Only an explicit null proves a full
+/// run. The store's replacement rule and `corpus bless` read it through
+/// [`recorded_run`], so the two cannot disagree on what a full run is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RecordedRun {
+    /// Explicit null: the run began at the PBF.
+    Full,
+    /// A `--skip-to` resume, from the named phase.
+    Resumed(String),
+    /// No resume point recorded, so no full run is proven.
+    Unrecorded,
+    /// A resume point that is neither null nor a phase name, or metadata
+    /// that is not JSON.
+    Malformed(String),
+}
+
+impl RecordedRun {
+    /// The archive's run, completing "this build ...".
+    pub fn describe(&self) -> String {
+        match self {
+            Self::Full => "is a full run".into(),
+            Self::Resumed(phase) => format!("was resumed from {phase}"),
+            Self::Unrecorded => "records no resume point, so no full run".into(),
+            Self::Malformed(what) => format!("records a malformed resume point: {what}"),
+        }
+    }
+}
+
+/// Classify the raw archive metadata's resume point.
+pub fn recorded_run(metadata_json: &str) -> RecordedRun {
+    let metadata: serde_json::Value = match serde_json::from_str(metadata_json) {
+        Ok(value) => value,
+        Err(error) => return RecordedRun::Malformed(format!("metadata is not JSON ({error})")),
+    };
+    match metadata.pointer("/elivagar/execution/resumed_from") {
+        Some(serde_json::Value::Null) => RecordedRun::Full,
+        Some(serde_json::Value::String(phase)) => RecordedRun::Resumed(phase.clone()),
+        Some(other) => RecordedRun::Malformed(other.to_string()),
+        None => RecordedRun::Unrecorded,
+    }
 }
 
 /// Read [`BuiltFrom`] from `archive`.
@@ -606,6 +691,7 @@ pub fn built_from(archive: &Path) -> Result<BuiltFrom, DevError> {
         source: repo
             .and_then(|repo| repo.get("source_xxh3_128")?.as_str())
             .map(str::to_owned),
+        run: recorded_run(&metadata),
     })
 }
 

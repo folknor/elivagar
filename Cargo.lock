@@ -496,6 +496,7 @@ dependencies = [
  "elivagar",
  "libc",
  "serde",
+ "serde_json",
  "toml",
  "xxhash-rust",
 ]

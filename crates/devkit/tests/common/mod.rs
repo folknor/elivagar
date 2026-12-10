@@ -85,6 +85,14 @@ pub fn build_metadata(commit: &str, dirty: &str, source: &str) -> String {
     )
 }
 
+/// Archive metadata recording `commit`, a raw JSON `dirty` value and a raw
+/// JSON `execution.resumed_from` value (`null` for a full run).
+pub fn run_metadata(commit: &str, dirty: &str, resumed_from: &str) -> String {
+    format!(
+        r#"{{"elivagar":{{"schema":1,"input":{{}},"config":{{}},"build":{{"elivagar":{{"commit":"{commit}","dirty":{dirty},"source_xxh3_128":null}}}},"execution":{{"resumed_from":{resumed_from}}}}}}}"#
+    )
+}
+
 /// Initialise a repo at `dir` with `count` empty commits; returns their full
 /// ids, oldest first. Every untracked file is ignored, so the fixture files a
 /// test writes beside the repo leave its working tree clean; a test that

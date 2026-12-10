@@ -774,18 +774,22 @@ fn unblessable_build(build: &serde_json::Value) -> Option<String> {
 /// one build between a PBF phase and an assemble resume by another mixes
 /// three, and a full run of the same commit yields the same tiles anyway.
 /// Absence is refused like a declared resume, read from the raw JSON so a
-/// missing member is not mistaken for null.
+/// missing member is not mistaken for null. The devkit store reads the same
+/// classification to keep a clean slot's full run from being replaced by a
+/// resume, so what bless calls a full run is defined once.
 fn unblessable_execution(metadata_json: &str) -> Option<String> {
-    let metadata: serde_json::Value = serde_json::from_str(metadata_json).ok()?;
-    match metadata.pointer("/elivagar/execution/resumed_from") {
-        Some(serde_json::Value::Null) => None,
-        Some(serde_json::Value::String(phase)) => Some(format!(
+    use elivagar_devkit::archive_store::{RecordedRun, recorded_run};
+    match recorded_run(metadata_json) {
+        RecordedRun::Full => None,
+        RecordedRun::Resumed(phase) => Some(format!(
             "candidate was resumed from {phase}: bless needs a full run"
         )),
-        Some(other) => Some(format!(
-            "candidate records a malformed resume point: {other}"
+        RecordedRun::Malformed(what) => Some(format!(
+            "candidate records a malformed resume point: {what}"
         )),
-        None => Some("candidate records no resume point, so no full run".to_string()),
+        RecordedRun::Unrecorded => {
+            Some("candidate records no resume point, so no full run".to_string())
+        }
     }
 }
 
@@ -968,6 +972,7 @@ mod unblessable_build_tests {
             r#"{"elivagar": {"execution": {"resumed_from": 3}}}"#,
             r#"{"elivagar": {"execution": {}}}"#,
             r#"{"elivagar": {}}"#,
+            "not json",
         ];
         for metadata in refused {
             assert!(

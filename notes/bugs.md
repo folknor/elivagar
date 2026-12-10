@@ -20,18 +20,6 @@ that added this file. Performance findings are in `notes/performance.md`.
 
 ---
 
-# Tooling
-
-## A devkit resume can replace the archive needed by corpus bless
-
-`brokkr run tilegen --skip-to assemble` stores its output in the same
-dataset, variant and build slot as a full run. On Denmark locations it
-replaced the full archive in that slot. `corpus bless` refuses resumed
-provenance, so the default resolver now points to an archive it cannot
-bless until a full build replaces it again.
-
----
-
 # Emission and lines
 
 ## Point-on-surface breaks scanline ties toward the polygon's north edge

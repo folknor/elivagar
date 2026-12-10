@@ -6,10 +6,13 @@ use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use common::{
-    build_metadata, provenance_metadata, repo_with_commits, scratch, write, write_archive,
+    build_metadata, provenance_metadata, repo_with_commits, run_metadata, scratch, write,
+    write_archive,
 };
 use elivagar_devkit::DevError;
-use elivagar_devkit::archive_store::{ArchiveKey, ArchiveStore, TILEGEN_RETENTION};
+use elivagar_devkit::archive_store::{
+    self, ArchiveKey, ArchiveStore, RecordedRun, TILEGEN_RETENTION,
+};
 use elivagar_devkit::git;
 
 const FULL: &str = "abc123def0123456789abcdef0123456789abcde";
@@ -99,27 +102,24 @@ fn admit_moves_and_reports_replacement() {
     let root = scratch("store-admit");
     let scratch_file = root.join("scratch/out.pmtiles");
     let store = ArchiveStore::new(root.join("store"));
-    let k = key("dk", "raw", "abc123def");
 
     write_archive(&scratch_file, &provenance_metadata(FULL));
-    let first = store
-        .admit(&scratch_file, &k, &commit(FULL), &[])
-        .expect("admit");
+    let first = store.admit(&scratch_file, "dk", "raw", &[]).expect("admit");
     assert_eq!(first.path, root.join("store/dk-raw-abc123def.pmtiles"));
+    assert_eq!(first.key, key("dk", "raw", "abc123def"));
+    assert_eq!(first.built.commit, commit(FULL));
     assert!(!first.replaced);
     assert!(!scratch_file.exists());
 
     write_archive(&scratch_file, &provenance_metadata(FULL));
-    let second = store
-        .admit(&scratch_file, &k, &commit(FULL), &[])
-        .expect("admit");
+    let second = store.admit(&scratch_file, "dk", "raw", &[]).expect("admit");
     assert!(second.replaced);
     assert_eq!(names(&root.join("store")), vec!["dk-raw-abc123def.pmtiles"]);
 
     // Another commit sharing the nine digits never replaces it.
     let other = "abc123def9999999999999999999999999999999";
     write_archive(&scratch_file, &provenance_metadata(other));
-    let m = message(store.admit(&scratch_file, &k, &commit(other), &[]));
+    let m = message(store.admit(&scratch_file, "dk", "raw", &[]));
     assert!(
         m.contains("a different commit with the same short name"),
         "{m}"
@@ -131,15 +131,65 @@ fn admit_moves_and_reports_replacement() {
 }
 
 #[test]
+fn a_resume_never_replaces_a_clean_full_run() {
+    let root = scratch("store-admit-resume");
+    let scratch_file = root.join("scratch/out.pmtiles");
+    let store = ArchiveStore::new(root.join("store"));
+    let held = root.join("store/dk-raw-abc123def.pmtiles");
+
+    // A resume into an empty clean slot is admitted, and a full run
+    // replaces it.
+    write_archive(&scratch_file, &run_metadata(FULL, "false", r#""assemble""#));
+    store
+        .admit(&scratch_file, "dk", "raw", &[])
+        .expect("resume");
+    write_archive(&scratch_file, &run_metadata(FULL, "false", "null"));
+    let full = store.admit(&scratch_file, "dk", "raw", &[]).expect("full");
+    assert!(full.replaced);
+    assert_eq!(full.built.run, RecordedRun::Full);
+
+    // Neither a resume nor a run that records no resume point replaces the
+    // full run; both stay in scratch, and the full run stays in the slot.
+    for metadata in [
+        run_metadata(FULL, "false", r#""assemble""#),
+        provenance_metadata(FULL),
+    ] {
+        write_archive(&scratch_file, &metadata);
+        let m = message(store.admit(&scratch_file, "dk", "raw", &[]));
+        assert!(m.contains("it holds a full run of abc123def"), "{m}");
+        assert!(
+            scratch_file.exists(),
+            "refusal must leave the output in place"
+        );
+        assert_eq!(
+            archive_store::built_from(&held).expect("held").run,
+            RecordedRun::Full
+        );
+    }
+
+    // Dirty slots stay latest-wins: a resume of a later tree replaces a
+    // full dirty run, as the working-tree resolver needs the live build.
+    write_archive(&scratch_file, &run_metadata(FULL, "true", "null"));
+    store
+        .admit(&scratch_file, "dk", "raw", &[])
+        .expect("dirty full");
+    write_archive(&scratch_file, &run_metadata(FULL, "true", r#""sort""#));
+    let resumed = store
+        .admit(&scratch_file, "dk", "raw", &[])
+        .expect("dirty resume");
+    assert!(resumed.replaced);
+    assert_eq!(resumed.key, key("dk", "raw", "abc123def+dirty"));
+    assert_eq!(resumed.built.run, RecordedRun::Resumed("sort".into()));
+}
+
+#[test]
 fn admit_refusals() {
     let root = scratch("store-admit-refuse");
-    let k = key("dk", "raw", "abc");
     let scratch_file = root.join("scratch/out.pmtiles");
     write(&scratch_file, "x");
 
-    let c = commit(FULL);
     let same = ArchiveStore::new(root.join("scratch"));
-    let m = message(same.admit(&scratch_file, &k, &c, &[]));
+    let m = message(same.admit(&scratch_file, "dk", "raw", &[]));
     assert!(
         m.contains("coincides with elivagar's scratch/tmp dir"),
         "{m}"
@@ -147,7 +197,7 @@ fn admit_refusals() {
 
     let tmp = root.join("tmp");
     let protected = ArchiveStore::new(&tmp);
-    let m = message(protected.admit(&scratch_file, &k, &c, &[tmp.as_path()]));
+    let m = message(protected.admit(&scratch_file, "dk", "raw", &[tmp.as_path()]));
     assert!(m.contains("coincides"), "{m}");
     assert!(
         scratch_file.exists(),
@@ -155,10 +205,16 @@ fn admit_refusals() {
     );
 
     let store = ArchiveStore::new(root.join("store"));
-    match store.admit(&root.join("scratch/none.pmtiles"), &k, &c, &[]) {
+    match store.admit(&root.join("scratch/none.pmtiles"), "dk", "raw", &[]) {
         Err(DevError::Verify(m)) => assert!(m.contains("wrote no output"), "{m}"),
         other => panic!("expected a verify error, got {other:?}"),
     }
+    // Unknown provenance is named, and the output is left where it is.
+    match store.admit(&scratch_file, "dk", "raw", &[]) {
+        Err(DevError::Verify(m)) => assert!(m.contains("output left in"), "{m}"),
+        other => panic!("expected a verify error, got {other:?}"),
+    }
+    assert!(scratch_file.exists());
 }
 
 #[test]
@@ -225,10 +281,8 @@ fn retention_keeps_newest_per_dataset_variant_only() {
     );
 
     let scratch_file = root.join("scratch/out.pmtiles");
-    write(&scratch_file, "x");
-    let admitted = store
-        .admit(&scratch_file, &key("dk", "raw", "new"), &commit(FULL), &[])
-        .expect("admit");
+    write_archive(&scratch_file, &provenance_metadata(FULL));
+    let admitted = store.admit(&scratch_file, "dk", "raw", &[]).expect("admit");
     assert!(admitted.path.exists());
     assert_eq!(admitted.evicted, vec![oldest]);
     let mut expected: Vec<String> = vec![
@@ -242,8 +296,8 @@ fn retention_keeps_newest_per_dataset_variant_only() {
         "dk-raw-d2+dirty.pmtiles".into(),
         "dk-raw-d3+dirty.pmtiles".into(),
         "dk-raw-d4+dirty.pmtiles".into(),
+        "dk-raw-abc123def.pmtiles".into(),
         "dk-raw-fast-old.pmtiles".into(),
-        "dk-raw-new.pmtiles".into(),
         "ocean-tiles.pmtiles".into(),
         "se-raw-old.pmtiles".into(),
     ];
