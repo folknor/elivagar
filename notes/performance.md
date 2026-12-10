@@ -34,22 +34,27 @@ where they apply.
 
 ## PERF-007 - Locations-on-ways blocks are walked and decoded several times
 
-Blocked on pbfhogg (pbfhogg ticket 88, no release exposes the machinery).
-Medium value. Reported by the phase12-actors, node-way-resolution and
-line-kernels hunters.
+Blocked on pbfhogg: the 0.7.0 hook carries no tags and lends each way for
+the call only. Medium value. Reported by the phase12-actors,
+node-way-resolution and line-kernels hunters.
 
-Everything elivagar can do through pbfhogg 0.6.0's public API has landed:
+Everything elivagar can do through pbfhogg 0.7.0's public API has landed:
 one walk per way task, inline locations decoded once with extent folded in,
-refs decoded only for ways past the untagged-skip, and the per-way refs,
-non-member E7 coordinates and pin mask held in task-scoped scratch. What
-remains is the duplicate scan across the boundary: block construction
-already counts every way's ref and location arrays, and `decode_blob`'s
-`scan_ways` counts refs again for the pin bitmap length check. Redesign: an
-elivagar-shaped validated block result built on pbfhogg's
-`BlockBuffer::project`, `GroupProjection` and a `WaySpans`-like hook
-(crate-private in 0.6.0; pbfhogg c8a162bb proved the hook shape
-internally), carrying validated counts, endpoint ids and coordinate spans,
-and projecting selected geometry straight into its consumer. Relation
+refs decoded only for ways past the untagged-skip, the per-way refs,
+non-member E7 coordinates and pin mask held in task-scoped scratch, and
+the way count and pin bitmap length check riding on block validation
+(`WayCheck` through `to_primitiveblock_projecting`, using validation's ref
+count, so `decode_blob` no longer walks or decodes refs). What remains:
+under block-local pins the pin pre-pass decodes every way's refs and the
+way task decodes them again for ways past the untagged skip. Sparred: wire
+offsets alone would still leave two decodes, and `ValidatedWay` exposes
+neither its packed spans nor a way to reopen them against the accepted
+block; folding extent or eager E7 into the projection without tags would
+decode every way's coordinates twice or retain extent-only coordinates.
+Redesign, needing a pbfhogg API: a validated interface with tag access at
+the point that owns the decode plus reusable decoded geometry spans, so
+the consumer selects before materializing, reuses refs the pin pre-pass
+already decoded, and folds extent from the same E7 decode. Relation
 members must still retain E7 for the way index; emission still reads exact
 E7 for closure and dateline lifting.
 
@@ -86,41 +91,25 @@ not help where segments wait on apply order. Node blocks as Rayon tasks
 segments for the existing ordered assembler under its credit window) is
 the candidate.
 
-It pays nothing on planet locations while the relation prepass gates the
-first way block: there the node phase finished about 24 s before
-`prepass_join` released the router (see the planet prepass entry below), so a
-faster node phase only waits longer, and shares disk with the prepass
-while it runs. Take it after that entry; on raw input the prize is bounded
-by the idle cores of a short node phase.
+The relation prepass no longer gates the first way block on planet
+locations (under pbfhogg 0.7.0 it reads only the relation frames and
+finished 3.2 s into `a3060663`), so the planet node phase is now on the
+critical path and this is takeable; the 14 s figure above predates that and
+wants a fresh planet cell. On raw input the prize is bounded by the idle
+cores of a short node phase.
 
-## The planet relation prepass reads the whole file, waiting on a pbfhogg filtered read that skips rejected bodies
+## The main pass still walks each relation block once to count it
 
-On planet locations the prepass still gates the first way block by about
-29 s (`prepass_join_wait_ns`: fea81ac9 at f117beb 29.2 s, a5dd9362 28.3 s,
-bygg). pbfhogg 0.6.0 applies `BlobFilter` after reading each frame, so
-`only_relations()` skips decoding node and way blobs but still reads them
-(about 67 GB, consistent with the process-wide samples, for about 2 GB of
-relation frames). The fix is upstream, filed in bz against pbfhogg; the
-reasoning, including why elivagar does not parse indexdata itself and
-why boundary metadata does not move into the main pass, is in the
-`phase12/prepass.rs` module doc. When a pbfhogg release ships it: bump
-(alongside the `routed_kind` entry below), take a planet locations cell,
-read the new `phase12_prepass_ns` against `prepass_join_wait_ns`, and in
-that profile check whether `relation_tags` spills (relations over 16 tags
-heap-allocate) are visible; the bound at its doc says about 0.1 s per
-planet pass. Raw extracts' contention with the node pool stays unmeasured.
-
-## `routed_kind` walks every relation block because elivagar is pinned to pbfhogg 0.6.0
-
-Filed by the spar accountant from the relation-plan scout's report.
-pbfhogg shipped `PrimitiveBlock::element_kinds` (its commit 261a3749,
-pbfhogg#66, closed 2026-11-15) so a consumer can learn a block's element
-kinds without walking it; the ticket notes relation blocks are walked
-twice. elivagar still resolves pbfhogg 0.6.0 (`Cargo.lock`), which predates
-it, so `routed_kind` in `phase12/input.rs` walks each relation and
-Mixed-labelled block before the tail walks it again. The fix is here: move
-to a pbfhogg release carrying `element_kinds` and replace the walk, after
-checking the release for other behaviour changes the pipeline relies on.
+`routed_kind` now routes by `element_kinds`, so no block is walked to learn
+its kind. The main pass still walks each relation block's relations once
+before the tail walks them, to count them for `check_prepass_relations`:
+pbfhogg 0.7.0 counts every element at block validation but keeps
+`element_count` crate-private. Counting in the tail instead was sparred and
+refused: on a spilled run the tail reads replayed frames, which would make
+replay correctness a premise of the check, and a replay omission that
+coincided with an index-skipped frame would pass it. The fix is upstream: a
+public validated element count (filed in bz against pbfhogg); then read it
+in `routed_kind`. Relation blocks are a small share of any extract.
 
 ---
 

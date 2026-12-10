@@ -398,6 +398,16 @@ fn a_mixed_labelled_block_of_one_kind_is_routed_by_its_elements() {
 }
 
 #[test]
+fn a_ways_block_labelled_as_nodes_is_routed_by_its_kind_set() {
+    // An empty dense group in front of the ways makes the label read nodes;
+    // the node worker used to refuse the way. The kind set holds ways alone.
+    let stats = block_kind_fixture(WayBlockShape::EmptyDenseBeforeWays)
+        .expect("a ways-only block labelled nodes is read");
+    assert_eq!(stats.way_count, 1);
+    assert_eq!(stats.rel_count, 1);
+}
+
+#[test]
 fn a_block_of_several_kinds_refuses_the_input() {
     let err = block_kind_fixture(WayBlockShape::RelationGroup)
         .map(|_| ())
@@ -407,8 +417,8 @@ fn a_block_of_several_kinds_refuses_the_input() {
 
 #[test]
 fn a_relation_hidden_behind_a_way_label_refuses_the_input() {
-    // The group's first element names the label, so the block reads as
-    // ways; the way task meets the relation and refuses.
+    // The group's first element names the label, so the block is labelled
+    // ways; routing reads the exact kind set and refuses it at decode.
     let err = block_kind_fixture(WayBlockShape::RelationInWayGroup)
         .map(|_| ())
         .expect_err("a relation in a way group must fail the run");

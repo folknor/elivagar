@@ -4,6 +4,15 @@
 
 ### Performance
 
+- The relation prepass no longer reads the whole input. Under pbfhogg
+  0.7.0 its relations-only filter reads by position and skips the payload
+  of every frame it rejects, so on an indexed input it reads the relation
+  frames alone. On planet locations it finished in 2.8 s, where under
+  0.6.0 the first way block waited 28.3 s for it; phase12 drops from 332
+  to 299 s, one run each.
+- Way blocks are counted and their injected pin bitmaps checked inside
+  pbfhogg's block validation, from the ref count it already has, instead
+  of a second walk that decoded every way's refs.
 - New measurement knob `ELIVAGAR_PHASE12_READ_SPILL_LANES` caps the
   helper lanes of phase12 sort spills that start during the main read,
   with new counters `phase12_spill_read_*` and `phase12_spill_after_*`
@@ -106,6 +115,11 @@
   and a block with an out-of-range tag index is refused by pbfhogg when
   the block is read rather than at the element. Denmark output is
   unchanged.
+- Blocks are routed by the exact set of element kinds pbfhogg records
+  while validating them, not by the first field of each group. A
+  ways-only block that a leading empty dense-node message labelled as
+  nodes is now read instead of refused, and a block holding more than one
+  kind is refused at decode, naming every kind it holds.
 - A compressed sort chunk whose LZ4 or Snappy data the decoder rejects is
   now `ChunkStoreErrorKind::Corrupt`, so a `--skip-to` resume refuses it
   (exit 3) as the exit status table says, instead of failing unclassified.

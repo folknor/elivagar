@@ -20,13 +20,13 @@ use crate::sort::{FeatureOrder, RecordTally, SpillCoalescer};
 use crate::telemetry::{BUSY, WAIT, wait_span};
 use crate::tiling::ZoomRange;
 use crate::way_index::{WayId, WayIndexWriter};
-use pbfhogg::{Element, Way};
+use pbfhogg::Way;
 
 use super::super::boundary_prescan::BoundaryWayMeta;
 use super::super::relations::SpillRecordSink;
 use super::super::stats::{FanoutStats, MissingRefStatsAtomic};
 use super::extent::CoordinateExtent;
-use super::input::{BlockKind, WayBlock, WayMembers, foreign_element_error};
+use super::input::{WayBlock, WayMembers};
 use super::plans::{BlockPins, MembersForBlock, PinSource, block_pins, fill_mask_from_pin_bitmap};
 
 /// Per-task accumulator flush threshold. Small, because a flush is a memcpy
@@ -360,17 +360,10 @@ fn run_way_task(
     // batches as they accumulate so the dispatcher sees them while the task
     // still runs; the drain releases them with the ticket.
     let mut uncharged_put_bytes = 0usize;
-    for element in way_block.block.elements() {
-        // The block was routed by its group labels, which name only each
-        // group's first element (see `routed_kind`). The injected bitmap and
-        // the pin pre-pass index ways alone, so a foreign element cannot
-        // misalign them; it fails the run here before the block's result
-        // ships.
-        let Element::Way(way) = element else {
-            cfg.counters
-                .record_failure(foreign_element_error(BlockKind::Ways));
-            return;
-        };
+    // Routed by its exact kind set (`routed_kind`), the block holds ways
+    // alone. They are walked in the order the injected bitmap, the decode
+    // count and the pin pre-pass index them.
+    for way in way_block.block.groups().flat_map(|group| group.ways()) {
         // Every way advances the position, empty and skipped ones too.
         let is_member = members.is_member(way_pos, way.id());
         way_pos += 1;
@@ -1173,7 +1166,7 @@ mod spill_tests {
         );
         let bytes = builder.take().expect("build block").expect("way block");
         let block = pbfhogg::PrimitiveBlock::from_vec(bytes.to_vec()).expect("decode block");
-        let Some(Element::Way(way)) = block.elements().next() else {
+        let Some(pbfhogg::Element::Way(way)) = block.elements().next() else {
             panic!("expected a way");
         };
         let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("test directory");

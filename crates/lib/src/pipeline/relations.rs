@@ -53,21 +53,18 @@ pub(super) struct RelationJob {
 /// A relation's tags, all resolved before any matching. Up to 16 pairs stay
 /// inline on the stack, so unlike the way path this takes no caller-held
 /// scratch; only a relation with more tags allocates, in both the prepass
-/// and preparation. The first spill asks for 1 KiB (32 pairs of two `&str`)
-/// and copies the 512 inline bytes, then grows by doubling, since
-/// `Result` collection gives `SmallVec` no size hint.
+/// and preparation.
 ///
 /// A caller-held scratch was refused on its payoff. The denmark raw alloc
 /// cell (7c30e9c9) records 67 B of exclusive allocation per `relation_job`
 /// call, so at most about 6.5% of relations spill there. Even if every
 /// planet relation (14.1M) spilled, each pass would pay roughly 0.7 to 1.4 s,
 /// and at a denmark-like fraction about 0.1 s. In `relation_job` that lands
-/// on a saturated tail. In the prepass it can reach wall time only while
-/// the planet prepass gates the way phase, which is the prepass's own open
-/// question in the performance notes, and that is where the spills are
-/// priced if a prepass profile shows them. A block-scoped `Vec` is not a
-/// strict win either: it allocates once per block where small relations
-/// stay inline today, and keeps an outlier's capacity to block end.
+/// on a saturated tail. In the prepass it cannot reach wall time: the planet
+/// prepass finishes well inside the node phase since it stopped reading the
+/// whole input. A block-scoped `Vec` is not a strict win either: it
+/// allocates once per block where small relations stay inline today, and
+/// keeps an outlier's capacity to block end.
 ///
 /// pbfhogg validates every tag index when it accepts the block.
 pub(super) fn relation_tags<'a>(rel: &pbfhogg::Relation<'a>) -> SmallVec<[(&'a str, &'a str); 16]> {
@@ -406,12 +403,11 @@ pub(super) fn process_relation_blocks(
             // Jobs own their data, so the block drops as soon as its
             // relations are walked. They carry no geometry, so a block's
             // worth of them is small.
+            // Every block here was routed, or replayed, as relations alone.
             let jobs: Vec<RelationJob> = block
-                .elements()
-                .filter_map(|element| {
-                    let pbfhogg::Element::Relation(rel) = element else {
-                        return None;
-                    };
+                .groups()
+                .flat_map(|group| group.relations())
+                .filter_map(|rel| {
                     rel_count.fetch_add(1, Ordering::Relaxed);
                     match relation_job(&rel, missing_ref_stats) {
                         Ok(job) => job,

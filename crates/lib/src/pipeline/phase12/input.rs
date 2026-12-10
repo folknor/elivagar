@@ -4,7 +4,7 @@
 
 use crate::node_index::NodeStore;
 use crate::telemetry::{WAIT, wait_span};
-use pbfhogg::{BlockType, Element, PrimitiveBlock};
+use pbfhogg::{ElementKind, ElementKindSet, PrimitiveBlock};
 
 use super::super::{PbfInput, PipelineError, RunPlan};
 
@@ -45,75 +45,62 @@ pub(super) enum BlockKind {
     Relations,
 }
 
-/// Classify a block for routing; `None` for a block holding no element
-/// elivagar reads (no groups, or only changeset or unknown groups).
+/// Classify a block for routing by the exact kind set pbfhogg records while
+/// validating it (`element_kinds`, no walk); `None` for a block holding no
+/// element elivagar reads (no groups, empty dense groups, or only changeset
+/// or unknown groups). A block holding more than one kind is refused input.
+/// The group label (`block_type`) is never read: it names only each group's
+/// first field, so an empty dense group in front of ways, or a changeset
+/// group beside them, would misname a ways-only block.
 ///
-/// pbfhogg's `block_type()` reads the first field tag of each group, so it
-/// is a label, not a kind test: a group that starts with a way can go on to
-/// hold relations, and `Mixed` also stands for dense plus plain node groups,
-/// a changeset group or an unknown field. The exact kind set is computed by
-/// pbfhogg at block construction but is not public. So:
+/// Every consumer can therefore rely on its block holding its kind alone. The
+/// replay of spilled relation frames classifies again and refuses a frame
+/// that no longer decodes as relations.
 ///
-/// - a node or way label is trusted here and enforced by its consumer, which
-///   walks every element anyway and refuses one of another kind (the node
-///   workers and `run_way_task`), at no extra cost;
-/// - a relation or `Mixed` label is walked here. Relation blocks are a small
-///   share of any extract, and their consumer, the relation tail, reads
-///   relations only and would pass over a foreign element silently. The
-///   replay of spilled relation frames classifies again and refuses a frame
-///   that no longer decodes as relations.
-///
-/// A block found to hold several kinds is refused input. This is
-/// conservative where a label hides the true kind - an empty dense-node
-/// group in front of ways labels the block as nodes, and the node worker
-/// then refuses the ways - rather than exact; exact acceptance needs the
-/// kind set from pbfhogg.
-///
-/// The second value counts the block's relations, taken from the same walk;
-/// it is zero unless the kind is `Relations`.
+/// The second value counts the block's relations when `count_relations` is
+/// set, for the main pass's cross-check against the relation prepass
+/// (`check_prepass_relations`); it is zero otherwise. pbfhogg counts every
+/// element at validation but keeps the count crate-private, so this is a
+/// walk of the relations, and only the main pass pays it: replay discards it.
 pub(super) fn routed_kind(
     block: &PrimitiveBlock,
+    count_relations: bool,
 ) -> Result<(Option<BlockKind>, u64), PipelineError> {
-    match block.block_type() {
-        BlockType::DenseNodes | BlockType::Nodes => return Ok((Some(BlockKind::Nodes), 0)),
-        BlockType::Ways => return Ok((Some(BlockKind::Ways), 0)),
-        BlockType::Empty => return Ok((None, 0)),
-        BlockType::Relations | BlockType::Mixed => {}
-    }
-    let mut kind = None;
-    let mut relations = 0u64;
-    for element in block.elements() {
-        let this = match element {
-            Element::Node(_) | Element::DenseNode(_) => BlockKind::Nodes,
-            Element::Way(_) => BlockKind::Ways,
-            Element::Relation(_) => {
-                relations += 1;
-                BlockKind::Relations
-            }
-            _ => continue,
-        };
-        match kind {
-            None => kind = Some(this),
-            Some(seen) if seen == this => {}
-            Some(seen) => return Err(mixed_kinds_error(seen, this)),
-        }
-    }
-    Ok((kind, relations))
+    let kinds = block.element_kinds();
+    let kind = match kinds.single() {
+        Some(ElementKind::Node) => BlockKind::Nodes,
+        Some(ElementKind::Way) => BlockKind::Ways,
+        Some(ElementKind::Relation) => BlockKind::Relations,
+        None if kinds.is_empty() => return Ok((None, 0)),
+        None => return Err(mixed_kinds_error(kinds)),
+    };
+    let relations = if count_relations && kind == BlockKind::Relations {
+        block
+            .groups()
+            .map(|group| group.relations().count() as u64)
+            .sum()
+    } else {
+        0
+    };
+    Ok((Some(kind), relations))
 }
 
-fn mixed_kinds_error(a: BlockKind, b: BlockKind) -> PipelineError {
+fn mixed_kinds_error(kinds: ElementKindSet) -> PipelineError {
+    let names: Vec<String> = kinds.iter().map(|kind| format!("{kind:?}")).collect();
     PipelineError::input(format!(
-        "PBF block holds more than one element kind ({a:?} and {b:?}); elivagar reads \
-         one kind per block, as `pbfhogg sort` writes"
+        "PBF block holds more than one element kind ({}); elivagar reads one kind per \
+         block, as `pbfhogg sort` writes",
+        names.join(", ")
     ))
 }
 
-/// The refusal a node worker or way task raises for an element of another
-/// kind in a block routed by its label.
+/// A foreign element in a block routed by its exact kind set: routing
+/// guarantees a consumer's block holds its kind alone, so this is a broken
+/// invariant, not input.
 pub(super) fn foreign_element_error(routed: BlockKind) -> PipelineError {
-    PipelineError::input(format!(
-        "PBF block routed as {routed:?} by its group labels holds an element of another \
-         kind; elivagar reads one kind per block, as `pbfhogg sort` writes"
+    PipelineError::internal(format!(
+        "PBF block routed as {routed:?} by its exact kind set yielded an element of \
+         another kind"
     ))
 }
 
@@ -193,30 +180,48 @@ fn validate_and_take_members(
     Ok(InjectedMembers(bitmap.into()))
 }
 
-/// Count the block's ways and, when `check_pins`, find the first way whose
-/// injected pin bitmap is not its ref count rounded up to bytes. Iterates
-/// the groups' way fields, the same way subsequence `elements()` yields,
-/// without stepping through dense nodes.
-fn scan_ways(block: &PrimitiveBlock, check_pins: bool) -> (usize, Option<PipelineError>) {
-    let mut count = 0usize;
-    let mut pin_error = None;
-    for way in block.groups().flat_map(|group| group.ways()) {
-        count += 1;
-        if !check_pins || pin_error.is_some() {
-            continue;
+/// Counts a block's ways and, when `check_pins`, remembers the first way
+/// whose injected pin bitmap is not its ref count rounded up to bytes, inside
+/// pbfhogg's block validation: one walk serves both, and the ref count is
+/// validation's own, so no refs are decoded. Calls come one per way message
+/// in `groups().flat_map(ways())` order, the order the injected membership
+/// bitmap and the way tasks index. They are provisional until the block is
+/// accepted; pbfhogg hands the projection back only with an accepted block,
+/// and `decode_blob` reads it only after routing, so a mismatch seen in a
+/// block later refused is never reported.
+#[derive(Default)]
+struct WayCheck {
+    check_pins: bool,
+    count: usize,
+    /// Way id, bitmap length and expected length of the first mismatch.
+    pin_mismatch: Option<(i64, usize, usize)>,
+}
+
+impl pbfhogg::block::WayProjection for WayCheck {
+    fn way(&mut self, way: &pbfhogg::block::ValidatedWay<'_>) {
+        self.count += 1;
+        if !self.check_pins || self.pin_mismatch.is_some() {
+            return;
         }
+        // An absent bitmap passes; a present one of the wrong length fails.
         if let Some(bitmap) = way.shared_node_pins() {
-            let expected_len = way.refs().count().div_ceil(8);
-            if bitmap.len() != expected_len {
-                pin_error = Some(PipelineError::input(format!(
-                    "injected shared-node pins bitmap length mismatch for way {}: got {}, expected {expected_len}",
-                    way.id(),
-                    bitmap.len()
-                )));
+            let expected = way.ref_count().div_ceil(8);
+            if bitmap.len() != expected {
+                self.pin_mismatch = Some((way.id(), bitmap.len(), expected));
             }
         }
     }
-    (count, pin_error)
+}
+
+impl WayCheck {
+    fn pin_error(&self) -> Option<PipelineError> {
+        self.pin_mismatch.map(|(id, got, expected)| {
+            PipelineError::input(format!(
+                "injected shared-node pins bitmap length mismatch for way {id}: got {got}, \
+                 expected {expected}"
+            ))
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -683,33 +688,33 @@ fn decode_blob(
     injected_pins: bool,
 ) -> DecodedBlock {
     let members = blob.way_members().zip(blob.way_member_count());
-    let block = blob.to_primitiveblock().map_err(|e| {
+    // The way check rides on block validation whenever the header declares
+    // an enrichment it serves, whatever the block turns out to hold: only
+    // the exact kind set, known after construction, says a block is ways.
+    let check = WayCheck {
+        check_pins: injected_pins,
+        ..WayCheck::default()
+    };
+    let (check, block) = blob.to_primitiveblock_projecting(check).map_err(|e| {
         let e = match locate {
             Some(path) => blob.locate_error(Some(path), e),
             None => e,
         };
         PipelineError::failed("PBF decode failed").with_cause(e)
     })?;
-    // The same classification routes the block, so the bitmap is validated
-    // for exactly the blocks the way tasks receive.
-    let (kind, relations) = routed_kind(&block)?;
-    let count_ways = injected_members && kind == Some(BlockKind::Ways);
-    // One scan over the block's ways alone (group way fields, never its
-    // dense nodes) counts them for the membership check and remembers the
-    // first bad pin bitmap. Every block is scanned for pins, whatever its
-    // routing, and a membership refusal still takes precedence over a pin
-    // refusal, as when these were two walks over every element.
-    let (way_count, pin_error) = if count_ways || injected_pins {
-        scan_ways(&block, injected_pins)
-    } else {
-        (0, None)
-    };
-    let members = if count_ways {
-        Some(validate_and_take_members(members, way_count)?)
+    // Refusal order: construction above, then a block of several kinds, then
+    // a ways block's membership bitmap, then its first bad pin bitmap. A
+    // single-kind block that is not ways has no way calls, so its check is
+    // empty. The same classification routes the block, so the bitmap is
+    // validated for exactly the blocks the way tasks receive. Only a main
+    // pass (one that locates its errors) counts relations.
+    let (kind, relations) = routed_kind(&block, locate.is_some())?;
+    let members = if injected_members && kind == Some(BlockKind::Ways) {
+        Some(validate_and_take_members(members, check.count)?)
     } else {
         None
     };
-    if let Some(err) = pin_error {
+    if let Some(err) = check.pin_error() {
         return Err(err);
     }
     Ok(Decoded {

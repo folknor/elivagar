@@ -509,8 +509,13 @@ coastal-multipolygon cost is not proven on denmark alone.
   `phase12_prepass_ns` is the relation prepass thread's elapsed wall time,
   I/O and pipeline waits included, emitted when the thread returns
   (failures too). It overlaps node work and `prepass_join_wait_ns`, so the
-  two never add. The prepass reads the whole input under pbfhogg 0.6.0:
-  its blob filter skips decoding of rejected frames but not reading them.
+  two never add. Its blob filter reads positionally and skips the payload
+  of every frame whose indexdata it rejects, so on an indexed input it
+  reads the relation frames and the headers. Planet locations on bygg,
+  one run each: under pbfhogg 0.6.0, which read rejected payloads,
+  `prepass_join_wait_ns` was 28.3 s and phase12 332.2 s (`a5dd9362`);
+  under 0.7.0 the prepass took 2.76 s, done 3.2 s into the run, and
+  phase12 299.1 s (`a3060663`, stopped at `PHASE12_END`).
 
 ## Reference profiles (2026-07-06 campaign, commit 95d6d52)
 

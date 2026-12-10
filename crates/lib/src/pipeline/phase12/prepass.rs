@@ -19,22 +19,19 @@
 //! in idle capacity; its cost in contention there was not measured, and the
 //! node phase now runs on a pool, so that capacity is no longer idle.
 //!
-//! On planet it is not hidden: planet locations builds at f117beb and later
-//! still wait about 29 s at the first way block (`prepass_join_wait_ns`),
-//! and the process-wide samples over that wait show physical reads climbing
-//! about 67 GB at under half a core - consistent with this pass reading the
-//! whole file. pbfhogg 0.6.0's pipelined reader reads every frame in full
-//! and applies `BlobFilter` in the decode task: frames whose recognised
-//! indexdata the filter rejects skip decompression and decoding, never the
-//! I/O of their bodies, although that indexdata sits in the blob header
-//! (frames without indexdata are decoded). pbfhogg's header walk and
-//! indexdata types are crate-private, so elivagar cannot skip those bodies
-//! itself without reimplementing pbfhogg's index format; the fix is a
-//! pbfhogg filtered read that seeks past rejected bodies (filed in bz
-//! against pbfhogg). Folding the boundary metadata into the main pass
-//! instead would hold every way until the relations at the end of the file
-//! are read, buffering them or re-reading and re-decoding the way frames,
-//! against a prepass that with that fix reads only the relation frames.
+//! On planet it used to gate the way phase: under pbfhogg 0.6.0 the
+//! filtered reader read every frame in full and only skipped decoding the
+//! rejected ones, so the prepass read the whole file and the first way block
+//! waited about 28 s for it. From pbfhogg 0.7.0 a reader opened from a file
+//! (`PbfInput::reader` uses `ElementReader::open_with`) reads by position and
+//! issues no read for the payload of a frame whose indexdata the filter
+//! rejects; frames without indexdata are still read and decoded. On planet
+//! locations the prepass now takes under 3 s and finishes well inside the
+//! node phase (reference/performance.md, the `phase12_prepass_ns` entry).
+//! Folding the boundary metadata into the main pass instead would hold every
+//! way until the relations at the end of the file are read, buffering them
+//! or re-reading and re-decoding the way frames, against a prepass that
+//! reads only the relation frames.
 //!
 //! `BlobFilter` trusts blob index metadata, which is pbfhogg's index
 //! contract. The main pass classifies by body, so a relation blob whose

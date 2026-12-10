@@ -430,8 +430,8 @@ impl NodeWorker {
                     node.tags(),
                     &mut tag_buf,
                 )?,
-                // The block was routed by its group labels, which name
-                // only each group's first element (see `routed_kind`).
+                // Routed by its exact kind set (`routed_kind`), so nothing
+                // else can be here; the arm exists because the enum is open.
                 _ => return Err(foreign_element_error(BlockKind::Nodes)),
             }
         }

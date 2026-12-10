@@ -218,6 +218,10 @@ pub(crate) enum WayBlockShape {
     /// Append the relation into the way group itself, so the block is still
     /// labelled `Ways` and hides a relation.
     RelationInWayGroup,
+    /// Put an empty dense-node message at the front of the way group, so the
+    /// group's first field labels the block as nodes though it holds ways
+    /// alone.
+    EmptyDenseBeforeWays,
 }
 
 /// A raw sorted PBF - node block, way block, relation block - whose way
@@ -264,6 +268,16 @@ pub(crate) fn write_reshaped_way_block_pbf(path: &Path, shape: WayBlockShape) {
             let (grp_entry, grp_start, grp_end) = find_ld_field(&way_pb, 2, 0);
             let mut group = way_pb[grp_start..grp_end].to_vec();
             group.extend_from_slice(rel_group);
+            let mut pb = way_pb[..grp_entry].to_vec();
+            pb.extend_from_slice(&ld_entry(0x12, &group));
+            pb.extend_from_slice(&way_pb[grp_end..]);
+            pb
+        }
+        WayBlockShape::EmptyDenseBeforeWays => {
+            let (grp_entry, grp_start, grp_end) = find_ld_field(&way_pb, 2, 0);
+            // PrimitiveGroup field 2 is `dense`; an empty message has no ids.
+            let mut group = ld_entry(0x12, &[]);
+            group.extend_from_slice(&way_pb[grp_start..grp_end]);
             let mut pb = way_pb[..grp_entry].to_vec();
             pb.extend_from_slice(&ld_entry(0x12, &group));
             pb.extend_from_slice(&way_pb[grp_end..]);
