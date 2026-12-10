@@ -236,25 +236,26 @@ fn run_tilegen(
     }
 
     let exe = elivagar_exe(cli)?;
-    prepare_tilegen(&paths)?;
+    prepare_tilegen(&paths, skip_to.is_some())?;
     run_child(&exe, &args, &paths.root)?;
     admit(&paths, dataset, variant)
 }
 
-/// Clear the scratch output and recreate elivagar's `--tmp-dir`. elivagar
-/// empties its tmp dir at start anyway; when the tmp dir is the scratch dir
-/// itself it is left to elivagar, as brokkr did.
-fn prepare_tilegen(paths: &Paths) -> Result<(), DevError> {
+/// Clear the scratch output. Recreate elivagar's `--tmp-dir` only on full
+/// runs, leaving cleanup to elivagar when it is the scratch dir itself.
+fn prepare_tilegen(paths: &Paths, resume: bool) -> Result<(), DevError> {
     std::fs::create_dir_all(&paths.scratch_dir)?;
-    let tmp_dir = paths.tilegen_tmp();
-    if tmp_dir != paths.scratch_dir {
-        match std::fs::remove_dir_all(&tmp_dir) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+    if !resume {
+        let tmp_dir = paths.tilegen_tmp();
+        if tmp_dir != paths.scratch_dir {
+            match std::fs::remove_dir_all(&tmp_dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            std::fs::create_dir_all(&tmp_dir)?;
         }
     }
-    std::fs::create_dir_all(&tmp_dir)?;
     match std::fs::remove_file(paths.tilegen_scratch_output()) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),

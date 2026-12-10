@@ -36,24 +36,13 @@ or planetiler does.
 
 # Tooling
 
-## BUG-094 - devkit tilegen --skip-to wipes the checkpoint it resumes from
+## A devkit resume can replace the archive needed by corpus bless
 
-`run_tilegen` in `crates/devkit/src/main.rs` calls `prepare_tilegen` on
-every run, which removes and recreates `data/tilegen_tmp`, the `--tmp-dir`
-it then passes to elivagar. A `brokkr run tilegen --skip-to ...` therefore
-finds no `checkpoint.txt` and is refused with exit 3, read from the code,
-not run. The `tilegen_tmp()` doc says elivagar empties it at every run
-start, true only of full runs. Skip the wipe when `--skip-to` is set, or
-drop `--skip-to` from the devkit surface and AGENTS.md.
-
-## BUG-092 - Corpus and datasets unit tests reuse fixed scratch paths
-
-The scratch helpers in `crates/corpus/src/support.rs` and
-`crates/datasets/src/main.rs` clear fixed paths under `target/test-tmp`.
-Their claim sets only protect against reuse within one process. Overlapping
-test processes in the same checkout can delete each other's fixtures. Move
-both helpers to `brokkr-test-scratch` for isolated run directories under
-`.brokkr/test-scratch/`.
+`brokkr run tilegen --skip-to assemble` stores its output in the same
+dataset, variant and build slot as a full run. On Denmark locations it
+replaced the full archive in that slot. `corpus bless` refuses resumed
+provenance, so the default resolver now points to an archive it cannot
+bless until a full build replaces it again.
 
 ---
 

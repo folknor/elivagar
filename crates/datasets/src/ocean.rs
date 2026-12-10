@@ -124,8 +124,8 @@ pub(crate) fn download_variant(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::SCRATCH;
     use crate::fetch::fake::Fake;
-    use crate::test_scratch::scratch;
 
     fn components(variant: &OceanVariant) -> Vec<String> {
         ["shp", "shx", "dbf", "prj", "cpg"]
@@ -154,7 +154,7 @@ mod tests {
 
     #[test]
     fn extracts_marks_removes_the_zip_and_is_idempotent() {
-        let dir = scratch("ocean", "fresh");
+        let dir = SCRATCH.dir(module_path!(), "fresh");
         let mut entries = components(&FULL_RES);
         entries.extend(components(&SIMPLIFIED));
         let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
@@ -177,7 +177,7 @@ mod tests {
 
     #[test]
     fn a_complete_pre_marker_tree_is_adopted_not_refetched() {
-        let dir = scratch("ocean", "legacy");
+        let dir = SCRATCH.dir(module_path!(), "legacy");
         for entry in components(&FULL_RES) {
             let path = dir.join(entry);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -191,7 +191,7 @@ mod tests {
 
     #[test]
     fn an_unmarked_partial_tree_is_refetched() {
-        let dir = scratch("ocean", "partial");
+        let dir = SCRATCH.dir(module_path!(), "partial");
         let shp = dir.join(FULL_RES.dir_name).join(FULL_RES.shp_name);
         std::fs::create_dir_all(shp.parent().unwrap()).unwrap();
         std::fs::write(&shp, b"truncated").unwrap();
@@ -205,7 +205,7 @@ mod tests {
 
     #[test]
     fn a_changed_archive_layout_refuses_without_marking() {
-        let dir = scratch("ocean", "layout");
+        let dir = SCRATCH.dir(module_path!(), "layout");
         let fake = Fake::new(b"zip", &["elsewhere/water_polygons.shp"]);
         let err = download_variant(&dir, &FULL_RES, &fake).unwrap_err();
         assert!(err.contains("archive layout changed"), "{err}");

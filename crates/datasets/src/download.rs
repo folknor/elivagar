@@ -343,9 +343,9 @@ fn name_by_seq(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::SCRATCH;
     use crate::fetch::fake::Fake;
     use crate::registry::fixture;
-    use crate::test_scratch::scratch;
 
     const DAY: Day = Day {
         year: 2026,
@@ -406,7 +406,7 @@ mod tests {
 
     #[test]
     fn download_derives_and_registers_all_three_variants() {
-        let dir = scratch("download", "fresh");
+        let dir = SCRATCH.dir(module_path!(), "fresh");
         let host = fixture::project(&dir, true);
         let paths = fixture::paths(&dir);
         let pbf = crate::pbf::build::pbf(Some(4704), Some(DENMARK_UPDATES), false);
@@ -462,7 +462,7 @@ mod tests {
 
     #[test]
     fn no_derive_registers_raw_alone_and_a_foreign_header_without_seq() {
-        let dir = scratch("download", "noseq");
+        let dir = SCRATCH.dir(module_path!(), "noseq");
         let host = fixture::project(&dir, true);
         let paths = fixture::paths(&dir);
         let pbf = crate::pbf::build::pbf(Some(9), Some("https://elsewhere/"), false);
@@ -476,7 +476,7 @@ mod tests {
 
     #[test]
     fn a_failed_derivation_removes_every_file_and_leaves_the_host_file() {
-        let dir = scratch("download", "derive-fails");
+        let dir = SCRATCH.dir(module_path!(), "derive-fails");
         let host = fixture::project(&dir, true);
         let paths = fixture::paths(&dir);
         // cat passes it; add-locations-to-ways refuses the unresolvable ref.
@@ -490,7 +490,7 @@ mod tests {
 
     #[test]
     fn a_failed_registration_removes_every_file() {
-        let dir = scratch("download", "register-fails");
+        let dir = SCRATCH.dir(module_path!(), "register-fails");
         // Not included from brokkr.toml: the appended entries cannot resolve.
         let host = fixture::project(&dir, false);
         let paths = fixture::paths(&dir);
@@ -503,7 +503,7 @@ mod tests {
 
     #[test]
     fn leftovers_and_non_pbfs_are_refused() {
-        let dir = scratch("download", "refuse");
+        let dir = SCRATCH.dir(module_path!(), "refuse");
         let host = fixture::project(&dir, true);
         let paths = fixture::paths(&dir);
         for name in [
@@ -533,7 +533,7 @@ mod tests {
 
     #[test]
     fn a_missing_host_file_is_refused_before_transfer() {
-        let dir = scratch("download", "nohost");
+        let dir = SCRATCH.dir(module_path!(), "nohost");
         let host = fixture::project(&dir, true);
         std::fs::remove_file(host).unwrap();
         std::fs::write(dir.join("brokkr.toml"), "project = \"elivagar\"\n").unwrap();

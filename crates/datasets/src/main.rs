@@ -110,41 +110,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// Unit-test scratch directories under the workspace's gitignored target
-/// dir, never `/tmp`. `CARGO_TARGET_TMPDIR` is set only for integration
-/// tests and benches, so a bin's unit tests derive the path from the
-/// manifest dir instead. Each (module, name) pair must be unique: the directory is
-/// cleared before it is handed back.
 #[cfg(test)]
-pub(crate) mod test_scratch {
-    use std::collections::BTreeSet;
-    use std::path::{Path, PathBuf};
-    use std::sync::Mutex;
-
-    static TAKEN: Mutex<BTreeSet<(String, String)>> = Mutex::new(BTreeSet::new());
-
-    pub(crate) fn scratch(module: &str, name: &str) -> PathBuf {
-        let fresh = TAKEN
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert((module.to_owned(), name.to_owned()));
-        assert!(
-            fresh,
-            "scratch name {name:?} used twice in module {module:?}"
-        );
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../target/test-tmp/elivagar-datasets")
-            .join(module)
-            .join(name);
-        if dir.exists() {
-            std::fs::remove_dir_all(&dir)
-                .unwrap_or_else(|e| panic!("could not clear scratch {}: {e}", dir.display()));
-        }
-        std::fs::create_dir_all(&dir)
-            .unwrap_or_else(|e| panic!("could not create scratch {}: {e}", dir.display()));
-        dir
-    }
-}
+brokkr_test_scratch::declare!(SCRATCH, root = "../..");
 
 #[cfg(test)]
 mod tests {

@@ -265,7 +265,7 @@ pub(crate) mod fake {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crate::test_scratch::scratch;
+    use crate::SCRATCH;
 
     #[test]
     fn partial_is_a_hidden_stable_sibling() {
@@ -277,7 +277,7 @@ mod tests {
 
     #[test]
     fn pinned_download_commits_only_a_matching_transfer() {
-        let dir = scratch("fetch", "pinned");
+        let dir = SCRATCH.dir(module_path!(), "pinned");
         let probe = dir.join("probe");
         std::fs::write(&probe, b"payload").unwrap();
         let good = elivagar_devkit::tilegen::file_digest(&probe).unwrap();
@@ -297,7 +297,7 @@ mod tests {
 
     #[test]
     fn failed_transfer_leaves_neither_dest_nor_partial() {
-        let dir = scratch("fetch", "failed");
+        let dir = SCRATCH.dir(module_path!(), "failed");
         let dest = dir.join("a.zip");
         std::fs::write(partial(&dest), b"stale from a killed run").unwrap();
         let mut fake = fake::Fake::new(b"half", &[]);
@@ -310,7 +310,8 @@ mod tests {
     #[test]
     fn programs_are_found_only_as_absolute_executables() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = scratch("fetch", "path");
+        // The directory becomes a PATH entry, where colons are separators.
+        let dir = SCRATCH.dir("fetch", "path");
         for name in ["curl", "unzip"] {
             std::fs::write(dir.join(name), b"x").unwrap();
         }

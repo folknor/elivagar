@@ -732,8 +732,10 @@ the clean build of that commit; a build whose dirty flag is unknown is
 refused, and so is a build whose slot already holds another commit sharing
 the nine-digit name. Each refusal leaves the output in scratch. `tilegen
 --tilegen BLOCK` picks a host tilegen block other than `default`, as the
-bench does. Admission prunes the clean and the dirty builds of each dataset
-and variant separately, each to the newest `TILEGEN_RETENTION` by mtime, and
+bench does. `tilegen --skip-to ocean|sort|assemble` reuses the checkpoints
+under `data/tilegen_tmp`. A full run clears that directory. Admission prunes
+the clean and the dirty builds of each dataset and variant separately, each
+to the newest `TILEGEN_RETENTION` by mtime, and
 names every archive it evicts; the dry run names them beforehand. `list
 [--dataset D] [--variant V]` prints the store newest first, marking the
 archive the next tilegen would evict (`evict-next`), dirty builds (`dirty`)

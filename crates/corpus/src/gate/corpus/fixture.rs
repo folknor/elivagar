@@ -591,14 +591,14 @@ pub(crate) fn split_tags_tile(chunks: &[&[u32]]) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 /// A per-test scratch directory, removed on drop. The shared allocator enforces
-/// unique names across the corpus fixtures and clears stale paths before use.
+/// unique names across the corpus fixtures within each test process.
 pub(crate) struct TestDir {
     pub(crate) path: PathBuf,
 }
 
 impl TestDir {
     pub(crate) fn new(name: &str) -> Self {
-        let path = crate::support::test_scratch::scratch("elivagar-corpus-fixture", name);
+        let path = crate::SCRATCH.dir(module_path!(), name);
         Self { path }
     }
 }

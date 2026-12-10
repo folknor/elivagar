@@ -461,6 +461,7 @@ dependencies = [
 name = "elivagar-corpus"
 version = "0.2.0"
 dependencies = [
+ "brokkr-test-scratch",
  "clap",
  "elivagar",
  "elivagar-devkit",
@@ -479,6 +480,7 @@ dependencies = [
 name = "elivagar-datasets"
 version = "0.2.0"
 dependencies = [
+ "brokkr-test-scratch",
  "clap",
  "elivagar-devkit",
  "pbfhogg",

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Fixes
+
+- `brokkr run tilegen --skip-to` preserves the checkpoint files required
+  to resume a plain dataset build.
+
 ### Performance
 
 - The relation prepass no longer reads the whole input. Under pbfhogg

@@ -65,7 +65,7 @@ impl Paths {
         self.data_dir.join(CORPUS_CALIBRAND_DIR)
     }
 
-    /// elivagar's `--tmp-dir`. elivagar empties it at every run start.
+    /// elivagar's `--tmp-dir`. elivagar empties it at the start of each full run.
     pub fn tilegen_tmp(&self) -> PathBuf {
         self.data_dir.join(TILEGEN_TMP_DIR)
     }

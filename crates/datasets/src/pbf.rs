@@ -232,11 +232,11 @@ pub(crate) mod build {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crate::test_scratch::scratch;
+    use crate::SCRATCH;
 
     #[test]
     fn reads_replication_fields_from_the_header() {
-        let dir = scratch("pbf", "read");
+        let dir = SCRATCH.dir(module_path!(), "read");
         let url = "https://download.geofabrik.de/europe/malta-updates";
         let path = dir.join("r.osm.pbf");
         std::fs::write(&path, build::pbf(Some(4969), Some(url), false)).unwrap();
@@ -254,7 +254,7 @@ mod tests {
 
     #[test]
     fn refuses_what_is_not_a_pbf() {
-        let dir = scratch("pbf", "refuse");
+        let dir = SCRATCH.dir(module_path!(), "refuse");
         for (name, bytes) in [
             ("html", b"<html>not found</html>".to_vec()),
             ("empty", Vec::new()),
@@ -268,7 +268,7 @@ mod tests {
 
     #[test]
     fn derives_indexed_and_locations_variants() {
-        let dir = scratch("pbf", "derive");
+        let dir = SCRATCH.dir(module_path!(), "derive");
         let raw = dir.join("raw.osm.pbf");
         std::fs::write(&raw, build::pbf(Some(7), None, false)).unwrap();
         let indexed = dir.join("indexed.osm.pbf");

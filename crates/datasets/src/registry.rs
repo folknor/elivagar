@@ -248,7 +248,7 @@ pub(crate) mod fixture {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
-    use crate::test_scratch::scratch;
+    use crate::SCRATCH;
 
     #[test]
     fn strings_are_escaped_and_tables_rendered() {
@@ -270,7 +270,7 @@ mod tests {
 
     #[test]
     fn register_appends_a_variant_and_refuses_a_second_time() {
-        let dir = scratch("registry", "register");
+        let dir = SCRATCH.dir(module_path!(), "register");
         let host = fixture::project(&dir, true);
         let head = format!(
             "{}\n\n[h.datasets.d]\norigin = \"Geofabrik\"\n\n[h.datasets.d.pbf.raw]\nfile = \"r\"\nseq = 9\n",
@@ -306,7 +306,7 @@ mod tests {
 
     #[test]
     fn a_failed_verification_restores_the_exact_bytes() {
-        let dir = scratch("registry", "rollback");
+        let dir = SCRATCH.dir(module_path!(), "rollback");
         // Not included from brokkr.toml: the appended entry cannot resolve.
         let host = fixture::project(&dir, false);
         std::fs::write(dir.join("data/r"), b"raw").unwrap();

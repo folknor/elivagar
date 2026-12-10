@@ -22,6 +22,9 @@ mod gate;
 mod output;
 mod support;
 
+#[cfg(test)]
+brokkr_test_scratch::declare!(SCRATCH, root = "../..");
+
 use std::path::PathBuf;
 use std::process::ExitCode;
 

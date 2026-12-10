@@ -280,8 +280,8 @@ impl Drop for LayerStaging {
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use crate::SCRATCH;
     use crate::fetch::fake::Fake;
-    use crate::test_scratch::scratch;
 
     const BYTES: &[u8] = b"natural earth fixture";
 
@@ -307,7 +307,7 @@ mod tests {
 
     #[test]
     fn extracts_flat_promotes_extras_and_skips_complete_layers() {
-        let dir = scratch("natural_earth", "fresh");
+        let dir = SCRATCH.dir(module_path!(), "fresh");
         let ne = dir.join("natural_earth");
         let pin = pin(&dir);
         let layers = [layer("ne_t", "physical", "10m", "v", &pin)];
@@ -334,7 +334,7 @@ mod tests {
 
     #[test]
     fn a_pin_mismatch_installs_nothing() {
-        let dir = scratch("natural_earth", "mismatch");
+        let dir = SCRATCH.dir(module_path!(), "mismatch");
         let ne = dir.join("natural_earth");
         let bad = "f".repeat(32);
         let layers = [layer("ne_t", "physical", "10m", "v", &bad)];
@@ -348,7 +348,7 @@ mod tests {
 
     #[test]
     fn a_missing_component_refuses_and_leaves_no_staging() {
-        let dir = scratch("natural_earth", "missing");
+        let dir = SCRATCH.dir(module_path!(), "missing");
         let ne = dir.join("natural_earth");
         let pin = pin(&dir);
         let layers = [layer("ne_t", "physical", "10m", "v", &pin)];
