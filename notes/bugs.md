@@ -20,20 +20,6 @@ that added this file. Performance findings are in `notes/performance.md`.
 
 ---
 
-# Profile
-
-## BUG-093 - water_polygons keeps tunnelled water and canal polygons that planetiler drops
-
-Planetiler's Shortbread profile drops water polygons in a tunnel and
-accepts a `waterway=canal` polygon only with `area=yes`; elivagar's
-`WATER_POLYGONS` rows in `shortbread/water.rs` do neither. Reported, not
-checked, by the reservoir and basin landing's implementer, as a lateral
-from its scout. Needs the published 1.0 text and shortbread-tilemaker read
-on both points before deciding whether the profile departs from the spec
-or planetiler does.
-
----
-
 # Tooling
 
 ## A devkit resume can replace the archive needed by corpus bless

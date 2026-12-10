@@ -56,6 +56,19 @@ wire_kinds! {
 /// shortbread-tilemaker, a river in Planetiler); this order keeps the
 /// glacier. Only a win for `natural=water` is refined, by
 /// [`water_polygon_kind`].
+///
+/// No tunnel filter and no canal `area` gate, deliberately. Planetiler's Java
+/// Shortbread profile drops tunnelled water areas (`tunnel=yes`,
+/// `building_passage`, `covered=yes`) and takes a closed `waterway=canal` way
+/// as a polygon only with `area=yes` or a multipolygon/boundary relation;
+/// shortbread-tilemaker does neither, and the Planetiler sample schema does
+/// neither. Shortbread 1.0 (1.1 and the 1.2 draft alike) lists these rows
+/// with no tunnel exclusion and no area condition, so the text decides the
+/// tunnel case. For a bare closed canal the references disagree on which
+/// single reading wins (Planetiler: line only, shortbread-tilemaker: polygon
+/// only), so the general closed-way rule in
+/// `Hits::apply_closed_way_area_tag` holds: both readings unless `area` says
+/// otherwise, as for dams and piers.
 pub(super) const WATER_POLYGONS: &[KindRow] = kind_rows![
     ("landuse", "reservoir", WaterPolygonKind::Reservoir),
     ("landuse", "basin", WaterPolygonKind::Basin),

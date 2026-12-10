@@ -43,3 +43,16 @@ elivagar follows them.
   `maritime` and its own `disputed=yes`. Shortbread 1.1 states this rule.
 - `water_polygons`: `landuse=reservoir` and `basin` win over every other
   row, `natural=water` included.
+
+## Where the spec is silent and the references disagree, the text's rows stand
+
+- `water_polygons` keeps tunnelled water areas (`tunnel=yes`,
+  `building_passage`, `covered=yes`): the layer has no tunnel exclusion.
+  Planetiler's Java Shortbread profile drops them; shortbread-tilemaker
+  keeps them.
+- A closed `waterway=canal` way without an `area` tag is both a
+  `water_polygons` canal and a `water_lines` canal, by the general
+  closed-way rule. Planetiler's Java profile makes it a line only,
+  shortbread-tilemaker a polygon only. OSM tagging guidance favours the
+  line reading; adopting it would be an owner decision to make tagging
+  semantics the tie-breaker.
