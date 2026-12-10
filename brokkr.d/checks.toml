@@ -2,30 +2,44 @@
 #
 # Replaces brokkr's legacy fallback (one --all-features sweep) with the
 # default-features build, and fans the test binaries out concurrently
-# (prebuilt binaries executed directly, budget = tests in flight, defaulting
-# to the L3 cache domain - the right default for a compute-bound suite).
-# Until 2026-09-02 the suite ran libtest's serial default, so this is its
-# first parallelism; the per-test watchdog is kept. A crate-thin workspace
-# caps the win at the binary count - read the `claims N-M` line and the two
-# fan-out summary lines to see what it actually bought, and remember the
-# first run weights by test count and is always the slow one.
+# (prebuilt binaries executed directly, budget = tests in flight). The
+# per-test watchdog is kept. The budget is the host's core count, not
+# brokkr's default L3 cache domain: the lib unit binary holds most of the
+# suite, brokkr fixes its thread claim at launch below the budget, and on
+# a 32-core host the cache-domain budget of 8 left it the pole of the whole
+# check while most cores idled. Read the `claims N-M` line in
+# .brokkr/check-logs to see what a budget buys, and remember the first run
+# weights by test count and is always the slow one.
 #
 # Packages are named because the workspace's default-members leave out the
 # gate tool (so a plain build yields one executable); a sweep must not.
 [[check]]
 name = "default"
 packages = ["elivagar", "elivagar-cli", "elivagar-corpus", "elivagar-devkit", "elivagar-datasets", "elivagar-tools"]
-parallel = {}
+parallel = { budget = "cores" }
 
 # The mlt feature: the encoder, its mlt-core round-trip tests and the
 # mlt-gated pipeline tests, which no sweep compiled before. default still
 # covers the not-mlt refusal test, so both sweeps stay. The gate tool has no
 # mlt feature and reads MVT only, so it is not in this sweep.
+#
+# The skips drop the suite's slowest tests from this sweep only: the
+# i_overlay differential oracles, the sort spill and archive gzip and
+# writer root-retry tests. No mlt cfg reaches them, so default already
+# proves them, and rerunning them here made this sweep cost as much as
+# default. Skipping, not selecting, is the fail-safe direction: a new
+# test runs in both sweeps until someone decides otherwise.
 [[check]]
 name = "mlt"
 packages = ["elivagar", "elivagar-cli"]
 features = ["mlt"]
-parallel = {}
+skip = [
+    "geometry::overlay::",
+    "sort::write::spill_tests::",
+    "archive::gzip::",
+    "archive::writer::tests::root_retry",
+]
+parallel = { budget = "cores" }
 
 # `brokkr test` defaults to release; `brokkr check` runs the dev profile.
 # Matching them keeps a single-test timing honest against the 20s per-test

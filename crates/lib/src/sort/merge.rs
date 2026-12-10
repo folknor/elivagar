@@ -953,8 +953,8 @@ mod tests {
     }
 
     fn compressed_multi_round_trip(dir: &Path, compression: ChunkCompression) {
-        let mut writer = SortWriter::<ByteOrder>::new(dir, 1_000_000, compression)
-            .expect("sort test operation");
+        let mut writer =
+            SortWriter::<ByteOrder>::new(dir, 1_000_000, compression).expect("sort test operation");
 
         let p0 = PARTITION_BASES[14];
         let p1 = p0 + 1;

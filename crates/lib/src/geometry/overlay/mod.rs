@@ -410,19 +410,25 @@ mod tests {
         );
     }
 
-    #[test]
-    fn differential_oracle_reused_engine_recycles() {
-        // Exercises the Landing 2 recycle/pool path, which no other test
-        // reaches: a single BoolOverlay and a single output buffer reused
-        // across many ops, recycled between calls exactly as normalize_into
-        // and intersect_rect_into drive them. A pooled-ring or recycled-shell
-        // state leak - the class the denmark corpus digest would only catch if
-        // denmark happened to contain the offending shape - shows up here
-        // point-for-point against dev-dep i_overlay.
+    // Exercises the Landing 2 recycle/pool path, which no other test
+    // reaches: a single BoolOverlay and a single output buffer reused across
+    // many ops, recycled between calls exactly as normalize_into and
+    // intersect_rect_into drive them. A pooled-ring or recycled-shell state
+    // leak - the class the denmark corpus digest would only catch if denmark
+    // happened to contain the offending shape - shows up here point-for-point
+    // against dev-dep i_overlay.
+    //
+    // One 2,000-case stream, checked in quarters so no single test is the
+    // pole of the check's parallel lane. Every quarter drives the one warm
+    // engine through every case from the seed and consults the oracle only
+    // inside its own range, so the engine state at each asserted case is
+    // exactly that of a single sequential run.
+    fn differential_oracle_reused_engine_cases(range: std::ops::Range<u32>) {
         let mut rng = Lcg::new(0x1234_5678_9abc_def0);
         let mut engine = BoolOverlay::new();
         let mut out = Vec::new();
-        for case in 0..2_000_u32 {
+        for case in 0..range.end {
+            let checked = range.contains(&case);
             let rings = 1 + rng.usize(6);
             let shape = generated_shape(&mut rng, rings, 64);
 
@@ -432,8 +438,11 @@ mod tests {
             engine.clear();
             engine.add_shape(&shape, ShapeType::Subject);
             engine.overlay_nested(BoolRule::Subject, &mut out);
-            let expected = oracle_overlay(&shape, None, OracleRule::Subject, OracleSolver::AUTO);
-            assert_eq!(project(&out), expected, "subject case {case}");
+            if checked {
+                let expected =
+                    oracle_overlay(&shape, None, OracleRule::Subject, OracleSolver::AUTO);
+                assert_eq!(project(&out), expected, "subject case {case}");
+            }
 
             // Single-contour simplify fast path against the same warm engine,
             // so the pooled ring bodies from the op above are reused here. The
@@ -442,12 +451,14 @@ mod tests {
             let mut simplified = Vec::new();
             engine.recycle(&mut simplified);
             let port_rebuilt = engine.simplify_contour_into(&shape[0], &mut simplified);
-            match oracle_simplify(&shape[0]) {
-                Some(expected) => {
-                    assert!(port_rebuilt, "simplify verdict case {case}");
-                    assert_eq!(project(&simplified), expected, "simplify case {case}");
+            if checked {
+                match oracle_simplify(&shape[0]) {
+                    Some(expected) => {
+                        assert!(port_rebuilt, "simplify verdict case {case}");
+                        assert_eq!(project(&simplified), expected, "simplify case {case}");
+                    }
+                    None => assert!(!port_rebuilt, "simplify verdict case {case}"),
                 }
-                None => assert!(!port_rebuilt, "simplify verdict case {case}"),
             }
             engine.recycle(&mut simplified);
 
@@ -459,16 +470,38 @@ mod tests {
             engine.add_shape(&shape, ShapeType::Subject);
             engine.add_contour(&rect, ShapeType::Clip);
             engine.overlay_nested(BoolRule::Intersect, &mut out);
-            let expected = oracle_overlay(
-                &shape,
-                Some(&rect),
-                OracleRule::Intersect,
-                OracleSolver::AUTO,
-            );
-            assert_eq!(project(&out), expected, "intersect case {case}");
+            if checked {
+                let expected = oracle_overlay(
+                    &shape,
+                    Some(&rect),
+                    OracleRule::Intersect,
+                    OracleSolver::AUTO,
+                );
+                assert_eq!(project(&out), expected, "intersect case {case}");
+            }
         }
         engine.recycle(&mut out);
         assert!(out.is_empty());
+    }
+
+    #[test]
+    fn differential_oracle_reused_engine_recycles_q1() {
+        differential_oracle_reused_engine_cases(0..500);
+    }
+
+    #[test]
+    fn differential_oracle_reused_engine_recycles_q2() {
+        differential_oracle_reused_engine_cases(500..1_000);
+    }
+
+    #[test]
+    fn differential_oracle_reused_engine_recycles_q3() {
+        differential_oracle_reused_engine_cases(1_000..1_500);
+    }
+
+    #[test]
+    fn differential_oracle_reused_engine_recycles_q4() {
+        differential_oracle_reused_engine_cases(1_500..2_000);
     }
 
     fn oracle_simplify(contour: &Contour) -> Option<Shapes> {
