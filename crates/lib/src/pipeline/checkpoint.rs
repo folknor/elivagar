@@ -116,7 +116,11 @@ const FILL_SPANS_FILE: &str = "ocean_fill_spans.bin";
 /// v26: water_polygons, sites and disputed boundaries follow Shortbread 1.0.
 /// Dictionary id 2 changes from `riverbank` to `school` and `sports_center`
 /// leaves it, sites emitting the interned `sports_centre`.
-pub(super) const CHECKPOINT_VERSION: u32 = 26;
+///
+/// v27: boundary lines come only from `type=boundary` parent relations, and
+/// `landuse=reservoir` and `basin` win water_polygons kind over every other
+/// row. The dictionary is unchanged.
+pub(super) const CHECKPOINT_VERSION: u32 = 27;
 
 /// What produced the PBF chunks, and what phase12 derived from the input.
 ///

@@ -1013,12 +1013,20 @@ mod boundary_synthesis_tests {
     fn shared_member_takes_min_admin_level() {
         let mut meta = BoundaryWayMeta::default();
         fold_relation(
-            &Tags::new(&[("boundary", "administrative"), ("admin_level", "2")]),
+            &Tags::new(&[
+                ("type", "boundary"),
+                ("boundary", "administrative"),
+                ("admin_level", "2"),
+            ]),
             [42],
             &mut meta,
         );
         fold_relation(
-            &Tags::new(&[("boundary", "administrative"), ("admin_level", "4")]),
+            &Tags::new(&[
+                ("type", "boundary"),
+                ("boundary", "administrative"),
+                ("admin_level", "4"),
+            ]),
             [42],
             &mut meta,
         );
@@ -1033,7 +1041,11 @@ mod boundary_synthesis_tests {
     fn untagged_member_synthesizes_match() {
         let mut meta = BoundaryWayMeta::default();
         fold_relation(
-            &Tags::new(&[("boundary", "administrative"), ("admin_level", "2")]),
+            &Tags::new(&[
+                ("type", "boundary"),
+                ("boundary", "administrative"),
+                ("admin_level", "2"),
+            ]),
             [42],
             &mut meta,
         );
@@ -1047,7 +1059,11 @@ mod boundary_synthesis_tests {
     fn maritime_comes_from_way_own_tags() {
         let mut meta = BoundaryWayMeta::default();
         fold_relation(
-            &Tags::new(&[("boundary", "administrative"), ("admin_level", "2")]),
+            &Tags::new(&[
+                ("type", "boundary"),
+                ("boundary", "administrative"),
+                ("admin_level", "2"),
+            ]),
             [42],
             &mut meta,
         );
@@ -1064,11 +1080,19 @@ mod boundary_synthesis_tests {
     fn independent_admin_and_disputed_parentage() {
         let mut meta = BoundaryWayMeta::default();
         fold_relation(
-            &Tags::new(&[("boundary", "administrative"), ("admin_level", "2")]),
+            &Tags::new(&[
+                ("type", "boundary"),
+                ("boundary", "administrative"),
+                ("admin_level", "2"),
+            ]),
             [42],
             &mut meta,
         );
-        fold_relation(&Tags::new(&[("boundary", "disputed")]), [42], &mut meta);
+        fold_relation(
+            &Tags::new(&[("type", "boundary"), ("boundary", "disputed")]),
+            [42],
+            &mut meta,
+        );
         let matches = synthesize(&[], &meta);
         assert_eq!(matches.len(), 1);
         assert_eq!(admin_level(&matches[0]), 2);

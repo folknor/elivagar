@@ -117,6 +117,13 @@
 - A `boundary=disputed` relation marks its member lines disputed only when
   its `admin_level` is unset or 2 to 4, and a way's own `disputed=yes`
   now holds on an `area=yes` way drawn by its parent relations.
+- `boundaries` lines come only from member ways of `type=boundary`
+  relations, as in both reference generators. A relation of any other
+  type no longer sets a member's level or dispute, and a way's own
+  `boundary=administrative` and `admin_level` no longer draw a line.
+- `water_polygons` and `water_polygons_labels` give `landuse=reservoir`
+  and `basin` precedence over `natural=water`, `glacier`, `riverbank`,
+  `dock` and `canal`. Resume checkpoints from older builds are refused.
 
 ### Breaking
 

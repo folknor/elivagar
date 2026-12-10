@@ -26,9 +26,17 @@ mod tests {
     #[test]
     fn folds_min_admin_level_and_independent_disputed_parentage() {
         let mut out = BoundaryWayMeta::default();
-        let admin4 = [("boundary", "administrative"), ("admin_level", "4")];
-        let admin2 = [("boundary", "administrative"), ("admin_level", "2")];
-        let disputed = [("boundary", "disputed")];
+        let admin4 = [
+            ("type", "boundary"),
+            ("boundary", "administrative"),
+            ("admin_level", "4"),
+        ];
+        let admin2 = [
+            ("type", "boundary"),
+            ("boundary", "administrative"),
+            ("admin_level", "2"),
+        ];
+        let disputed = [("type", "boundary"), ("boundary", "disputed")];
         fold_relation(&Tags::new(&admin4), [42], &mut out);
         fold_relation(&Tags::new(&admin2), [42], &mut out);
         fold_relation(&Tags::new(&disputed), [42], &mut out);

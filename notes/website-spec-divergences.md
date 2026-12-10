@@ -30,3 +30,16 @@ Boundary labels give it in hectares, as the sample schema does.
   `service=*` at z10 and other ways at z8, as the Shortbread authors'
   Tilemaker profile does; the sample schema inverts the two. elivagar
   follows the spec, an empty `service` counting as none.
+
+## Where the spec is silent, both reference generators decide
+
+Planetiler's Shortbread profile and shortbread-tilemaker agree on these, and
+elivagar follows them.
+
+- `boundaries` lines come only from member ways of `type=boundary`
+  relations, on both the administrative and the disputed side; a way's own
+  `boundary=administrative` and `admin_level` draw no line (the sample
+  matches them, with a TODO to read relations). The way still contributes
+  `maritime` and its own `disputed=yes`. Shortbread 1.1 states this rule.
+- `water_polygons`: `landuse=reservoir` and `basin` win over every other
+  row, `natural=water` included.

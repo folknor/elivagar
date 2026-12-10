@@ -49,17 +49,21 @@ wire_kinds! {
 
 /// Shortbread 1.0 names both `waterway=riverbank` and `natural=water` with
 /// `water=river` kind `river`, and gives no tie-breaker between overlapping
-/// rows, so the row order below decides which key wins (a `natural=glacier`
-/// riverbank is a glacier, a `natural=water` reservoir is water); only a win
-/// for `natural=water` is refined, by [`water_polygon_kind`].
+/// rows, so the row order below decides which key wins. `landuse=reservoir`
+/// and `basin` come first and beat every other row, `natural=water` rivers
+/// included, as in both reference generators. Below them the references
+/// disagree (a `natural=glacier` riverbank is a glacier in
+/// shortbread-tilemaker, a river in Planetiler); this order keeps the
+/// glacier. Only a win for `natural=water` is refined, by
+/// [`water_polygon_kind`].
 pub(super) const WATER_POLYGONS: &[KindRow] = kind_rows![
+    ("landuse", "reservoir", WaterPolygonKind::Reservoir),
+    ("landuse", "basin", WaterPolygonKind::Basin),
     ("natural", "water", WaterPolygonKind::Water),
     ("natural", "glacier", WaterPolygonKind::Glacier),
     ("waterway", "riverbank", WaterPolygonKind::River),
     ("waterway", "dock", WaterPolygonKind::Dock, 10),
     ("waterway", "canal", WaterPolygonKind::Canal, 10),
-    ("landuse", "reservoir", WaterPolygonKind::Reservoir),
-    ("landuse", "basin", WaterPolygonKind::Basin),
 ];
 
 /// `natural=water` is a river when it carries `water=river` or also

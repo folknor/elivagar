@@ -20,28 +20,6 @@ that added this file. Performance findings are in `notes/performance.md`.
 
 ---
 
-# Profile
-
-Where the published Shortbread 1.0 text is silent, the profile and both
-reference generators (`research/planetiler` with `planetiler-shortbread`,
-`research/shortbread-tilemaker`) still differ.
-
-## BUG-090 - Boundary and water precedence departures the 1.0 text leaves open
-
-Three behaviours differ from both references with no 1.0 sentence to
-settle them. Boundary relations count toward `boundaries` without a
-`type=boundary` gate (`pipeline/phase12/prepass.rs`, `boundaries.rs`),
-where both references require it. A way's own `boundary=administrative`
-plus `admin_level` draws a line with no parent relation, where both
-references draw only relation members; the Planetiler sample schema matches
-way tags as elivagar does. In `water_polygons`, the row order in
-`water.rs` makes `natural=water` win over `landuse=reservoir` or `basin`,
-where both references give reservoir and basin priority. Each is an output
-change and a corpus rotation; decide against the references and the 1.1
-text, which adds the type gate.
-
----
-
 # Tooling
 
 ## BUG-091 - corpus bless admits a resumed archive whose chunks another build made

@@ -230,9 +230,9 @@ impl<'a> Hits<'a> {
     /// or not the way has the points to be a ring: a closed way is both a line and an area unless `area=yes`
     /// forbids the line reading or `area=no` forbids the area reading
     /// (fills and every point placed from the area). The boundaries layer is
-    /// left alone here because its matcher applies the rule itself: a
-    /// member of a boundary relation keeps the relation's line even when
-    /// the way's own tags may not draw one.
+    /// left alone: its lines come only from parent boundary relations, and
+    /// a member keeps the relation's line even when it is tagged `area=yes`
+    /// (shortbread-tilemaker's outcome; Planetiler drops it).
     pub(super) fn apply_closed_way_area_tag(&mut self, area: Option<&str>) {
         match area {
             Some("yes") => self.0.retain(|hit| {

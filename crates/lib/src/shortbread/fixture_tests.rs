@@ -1,3 +1,4 @@
+use super::boundaries::BoundaryMeta;
 use super::*;
 use serde_yaml::Value;
 
@@ -109,7 +110,18 @@ fn layer_matches(
     if !tags.iter().any(|(key, _)| *key == "name") {
         tags.push(("name", "Fixture label"));
     }
-    match_element(&Tags::new(&tags), geom, None)
+    // The sample matches boundary lines on the way's own tags (its own
+    // comment leaves "get min admin level from relations" to do). The
+    // profile draws them only from parent `type=boundary` relations, so the
+    // case's admin tags stand in for one such parent here.
+    let boundary = if layer == Layer::Boundaries {
+        let mut parent = tags.clone();
+        parent.push(("type", "boundary"));
+        BoundaryMeta::from_relation(&Tags::new(&parent))
+    } else {
+        None
+    };
+    match_element(&Tags::new(&tags), geom, boundary)
         .into_owned()
         .finish(|| area_m2)
         .into_iter()

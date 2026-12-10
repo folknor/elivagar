@@ -154,9 +154,9 @@ fn prepass_relation_plan(
             relations_seen += 1;
             let tags = relation_tags(&rel);
             let tag_helper = Tags::new(&tags);
-            // Boundary metadata deliberately has no type gate: canonical
-            // Shortbread resolves boundary=administrative/disputed membership
-            // regardless of the relation's type tag.
+            // Every relation is offered; `BoundaryMeta::from_relation`
+            // admits only `type=boundary` ones, as both reference
+            // generators do.
             fold_relation(
                 &tag_helper,
                 rel.members().filter_map(|member| match member.id {

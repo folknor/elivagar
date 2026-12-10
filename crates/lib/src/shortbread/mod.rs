@@ -486,11 +486,8 @@ define_layers! {
         polygon_min_area = Standard,
         accepts = [OpenWay, ClosedWay], polygon_point = None,
         fields = [AdminLevel, Maritime, Disputed],
-        matcher = Matcher::Element(|tags, _, source_closed, boundary, out| {
-            // The same first-occurrence lookup `match_way` applies, keyed to
-            // source closure rather than ring-ness, as there.
-            let own_line = !(source_closed && tags.get(k!("area")) == Some("yes"));
-            boundaries::match_boundaries_line(tags, boundary, own_line, out);
+        matcher = Matcher::Element(|tags, _, _, boundary, out| {
+            boundaries::match_boundaries_line(tags, boundary, out);
         }),
         paint_order = PaintOrder::Unordered,
         descending_by = None;

@@ -1,5 +1,6 @@
 //! Shortbread profile specification tests, loaded by `shortbread/mod.rs`.
 
+use super::boundaries::{AdminLevel, BoundaryMeta};
 use super::*;
 use std::borrow::Cow;
 
@@ -16,7 +17,23 @@ struct TestMatch {
 /// The profile's matches before any measurement (no relation metadata,
 /// pending area rules dropped). Shadows the crate function for this module.
 fn match_element(tags: &Tags<'_>, geom_type: OsmGeomType) -> Vec<TestMatch> {
-    super::match_element(tags, geom_type, None)
+    match_with_relation(tags, geom_type, None)
+}
+
+/// A way member of one `type=boundary` `admin_level=2` relation.
+const COUNTRY_MEMBER: Option<BoundaryMeta> = Some(BoundaryMeta {
+    min_admin_level: Some(AdminLevel::Country),
+    disputed: false,
+});
+
+/// [`match_element`] with the metadata the way's parent boundary relations
+/// folded onto it.
+fn match_with_relation(
+    tags: &Tags<'_>,
+    geom_type: OsmGeomType,
+    boundary: Option<BoundaryMeta>,
+) -> Vec<TestMatch> {
+    super::match_element(tags, geom_type, boundary)
         .into_owned()
         .into_provisional()
         .into_iter()
@@ -362,7 +379,14 @@ fn test_boundary_admin_level_2() {
         ("admin_level", "2"),
         ("maritime", "yes"),
     ]);
-    let matches = match_element(&tags, OsmGeomType::OpenWay);
+    // The way's own admin tags draw nothing: lines come only from parent
+    // boundary relations.
+    assert!(
+        !match_element(&tags, OsmGeomType::OpenWay)
+            .iter()
+            .any(|m| m.layer == Layer::Boundaries)
+    );
+    let matches = match_with_relation(&tags, OsmGeomType::OpenWay, COUNTRY_MEMBER);
     let boundary = matches
         .iter()
         .find(|m| m.layer == Layer::Boundaries)
@@ -954,18 +978,8 @@ fn known_extra_spec_hits(name: &str, geom: OsmGeomType) -> &'static [(Layer, Geo
             "pedestrian polygon without area=yes gets also interpreted as an polygon",
             OsmGeomType::ClosedWay,
         ) => &[(Layer::Streets, Line, 13), (Layer::StreetLabels, Line, 14)],
-        // Closed boundary ways without an area tag carry their own admin
-        // tags and are also boundary lines.
-        (
-            "boundary_labels"
-            | "boundary_labels admin_level=2 z4"
-            | "boundary_labels admin_level=2 z3"
-            | "boundary_labels admin_level=2 z2",
-            OsmGeomType::ClosedWay,
-        ) => &[(Layer::Boundaries, Line, 0)],
-        ("boundary_labels admin_level=4 z3", OsmGeomType::ClosedWay) => {
-            &[(Layer::Boundaries, Line, 7)]
-        }
+        // Closed boundary ways draw no line from their own admin tags; only
+        // parent boundary relations do, which these examples cannot carry.
         _ => &[],
     }
 }
@@ -1014,11 +1028,26 @@ fn check_spec_attrs(context: &str, output: &serde_yaml::Value, matched: &LayerMa
 fn check_spec_matches(
     name: &str,
     geom: OsmGeomType,
-    tags: &Tags<'_>,
+    pairs: &[(&str, &str)],
     mut outputs: &[serde_yaml::Value],
 ) {
+    let tags = &Tags::new(pairs);
     let area_m2 = spec_area_m2(outputs);
-    let mut hits = super::match_element(tags, geom, None).finish(|| area_m2);
+    // The sample's boundary line examples carry the admin tags on the way
+    // ("TODO from relation" in the sample). The profile draws boundary
+    // lines only from parent `type=boundary` relations, so an example that
+    // expects one gets its own admin tags as that parent's.
+    let expects_line = outputs
+        .iter()
+        .any(|output| output["layer"].as_str() == Some(Layer::Boundaries.name()));
+    let boundary = if expects_line {
+        let mut parent = pairs.to_vec();
+        parent.push(("type", "boundary"));
+        BoundaryMeta::from_relation(&Tags::new(&parent))
+    } else {
+        None
+    };
+    let mut hits = super::match_element(tags, geom, boundary).finish(|| area_m2);
     // A zoom-only expectation asserts no visible feature. A named output's
     // at_zoom selects its attribute snapshot independently of its min_zoom.
     if let [output] = outputs
@@ -1129,7 +1158,7 @@ fn shortbread_spec_yaml() {
         };
         let geometry = input["geometry"].as_str().expect("input geometry");
         for &geom in input_geom_types(geometry) {
-            check_spec_matches(name, geom, &Tags::new(&tag_refs), outputs);
+            check_spec_matches(name, geom, &tag_refs, outputs);
         }
     }
 }
@@ -1220,7 +1249,7 @@ fn test_b2_maritime_no() {
         ("admin_level", "2"),
         ("maritime", "no"),
     ]);
-    let matches = match_element(&tags, OsmGeomType::OpenWay);
+    let matches = match_with_relation(&tags, OsmGeomType::OpenWay, COUNTRY_MEMBER);
     let boundary = matches
         .iter()
         .find(|m| m.layer == Layer::Boundaries)
@@ -1245,7 +1274,7 @@ fn test_b2_maritime_yes() {
         ("admin_level", "2"),
         ("maritime", "yes"),
     ]);
-    let matches = match_element(&tags, OsmGeomType::OpenWay);
+    let matches = match_with_relation(&tags, OsmGeomType::OpenWay, COUNTRY_MEMBER);
     let boundary = matches
         .iter()
         .find(|m| m.layer == Layer::Boundaries)
@@ -1362,6 +1391,25 @@ fn water_polygon_rivers_follow_shortbread_one() {
             "glacier",
         ),
         (&[("water", "river")][..], ""),
+        // Reservoir and basin beat every other row, as in both reference
+        // generators.
+        (
+            &[("natural", "water"), ("landuse", "reservoir")][..],
+            "reservoir",
+        ),
+        (
+            &[
+                ("natural", "water"),
+                ("water", "river"),
+                ("landuse", "basin"),
+            ][..],
+            "basin",
+        ),
+        (
+            &[("waterway", "riverbank"), ("landuse", "reservoir")][..],
+            "reservoir",
+        ),
+        (&[("natural", "glacier"), ("landuse", "basin")][..], "basin"),
     ] {
         let mut named = pairs.to_vec();
         named.push(("name", "Gudenaa"));
@@ -1887,7 +1935,6 @@ fn closed_way_area_tag_picks_the_line_or_area_reading() {
 
 #[test]
 fn an_area_yes_boundary_member_keeps_only_its_relation_line() {
-    use super::boundaries::{AdminLevel, BoundaryMeta};
     let own = Tags::new(&[
         ("boundary", "administrative"),
         ("admin_level", "2"),
