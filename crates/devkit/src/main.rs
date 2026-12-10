@@ -217,10 +217,11 @@ fn run_tilegen(
         ));
         dry_run_msg(
             "COMMIT is the commit the elivagar binary was built from, read from the \
-             archive's provenance",
+             archive's provenance; a dirty build is stored as COMMIT+dirty instead",
         );
         // COMMIT never names a stored archive, so this is the eviction a new
-        // slot causes; replacing an existing revision's archive evicts less.
+        // clean slot causes; replacing an existing revision's archive evicts
+        // less, and a dirty build evicts only among dirty builds.
         let doomed = ArchiveStore::new(&paths.output_dir)
             .would_evict(&ArchiveKey::new(dataset, variant, "COMMIT")?)?;
         for path in &doomed {
@@ -294,27 +295,39 @@ fn admit(paths: &Paths, dataset: &str, variant: &str) -> Result<(), DevError> {
     let scratch = paths.tilegen_scratch_output();
     // An unknown commit is fatal rather than a `-unknown` suffix: no resolver
     // constructs that name, so the archive would be unreachable.
-    let commit = archive_store::built_commit(&scratch)
-        .map_err(|e| match e {
-            DevError::Verify(m) => DevError::Verify(format!(
-                "{m}; output left in {}",
-                paths.scratch_dir.display()
-            )),
-            other => other,
-        })?
-        .short();
+    let left = |e: DevError| match e {
+        DevError::Verify(m) => DevError::Verify(format!(
+            "{m}; output left in {}",
+            paths.scratch_dir.display()
+        )),
+        other => other,
+    };
+    let built = archive_store::built_from(&scratch).map_err(left)?;
+    let token = archive_store::slot_token(&built).map_err(left)?;
+    let commit = built.commit.short();
     let head = git::head(&paths.root).ok().as_ref().map(git::Commit::short);
     if head.as_deref() != Some(commit.as_str()) {
         run_msg(&format!(
             "the elivagar binary was built from {commit}, not the checkout's HEAD{}; \
-             naming the archive by {commit}",
+             naming the archive by {token}",
             head.map(|h| format!(" {h}")).unwrap_or_default()
         ));
     }
+    if built.dirty == Some(true) {
+        run_msg(&format!(
+            "dirty build based on {commit}: stored as {token}, apart from the clean build \
+             of {commit}"
+        ));
+    }
     let store = ArchiveStore::new(&paths.output_dir);
-    let key = ArchiveKey::new(dataset, variant, commit)?;
+    let key = ArchiveKey::new(dataset, variant, token)?;
     let tmp_dir = paths.tilegen_tmp();
-    let admitted = store.admit(&scratch, &key, &[paths.scratch_dir.as_path(), &tmp_dir])?;
+    let admitted = store.admit(
+        &scratch,
+        &key,
+        &built.commit,
+        &[paths.scratch_dir.as_path(), &tmp_dir],
+    )?;
     run_msg(&format!("output: {}", admitted.path.display()));
     if admitted.replaced {
         run_msg(&format!(
@@ -335,8 +348,9 @@ fn admit(paths: &Paths, dataset: &str, variant: &str) -> Result<(), DevError> {
 
 /// `list`: every stored archive of each configured group, newest first.
 /// `evict-next` marks the archive the next new-revision tilegen of a full
-/// group removes; `not-in-head` marks a commit HEAD's history does not
-/// contain, such as one a rebase rewrote.
+/// group removes; `dirty` marks a dirty build's slot, `<commit>+dirty`;
+/// `not-in-head` marks a commit HEAD's history does not contain, such as one
+/// a rebase or an amend rewrote.
 fn run_list(cli: &Cli, dataset: Option<&str>, variant: Option<&str>) -> Result<(), DevError> {
     let paths = config::load(cli.host.as_deref())?;
     let store = ArchiveStore::new(&paths.output_dir);
@@ -355,19 +369,37 @@ fn run_list(cli: &Cli, dataset: Option<&str>, variant: Option<&str>) -> Result<(
             group.len(),
             archive_store::TILEGEN_RETENTION
         );
-        let full = group.len() >= archive_store::TILEGEN_RETENTION;
-        for (i, archive) in group.iter().enumerate() {
+        // Retention windows clean and dirty builds apart; each full class
+        // loses its own oldest next.
+        let oldest_of = |dirty: bool| {
+            let class: Vec<_> = group
+                .iter()
+                .filter(|a| archive_store::is_dirty_token(&a.commit) == dirty)
+                .collect();
+            (class.len() >= archive_store::TILEGEN_RETENTION)
+                .then(|| class.last().map(|a| a.path.clone()))
+                .flatten()
+        };
+        let doomed = [oldest_of(false), oldest_of(true)];
+        for archive in &group {
             let mut marks = Vec::new();
-            if full && i + 1 == group.len() {
+            if doomed.iter().flatten().any(|p| *p == archive.path) {
                 marks.push("evict-next");
             }
-            if !git::is_ancestor_of_head(&paths.root, &archive.commit) {
+            let base = archive
+                .commit
+                .strip_suffix(archive_store::DIRTY_SUFFIX)
+                .unwrap_or(&archive.commit);
+            if base.len() != archive.commit.len() {
+                marks.push("dirty");
+            }
+            if !git::is_ancestor_of_head(&paths.root, base) {
                 marks.push("not-in-head");
             }
             let when = humantime(archive.modified);
             #[allow(clippy::cast_precision_loss)]
             let mb = archive.size as f64 / 1e6;
-            let subject = git::subject(&paths.root, &archive.commit).unwrap_or_default();
+            let subject = git::subject(&paths.root, base).unwrap_or_default();
             let marks = if marks.is_empty() {
                 String::new()
             } else {

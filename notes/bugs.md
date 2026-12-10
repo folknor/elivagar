@@ -62,25 +62,28 @@ commit, recording it, would let the harness carry these instead.
 
 # Tooling
 
-## BUG-080 - Two archives in the store are named for a commit they were not built from
+## BUG-087 - The build stamp reads HEAD apart from the source digest
 
-Needs an owner decision on what to do with them (delete, or rebuild the slot
-from its named commit). Both came from builds whose tree did not match the
-commit the slot is named for:
+`crates/lib/build.rs` takes the commit with one `rev-parse HEAD` and the
+digest and dirty flag from the recipe's two agreeing passes. A checkout or
+amend between those reads stamps a digest beside the wrong commit. The
+devkit store's working-tree reading brackets the digest with two HEAD reads
+and refuses on a move; the stamp does not. The window is one build script
+run, so it is rare, but the stamp is what the store now matches against.
 
-- `data/tilegen/denmark-locations-aedcdedc3.pmtiles` holds the output of
-  5980512 (rail zoom flip), not aedcded. It was built from an uncommitted
-  tree whose HEAD was aedcded.
-- `data/tilegen/denmark-locations-93a240def.pmtiles` holds the output of
-  618c709. It was built from 93a240d, which was then amended into 618c709,
-  so the slot names a commit that no longer exists on main.
+## BUG-088 - corpus bless warns on, but accepts, a build of unknown dirtiness
 
-Anything resolving `--commit aedcded` opens the wrong output; nothing
-resolves 93a240d. The underlying hazard is devkit `tilegen` naming the
-archive from the recorded commit of a dirty tree (or of a commit later
-amended), which also once overwrote a parent's archive (23da8f9, since
-rebuilt). Whether the devkit should refuse or mark a dirty build's slot is
-part of the same decision.
+Bless refuses `dirty: true` and only warns on a null or absent flag. The
+devkit store no longer admits such a build, but `bless --file` can still
+hand one in, and a baseline blessed from it carries an unproven build. If
+blessing should require a known-clean build, the refusal belongs in bless
+itself (`crates/corpus/src/gate/corpus/mod.rs`).
+
+## BUG-089 - Devkit tests keep scratch in CARGO_TARGET_TMPDIR
+
+`crates/devkit/tests/common/mod.rs` `scratch()` puts test scratch under
+cargo's target tmp dir, where the move to `brokkr-test-scratch` put every
+other test's; that move did not touch the devkit tests.
 
 ---
 

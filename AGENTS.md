@@ -96,8 +96,14 @@ brokkr bench --test
 
 - Archives are `data/tilegen/<dataset>-<variant>-<commit>.pmtiles`, named
   from the commit in the archive's own provenance, so `--with-commit` builds
-  land under their own name. Retention keeps 5 per dataset and variant.
-- Resolver `--commit` picks which archive to open, never what to build.
+  land under their own name. A dirty build lands in `<commit>+dirty`, never
+  in the clean slot. Retention keeps 5 clean and 5 dirty per dataset and
+  variant.
+- Resolver `--commit` picks which archive to open, never what to build:
+  `--commit H` is H's clean build, `H+dirty` its last dirty one, none the
+  working tree as it is, so after an edit or a commit, rebuild before
+  `corpus check`. A slot whose provenance is not the build it names is
+  refused.
   `--file` is for non-dataset archives (the world ocean artifact).
 - `--unique-payloads` is the only tractable way to verify the ocean artifact.
 - `bless` is journaled; while `<corpus>/.bless-journal` exists, `check` and

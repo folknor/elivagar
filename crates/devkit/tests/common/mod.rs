@@ -80,15 +80,24 @@ pub fn write_archive(path: &Path, metadata: &str) {
 
 /// Archive metadata whose provenance records `commit` as the elivagar build.
 pub fn provenance_metadata(commit: &str) -> String {
+    build_metadata(commit, "false", "null")
+}
+
+/// Archive metadata recording `commit` with a raw JSON `dirty` value and
+/// `source_xxh3_128` value.
+pub fn build_metadata(commit: &str, dirty: &str, source: &str) -> String {
     format!(
-        r#"{{"elivagar":{{"schema":1,"input":{{}},"config":{{}},"build":{{"elivagar":{{"commit":"{commit}","dirty":false}}}}}}}}"#
+        r#"{{"elivagar":{{"schema":1,"input":{{}},"config":{{}},"build":{{"elivagar":{{"commit":"{commit}","dirty":{dirty},"source_xxh3_128":{source}}}}}}}}}"#
     )
 }
 
 /// Initialise a repo at `dir` with `count` empty commits; returns their full
-/// ids, oldest first.
+/// ids, oldest first. Every untracked file is ignored, so the fixture files a
+/// test writes beside the repo leave its working tree clean; a test that
+/// wants a dirty tree commits a file and edits it.
 pub fn repo_with_commits(dir: &Path, count: usize) -> Vec<String> {
     git(dir, &["init", "--quiet"]);
+    write(&dir.join(".git/info/exclude"), "*\n");
     (0..count)
         .map(|i| {
             git(

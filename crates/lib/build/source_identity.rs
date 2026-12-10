@@ -27,10 +27,12 @@
 //! so no two input sets serialize to the same byte stream.
 //!
 //! The digest is xxh3-128, not a cryptographic hash. It names a developer's
-//! own edit state for diagnostics; nothing compares it to decide anything
-//! (provenance `build` is never equality-gated) and nobody crafts collisions
-//! against it, so a 128-bit non-cryptographic hash makes an accidental
-//! collision negligible, and xxhash-rust is already the one build dependency.
+//! own edit state: provenance `build` is never equality-gated, and the one
+//! comparison made, the devkit archive store (which includes this file)
+//! checking that a dirty build is of the working tree as it is now, guards
+//! against stale output, not an adversary. Nobody crafts collisions against
+//! it, so a 128-bit non-cryptographic hash makes an accidental collision
+//! negligible, and xxhash-rust is already the one build dependency.
 //!
 //! Compiler-facing environment (rustc version, RUSTFLAGS, CC, profile) is
 //! deliberately NOT an input: the provenance block must be identical for two

@@ -93,9 +93,10 @@ pub fn is_ancestor_of_head(repo: &Path, rev: &str) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-/// The commit `HEAD` names. A dirty tree does not change the answer: an
-/// archive built from uncommitted edits is named by its HEAD, as brokkr named
-/// it.
+/// The commit `HEAD` names, dirty tree or not. Only admission's
+/// built-from-elsewhere notice asks; resolving the working tree's archive
+/// reads HEAD together with the source digest instead
+/// (`archive_store::working_tree`).
 pub fn head(repo: &Path) -> Result<Commit, DevError> {
     let Some(text) = rev_parse(repo, &["HEAD"])? else {
         return Err(DevError::Config(format!(

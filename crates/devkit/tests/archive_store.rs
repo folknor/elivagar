@@ -5,10 +5,18 @@ mod common;
 use std::path::Path;
 use std::time::{Duration, SystemTime};
 
-use common::{repo_with_commits, scratch, write};
+use common::{
+    build_metadata, provenance_metadata, repo_with_commits, scratch, write, write_archive,
+};
 use elivagar_devkit::DevError;
 use elivagar_devkit::archive_store::{ArchiveKey, ArchiveStore, TILEGEN_RETENTION};
 use elivagar_devkit::git;
+
+const FULL: &str = "abc123def0123456789abcdef0123456789abcde";
+
+fn commit(full: &str) -> git::Commit {
+    git::Commit::parse(full).expect("commit")
+}
 
 fn message<T: std::fmt::Debug>(result: Result<T, DevError>) -> String {
     match result {
@@ -93,17 +101,33 @@ fn admit_moves_and_reports_replacement() {
     let store = ArchiveStore::new(root.join("store"));
     let k = key("dk", "raw", "abc123def");
 
-    write(&scratch_file, "one");
-    let first = store.admit(&scratch_file, &k, &[]).expect("admit");
+    write_archive(&scratch_file, &provenance_metadata(FULL));
+    let first = store
+        .admit(&scratch_file, &k, &commit(FULL), &[])
+        .expect("admit");
     assert_eq!(first.path, root.join("store/dk-raw-abc123def.pmtiles"));
     assert!(!first.replaced);
     assert!(!scratch_file.exists());
 
-    write(&scratch_file, "two");
-    let second = store.admit(&scratch_file, &k, &[]).expect("admit");
+    write_archive(&scratch_file, &provenance_metadata(FULL));
+    let second = store
+        .admit(&scratch_file, &k, &commit(FULL), &[])
+        .expect("admit");
     assert!(second.replaced);
-    assert_eq!(std::fs::read_to_string(&second.path).expect("read"), "two");
     assert_eq!(names(&root.join("store")), vec!["dk-raw-abc123def.pmtiles"]);
+
+    // Another commit sharing the nine digits never replaces it.
+    let other = "abc123def9999999999999999999999999999999";
+    write_archive(&scratch_file, &provenance_metadata(other));
+    let m = message(store.admit(&scratch_file, &k, &commit(other), &[]));
+    assert!(
+        m.contains("a different commit with the same short name"),
+        "{m}"
+    );
+    assert!(
+        scratch_file.exists(),
+        "refusal must leave the output in place"
+    );
 }
 
 #[test]
@@ -113,8 +137,9 @@ fn admit_refusals() {
     let scratch_file = root.join("scratch/out.pmtiles");
     write(&scratch_file, "x");
 
+    let c = commit(FULL);
     let same = ArchiveStore::new(root.join("scratch"));
-    let m = message(same.admit(&scratch_file, &k, &[]));
+    let m = message(same.admit(&scratch_file, &k, &c, &[]));
     assert!(
         m.contains("coincides with elivagar's scratch/tmp dir"),
         "{m}"
@@ -122,7 +147,7 @@ fn admit_refusals() {
 
     let tmp = root.join("tmp");
     let protected = ArchiveStore::new(&tmp);
-    let m = message(protected.admit(&scratch_file, &k, &[tmp.as_path()]));
+    let m = message(protected.admit(&scratch_file, &k, &c, &[tmp.as_path()]));
     assert!(m.contains("coincides"), "{m}");
     assert!(
         scratch_file.exists(),
@@ -130,7 +155,7 @@ fn admit_refusals() {
     );
 
     let store = ArchiveStore::new(root.join("store"));
-    match store.admit(&root.join("scratch/none.pmtiles"), &k, &[]) {
+    match store.admit(&root.join("scratch/none.pmtiles"), &k, &c, &[]) {
         Err(DevError::Verify(m)) => assert!(m.contains("wrote no output"), "{m}"),
         other => panic!("expected a verify error, got {other:?}"),
     }
@@ -185,10 +210,24 @@ fn retention_keeps_newest_per_dataset_variant_only() {
         .collect();
     assert_eq!(listed, newest_first);
 
+    // Dirty builds are windowed apart: a full dirty class neither counts
+    // against the clean one nor is evicted by a clean admission.
+    for i in 0..TILEGEN_RETENTION {
+        let path = dir.join(format!("dk-raw-d{i}+dirty.pmtiles"));
+        write(&path, "x");
+        set_mtime(&path, 200 + i as u64);
+    }
+    assert_eq!(
+        store
+            .would_evict(&key("dk", "raw", "new+dirty"))
+            .expect("forecast"),
+        vec![dir.join("dk-raw-d0+dirty.pmtiles")]
+    );
+
     let scratch_file = root.join("scratch/out.pmtiles");
     write(&scratch_file, "x");
     let admitted = store
-        .admit(&scratch_file, &key("dk", "raw", "new"), &[])
+        .admit(&scratch_file, &key("dk", "raw", "new"), &commit(FULL), &[])
         .expect("admit");
     assert!(admitted.path.exists());
     assert_eq!(admitted.evicted, vec![oldest]);
@@ -198,6 +237,11 @@ fn retention_keeps_newest_per_dataset_variant_only() {
         "dk-raw-c2.pmtiles".into(),
         "dk-raw-c3.pmtiles".into(),
         "dk-raw-c4.pmtiles".into(),
+        "dk-raw-d0+dirty.pmtiles".into(),
+        "dk-raw-d1+dirty.pmtiles".into(),
+        "dk-raw-d2+dirty.pmtiles".into(),
+        "dk-raw-d3+dirty.pmtiles".into(),
+        "dk-raw-d4+dirty.pmtiles".into(),
         "dk-raw-fast-old.pmtiles".into(),
         "dk-raw-new.pmtiles".into(),
         "ocean-tiles.pmtiles".into(),
@@ -239,8 +283,8 @@ fn resolve_by_head_and_by_revision() {
         "{m}"
     );
 
-    write(&old, "x");
-    write(&head, "x");
+    write_archive(&old, &provenance_metadata(&ids[0]));
+    write_archive(&head, &provenance_metadata(&ids[1]));
     assert_eq!(
         store.resolve("dk", "raw", None, None, &root).expect("head"),
         head
@@ -269,7 +313,7 @@ fn resolve_legacy_short_token_for_a_known_commit() {
     let store = ArchiveStore::new(root.join("store"));
     // An archive named by a seven-digit `--short` hash before the fixed width.
     let legacy = root.join(format!("store/dk-raw-{}.pmtiles", &ids[0][..7]));
-    write(&legacy, "x");
+    write_archive(&legacy, &provenance_metadata(&ids[0]));
     assert_eq!(
         store
             .resolve("dk", "raw", Some("HEAD"), None, &root)
@@ -294,23 +338,44 @@ fn resolve_tokens_for_revisions_git_no_longer_knows() {
     let root = scratch("store-resolve-gone");
     repo_with_commits(&root, 1);
     let store = ArchiveStore::new(root.join("store"));
-    write(&root.join("store/dk-raw-deadbeef1.pmtiles"), "x");
+    let gone = "deadbeef1234aaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    write_archive(
+        &root.join("store/dk-raw-deadbeef1.pmtiles"),
+        &provenance_metadata(gone),
+    );
     write(&root.join("store/dk-raw-mytag.pmtiles"), "x");
 
     // Exact token match.
     assert_eq!(
         store
-            .resolve("dk", "raw", Some("mytag"), None, &root)
+            .resolve("dk", "raw", Some("deadbeef1"), None, &root)
             .expect("exact"),
-        root.join("store/dk-raw-mytag.pmtiles")
+        root.join("store/dk-raw-deadbeef1.pmtiles")
     );
     // A unique legacy short hash: a longer typed revision whose prefix is a
-    // stored token.
+    // stored token, checked against every digit typed.
     assert_eq!(
         store
             .resolve("dk", "raw", Some("deadbeef1234"), None, &root)
             .expect("legacy"),
         root.join("store/dk-raw-deadbeef1.pmtiles")
+    );
+    let m = message(store.resolve("dk", "raw", Some("deadbeef1235"), None, &root));
+    assert!(m.contains(&format!("records commit {gone}")), "{m}");
+    // A non-hex token cannot be checked against a commit, so it is no
+    // selector; the store never admits one.
+    let m = message(store.resolve("dk", "raw", Some("mytag"), None, &root));
+    assert!(m.contains("cannot resolve git revision 'mytag'"), "{m}");
+    // A dirty token git no longer knows resolves by its digits too.
+    write_archive(
+        &root.join("store/dk-raw-deadbeef1+dirty.pmtiles"),
+        &build_metadata(gone, "true", "null"),
+    );
+    assert_eq!(
+        store
+            .resolve("dk", "raw", Some("deadbeef1+dirty"), None, &root)
+            .expect("dirty token"),
+        root.join("store/dk-raw-deadbeef1+dirty.pmtiles")
     );
     // An unresolvable typo gets the git error, not "no build".
     let m = message(store.resolve("dk", "raw", Some("typo"), None, &root));

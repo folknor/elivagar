@@ -17,4 +17,14 @@ mod error;
 pub mod git;
 pub mod tilegen;
 
+// The build stamp's own source identity recipe, included by path as
+// `crates/lib/build.rs` and its tests include it, so the store judges a
+// working tree by exactly the reading a build records in provenance.
+#[allow(dead_code)]
+#[path = "../../lib/build/source_identity.rs"]
+mod source_identity;
+#[allow(dead_code)]
+#[path = "../../lib/build/source_inputs.rs"]
+mod source_inputs;
+
 pub use error::DevError;

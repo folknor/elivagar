@@ -52,6 +52,36 @@ impl ArchiveKey {
     pub fn commit(&self) -> &str {
         &self.commit
     }
+
+    /// Whether the key names a dirty build's slot.
+    pub fn is_dirty(&self) -> bool {
+        is_dirty_token(&self.commit)
+    }
+}
+
+/// Suffix of the slot token a dirty build is admitted under:
+/// `<short>+dirty`, one slot per base commit. A clean build is `<short>`
+/// alone, so a dirty build can neither replace nor impersonate a clean one.
+pub const DIRTY_SUFFIX: &str = "+dirty";
+
+/// Whether a stored token names a dirty build's slot.
+pub fn is_dirty_token(token: &str) -> bool {
+    token.ends_with(DIRTY_SUFFIX)
+}
+
+/// The slot token for a build, from what its provenance records. A build
+/// whose dirty flag is unknown has no slot: naming it clean would claim what
+/// is unproven, and naming it dirty would let a failed stamp replace a
+/// verified dirty build.
+pub fn slot_token(built: &BuiltFrom) -> Result<String, DevError> {
+    match built.dirty {
+        Some(false) => Ok(built.commit.short()),
+        Some(true) => Ok(format!("{}{DIRTY_SUFFIX}", built.commit.short())),
+        None => Err(DevError::Verify(format!(
+            "the build of {} records no dirty flag, so whether it is the commit's code is unknown",
+            built.commit.as_str()
+        ))),
+    }
 }
 
 /// An archive [`ArchiveStore::admit`] placed.
@@ -94,10 +124,23 @@ impl ArchiveStore {
         ))
     }
 
-    /// Resolve an explicit file or a configured store key. A revision that is
-    /// no longer in git may still select a stored archive by its exact token or
-    /// a unique legacy short hash; an unresolvable typo gets a git error rather
-    /// than a misleading "no build" message.
+    /// Resolve an explicit file or a configured store key, and check that the
+    /// archive found is the build its name claims.
+    ///
+    /// - `--file` is taken as given.
+    /// - A revision names the clean build of that commit, and only it: the
+    ///   archive must record `dirty: false` and the commit the revision
+    ///   resolves to, in full. A revision that is no longer in git may still
+    ///   select a stored archive by its exact token or a unique legacy short
+    ///   hash, checked against every digit typed; an unresolvable typo gets a
+    ///   git error rather than a misleading "no build" message.
+    /// - `<rev>+dirty` names the last dirty build based on that commit, as
+    ///   `list` prints it, whatever the working tree holds now.
+    /// - No revision names the build of the working tree as it is: the clean
+    ///   slot of HEAD for a clean tree, and for a dirty one the dirty slot of
+    ///   HEAD whose recorded source digest is the tree's live one, read by
+    ///   the build stamp's own recipe. A dirty tree never falls back to the
+    ///   clean archive, and a stale dirty build is refused, not checked.
     pub fn resolve(
         &self,
         dataset: &str,
@@ -117,26 +160,103 @@ impl ArchiveStore {
             return Ok(path);
         }
 
-        let key = match revision {
-            Some(revision) => self.resolve_revision(dataset, variant, revision, build_root)?,
-            None => {
-                let commit = crate::git::head(build_root)?.short();
-                ArchiveKey::new(dataset, variant, commit)?
+        match revision {
+            Some(revision) => match revision.strip_suffix(DIRTY_SUFFIX) {
+                Some(base) => self.resolve_dirty_token(dataset, variant, base, build_root),
+                None => self.resolve_clean_revision(dataset, variant, revision, build_root),
+            },
+            None => self.resolve_working_tree(dataset, variant, build_root),
+        }
+    }
+
+    fn resolve_clean_revision(
+        &self,
+        dataset: &str,
+        variant: &str,
+        revision: &str,
+        build_root: &Path,
+    ) -> Result<PathBuf, DevError> {
+        let (key, want) = self.resolve_revision(dataset, variant, revision, build_root)?;
+        let path = self.path_for(&key);
+        if !path.exists() {
+            return Err(no_build(&key, &path));
+        }
+        check_slot(&path, &want, false, None)?;
+        Ok(path)
+    }
+
+    fn resolve_dirty_token(
+        &self,
+        dataset: &str,
+        variant: &str,
+        base: &str,
+        build_root: &Path,
+    ) -> Result<PathBuf, DevError> {
+        let (token, want) = match crate::git::resolve_commit(build_root, base) {
+            Ok(id) => (id.short(), Want::Exact(id)),
+            Err(error) => {
+                if !is_hex_token(base) {
+                    return Err(DevError::Config(format!(
+                        "cannot resolve git revision '{base}': {error}"
+                    )));
+                }
+                let base = base.to_ascii_lowercase();
+                (
+                    base.chars().take(crate::git::SHORT_HASH_LEN).collect(),
+                    Want::Prefix(base),
+                )
             }
         };
+        let key = ArchiveKey::new(dataset, variant, format!("{token}{DIRTY_SUFFIX}"))?;
         let path = self.path_for(&key);
         if !path.exists() {
             return Err(DevError::Config(format!(
-                "no {} build for {}; run `brokkr run --with-commit {} \
-                 tilegen --dataset {} --variant {}` first (looked for {})",
-                key.variant,
-                key.commit,
-                key.commit,
-                key.dataset,
-                key.variant,
+                "no dirty {variant} build based on {token} (looked for {})",
                 path.display()
             )));
         }
+        check_slot(&path, &want, true, None)?;
+        Ok(path)
+    }
+
+    fn resolve_working_tree(
+        &self,
+        dataset: &str,
+        variant: &str,
+        build_root: &Path,
+    ) -> Result<PathBuf, DevError> {
+        let live = working_tree(build_root)?;
+        let short = live.commit.short();
+        let (key, source) = if live.dirty {
+            (
+                ArchiveKey::new(dataset, variant, format!("{short}{DIRTY_SUFFIX}"))?,
+                Some(live.digest.as_str()),
+            )
+        } else {
+            (ArchiveKey::new(dataset, variant, short.clone())?, None)
+        };
+        let path = self.path_for(&key);
+        if !path.exists() {
+            if live.dirty {
+                return Err(DevError::Config(format!(
+                    "no {variant} build of the working tree, which is dirty at {short}; run \
+                     `brokkr run tilegen --dataset {dataset} --variant {variant}` first \
+                     (looked for {})",
+                    path.display()
+                )));
+            }
+            return Err(no_build(&key, &path));
+        }
+        check_slot(&path, &Want::Exact(live.commit), live.dirty, source).map_err(|e| {
+            if live.dirty {
+                DevError::Config(format!(
+                    "{e}; run `brokkr run tilegen --dataset {dataset} --variant {variant}` to \
+                     build the working tree as it is"
+                ))
+            } else {
+                e
+            }
+        })?;
         Ok(path)
     }
 
@@ -149,10 +269,17 @@ impl ArchiveStore {
     /// and the result says so. The key carries no block identity on purpose -
     /// every reader resolves by revision - and each archive records the
     /// contract elivagar built it under in its own metadata.
+    ///
+    /// `commit` is the full commit the incoming archive records. An archive
+    /// already at the key that records a different commit is never replaced:
+    /// two commits sharing nine digits would otherwise lose one build before
+    /// any reader could object. One that cannot be read is not replaced
+    /// either, since what it holds is unknown.
     pub fn admit(
         &self,
         scratch_file: &Path,
         key: &ArchiveKey,
+        commit: &crate::git::Commit,
         protected_dirs: &[&Path],
     ) -> Result<Admitted, DevError> {
         let scratch_dir = scratch_file.parent().unwrap_or_else(|| Path::new(""));
@@ -185,6 +312,27 @@ impl ArchiveStore {
         // Asked before the rename, which replaces silently. Nothing else
         // writes the store while tilegen holds the brokkr lock.
         let replaced = destination.exists();
+        if replaced {
+            let refuse = |why: String| {
+                DevError::Config(format!(
+                    "refusing to replace {}: {why}; output left in {}",
+                    destination.display(),
+                    scratch_file.display()
+                ))
+            };
+            match built_from(&destination) {
+                Ok(held) if held.commit == *commit => {}
+                Ok(held) => {
+                    return Err(refuse(format!(
+                        "it holds a build of {}, a different commit with the same short name",
+                        held.commit.as_str()
+                    )));
+                }
+                Err(error) => {
+                    return Err(refuse(format!("its provenance cannot be read ({error})")));
+                }
+            }
+        }
         std::fs::rename(scratch_file, &destination).map_err(|error| {
             DevError::Io(io::Error::new(
                 error.kind(),
@@ -199,7 +347,12 @@ impl ArchiveStore {
         // Retention is best-effort after admission, as a pruning failure must
         // not turn a successfully stored archive into a failed tilegen run.
         let evicted = self
-            .prune_group(&key.dataset, &key.variant, TILEGEN_RETENTION)
+            .prune_group(
+                &key.dataset,
+                &key.variant,
+                key.is_dirty(),
+                TILEGEN_RETENTION,
+            )
             .unwrap_or_default();
         Ok(Admitted {
             path: destination,
@@ -209,12 +362,13 @@ impl ArchiveStore {
     }
 
     /// What admitting `key` now would evict: the archives retention removes
-    /// once the key's slot holds the newest archive of its group. Empty when
-    /// the key replaces an existing archive and the group is within the window.
+    /// once the key's slot holds the newest archive of its class. Empty when
+    /// the key replaces an existing archive and the class is within the
+    /// window.
     pub fn would_evict(&self, key: &ArchiveKey) -> io::Result<Vec<PathBuf>> {
         let target = self.path_for(key);
         let others: Vec<PathBuf> = self
-            .group(&key.dataset, &key.variant)?
+            .class(&key.dataset, &key.variant, key.is_dirty())?
             .into_iter()
             .map(|archive| archive.path)
             .filter(|path| *path != target)
@@ -225,32 +379,52 @@ impl ArchiveStore {
             .collect())
     }
 
-    /// Remove archives of one `(dataset, variant)` beyond the newest `keep`
-    /// by modification time, returning the paths removed.
-    fn prune_group(&self, dataset: &str, variant: &str, keep: usize) -> io::Result<Vec<PathBuf>> {
+    /// Remove archives of one class of `(dataset, variant)` beyond the newest
+    /// `keep` by modification time, returning the paths removed.
+    fn prune_group(
+        &self,
+        dataset: &str,
+        variant: &str,
+        dirty: bool,
+        keep: usize,
+    ) -> io::Result<Vec<PathBuf>> {
         let mut removed = Vec::new();
-        for path in self.prune_candidates(dataset, variant, keep)? {
-            if std::fs::remove_file(&path).is_ok() {
-                removed.push(path);
+        for path in self.class(dataset, variant, dirty)?.into_iter().skip(keep) {
+            if std::fs::remove_file(&path.path).is_ok() {
+                removed.push(path.path);
             }
         }
         Ok(removed)
     }
 
-    /// The archives of one `(dataset, variant)` beyond the newest `keep` by
-    /// modification time: what retention, and `clean --archives --keep N`,
-    /// remove.
+    /// The archives of one `(dataset, variant)` beyond the newest `keep` of
+    /// each class by modification time: what retention, and `clean
+    /// --archives --keep N`, remove. Clean and dirty builds are windowed
+    /// apart, so a run of dirty builds never evicts a clean archive.
     pub fn prune_candidates(
         &self,
         dataset: &str,
         variant: &str,
         keep: usize,
     ) -> io::Result<Vec<PathBuf>> {
+        let mut doomed = Vec::new();
+        for dirty in [false, true] {
+            doomed.extend(
+                self.class(dataset, variant, dirty)?
+                    .into_iter()
+                    .skip(keep)
+                    .map(|archive| archive.path),
+            );
+        }
+        Ok(doomed)
+    }
+
+    /// One retention class of a group: its dirty builds, or everything else.
+    fn class(&self, dataset: &str, variant: &str, dirty: bool) -> io::Result<Vec<StoredArchive>> {
         Ok(self
             .group(dataset, variant)?
             .into_iter()
-            .skip(keep)
-            .map(|archive| archive.path)
+            .filter(|archive| is_dirty_token(&archive.commit) == dirty)
             .collect())
     }
 
@@ -303,35 +477,43 @@ impl ArchiveStore {
             .is_some_and(|commit| !commit.is_empty() && !commit.contains('-'))
     }
 
+    /// The clean slot a revision selects, and what its archive must record.
+    /// The filename only locates a candidate: nine digits can be shared by
+    /// two commits, so the archive's own provenance decides.
     fn resolve_revision(
         &self,
         dataset: &str,
         variant: &str,
         revision: &str,
         build_root: &Path,
-    ) -> Result<ArchiveKey, DevError> {
+    ) -> Result<(ArchiveKey, Want), DevError> {
         match crate::git::resolve_commit(build_root, revision) {
             Ok(id) => {
                 let fixed = ArchiveKey::new(dataset, variant, id.short())?;
-                if self.path_for(&fixed).exists() {
-                    return Ok(fixed);
-                }
-                let commit = self
-                    .legacy_archive_token(dataset, variant, id.as_str())
-                    .unwrap_or_else(|| id.short());
-                ArchiveKey::new(dataset, variant, commit)
+                let key = if self.path_for(&fixed).exists() {
+                    fixed
+                } else {
+                    let commit = self
+                        .legacy_archive_token(dataset, variant, id.as_str())
+                        .unwrap_or_else(|| id.short());
+                    ArchiveKey::new(dataset, variant, commit)?
+                };
+                Ok((key, Want::Exact(id)))
             }
             Err(error) => {
-                if safe_component(revision) && !revision.contains('-') {
-                    let exact = ArchiveKey::new(dataset, variant, revision)?;
+                // Only a hex token can be checked against a recorded commit,
+                // and the store admits nothing else.
+                if is_hex_token(revision) {
+                    let typed = revision.to_ascii_lowercase();
+                    let exact = ArchiveKey::new(dataset, variant, typed.clone())?;
                     if self.path_for(&exact).exists() {
-                        return Ok(exact);
+                        return Ok((exact, Want::Prefix(typed)));
                     }
-                    if revision.len() >= 4
-                        && revision.bytes().all(|byte| byte.is_ascii_hexdigit())
-                        && let Some(commit) = self.legacy_archive_token(dataset, variant, revision)
-                    {
-                        return ArchiveKey::new(dataset, variant, commit);
+                    if let Some(commit) = self.legacy_archive_token(dataset, variant, &typed) {
+                        return Ok((
+                            ArchiveKey::new(dataset, variant, commit)?,
+                            Want::Prefix(typed),
+                        ));
                     }
                 }
                 Err(DevError::Config(format!(
@@ -363,17 +545,27 @@ impl ArchiveStore {
     }
 }
 
-/// The commit the elivagar that wrote `archive` was built from, read from the
-/// archive's own provenance (`elivagar.build.elivagar.commit`).
+/// What the elivagar that wrote an archive was built from, as the archive's
+/// own provenance (`elivagar.build.elivagar`) records it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BuiltFrom {
+    pub commit: crate::git::Commit,
+    /// `dirty`; null or absent is `None`.
+    pub dirty: Option<bool>,
+    /// `source_xxh3_128`, the stamp recipe's digest of the compiled tree.
+    pub source: Option<String>,
+}
+
+/// Read [`BuiltFrom`] from `archive`.
 ///
 /// This, not the live checkout's HEAD, is what an admitted archive is named
 /// by: `brokkr run --with-commit X` runs a binary built from
 /// X while HEAD names something else, and naming its output by HEAD would
-/// file X's tiles under the wrong revision. Every way of not knowing - no
-/// readable metadata, no contract, no build block, the `unknown` stamp a
-/// build without git records, anything but a full object id - is an error,
-/// never a fallback to HEAD.
-pub fn built_commit(archive: &Path) -> Result<crate::git::Commit, DevError> {
+/// file X's tiles under the wrong revision. Every way of not knowing the
+/// commit - no readable metadata, no contract, no build block, the `unknown`
+/// stamp a build without git records, anything but a full object id - is an
+/// error, never a fallback to HEAD.
+pub fn built_from(archive: &Path) -> Result<BuiltFrom, DevError> {
     use elivagar::provenance::{ContractState, extract_contract};
 
     let refuse = |why: String| {
@@ -402,13 +594,126 @@ pub fn built_commit(archive: &Path) -> Result<crate::git::Commit, DevError> {
             return Err(refuse(format!("provenance has no {field}")));
         }
     };
-    let commit = doc
-        .build
-        .get("elivagar")
+    let repo = doc.build.get("elivagar");
+    let commit = repo
         .and_then(|repo| repo.get("commit")?.as_str())
         .ok_or_else(|| refuse("provenance records no build.elivagar.commit".into()))?;
-    crate::git::Commit::parse(commit)
-        .map_err(|e| refuse(format!("build.elivagar.commit is {commit:?} ({e})")))
+    let commit = crate::git::Commit::parse(commit)
+        .map_err(|e| refuse(format!("build.elivagar.commit is {commit:?} ({e})")))?;
+    Ok(BuiltFrom {
+        commit,
+        dirty: repo.and_then(|repo| repo.get("dirty")?.as_bool()),
+        source: repo
+            .and_then(|repo| repo.get("source_xxh3_128")?.as_str())
+            .map(str::to_owned),
+    })
+}
+
+/// What a resolved archive must record as its commit.
+enum Want {
+    /// The full commit a revision resolved to in git.
+    Exact(crate::git::Commit),
+    /// Every hex digit typed, for a revision git no longer knows.
+    Prefix(String),
+}
+
+/// Refuse an archive whose provenance is not the build its slot claims:
+/// the wanted commit, the slot's dirty flag, and for the working tree's
+/// dirty build the live source digest.
+fn check_slot(path: &Path, want: &Want, dirty: bool, source: Option<&str>) -> Result<(), DevError> {
+    let refuse = |why: String| {
+        DevError::Config(format!(
+            "{} is not the build its name claims: {why}; address it with --file to use it anyway",
+            path.display()
+        ))
+    };
+    let held = built_from(path).map_err(|e| refuse(e.to_string()))?;
+    let matches = match want {
+        Want::Exact(id) => held.commit == *id,
+        Want::Prefix(typed) => held.commit.as_str().starts_with(typed.as_str()),
+    };
+    if !matches {
+        return Err(refuse(format!(
+            "it records commit {}",
+            held.commit.as_str()
+        )));
+    }
+    if held.dirty != Some(dirty) {
+        let recorded = match held.dirty {
+            Some(true) => "dirty",
+            Some(false) => "clean",
+            None => "of unknown dirtiness",
+        };
+        return Err(refuse(format!("it records a {recorded} build")));
+    }
+    if let Some(live) = source
+        && held.source.as_deref() != Some(live)
+    {
+        return Err(refuse(format!(
+            "it was built from source {}, the working tree is {live}",
+            held.source.as_deref().unwrap_or("unrecorded")
+        )));
+    }
+    Ok(())
+}
+
+fn no_build(key: &ArchiveKey, path: &Path) -> DevError {
+    DevError::Config(format!(
+        "no {} build for {}; run `brokkr run --with-commit {} \
+         tilegen --dataset {} --variant {}` first (looked for {})",
+        key.variant,
+        key.commit,
+        key.commit,
+        key.dataset,
+        key.variant,
+        path.display()
+    ))
+}
+
+fn is_hex_token(token: &str) -> bool {
+    token.len() >= 4 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+/// The working tree at `root` as a build would stamp it.
+pub struct WorkingTree {
+    pub commit: crate::git::Commit,
+    pub dirty: bool,
+    pub digest: String,
+}
+
+/// Read the working tree with the build stamp's recipe and its git context
+/// (inherited `GIT_*` variables removed). HEAD is read on both sides of the
+/// digest and must agree, so the commit and digest describe one state.
+pub fn working_tree(root: &Path) -> Result<WorkingTree, DevError> {
+    use crate::source_identity::{self, Layout};
+
+    let fail = |why: String| {
+        DevError::Config(format!(
+            "cannot read the working tree at {}: {why}",
+            root.display()
+        ))
+    };
+    let inputs = crate::source_inputs::parse(crate::source_inputs::SOURCE_INPUTS_TEXT)
+        .map_err(|e| fail(format!("source inputs: {e}")))?;
+    match source_identity::layout(root, &inputs).map_err(fail)? {
+        Layout::Git => {}
+        Layout::Tree => return Err(fail("not a git checkout".into())),
+    }
+    let head = || {
+        source_identity::commit(root, &inputs)
+            .ok_or_else(|| fail("git rev-parse HEAD failed".into()))
+    };
+    let before = head()?;
+    let reading = source_identity::read(root, &root.join("Cargo.lock"), Layout::Git, &inputs)
+        .map_err(fail)?;
+    if head()? != before {
+        return Err(fail("HEAD moved while it was read".into()));
+    }
+    Ok(WorkingTree {
+        commit: crate::git::Commit::parse(&before).map_err(fail)?,
+        dirty: reading.dirty.unwrap_or(true),
+        digest: reading.digest,
+    })
 }
 
 fn archive_prefix(dataset: &str, variant: &str) -> String {

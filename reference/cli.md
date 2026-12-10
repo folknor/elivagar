@@ -726,13 +726,27 @@ driver, `elivagar-devkit` in `crates/devkit`, which reads brokkr.toml and its
 `brokkr run tilegen [--dry-run]|ocean-build ...`.
 tilegen names the archive from the commit recorded in the archive's
 provenance, so a `--with-commit` build lands under its own commit; the dry
-run shows that slot as COMMIT. `tilegen --tilegen BLOCK` picks a host
-tilegen block other than `default`, as the bench does. Admission prunes each
-dataset and variant to the newest `TILEGEN_RETENTION` archives by mtime and
+run shows that slot as COMMIT. A build provenance records as dirty lands in
+`<commit>+dirty`, one slot per base commit, so it never replaces or poses as
+the clean build of that commit; a build whose dirty flag is unknown is
+refused, and so is a build whose slot already holds another commit sharing
+the nine-digit name. Each refusal leaves the output in scratch. `tilegen
+--tilegen BLOCK` picks a host tilegen block other than `default`, as the
+bench does. Admission prunes the clean and the dirty builds of each dataset
+and variant separately, each to the newest `TILEGEN_RETENTION` by mtime, and
 names every archive it evicts; the dry run names them beforehand. `list
 [--dataset D] [--variant V]` prints the store newest first, marking the
-archive the next tilegen would evict (`evict-next`) and archives whose commit
-HEAD's history lacks (`not-in-head`). `archive [--dataset D] [--variant V]
+archive the next tilegen would evict (`evict-next`), dirty builds (`dirty`)
+and archives whose commit HEAD's history lacks (`not-in-head`). Resolution,
+shared by `archive` and every `corpus` `--commit` and `--against-commit`, opens
+only an archive whose provenance is the build its slot claims: `--commit H`
+is the clean build of H, recorded commit equal in full; `--commit H+dirty` is
+the last dirty build based on H; no `--commit` is the build of the working
+tree as it is, the clean slot of HEAD for a clean tree and otherwise the
+dirty slot whose recorded source digest equals the tree's live one, never
+the clean archive. A commit later amended or rebased is a different commit:
+its archive stays addressable by its old hash and the new hash needs its own
+build. `archive [--dataset D] [--variant V]
 [--commit H | --file P]` prints a resolved archive path, and `clean
 [--archives [--keep N]]` removes `data/tilegen_tmp`, `data/corpus-calibrands`
 and corpus-sort spill dirs whose owner pid is gone, optionally pruning the

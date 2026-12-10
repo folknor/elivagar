@@ -141,6 +141,12 @@
 
 ### Other
 
+- Devkit stores a dirty build as `<commit>+dirty`, apart from the clean
+  build of its base commit and windowed apart by retention, and refuses a
+  build whose dirty flag is unknown. Resolution opens only an archive whose
+  provenance is the build its name claims; with no `--commit` it opens the
+  build of the working tree as it is, matched by source digest, so a stale
+  dirty build is refused rather than checked.
 - `archive::Archive::locate` answers one tile id from the cached root and
   the leaves on its path, validating each directory it visits and that the
   returned payload lies inside the source; the run's blob is relative to

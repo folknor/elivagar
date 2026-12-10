@@ -6,9 +6,11 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use common::{provenance_metadata, repo_with_commits, scratch, write, write_archive};
+use common::{
+    build_metadata, git, provenance_metadata, repo_with_commits, scratch, write, write_archive,
+};
 use elivagar_devkit::DevError;
-use elivagar_devkit::archive_store::built_commit;
+use elivagar_devkit::archive_store::{built_from, working_tree};
 
 const DATASET: &str = "[box.datasets.dk.pbf.raw]\nfile = \"dk.osm.pbf\"\n";
 
@@ -144,16 +146,19 @@ fn tilegen_refuses_an_archive_whose_commit_is_unknown() {
 }
 
 #[test]
-fn built_commit_reads_provenance() {
+fn built_from_reads_provenance() {
     let root = scratch("cli-built-commit");
     let full = "0123456789abcdef0123456789abcdef01234567";
     let path = root.join("a.pmtiles");
-    write_archive(&path, &provenance_metadata(full));
-    assert_eq!(built_commit(&path).expect("commit").as_str(), full);
+    write_archive(&path, &build_metadata(full, "true", "\"00ff\""));
+    let built = built_from(&path).expect("built");
+    assert_eq!(built.commit.as_str(), full);
+    assert_eq!(built.dirty, Some(true));
+    assert_eq!(built.source.as_deref(), Some("00ff"));
 
     let not_archive = root.join("b.pmtiles");
     write(&not_archive, "not pmtiles");
-    match built_commit(&not_archive) {
+    match built_from(&not_archive) {
         Err(DevError::Verify(m)) => assert!(m.contains("unreadable archive metadata"), "{m}"),
         other => panic!("expected a verify error, got {other:?}"),
     }
@@ -174,8 +179,8 @@ fn archive_prints_the_resolved_path() {
     let ids = repo_with_commits(&root, 2);
     let head = root.join(format!("data/tilegen/dk-raw-{}.pmtiles", &ids[1][..9]));
     let old = root.join(format!("data/tilegen/dk-raw-{}.pmtiles", &ids[0][..9]));
-    write(&head, "x");
-    write(&old, "x");
+    write_archive(&head, &provenance_metadata(&ids[1]));
+    write_archive(&old, &provenance_metadata(&ids[0]));
 
     let output = devkit(&root, &["archive", "--dataset", "dk"], None);
     assert!(output.status.success(), "{}", stdout(&output));
@@ -211,6 +216,144 @@ fn archive_prints_the_resolved_path() {
         "{out}"
     );
     assert!(!out.contains("brokkr tilegen"), "{out}");
+}
+
+/// A dirty build is stored apart from the clean build of its base commit,
+/// never replaces it, and is what the working tree resolves to only while
+/// the tree is the one it was built from.
+#[test]
+fn dirty_builds_get_their_own_slot_and_match_the_working_tree() {
+    let root = project("cli-tilegen-dirty", "");
+    repo_with_commits(&root, 1);
+    write(&root.join("src.rs"), "one");
+    git(&root, &["add", "-f", "src.rs"]);
+    git(&root, &["commit", "--quiet", "-m", "src"]);
+    let head = git(&root, &["rev-parse", "HEAD"]);
+    let short = &head[..9];
+
+    // The clean build of HEAD.
+    let clean = root.join("fixture/clean.pmtiles");
+    write_archive(&clean, &provenance_metadata(&head));
+    assert!(tilegen(&root, &clean).status.success());
+
+    // Edit, then build the dirty tree: its own slot, the clean one kept.
+    write(&root.join("src.rs"), "two");
+    let live = working_tree(&root).expect("tree");
+    assert!(live.dirty);
+    let dirty = root.join("fixture/dirty.pmtiles");
+    write_archive(
+        &dirty,
+        &build_metadata(&head, "true", &format!("\"{}\"", live.digest)),
+    );
+    let output = tilegen(&root, &dirty);
+    assert!(output.status.success(), "{}", stdout(&output));
+    let store = root.join("data/tilegen");
+    assert_eq!(
+        names(&store),
+        vec![
+            format!("dk-raw-{short}+dirty.pmtiles"),
+            format!("dk-raw-{short}.pmtiles"),
+        ]
+    );
+
+    let archive = |args: &[&str]| {
+        let mut all = vec!["archive", "--dataset", "dk"];
+        all.extend_from_slice(args);
+        devkit(&root, &all, None)
+    };
+    // The working tree resolves to the dirty build; --commit to the clean.
+    let out = archive(&[]);
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "{}\n",
+            store
+                .join(format!("dk-raw-{short}+dirty.pmtiles"))
+                .display()
+        )
+    );
+    let out = archive(&["--commit", "HEAD"]);
+    assert_eq!(
+        stdout(&out),
+        format!(
+            "{}\n",
+            store.join(format!("dk-raw-{short}.pmtiles")).display()
+        )
+    );
+    let out = archive(&["--commit", "HEAD+dirty"]);
+    assert!(out.status.success(), "{}", stdout(&out));
+
+    // Edit again: the stored dirty build is stale and refused, with no
+    // fallback to the clean archive.
+    write(&root.join("src.rs"), "three");
+    let out = archive(&[]);
+    assert!(!out.status.success());
+    assert!(
+        stdout(&out).contains("the working tree is"),
+        "{}",
+        stdout(&out)
+    );
+    // The explicit dirty token still opens it.
+    assert!(archive(&["--commit", "HEAD+dirty"]).status.success());
+
+    // A build whose dirtiness is unknown has no slot.
+    let unknown = root.join("fixture/unknown.pmtiles");
+    write_archive(&unknown, &build_metadata(&head, "null", "null"));
+    let output = tilegen(&root, &unknown);
+    assert!(!output.status.success());
+    assert!(
+        stdout(&output).contains("records no dirty flag"),
+        "{}",
+        stdout(&output)
+    );
+    assert_eq!(names(&store).len(), 2);
+}
+
+/// A clean name holding a dirty build, or another commit, is refused.
+#[test]
+fn a_slot_must_hold_the_build_its_name_claims() {
+    let root = project("cli-archive-claims", "");
+    let ids = repo_with_commits(&root, 2);
+    let store = root.join("data/tilegen");
+    // A pre-split dirty build under HEAD~1's clean name.
+    write_archive(
+        &store.join(format!("dk-raw-{}.pmtiles", &ids[0][..9])),
+        &build_metadata(&ids[0], "true", "null"),
+    );
+    // HEAD's name holding HEAD~1's build.
+    write_archive(
+        &store.join(format!("dk-raw-{}.pmtiles", &ids[1][..9])),
+        &provenance_metadata(&ids[0]),
+    );
+    let out = devkit(
+        &root,
+        &["archive", "--dataset", "dk", "--commit", "HEAD~1"],
+        None,
+    );
+    assert!(!out.status.success());
+    assert!(
+        stdout(&out).contains("records a dirty build"),
+        "{}",
+        stdout(&out)
+    );
+    let out = devkit(&root, &["archive", "--dataset", "dk"], None);
+    assert!(!out.status.success());
+    assert!(
+        stdout(&out).contains(&format!("records commit {}", ids[0])),
+        "{}",
+        stdout(&out)
+    );
+
+    // Admission will not replace a slot holding another commit.
+    let fixture = root.join("fixture/built.pmtiles");
+    write_archive(&fixture, &provenance_metadata(&ids[1]));
+    let output = tilegen(&root, &fixture);
+    assert!(!output.status.success());
+    assert!(
+        stdout(&output).contains("refusing to replace"),
+        "{}",
+        stdout(&output)
+    );
 }
 
 /// The clean fixture: every target class, plus bystanders that must stay.
