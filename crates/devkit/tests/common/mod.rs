@@ -1,20 +1,14 @@
-//! Shared scratch helpers. Scratch lives under cargo's per-target test tmp
-//! dir inside the repo's target directory, never the system temp dir.
+//! Shared integration-test helpers.
 
 #![allow(dead_code)]
 
 use std::path::{Path, PathBuf};
 
-/// A fresh, empty, canonical directory unique to `name`.
+brokkr_test_scratch::declare!(SCRATCH, root = "../..");
+
+/// A fresh, empty, canonical directory unique to `name` in this test target.
 pub fn scratch(name: &str) -> PathBuf {
-    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
-        .join("elivagar-devkit")
-        .join(name);
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).expect("clear scratch");
-    }
-    std::fs::create_dir_all(&dir).expect("create scratch");
-    std::fs::canonicalize(&dir).expect("canonical scratch")
+    SCRATCH.dir(module_path!(), name)
 }
 
 pub fn write(path: &Path, text: &str) {

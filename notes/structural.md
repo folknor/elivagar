@@ -34,17 +34,6 @@ with that decision in the consolidations file, now drained and deleted.
 
 Reported by every hunt.
 
-## STR-048 - Root TODO.md is tracked although todos live in notes/
-
-`TODO.md` at the repository root is tracked and still holds open ideas
-(lake and river centerlines, Wikidata name enrichment, Natural Earth
-low-zoom layers, simplification-seam re-evaluation), while the document
-folder rules put todos in `notes/todo.md`. Move what is still open into
-`notes/todo.md` or the matching `notes/` document and delete the root file,
-or record why it stays.
-
-Reported by the BUG-070 scout.
-
 ## STR-049 - serde_core alloc splits product and tooling builds
 
 The release fingerprints for `brokkr run tilegen --dry-run` and

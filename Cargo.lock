@@ -489,6 +489,7 @@ dependencies = [
 name = "elivagar-devkit"
 version = "0.2.0"
 dependencies = [
+ "brokkr-test-scratch",
  "clap",
  "elivagar",
  "libc",

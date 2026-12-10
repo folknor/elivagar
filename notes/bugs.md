@@ -55,11 +55,14 @@ blessed from such an archive claims a reproducibility its chunks do not
 have. Either bless refuses a non-null `resumed_from`, or the checkpoint
 records and checks the producing build's identity.
 
-## BUG-089 - Devkit tests keep scratch in CARGO_TARGET_TMPDIR
+## BUG-092 - Corpus and datasets unit tests reuse fixed scratch paths
 
-`crates/devkit/tests/common/mod.rs` `scratch()` puts test scratch under
-cargo's target tmp dir, where the move to `brokkr-test-scratch` put every
-other test's; that move did not touch the devkit tests.
+The scratch helpers in `crates/corpus/src/support.rs` and
+`crates/datasets/src/main.rs` clear fixed paths under `target/test-tmp`.
+Their claim sets only protect against reuse within one process. Overlapping
+test processes in the same checkout can delete each other's fixtures. Move
+both helpers to `brokkr-test-scratch` for isolated run directories under
+`.brokkr/test-scratch/`.
 
 ---
 

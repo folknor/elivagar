@@ -10,7 +10,8 @@ claim something it does not claim today.
 decompressor chosen from the header, and for MLT a separate structural
 validator, since the MVT command grammar checks do not apply. Surfaced by the
 2026-10-28 design hunt; set aside at triage on 2026-11-04 as a new capability
-rather than a fix.
+rather than a fix. MLT validation would also bring its output under a
+standing gate. The corpus baseline and earcut oracle currently cover MVT.
 
 ## Shortbread 1.1 and opt-in extensions
 
@@ -38,3 +39,57 @@ writer's output. Adding the arm would make the reader and writer claim the
 current spec revision for MLT.
 
 Reported by the elivagar#7 scout.
+
+## Documentation site
+
+- [ ] Confirm that the GitHub Pages source is set to GitHub Actions, as
+  required by the deploy workflow.
+- [ ] Add a dedicated `favicon.svg`. The site uses `elivagar-logo.svg`.
+
+## Tile output size
+
+- [ ] Use tile-size diagnostics to identify where feature dropping is
+  needed. The July 2026 planet run had 1 severe and 44 warning tiles, with
+  a maximum of 1.08 MB at z14/13722/7013. Drop the least important features
+  until the tile meets its budget, with a convergence invariant and
+  profile-aware priorities at low zoom. See Tippecanoe #378, #340, #45 and
+  #201.
+- [ ] If tile size becomes a blocker, evaluate merging adjacent buildings
+  at z13 against simplification or dropping small buildings at low zoom.
+  Planetiler's `--building-merge-z13` benchmark showed about 37% higher
+  runtime at planet scale. Its JTS union also had robustness issues on real
+  data (Planetiler #700).
+
+## Optional data and schema extensions
+
+- [ ] Generate lake and river centerlines for label placement on elongated
+  water features such as fjords and narrow lakes. Compare medial-axis,
+  Voronoi and skeleton methods, and decide whether to run them during
+  assembly or in a separate pass. See Planetiler #1137 for a centerline
+  failure case.
+- [ ] Enrich multilingual OSM names from Wikidata while giving OSM
+  `name:*` tags precedence. See [Wikidata name enrichment](wikidata-name-enrichment.md)
+  for the dump-based preprocessing and runtime join proposal.
+- [ ] Evaluate Natural Earth for low-zoom lakes, glaciers and country
+  boundaries. See [Natural Earth low-zoom layers](natural-earth-low-zoom.md)
+  for the source scales and proposed transition to OSM.
+
+## MLT readiness and tuning
+
+- [ ] Validate end-to-end rendering in Nidhogg and MapLibre and document
+  rollout guidance before enabling MLT by default.
+- [ ] Add and validate per-tile compression. MLT currently writes
+  uncompressed payloads.
+- [ ] Measure MLT assemble CPU and archive size against MVT.
+- [ ] Evaluate feature ordering for compression and size, including a
+  `--no-mlt-feature-sort` option.
+- [ ] Evaluate polygon-only pre-tessellation against rendering cost and
+  archive size.
+- [ ] Evaluate compression and encoding tuning, including shared
+  dictionaries, with benchmarks to guide defaults.
+
+## Non-Mercator tiling
+
+Track PMTiles support for a CRS, MapLibre support for non-Mercator
+rendering, or a concrete Nidhogg consumer need before pursuing
+[OGC TileMatrixSet v2 support](non-mercator-tiling.md).

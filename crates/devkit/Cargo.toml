@@ -28,5 +28,8 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 # uname, the hostname source brokkr itself uses.
 libc = "0.2"
 
+[dev-dependencies]
+brokkr-test-scratch = { git = "https://github.com/folknor/brokkr.git", rev = "1b3e24665255a4c8723c22291ce3f93e2ff474a0" }
+
 [lints]
 workspace = true
