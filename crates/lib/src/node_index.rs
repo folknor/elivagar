@@ -688,16 +688,16 @@ mod tests {
 
     #[test]
     fn create_and_get_empty() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("node_index_test.bin");
+        let dir = crate::SCRATCH.dir(module_path!(), "create_and_get_empty");
+        let path = dir.as_path().join("node_index_test.bin");
         let idx = NodeIndex::create(&path).unwrap();
         assert_eq!(idx.get(1), None);
     }
 
     #[test]
     fn put_and_get() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("node_index_test.bin");
+        let dir = crate::SCRATCH.dir(module_path!(), "put_and_get");
+        let path = dir.as_path().join("node_index_test.bin");
         let mut idx = NodeIndex::create(&path).unwrap();
         idx.put(100, 555_000_000, 133_000_000).unwrap();
         assert_eq!(idx.get(100), Some((555_000_000, 133_000_000)));
@@ -705,8 +705,8 @@ mod tests {
 
     #[test]
     fn put_multiple_get_each() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("node_index_test.bin");
+        let dir = crate::SCRATCH.dir(module_path!(), "put_multiple_get_each");
+        let path = dir.as_path().join("node_index_test.bin");
         let mut idx = NodeIndex::create(&path).unwrap();
         idx.put(10, 100_000, 200_000).unwrap();
         idx.put(20, 300_000, 400_000).unwrap();
@@ -718,8 +718,8 @@ mod tests {
 
     #[test]
     fn get_nonexistent() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("node_index_test.bin");
+        let dir = crate::SCRATCH.dir(module_path!(), "get_nonexistent");
+        let path = dir.as_path().join("node_index_test.bin");
         let mut idx = NodeIndex::create(&path).unwrap();
         idx.put(5, 111, 222).unwrap();
         assert_eq!(idx.get(999), None);
@@ -728,8 +728,8 @@ mod tests {
     #[test]
     fn zero_zero_is_valid() {
         // Nodes at lat=0, lon=0 (Gulf of Guinea) should be stored and retrieved correctly.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("node_index_test.bin");
+        let dir = crate::SCRATCH.dir(module_path!(), "zero_zero_is_valid");
+        let path = dir.as_path().join("node_index_test.bin");
         let mut idx = NodeIndex::create(&path).unwrap();
         idx.put(1, 0, 0).unwrap();
         assert_eq!(idx.get(1), Some((0, 0)));
@@ -737,8 +737,8 @@ mod tests {
 
     #[test]
     fn overwrite_node() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("node_index_test.bin");
+        let dir = crate::SCRATCH.dir(module_path!(), "overwrite_node");
+        let path = dir.as_path().join("node_index_test.bin");
         let mut idx = NodeIndex::create(&path).unwrap();
         idx.put(42, 111_000, 222_000).unwrap();
         idx.put(42, 333_000, 444_000).unwrap();
@@ -747,8 +747,8 @@ mod tests {
 
     #[test]
     fn into_reader() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("node_index_test.bin");
+        let dir = crate::SCRATCH.dir(module_path!(), "into_reader");
+        let path = dir.as_path().join("node_index_test.bin");
         let mut idx = NodeIndex::create(&path).unwrap();
         idx.put(10, 100_000, 200_000).unwrap();
         idx.put(20, 300_000, 400_000).unwrap();
@@ -977,8 +977,8 @@ mod tests {
             sorted.put(-1, 0, 0),
             Err(NodeStoreError::NegativeId { node_id: -1 })
         ));
-        let dir = tempfile::tempdir().unwrap();
-        let mut flat = NodeStore::create_flat(&dir.path().join("neg.bin")).unwrap();
+        let dir = crate::SCRATCH.dir(module_path!(), "both_backends_reject_negative_ids");
+        let mut flat = NodeStore::create_flat(&dir.as_path().join("neg.bin")).unwrap();
         assert!(matches!(
             flat.put(-1, 0, 0),
             Err(NodeStoreError::NegativeId { node_id: -1 })
@@ -987,8 +987,8 @@ mod tests {
 
     #[test]
     fn unbounded_flat_rejects_unaddressable_ids() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut flat = NodeStore::create_flat_unbounded(&dir.path().join("big.bin")).unwrap();
+        let dir = crate::SCRATCH.dir(module_path!(), "unbounded_flat_rejects_unaddressable_ids");
+        let mut flat = NodeStore::create_flat_unbounded(&dir.as_path().join("big.bin")).unwrap();
         let err = flat.put(i64::MAX, 1, 1).unwrap_err();
         assert!(matches!(
             err,
@@ -1023,8 +1023,8 @@ mod tests {
 
     #[test]
     fn node_store_flat_variant() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("node_index_test.bin");
+        let dir = crate::SCRATCH.dir(module_path!(), "node_store_flat_variant");
+        let path = dir.as_path().join("node_index_test.bin");
         let mut store = NodeStore::create_flat(&path).unwrap();
         store.put(100, 555_000_000, 133_000_000).unwrap();
         let reader = store.into_reader().unwrap();
@@ -1034,8 +1034,8 @@ mod tests {
 
     #[test]
     fn flat_index_safety_cap_triggers() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("node_index_cap.bin");
+        let dir = crate::SCRATCH.dir(module_path!(), "flat_index_safety_cap_triggers");
+        let path = dir.as_path().join("node_index_cap.bin");
         let mut idx = NodeIndex::create(&path).unwrap();
         #[allow(clippy::cast_possible_wrap)]
         let node_id = ((MAX_FLAT_INDEX_SIZE / ENTRY_SIZE) + 1) as i64;

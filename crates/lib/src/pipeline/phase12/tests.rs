@@ -7,6 +7,14 @@ use crate::test_support::{
 };
 use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
 use pbfhogg::writer::Compression as PbfCompression;
+use std::path::Path;
+
+/// Create and return `dir/name`, for helpers one test runs more than once.
+fn fresh_subdir(dir: &Path, name: &str) -> std::path::PathBuf {
+    let sub = dir.join(name);
+    std::fs::create_dir(&sub).expect("create fixture subdirectory");
+    sub
+}
 
 #[allow(clippy::unwrap_in_result)]
 fn process_fixture(
@@ -80,11 +88,10 @@ fn write_two_relation_frames_pbf(path: &std::path::Path, locations: bool) {
 
 /// Run phase12 over the two-frame fixture with the relation buffer capped
 /// at `cap` bytes (`None`: the default cap, which holds both frames).
-fn relation_cap_fixture(locations: bool, cap: Option<usize>) -> Phase12Stats {
-    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("test directory");
+fn relation_cap_fixture(dir: &Path, locations: bool, cap: Option<usize>) -> Phase12Stats {
     let config = TilegenConfig {
-        pbf_path: dir.path().join("relations.osm.pbf"),
-        tmp_dir: dir.path().join("tmp"),
+        pbf_path: dir.join("relations.osm.pbf"),
+        tmp_dir: dir.join("tmp"),
         force_sorted: !locations,
         ..TilegenConfig::for_test()
     };
@@ -103,8 +110,8 @@ fn relation_cap_fixture(locations: bool, cap: Option<usize>) -> Phase12Stats {
 /// shapes and loses nothing: neither the prefix it held and dropped when the
 /// cap tripped (cap of one frame) nor anything when it never buffered (cap
 /// zero).
-fn assert_spilled_relations_replay(locations: bool) {
-    let held = relation_cap_fixture(locations, None);
+fn assert_spilled_relations_replay(dir: &Path, locations: bool) {
+    let held = relation_cap_fixture(&fresh_subdir(dir, "held"), locations, None);
     assert!(!held.relation_blocks_spilled);
     assert_eq!(held.relation_blocks_buffered, 2);
     assert_eq!(held.rel_count, 2);
@@ -115,7 +122,8 @@ fn assert_spilled_relations_replay(locations: bool) {
     assert_eq!(held.relation_blocks_bytes % 2, 0);
     let one_frame = held.relation_blocks_bytes / 2;
     for cap in [one_frame, 0] {
-        let spilled = relation_cap_fixture(locations, Some(cap));
+        let sub = fresh_subdir(dir, &format!("cap-{cap}"));
+        let spilled = relation_cap_fixture(&sub, locations, Some(cap));
         assert!(spilled.relation_blocks_spilled, "cap {cap} must spill");
         assert_eq!(spilled.relation_blocks_buffered, 0);
         assert_eq!(spilled.rel_count, 2, "cap {cap}");
@@ -150,8 +158,11 @@ fn first_node_id(block: &PrimitiveBlock) -> i64 {
 /// the reorder is what this checks, though nothing forces one.
 #[test]
 fn the_ordered_source_delivers_file_order_with_ranges() {
-    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("test directory");
-    let input = ordered_source_fixture(dir.path());
+    let dir = crate::SCRATCH.dir(
+        module_path!(),
+        "the_ordered_source_delivers_file_order_with_ranges",
+    );
+    let input = ordered_source_fixture(&dir);
     let len = input.pin.metadata().expect("stat fixture").len();
     let mut source = BlockSource::spawn_ordered(&input, len, 3).expect("spawn source");
     let mut ids = Vec::new();
@@ -174,8 +185,11 @@ fn the_ordered_source_delivers_file_order_with_ranges() {
 /// A smoke test: the sleep makes a parked reader likely, not certain.
 #[test]
 fn an_ordered_source_dropped_mid_stream_shuts_down() {
-    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("test directory");
-    let input = ordered_source_fixture(dir.path());
+    let dir = crate::SCRATCH.dir(
+        module_path!(),
+        "an_ordered_source_dropped_mid_stream_shuts_down",
+    );
+    let input = ordered_source_fixture(&dir);
     let len = input.pin.metadata().expect("stat fixture").len();
     let mut source = BlockSource::spawn_ordered(&input, len, 1).expect("spawn source");
     let first = source.recv().expect("a block").expect("decoded block");
@@ -189,12 +203,20 @@ fn an_ordered_source_dropped_mid_stream_shuts_down() {
 
 #[test]
 fn spilled_relations_replay_their_frames_on_locations_input() {
-    assert_spilled_relations_replay(true);
+    let dir = crate::SCRATCH.dir(
+        module_path!(),
+        "spilled_relations_replay_their_frames_on_locations_input",
+    );
+    assert_spilled_relations_replay(&dir, true);
 }
 
 #[test]
 fn spilled_relations_replay_their_frames_on_raw_input() {
-    assert_spilled_relations_replay(false);
+    let dir = crate::SCRATCH.dir(
+        module_path!(),
+        "spilled_relations_replay_their_frames_on_raw_input",
+    );
+    assert_spilled_relations_replay(&dir, false);
 }
 
 /// Rewrite the element-kind byte of the blob index whose id range is
@@ -223,15 +245,15 @@ fn forge_index_kind(path: &std::path::Path, from: u8, to: u8, min: i64, max: i64
 /// optionally the way blob claiming to hold relations.
 #[allow(clippy::unwrap_in_result)]
 fn forged_index_fixture(
+    dir: &Path,
     relation_lies: bool,
     ways_lie: bool,
 ) -> Result<Phase12Stats, PipelineError> {
     const WAY: u8 = 1;
     const RELATION: u8 = 2;
-    let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("test directory");
     let config = TilegenConfig {
-        pbf_path: dir.path().join("forged.osm.pbf"),
-        tmp_dir: dir.path().join("tmp"),
+        pbf_path: dir.join("forged.osm.pbf"),
+        tmp_dir: dir.join("tmp"),
         ..TilegenConfig::for_test()
     };
     write_two_relation_frames_pbf(&config.pbf_path, true);
@@ -250,8 +272,13 @@ fn forged_index_fixture(
 /// the prepass decodes and finds no relation in) cannot offset it.
 #[test]
 fn a_relation_blob_indexed_as_ways_refuses_the_input() {
+    let dir = crate::SCRATCH.dir(
+        module_path!(),
+        "a_relation_blob_indexed_as_ways_refuses_the_input",
+    );
     for ways_lie in [false, true] {
-        let Err(err) = forged_index_fixture(true, ways_lie) else {
+        let sub = fresh_subdir(&dir, &format!("ways-lie-{ways_lie}"));
+        let Err(err) = forged_index_fixture(&sub, true, ways_lie) else {
             panic!("forged index must refuse");
         };
         assert_eq!(err.kind(), ErrorKind::InputRefused, "{err}");
@@ -261,7 +288,11 @@ fn a_relation_blob_indexed_as_ways_refuses_the_input() {
 
 #[test]
 fn a_way_blob_indexed_as_relations_is_harmless() {
-    let stats = forged_index_fixture(false, true).expect("prepass finds no relation there");
+    let dir = crate::SCRATCH.dir(
+        module_path!(),
+        "a_way_blob_indexed_as_relations_is_harmless",
+    );
+    let stats = forged_index_fixture(&dir, false, true).expect("prepass finds no relation there");
     assert_eq!(stats.rel_count, 2);
 }
 
@@ -277,11 +308,13 @@ fn prepass_relation_count_check() {
 }
 
 #[allow(clippy::unwrap_in_result)]
-fn injected_members_fixture(payload: Option<&[u8]>) -> Result<Phase12Stats, PipelineError> {
-    let dir = tempfile::tempdir().expect("create tempdir");
+fn injected_members_fixture(
+    dir: &Path,
+    payload: Option<&[u8]>,
+) -> Result<Phase12Stats, PipelineError> {
     let config = TilegenConfig {
-        pbf_path: dir.path().join("injected.osm.pbf"),
-        tmp_dir: dir.path().join("tmp"),
+        pbf_path: dir.join("injected.osm.pbf"),
+        tmp_dir: dir.join("tmp"),
         ..TilegenConfig::for_test()
     };
     write_injected_members_pbf(&config.pbf_path, payload);
@@ -289,11 +322,10 @@ fn injected_members_fixture(payload: Option<&[u8]>) -> Result<Phase12Stats, Pipe
 }
 
 #[allow(clippy::unwrap_in_result)]
-fn block_kind_fixture(shape: WayBlockShape) -> Result<Phase12Stats, PipelineError> {
-    let dir = tempfile::tempdir().expect("create tempdir");
+fn block_kind_fixture(dir: &Path, shape: WayBlockShape) -> Result<Phase12Stats, PipelineError> {
     let config = TilegenConfig {
-        pbf_path: dir.path().join("block-kinds.osm.pbf"),
-        tmp_dir: dir.path().join("tmp"),
+        pbf_path: dir.join("block-kinds.osm.pbf"),
+        tmp_dir: dir.join("tmp"),
         force_sorted: true,
         ..TilegenConfig::for_test()
     };
@@ -303,31 +335,27 @@ fn block_kind_fixture(shape: WayBlockShape) -> Result<Phase12Stats, PipelineErro
 
 #[allow(clippy::unwrap_in_result)]
 fn injected_pins_fixture(
+    dir: &Path,
     pin_bitmap: Option<&[u8]>,
-) -> Result<
-    (
-        tempfile::TempDir,
-        sort::SortWriter<FeatureOrder>,
-        Phase12Stats,
-    ),
-    PipelineError,
-> {
-    let dir = tempfile::tempdir().expect("create tempdir");
+) -> Result<(sort::SortWriter<FeatureOrder>, Phase12Stats), PipelineError> {
     let config = TilegenConfig {
-        pbf_path: dir.path().join("injected-pins.osm.pbf"),
-        tmp_dir: dir.path().join("tmp"),
+        pbf_path: dir.join("injected-pins.osm.pbf"),
+        tmp_dir: dir.join("tmp"),
         ..TilegenConfig::for_test()
     };
     write_injected_way_pins_pbf(&config.pbf_path, pin_bitmap);
-    process_fixture(&config).map(|(writer, _, stats)| (dir, writer, stats))
+    process_fixture(&config).map(|(writer, _, stats)| (writer, stats))
 }
 
 #[test]
 fn unsorted_nodes_under_force_sorted_refuse_the_input() {
     // The sorted node store used to assert on this, aborting the process;
     // it now fails the run as refused input, carried out of the node worker.
-    let dir = tempfile::tempdir().expect("create tempdir");
-    let pbf_path = dir.path().join("unsorted.osm.pbf");
+    let dir = crate::SCRATCH.dir(
+        module_path!(),
+        "unsorted_nodes_under_force_sorted_refuse_the_input",
+    );
+    let pbf_path = dir.join("unsorted.osm.pbf");
     let mut builder = BlockBuilder::new();
     builder.add_node(10, 550_000_000, 100_000_000, [], None);
     builder.add_node(5, 550_000_100, 100_000_100, [], None);
@@ -339,7 +367,7 @@ fn unsorted_nodes_under_force_sorted_refuse_the_input() {
     );
     let config = TilegenConfig {
         pbf_path,
-        tmp_dir: dir.path().join("tmp"),
+        tmp_dir: dir.join("tmp"),
         force_sorted: true,
         ..TilegenConfig::for_test()
     };
@@ -361,8 +389,11 @@ fn unsorted_nodes_under_force_sorted_refuse_the_input() {
 fn a_node_block_after_the_first_way_block_refuses_the_input() {
     // The raw path finalizes its node store at the first way block; a later
     // node block used to panic and now refuses the input.
-    let dir = tempfile::tempdir().expect("create tempdir");
-    let pbf_path = dir.path().join("late-nodes.osm.pbf");
+    let dir = crate::SCRATCH.dir(
+        module_path!(),
+        "a_node_block_after_the_first_way_block_refuses_the_input",
+    );
+    let pbf_path = dir.join("late-nodes.osm.pbf");
     let mut nodes = BlockBuilder::new();
     nodes.add_node(1, 550_000_000, 100_000_000, [], None);
     let mut ways = BlockBuilder::new();
@@ -377,7 +408,7 @@ fn a_node_block_after_the_first_way_block_refuses_the_input() {
     );
     let config = TilegenConfig {
         pbf_path,
-        tmp_dir: dir.path().join("tmp"),
+        tmp_dir: dir.join("tmp"),
         force_sorted: true,
         ..TilegenConfig::for_test()
     };
@@ -389,9 +420,13 @@ fn a_node_block_after_the_first_way_block_refuses_the_input() {
 
 #[test]
 fn a_mixed_labelled_block_of_one_kind_is_routed_by_its_elements() {
+    let dir = crate::SCRATCH.dir(
+        module_path!(),
+        "a_mixed_labelled_block_of_one_kind_is_routed_by_its_elements",
+    );
     // pbfhogg labels a block with a changeset group Mixed; its ways used to
     // be dropped without a trace.
-    let stats = block_kind_fixture(WayBlockShape::ChangesetGroup)
+    let stats = block_kind_fixture(&dir, WayBlockShape::ChangesetGroup)
         .expect("a ways-only block labelled Mixed is read");
     assert_eq!(stats.way_count, 1);
     assert_eq!(stats.rel_count, 1);
@@ -399,9 +434,13 @@ fn a_mixed_labelled_block_of_one_kind_is_routed_by_its_elements() {
 
 #[test]
 fn a_ways_block_labelled_as_nodes_is_routed_by_its_kind_set() {
+    let dir = crate::SCRATCH.dir(
+        module_path!(),
+        "a_ways_block_labelled_as_nodes_is_routed_by_its_kind_set",
+    );
     // An empty dense group in front of the ways makes the label read nodes;
     // the node worker used to refuse the way. The kind set holds ways alone.
-    let stats = block_kind_fixture(WayBlockShape::EmptyDenseBeforeWays)
+    let stats = block_kind_fixture(&dir, WayBlockShape::EmptyDenseBeforeWays)
         .expect("a ways-only block labelled nodes is read");
     assert_eq!(stats.way_count, 1);
     assert_eq!(stats.rel_count, 1);
@@ -409,7 +448,8 @@ fn a_ways_block_labelled_as_nodes_is_routed_by_its_kind_set() {
 
 #[test]
 fn a_block_of_several_kinds_refuses_the_input() {
-    let err = block_kind_fixture(WayBlockShape::RelationGroup)
+    let dir = crate::SCRATCH.dir(module_path!(), "a_block_of_several_kinds_refuses_the_input");
+    let err = block_kind_fixture(&dir, WayBlockShape::RelationGroup)
         .map(|_| ())
         .expect_err("ways and a relation in one block must fail the run");
     assert_eq!(err.kind(), ErrorKind::InputRefused);
@@ -417,9 +457,13 @@ fn a_block_of_several_kinds_refuses_the_input() {
 
 #[test]
 fn a_relation_hidden_behind_a_way_label_refuses_the_input() {
+    let dir = crate::SCRATCH.dir(
+        module_path!(),
+        "a_relation_hidden_behind_a_way_label_refuses_the_input",
+    );
     // The group's first element names the label, so the block is labelled
     // ways; routing reads the exact kind set and refuses it at decode.
-    let err = block_kind_fixture(WayBlockShape::RelationInWayGroup)
+    let err = block_kind_fixture(&dir, WayBlockShape::RelationInWayGroup)
         .map(|_| ())
         .expect_err("a relation in a way group must fail the run");
     assert_eq!(err.kind(), ErrorKind::InputRefused);
@@ -427,7 +471,11 @@ fn a_relation_hidden_behind_a_way_label_refuses_the_input() {
 
 #[test]
 fn injected_members_end_to_end_marks_ways_with_block_local_pins() {
-    let stats = injected_members_fixture(Some(&way_members_payload(3, &[0x04])))
+    let dir = crate::SCRATCH.dir(
+        module_path!(),
+        "injected_members_end_to_end_marks_ways_with_block_local_pins",
+    );
+    let stats = injected_members_fixture(&dir, Some(&way_members_payload(3, &[0x04])))
         .expect("valid injected PBF should succeed");
     // The header declares WayMembers-v1 but NOT SharedNodePins-v1, so membership
     // is injected while pins fall back to the block-local path. This proves the
@@ -446,24 +494,30 @@ fn injected_members_end_to_end_marks_ways_with_block_local_pins() {
 
 #[test]
 fn injected_members_missing_field5_fails_run() {
+    let dir = crate::SCRATCH.dir(module_path!(), "injected_members_missing_field5_fails_run");
     // Header still declares WayMembers-v1 but no field 5 is present: absence is
     // corrupt enrichment.
-    assert!(injected_members_fixture(None).is_err());
+    assert!(injected_members_fixture(&dir, None).is_err());
 }
 
 #[test]
 fn injected_members_malformed_field5_fails_run() {
+    let dir = crate::SCRATCH.dir(
+        module_path!(),
+        "injected_members_malformed_field5_fails_run",
+    );
     // Version byte 0x02 - pbfhogg's accessor yields None, same corrupt class,
     // proving the malformed arm flows through the decode worker and the `?`.
-    assert!(injected_members_fixture(Some(&[2, 3, 4])).is_err());
+    assert!(injected_members_fixture(&dir, Some(&[2, 3, 4])).is_err());
 }
 
 #[test]
 fn injected_members_count_mismatch_fails_run() {
+    let dir = crate::SCRATCH.dir(module_path!(), "injected_members_count_mismatch_fails_run");
     // Encoded count 4 with a one-byte bitmap over 3 actual ways. 4.div_ceil(8)
     // == 1, so pbfhogg's internal length check passes; the failure comes from
     // elivagar's encoded-vs-actual compare - the within-one-byte producer bug.
-    assert!(injected_members_fixture(Some(&way_members_payload(4, &[0x04]))).is_err());
+    assert!(injected_members_fixture(&dir, Some(&way_members_payload(4, &[0x04]))).is_err());
 }
 
 /// Drain a sort reader and count its records and retained vertices.
@@ -484,26 +538,28 @@ fn sum_geometry_cmd_words(mut reader: sort::SortReader<FeatureOrder>) -> (u64, u
 
 #[test]
 fn injected_pins_end_to_end_pins_vertex_through_dp() {
+    let dir = crate::SCRATCH.dir(
+        module_path!(),
+        "injected_pins_end_to_end_pins_vertex_through_dp",
+    );
     // Pinned: field 20 = 0x02 pins ref position 1, the collinear middle vertex.
-    let (pin_dir, pin_sw, pin_stats) =
-        injected_pins_fixture(Some(&[0x02])).expect("pinned injected PBF should succeed");
+    let (pin_sw, pin_stats) = injected_pins_fixture(&fresh_subdir(&dir, "pinned"), Some(&[0x02]))
+        .expect("pinned injected PBF should succeed");
     assert_eq!(
         pin_stats.way_pins_marked, 1,
         "one vertex pinned via field 20"
     );
     let (pin_records, pin_words) = sum_geometry_cmd_words(pin_sw.finish().expect("finish pinned"));
-    drop(pin_dir);
 
     // Unpinned: no field 20 -> all-false mask, DP free to drop the middle vertex.
-    let (nopin_dir, nopin_sw, nopin_stats) =
-        injected_pins_fixture(None).expect("unpinned injected PBF should succeed");
+    let (nopin_sw, nopin_stats) = injected_pins_fixture(&fresh_subdir(&dir, "unpinned"), None)
+        .expect("unpinned injected PBF should succeed");
     assert_eq!(
         nopin_stats.way_pins_marked, 0,
         "no field 20 -> nothing pinned"
     );
     let (nopin_records, nopin_words) =
         sum_geometry_cmd_words(nopin_sw.finish().expect("finish unpinned"));
-    drop(nopin_dir);
 
     assert!(
         pin_records > 0 && nopin_records > 0,
@@ -519,9 +575,8 @@ fn injected_pins_end_to_end_pins_vertex_through_dp() {
 /// Layers of the records one raw-input way emits: nodes 1 to 5 trace a
 /// square whose node 5 sits on node 1's location, and way 10 is a
 /// pedestrian area=yes over `refs`.
-fn area_yes_plaza_layers(refs: &[i64]) -> Vec<crate::shortbread::Layer> {
-    let dir = tempfile::tempdir().expect("create tempdir");
-    let pbf_path = dir.path().join("plaza.osm.pbf");
+fn area_yes_plaza_layers(dir: &Path, refs: &[i64]) -> Vec<crate::shortbread::Layer> {
+    let pbf_path = dir.join("plaza.osm.pbf");
     let mut nodes = BlockBuilder::new();
     let corners = [
         (550_000_000, 100_000_000),
@@ -543,7 +598,7 @@ fn area_yes_plaza_layers(refs: &[i64]) -> Vec<crate::shortbread::Layer> {
     );
     let config = TilegenConfig {
         pbf_path,
-        tmp_dir: dir.path().join("tmp"),
+        tmp_dir: dir.join("tmp"),
         force_sorted: true,
         ..TilegenConfig::for_test()
     };
@@ -562,33 +617,45 @@ fn area_yes_plaza_layers(refs: &[i64]) -> Vec<crate::shortbread::Layer> {
 
 #[test]
 fn closure_is_node_identity_not_coinciding_coordinates() {
+    let dir = crate::SCRATCH.dir(
+        module_path!(),
+        "closure_is_node_identity_not_coinciding_coordinates",
+    );
     use crate::shortbread::Layer;
     // Endpoints are one node: a ring, and area=yes keeps only the area.
-    let ring = area_yes_plaza_layers(&[1, 2, 3, 4, 1]);
+    let ring = area_yes_plaza_layers(&fresh_subdir(&dir, "ring"), &[1, 2, 3, 4, 1]);
     assert!(ring.contains(&Layer::StreetPolygons), "{ring:?}");
     assert!(!ring.contains(&Layer::Streets), "{ring:?}");
     // Distinct endpoint nodes at one location: an open way, so no fill and
     // the area tag does not remove its line.
-    let open = area_yes_plaza_layers(&[1, 2, 3, 4, 5]);
+    let open = area_yes_plaza_layers(&fresh_subdir(&dir, "open"), &[1, 2, 3, 4, 5]);
     assert!(open.contains(&Layer::Streets), "{open:?}");
     assert!(!open.contains(&Layer::StreetPolygons), "{open:?}");
 }
 
 #[test]
 fn area_yes_drops_the_line_of_a_closed_way_too_short_to_be_a_ring() {
+    let dir = crate::SCRATCH.dir(
+        module_path!(),
+        "area_yes_drops_the_line_of_a_closed_way_too_short_to_be_a_ring",
+    );
     // Endpoints are one node but fewer than four points remain: no fill, and
     // area=yes still forbids the line, as Planetiler's `canBeLine` does. Node
     // 99 does not exist, so the last case is a ring shortened by a missing ref.
-    for refs in [&[1, 2, 1][..], &[1, 2, 99, 1]] {
-        let layers = area_yes_plaza_layers(refs);
+    for (case, refs) in [&[1, 2, 1][..], &[1, 2, 99, 1]].into_iter().enumerate() {
+        let layers = area_yes_plaza_layers(&fresh_subdir(&dir, &format!("case-{case}")), refs);
         assert!(layers.is_empty(), "{refs:?}: {layers:?}");
     }
 }
 
 #[test]
 fn injected_pins_wrong_length_bitmap_fails_run() {
+    let dir = crate::SCRATCH.dir(
+        module_path!(),
+        "injected_pins_wrong_length_bitmap_fails_run",
+    );
     // A 3-ref way needs ceil(3/8) = 1 bitmap byte; a 2-byte field 20 is corrupt
     // enrichment, caught in the decode worker as a PipelineError (mirrors the
     // field-5 count-mismatch test - is_err, not should_panic).
-    assert!(injected_pins_fixture(Some(&[0x02, 0x00])).is_err());
+    assert!(injected_pins_fixture(&dir, Some(&[0x02, 0x00])).is_err());
 }

@@ -1133,13 +1133,13 @@ mod tests {
 
         // End to end: the forged record goes through a chunk file and the
         // partition reader, and assembly fails with the diagnostic.
-        let dir = tempfile::tempdir().unwrap();
-        let mut writer = sort::SortWriter::<FeatureOrder>::new(
-            dir.path(),
-            1_000_000,
-            sort::ChunkCompression::None,
-        )
-        .unwrap();
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "records_with_an_unknown_layer_byte_are_refused_at_read_back",
+        );
+        let mut writer =
+            sort::SortWriter::<FeatureOrder>::new(&dir, 1_000_000, sort::ChunkCompression::None)
+                .unwrap();
         writer
             .push(sort::SortRecord {
                 key: forged,
@@ -1236,15 +1236,20 @@ mod tests {
 
     #[test]
     fn partition_pieces_concatenate_to_whole_partition() {
-        for compression in [
+        for (case, compression) in [
             sort::ChunkCompression::None,
             sort::ChunkCompression::Lz4,
             sort::ChunkCompression::Snappy,
-        ] {
-            let dir = tempfile::tempdir().unwrap();
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = crate::SCRATCH.dir(
+                module_path!(),
+                &format!("partition_pieces_concatenate_to_whole_partition_{case}"),
+            );
             let mut writer =
-                sort::SortWriter::<sort::ByteOrder>::new(dir.path(), 16 * 1024, compression)
-                    .unwrap();
+                sort::SortWriter::<sort::ByteOrder>::new(&dir, 16 * 1024, compression).unwrap();
             let first_tile = TileId::at(14, 0, 0);
             let partition_index = key(first_tile, 0, 0).partition() + 5;
             push_piece_fixture(&mut writer, partition_index);
@@ -1316,13 +1321,10 @@ mod tests {
 
     #[test]
     fn plan_pieces_refuses_unsplittable_ranges() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut writer = sort::SortWriter::<sort::ByteOrder>::new(
-            dir.path(),
-            1_000_000,
-            sort::ChunkCompression::None,
-        )
-        .unwrap();
+        let dir = crate::SCRATCH.dir(module_path!(), "plan_pieces_refuses_unsplittable_ranges");
+        let mut writer =
+            sort::SortWriter::<sort::ByteOrder>::new(&dir, 1_000_000, sort::ChunkCompression::None)
+                .unwrap();
         let z7_tile = TileId::at(7, 0, 0);
         let z7_key = key(z7_tile, 0, 0);
         writer

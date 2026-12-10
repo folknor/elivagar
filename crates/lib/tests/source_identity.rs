@@ -26,18 +26,7 @@ fn trigger_script() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../scripts/source_identity.py")
 }
 
-/// A scratch directory under cargo's per-target temp dir, inside the build
-/// tree rather than the system temp dir.
-fn scratch(name: &str) -> PathBuf {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join("source-identity")
-        .join(name);
-    if dir.exists() {
-        std::fs::remove_dir_all(&dir).expect("clear scratch");
-    }
-    std::fs::create_dir_all(&dir).expect("create scratch");
-    dir
-}
+brokkr_test_scratch::declare!(SCRATCH, root = "../..");
 
 /// Fixture git in a hermetic config, so developer hooks, templates and
 /// identity cannot change what the scratch repository holds.
@@ -144,7 +133,10 @@ sys.stdout.write('\\n'.join(lines) + '\\n')
 
 #[test]
 fn trigger_and_recipe_change_on_the_same_edits() {
-    let root = scratch("agreement");
+    let root = SCRATCH.dir(
+        module_path!(),
+        "trigger_and_recipe_change_on_the_same_edits",
+    );
     sealed_git(&root, &["init", "-q"]);
     write(&root, "src/lib.rs", "pub fn a() {}\n");
     write(&root, "README.md", "readme\n");
@@ -248,7 +240,10 @@ fn trigger_and_recipe_change_on_the_same_edits() {
 
 #[test]
 fn a_rename_onto_an_excluded_name_still_counts() {
-    let root = scratch("rename");
+    let root = SCRATCH.dir(
+        module_path!(),
+        "a_rename_onto_an_excluded_name_still_counts",
+    );
     sealed_git(&root, &["init", "-q"]);
     write(&root, "src/x.rs", "fn x() {}\n");
     sealed_git(&root, &["add", "-A"]);
@@ -262,7 +257,10 @@ fn a_rename_onto_an_excluded_name_still_counts() {
 
 #[test]
 fn a_plain_tree_is_hashed_by_content_without_its_exclusions() {
-    let root = scratch("tree");
+    let root = SCRATCH.dir(
+        module_path!(),
+        "a_plain_tree_is_hashed_by_content_without_its_exclusions",
+    );
     let inputs = SourceInputs::embedded();
     let read = |root: &Path| {
         source_identity::read(root, &root.join("Cargo.lock"), Layout::Tree, &inputs)
@@ -289,7 +287,7 @@ fn a_plain_tree_is_hashed_by_content_without_its_exclusions() {
 
 #[test]
 fn oversize_files_are_witnessed_not_skipped() {
-    let root = scratch("oversize");
+    let root = SCRATCH.dir(module_path!(), "oversize_files_are_witnessed_not_skipped");
     let mut inputs = SourceInputs::embedded();
     inputs.untracked_content_cap = 4;
     let read = |root: &Path| {

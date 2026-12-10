@@ -17,6 +17,8 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+brokkr_test_scratch::declare!(SCRATCH, root = "../..");
+
 /// Far beyond what the child needs to reach the signal thread or to exit.
 const BOUND: Duration = Duration::from_secs(30);
 
@@ -51,11 +53,10 @@ fn kill_and_fail(child: &mut Child, why: &str) -> ! {
     panic!("{why}");
 }
 
-fn signalled_run_exits_with(signo: libc::c_int) {
-    let dir = tempfile::tempdir().expect("create tempdir");
-    let input = dir.path().join("never-written.osm.pbf");
+fn signalled_run_exits_with(dir: &Path, signo: libc::c_int) {
+    let input = dir.join("never-written.osm.pbf");
     make_fifo(&input);
-    let output = dir.path().join("out.pmtiles");
+    let output = dir.join("out.pmtiles");
 
     let mut child = Command::new(env!("CARGO_BIN_EXE_elivagar"))
         .arg("run")
@@ -63,7 +64,7 @@ fn signalled_run_exits_with(signo: libc::c_int) {
         .arg("--output")
         .arg(&output)
         .arg("--tmp-dir")
-        .arg(dir.path().join("tmp"))
+        .arg(dir.join("tmp"))
         .args(["--threads", "1"])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
@@ -113,10 +114,12 @@ fn signalled_run_exits_with(signo: libc::c_int) {
 
 #[test]
 fn sigterm_mid_run_exits_143() {
-    signalled_run_exits_with(libc::SIGTERM);
+    let dir = SCRATCH.dir(module_path!(), "sigterm_mid_run_exits_143");
+    signalled_run_exits_with(&dir, libc::SIGTERM);
 }
 
 #[test]
 fn sigint_mid_run_exits_130() {
-    signalled_run_exits_with(libc::SIGINT);
+    let dir = SCRATCH.dir(module_path!(), "sigint_mid_run_exits_130");
+    signalled_run_exits_with(&dir, libc::SIGINT);
 }

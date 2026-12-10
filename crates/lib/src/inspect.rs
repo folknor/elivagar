@@ -717,8 +717,8 @@ mod tests {
         let mut writer = PmtilesWriter::new(config);
         writer.add_tile(0, 0, 0, &[1, 2, 3]).expect("test value");
 
-        let dir = tempfile::tempdir().expect("test value");
-        let path = dir.path().join("inspect_root_only.pmtiles");
+        let dir = crate::SCRATCH.dir(module_path!(), "inspect_handles_root_only_archive");
+        let path = dir.as_path().join("inspect_root_only.pmtiles");
         writer.write_to(&path).expect("test value");
 
         inspect(&path).expect("test value");
@@ -730,8 +730,11 @@ mod tests {
         let mut writer = PmtilesWriter::new(config);
         writer.add_tile(0, 0, 0, &[1, 2, 3]).expect("test value");
 
-        let dir = tempfile::tempdir().expect("test value");
-        let path = dir.path().join("inspect_root_only_output.pmtiles");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "inspect_root_only_output_includes_header_and_section_layout",
+        );
+        let path = dir.as_path().join("inspect_root_only_output.pmtiles");
         writer.write_to(&path).expect("test value");
 
         let output = inspect_output(&path);
@@ -754,8 +757,8 @@ mod tests {
         let mut writer = PmtilesWriter::new(config);
         add_monotonic_unique_tiles(&mut writer, 8, ROOT_THRESHOLD + 1);
 
-        let dir = tempfile::tempdir().expect("test value");
-        let path = dir.path().join("inspect_leaf.pmtiles");
+        let dir = crate::SCRATCH.dir(module_path!(), "inspect_handles_leaf_directory_archive");
+        let path = dir.as_path().join("inspect_leaf.pmtiles");
         writer.write_to(&path).expect("test value");
 
         inspect(&path).expect("test value");
@@ -768,8 +771,11 @@ mod tests {
         let mut writer = PmtilesWriter::new(config);
         add_monotonic_unique_tiles(&mut writer, 8, ROOT_THRESHOLD + 1);
 
-        let dir = tempfile::tempdir().expect("test value");
-        let path = dir.path().join("inspect_leaf_output.pmtiles");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "inspect_leaf_output_includes_leaf_dirs_section",
+        );
+        let path = dir.as_path().join("inspect_leaf_output.pmtiles");
         writer.write_to(&path).expect("test value");
 
         let output = inspect_output(&path);
@@ -783,8 +789,11 @@ mod tests {
         let mut writer = PmtilesWriter::new(config);
         writer.add_tile(0, 0, 0, &[7, 8, 9]).expect("test value");
 
-        let dir = tempfile::tempdir().expect("test value");
-        let path = dir.path().join("inspect_bad_metadata.pmtiles");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "inspect_unreadable_metadata_uses_header_payload_fallback",
+        );
+        let path = dir.as_path().join("inspect_bad_metadata.pmtiles");
         writer.write_to(&path).expect("test value");
 
         let metadata_length = corrupt_metadata_payload(&path);
@@ -807,8 +816,11 @@ mod tests {
         let mut writer = PmtilesWriter::new(config);
         writer.add_tile(0, 0, 0, &[9, 9, 9]).expect("test value");
 
-        let dir = tempfile::tempdir().expect("test value");
-        let path = dir.path().join("inspect_no_metadata.pmtiles");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "inspect_absent_metadata_uses_header_payload_fallback",
+        );
+        let path = dir.as_path().join("inspect_no_metadata.pmtiles");
         writer.write_to(&path).expect("test value");
 
         edit_header(&path, |header| header.metadata.length = 0);

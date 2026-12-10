@@ -604,39 +604,51 @@ mod tests {
         }
     }
 
-    fn runs_of(bytes: &[u8]) -> Result<TileRuns, DecodeError> {
-        let dir = tempfile::tempdir()?;
-        let path = dir.path().join("a.pmtiles");
-        std::fs::write(&path, bytes)?;
-        Archive::open(&path)?.read_all_runs()
+    /// Write `bytes` to `path` (a fresh file name chosen by the caller) and
+    /// read every run back.
+    fn runs_of(path: &std::path::Path, bytes: &[u8]) -> Result<TileRuns, DecodeError> {
+        std::fs::write(path, bytes)?;
+        Archive::open(path)?.read_all_runs()
     }
 
     #[test]
     fn leaf_routing_is_validated_before_flattening() {
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "leaf_routing_is_validated_before_flattening",
+        );
         let leaf = encode_directory(&[entry(10, 0, 4, 2), entry(14, 4, 4, 1)]).expect("test value");
         let len = leaf.len() as u32;
         // Valid: the leaf interval [10, 20) holds runs 10..12 and 14..15.
         let ok = archive_with(&[entry(10, 0, len, 0), entry(20, 8, 4, 1)], &leaf, 12);
-        assert_eq!(runs_of(&ok).expect("test value").len(), 3);
+        assert_eq!(
+            runs_of(&dir.join("ok.pmtiles"), &ok)
+                .expect("test value")
+                .len(),
+            3
+        );
         // The next root entry starts inside the leaf's last run.
         let crossing = archive_with(&[entry(10, 0, len, 0), entry(14, 8, 4, 1)], &leaf, 12);
-        assert!(runs_of(&crossing).is_err());
+        assert!(runs_of(&dir.join("crossing.pmtiles"), &crossing).is_err());
         // Pointer id differs from the leaf's first id.
         let misnamed = archive_with(&[entry(9, 0, len, 0)], &leaf, 12);
-        assert!(runs_of(&misnamed).is_err());
+        assert!(runs_of(&dir.join("misnamed.pmtiles"), &misnamed).is_err());
         // Pointer reaches past the leaf section.
         let outside = archive_with(&[entry(10, 1, len, 0)], &leaf, 12);
-        assert!(runs_of(&outside).is_err());
+        assert!(runs_of(&dir.join("outside.pmtiles"), &outside).is_err());
         // Zero-length pointer.
         let empty = archive_with(&[entry(10, 0, 0, 0)], &leaf, 12);
-        assert!(runs_of(&empty).is_err());
+        assert!(runs_of(&dir.join("empty.pmtiles"), &empty).is_err());
     }
 
     #[test]
     fn a_pruned_walk_skips_unwanted_leaves_but_checks_their_pointers() {
-        let pruned = |bytes: &[u8], keep: &dyn Fn(u64, u64) -> bool| {
-            let dir = tempfile::tempdir()?;
-            let path = dir.path().join("a.pmtiles");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "a_pruned_walk_skips_unwanted_leaves_but_checks_their_pointers",
+        );
+        let pruned = |name: &str, bytes: &[u8], keep: &dyn Fn(u64, u64) -> bool| {
+            let path = dir.join(name);
             std::fs::write(&path, bytes)?;
             Archive::open(&path)?.read_runs_where(keep)
         };
@@ -644,28 +656,45 @@ mod tests {
         let len = leaf.len() as u32;
         let ok = archive_with(&[entry(10, 0, len, 0), entry(20, 8, 4, 1)], &leaf, 12);
         // Only the root run is wanted, and runs come back whole.
-        let only_root = pruned(&ok, &|start, end| start < 21 && 20 < end).expect("test value");
+        let only_root = pruned("only_root.pmtiles", &ok, &|start, end| {
+            start < 21 && 20 < end
+        })
+        .expect("test value");
         assert_eq!(only_root.as_slice().len(), 1);
         assert_eq!(only_root.as_slice()[0].start().raw(), 20);
         // A wanted id inside the leaf's first run keeps that run, whole.
-        let in_leaf = pruned(&ok, &|start, end| start < 12 && 11 < end).expect("test value");
+        let in_leaf = pruned("in_leaf.pmtiles", &ok, &|start, end| start < 12 && 11 < end)
+            .expect("test value");
         assert_eq!(in_leaf.as_slice().len(), 1);
         assert_eq!(in_leaf.as_slice()[0].end(), 12);
         // A misnamed leaf that is never read is not refused...
         let misnamed = archive_with(&[entry(9, 0, len, 0), entry(20, 8, 4, 1)], &leaf, 12);
-        assert!(pruned(&misnamed, &|start, _| start >= 20).is_ok());
-        assert!(pruned(&misnamed, &|_, _| true).is_err());
+        assert!(
+            pruned("misnamed_skipped.pmtiles", &misnamed, &|start, _| start
+                >= 20)
+            .is_ok()
+        );
+        assert!(pruned("misnamed_read.pmtiles", &misnamed, &|_, _| true).is_err());
         // ...but its pointer is checked against the leaf section regardless.
         let outside = archive_with(&[entry(10, 1, len, 0), entry(20, 8, 4, 1)], &leaf, 12);
-        assert!(pruned(&outside, &|start, _| start >= 20).is_err());
+        assert!(pruned("outside.pmtiles", &outside, &|start, _| start >= 20).is_err());
     }
 
     #[test]
     fn blobs_must_lie_inside_the_tile_data_section() {
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "blobs_must_lie_inside_the_tile_data_section",
+        );
         let ok = archive_with(&[entry(0, 0, 4, 1)], &[], 4);
-        assert_eq!(runs_of(&ok).expect("test value").len(), 1);
+        assert_eq!(
+            runs_of(&dir.join("ok.pmtiles"), &ok)
+                .expect("test value")
+                .len(),
+            1
+        );
         let outside = archive_with(&[entry(0, 1, 4, 1)], &[], 4);
-        assert!(runs_of(&outside).is_err());
+        assert!(runs_of(&dir.join("outside.pmtiles"), &outside).is_err());
     }
 
     #[test]
@@ -691,13 +720,21 @@ mod tests {
             pointer.length = top.len() as u32;
             archive_with(&[pointer], &leaves, 4)
         };
+        let dir = crate::SCRATCH.dir(module_path!(), "nesting_is_followed_up_to_the_level_cap");
         assert_eq!(
-            runs_of(&build(MAX_DIRECTORY_LEVELS as usize))
-                .expect("test value")
-                .len(),
+            runs_of(
+                &dir.join("at_cap.pmtiles"),
+                &build(MAX_DIRECTORY_LEVELS as usize)
+            )
+            .expect("test value")
+            .len(),
             1
         );
-        let err = runs_of(&build(MAX_DIRECTORY_LEVELS as usize + 1)).unwrap_err();
+        let err = runs_of(
+            &dir.join("over_cap.pmtiles"),
+            &build(MAX_DIRECTORY_LEVELS as usize + 1),
+        )
+        .unwrap_err();
         assert_eq!(err.kind(), DecodeErrorKind::Unsupported);
     }
 
@@ -705,8 +742,11 @@ mod tests {
     fn open_reads_the_header_of_an_archive_it_cannot_otherwise_read() {
         let mut bytes = archive_with(&[entry(0, 0, 4, 1)], &[], 4);
         bytes[97] = 9; // internal compression outside the spec
-        let dir = tempfile::tempdir().expect("test value");
-        let path = dir.path().join("a.pmtiles");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "open_reads_the_header_of_an_archive_it_cannot_otherwise_read",
+        );
+        let path = dir.join("a.pmtiles");
         std::fs::write(&path, &bytes).expect("test value");
         let archive = Archive::open(&path).expect("test value");
         assert_eq!(archive.header().internal_compression, Compression::Other(9));

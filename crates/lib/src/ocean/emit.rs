@@ -1247,9 +1247,13 @@ mod tests {
 
     #[test]
     fn ocean_sink_spills_before_the_traversal_returns() {
-        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("test directory");
-        let writer = SortWriter::<FeatureOrder>::new(dir.path(), 1, sort::ChunkCompression::None)
-            .expect("sort writer");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "ocean_sink_spills_before_the_traversal_returns",
+        );
+        let writer =
+            SortWriter::<FeatureOrder>::new(dir.as_path(), 1, sort::ChunkCompression::None)
+                .expect("sort writer");
         let spill = sort::SpillCoalescer::<FeatureOrder>::new(writer.chunk_sink(), 1);
         let mut acc = OceanAcc::new();
         let mut attrs = Vec::new();
@@ -1686,12 +1690,15 @@ mod tests {
 
     #[test]
     fn process_ocean_shapefile_emits_features_when_bbox_overlaps() {
-        let dir = tempfile::tempdir().unwrap();
-        let shp_path = dir.path().join("ocean_test.shp");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "process_ocean_shapefile_emits_features_when_bbox_overlaps",
+        );
+        let shp_path = dir.as_path().join("ocean_test.shp");
         write_test_polygon_shapefile(&shp_path);
 
         let mut sort_writer =
-            SortWriter::<FeatureOrder>::new(dir.path(), 1 << 20, sort::ChunkCompression::None)
+            SortWriter::<FeatureOrder>::new(dir.as_path(), 1 << 20, sort::ChunkCompression::None)
                 .unwrap();
         let bounds = MercBbox {
             min_x: 0.0,
@@ -1723,10 +1730,11 @@ mod tests {
         use crate::tiling::TileId;
         use std::num::NonZeroUsize;
 
-        let dir = tempfile::Builder::new()
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-            .expect("create ocean fixture directory");
-        let shp = dir.path().join("ocean.shp");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "ocean_artifact_bytes_are_independent_of_worker_count",
+        );
+        let shp = dir.as_path().join("ocean.shp");
         let rectangle = |west, south, east, north| {
             vec![
                 (west, south),
@@ -1747,8 +1755,8 @@ mod tests {
         );
         let build = |workers| {
             let threads = NonZeroUsize::new(workers).expect("nonzero worker count");
-            let output = dir.path().join(format!("ocean-{workers}.pmtiles"));
-            let scratch = dir.path().join(format!("scratch-{workers}"));
+            let output = dir.as_path().join(format!("ocean-{workers}.pmtiles"));
+            let scratch = dir.as_path().join(format!("scratch-{workers}"));
             rayon::ThreadPoolBuilder::new()
                 .num_threads(workers)
                 .build()
@@ -1815,8 +1823,11 @@ mod tests {
     /// full build's tiles at those zooms.
     #[test]
     fn zoom_window_ocean_emission_equals_full_emission_restricted() {
-        let dir = tempfile::tempdir().unwrap();
-        let shp_path = dir.path().join("island.shp");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "zoom_window_ocean_emission_equals_full_emission_restricted",
+        );
+        let shp_path = dir.as_path().join("island.shp");
         // A ragged ring about a z10 tile across near the map centre, small
         // enough to keep z14 descent to a few hundred tiles.
         let mut ring: Vec<(f64, f64)> = (0..48)
@@ -1863,11 +1874,12 @@ mod tests {
             let zoom = crate::tiling::TileId::new(id).unwrap().zoom();
             min_zoom <= zoom && zoom <= max_zoom
         };
-        let (full, full_fills) = run_window(&dir.path().join("full"), 0, crate::tiling::MAX_ZOOM);
+        let (full, full_fills) =
+            run_window(&dir.as_path().join("full"), 0, crate::tiling::MAX_ZOOM);
         assert!(!full_fills.is_empty(), "the fixture has full tiles");
         for (min_zoom, max_zoom) in [(3, 5), (0, 9), (6, 12), (10, 14), (5, 5)] {
             let (narrowed, narrowed_fills) = run_window(
-                &dir.path().join(format!("w{min_zoom}-{max_zoom}")),
+                &dir.as_path().join(format!("w{min_zoom}-{max_zoom}")),
                 min_zoom,
                 max_zoom,
             );
@@ -1898,12 +1910,15 @@ mod tests {
 
     #[test]
     fn process_ocean_shapefile_emits_nothing_when_bbox_disjoint() {
-        let dir = tempfile::tempdir().unwrap();
-        let shp_path = dir.path().join("ocean_test_disjoint.shp");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "process_ocean_shapefile_emits_nothing_when_bbox_disjoint",
+        );
+        let shp_path = dir.as_path().join("ocean_test_disjoint.shp");
         write_test_polygon_shapefile(&shp_path);
 
         let mut sort_writer =
-            SortWriter::<FeatureOrder>::new(dir.path(), 1 << 20, sort::ChunkCompression::None)
+            SortWriter::<FeatureOrder>::new(dir.as_path(), 1 << 20, sort::ChunkCompression::None)
                 .unwrap();
         // Mercator data bounds outside [0,1] should not intersect any valid projected shape.
         let disjoint_bounds = MercBbox {
@@ -1922,12 +1937,15 @@ mod tests {
 
     #[test]
     fn process_ocean_shapefile_handles_polygon_with_hole() {
-        let dir = tempfile::tempdir().unwrap();
-        let shp_path = dir.path().join("ocean_test_hole.shp");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "process_ocean_shapefile_handles_polygon_with_hole",
+        );
+        let shp_path = dir.as_path().join("ocean_test_hole.shp");
         write_test_polygon_with_hole_shapefile(&shp_path);
 
         let mut sort_writer =
-            SortWriter::<FeatureOrder>::new(dir.path(), 1 << 20, sort::ChunkCompression::None)
+            SortWriter::<FeatureOrder>::new(dir.as_path(), 1 << 20, sort::ChunkCompression::None)
                 .unwrap();
         let bounds = MercBbox {
             min_x: 0.0,
@@ -1971,15 +1989,18 @@ mod tests {
 
     #[test]
     fn an_empty_band_skips_without_reading_the_index() {
-        let dir = tempfile::tempdir().unwrap();
-        let shp_path = dir.path().join("empty_band.shp");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "an_empty_band_skips_without_reading_the_index",
+        );
+        let shp_path = dir.as_path().join("empty_band.shp");
         write_test_polygon_shapefile(&shp_path);
         fs::write(shp_path.with_extension("shx"), [0_u8; 64]).unwrap();
         let source = ShapefileSource::capture(&ShapefilePair::from_shp(&shp_path)).unwrap();
         let band = OceanBand::for_bounds(&world());
         assert!(band.is_empty(), "world bounds leave no computed band");
         let mut sort_writer =
-            SortWriter::<FeatureOrder>::new(dir.path(), 1 << 20, sort::ChunkCompression::None)
+            SortWriter::<FeatureOrder>::new(dir.as_path(), 1 << 20, sort::ChunkCompression::None)
                 .unwrap();
         let window = OceanPass::Low
             .emission(crate::tiling::ZoomRange::new(0, 0).unwrap())
@@ -1992,15 +2013,18 @@ mod tests {
 
     #[test]
     fn a_changed_header_is_refused_before_it_is_parsed() {
-        let dir = tempfile::tempdir().unwrap();
-        let shp_path = dir.path().join("changed.shp");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "a_changed_header_is_refused_before_it_is_parsed",
+        );
+        let shp_path = dir.as_path().join("changed.shp");
         write_test_polygon_shapefile(&shp_path);
         let source = ShapefileSource::capture(&ShapefilePair::from_shp(&shp_path)).unwrap();
         let mut shp = fs::read(&shp_path).unwrap();
         write_u32_le(&mut shp, 108, 3); // a malformed shape type
         fs::write(&shp_path, shp).unwrap();
         let mut sort_writer =
-            SortWriter::<FeatureOrder>::new(dir.path(), 1 << 20, sort::ChunkCompression::None)
+            SortWriter::<FeatureOrder>::new(dir.as_path(), 1 << 20, sort::ChunkCompression::None)
                 .unwrap();
         let window = OceanPass::Low
             .emission(crate::tiling::ZoomRange::new(0, 0).unwrap())
@@ -2016,8 +2040,11 @@ mod tests {
 
     #[test]
     fn a_ring_error_after_a_delivered_polygon_leaves_no_records() {
-        let dir = tempfile::tempdir().unwrap();
-        let shp_path = dir.path().join("late_error.shp");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "a_ring_error_after_a_delivered_polygon_leaves_no_records",
+        );
+        let shp_path = dir.as_path().join("late_error.shp");
         let square = |x0: f64, y0: f64, x1: f64, y1: f64| {
             vec![(x0, y0), (x0, y1), (x1, y1), (x1, y0), (x0, y0)]
         };
@@ -2033,7 +2060,7 @@ mod tests {
                 unclosed,
             ],
         );
-        let chunks = dir.path().join("chunks");
+        let chunks = dir.as_path().join("chunks");
         let mut sort_writer =
             SortWriter::<FeatureOrder>::new(&chunks, 1 << 20, sort::ChunkCompression::None)
                 .unwrap();
@@ -2049,14 +2076,14 @@ mod tests {
 
     #[test]
     fn a_malformed_record_fails_the_pass() {
-        let dir = tempfile::tempdir().unwrap();
-        let shp_path = dir.path().join("bad_part.shp");
+        let dir = crate::SCRATCH.dir(module_path!(), "a_malformed_record_fails_the_pass");
+        let shp_path = dir.as_path().join("bad_part.shp");
         write_test_polygon_shapefile(&shp_path);
         let mut shp = fs::read(&shp_path).unwrap();
         write_u32_le(&mut shp, 100 + 8 + 44, 6);
         fs::write(&shp_path, shp).unwrap();
         let mut sort_writer =
-            SortWriter::<FeatureOrder>::new(dir.path(), 1 << 20, sort::ChunkCompression::None)
+            SortWriter::<FeatureOrder>::new(dir.as_path(), 1 << 20, sort::ChunkCompression::None)
                 .unwrap();
         let err = process_ocean_shapefile(&shp_path, &world(), 0, 0, &mut sort_writer, None)
             .expect_err("out-of-range part index should fail");
@@ -2076,9 +2103,12 @@ mod tests {
     /// first, and adopt no chunks from a failed phase.
     #[test]
     fn joined_passes_report_failures_in_pass_order() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "joined_passes_report_failures_in_pass_order",
+        );
         let shapefile = |name: &str, corrupt: Option<(usize, u32)>, after_capture: bool| {
-            let path = dir.path().join(name);
+            let path = dir.as_path().join(name);
             write_test_polygon_shapefile(&path);
             let corrupt_now = |path: &std::path::Path| {
                 if let Some((offset, value)) = corrupt {
@@ -2107,7 +2137,7 @@ mod tests {
             .emission(crate::tiling::ZoomRange::new(8, 8).unwrap())
             .unwrap();
         let run = |low_source: &ShapefileSource, high_source: &ShapefileSource| {
-            let chunks = dir.path().join("chunks");
+            let chunks = dir.as_path().join("chunks");
             drop(fs::remove_dir_all(&chunks));
             let mut sort_writer =
                 SortWriter::<FeatureOrder>::new(&chunks, 1 << 20, sort::ChunkCompression::None)

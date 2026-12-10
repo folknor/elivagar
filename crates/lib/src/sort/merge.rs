@@ -549,17 +549,23 @@ mod tests {
 
         let key = make_sort_key(7, 11, 2);
         let other = make_sort_key(7, 11, 3);
-        let left = tempfile::tempdir().expect("sort test operation");
-        let right = tempfile::tempdir().expect("sort test operation");
+        let left = crate::SCRATCH.dir(
+            module_path!(),
+            "merge_order_is_chunk_assignment_independent_left",
+        );
+        let right = crate::SCRATCH.dir(
+            module_path!(),
+            "merge_order_is_chunk_assignment_independent_right",
+        );
         let first = merged(
-            left.path(),
+            &left,
             &[
                 &[(b"c", key), (b"a", key)],
                 &[(b"d", key), (b"b", key), (b"z", other)],
             ],
         );
         let second = merged(
-            right.path(),
+            &right,
             &[
                 &[(b"z", other), (b"b", key)],
                 &[(b"d", key)],
@@ -600,18 +606,17 @@ mod tests {
         ]
         .map(|(key, data)| (key, data.as_slice()));
 
+        let root = crate::SCRATCH.dir(module_path!(), "spill_threshold_preserves_merged_records");
         for compression in [
             ChunkCompression::None,
             ChunkCompression::Lz4,
             ChunkCompression::Snappy,
         ] {
             for (budget, expected_chunks) in [(1, batches.len()), (1024, 1)] {
-                let dir = tempfile::Builder::new()
-                    .prefix("spill-threshold")
-                    .tempdir_in(".")
-                    .expect("test directory");
+                let dir = root.join(format!("{compression:?}-{budget}"));
+                std::fs::create_dir(&dir).expect("case directory");
                 let mut writer =
-                    SortWriter::<ByteOrder>::new(dir.path(), budget, compression).expect("writer");
+                    SortWriter::<ByteOrder>::new(&dir, budget, compression).expect("writer");
                 let spill = SpillCoalescer::new(writer.chunk_sink(), budget);
                 for batch in batches {
                     let mut payload = Vec::new();
@@ -649,7 +654,10 @@ mod tests {
                 .wrapping_add(1_442_695_040_888_963_407);
             rng >> 33
         };
-        let dir = tempfile::tempdir().expect("sort test operation");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "index_heap_merge_equals_a_global_record_sort",
+        );
         let mut all: Vec<(SortKey, Vec<u8>)> = Vec::new();
         let mut paths = Vec::new();
         for idx in 0..23 {
@@ -670,7 +678,7 @@ mod tests {
             for r in &records {
                 all.push((r.key, r.data.to_vec()));
             }
-            let path = chunk_path(dir.path(), idx, partition_from_key(records[0].key));
+            let path = chunk_path(&dir, idx, partition_from_key(records[0].key));
             write_sorted_chunk(&mut records, &path, ChunkCompression::None)
                 .expect("sort test operation");
             paths.push(path);
@@ -764,7 +772,7 @@ mod tests {
 
     #[test]
     fn unsupported_chunk_names_are_rejected() {
-        let dir = tempfile::tempdir().expect("create tempdir");
+        let dir = crate::SCRATCH.dir(module_path!(), "unsupported_chunk_names_are_rejected");
         for name in [
             "chunk_0000.bin",
             "chunk_0000_p227.bin",
@@ -772,7 +780,7 @@ mod tests {
             "chunk_0000_z6m.bin",
             "chunk_0000_z7p999999.bin",
         ] {
-            let path = dir.path().join(name);
+            let path = dir.join(name);
             assert_eq!(
                 parse_chunk_filename(&path)
                     .expect_err("reject chunk name")
@@ -780,10 +788,9 @@ mod tests {
                 ChunkStoreErrorKind::Stale
             );
             fs::write(&path, []).expect("sort test operation");
-            let error =
-                SortReader::<ByteOrder>::from_dir(dir.path(), Some(1), ChunkCompression::None)
-                    .err()
-                    .expect("unsupported chunk name must refuse directory loading");
+            let error = SortReader::<ByteOrder>::from_dir(&dir, Some(1), ChunkCompression::None)
+                .err()
+                .expect("unsupported chunk name must refuse directory loading");
             assert_eq!(error.kind(), ChunkStoreErrorKind::Stale);
             fs::remove_file(path).expect("sort test operation");
         }
@@ -791,10 +798,9 @@ mod tests {
 
     #[test]
     fn corrupt_multi_section_tables_are_refused() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let mut writer =
-            SortWriter::<ByteOrder>::new(dir.path(), 1_000_000, ChunkCompression::None)
-                .expect("sort test operation");
+        let dir = crate::SCRATCH.dir(module_path!(), "corrupt_multi_section_tables_are_refused");
+        let mut writer = SortWriter::<ByteOrder>::new(&dir, 1_000_000, ChunkCompression::None)
+            .expect("sort test operation");
         let p0 = PARTITION_BASES[14];
         for key in [
             make_sort_key(partition_start(p0), 0, 0),
@@ -808,7 +814,7 @@ mod tests {
                 .expect("sort test operation");
         }
         writer.flush().expect("sort test operation");
-        let path = chunk_files_by_id(dir.path()).expect("sort test operation")[0]
+        let path = chunk_files_by_id(&dir).expect("sort test operation")[0]
             .as_ref()
             .expect("chunk 0")
             .1
@@ -827,17 +833,14 @@ mod tests {
             ("directory at", 44, 0u64.to_le_bytes().to_vec()),
             ("directory has", 52, 0u32.to_le_bytes().to_vec()),
         ];
-        assert!(
-            SortReader::<ByteOrder>::from_dir(dir.path(), Some(1), ChunkCompression::None).is_ok()
-        );
+        assert!(SortReader::<ByteOrder>::from_dir(&dir, Some(1), ChunkCompression::None).is_ok());
         for (needle, at, patch) in corruptions {
             let mut bytes = good.clone();
             bytes[at..at + patch.len()].copy_from_slice(&patch);
             fs::write(&path, &bytes).expect("sort test operation");
-            let err =
-                SortReader::<ByteOrder>::from_dir(dir.path(), Some(1), ChunkCompression::None)
-                    .err()
-                    .expect("corrupt table must be refused");
+            let err = SortReader::<ByteOrder>::from_dir(&dir, Some(1), ChunkCompression::None)
+                .err()
+                .expect("corrupt table must be refused");
             assert_eq!(err.kind(), ChunkStoreErrorKind::Corrupt, "{needle}");
             assert!(err.to_string().contains(needle), "{needle}: {err}");
         }
@@ -845,10 +848,12 @@ mod tests {
 
     #[test]
     fn uncompressed_writer_coalesces_partition_sections_into_one_file() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let mut writer =
-            SortWriter::<ByteOrder>::new(dir.path(), 1_000_000, ChunkCompression::None)
-                .expect("sort test operation");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "uncompressed_writer_coalesces_partition_sections_into_one_file",
+        );
+        let mut writer = SortWriter::<ByteOrder>::new(&dir, 1_000_000, ChunkCompression::None)
+            .expect("sort test operation");
 
         let p0 = PARTITION_BASES[14];
         let p1 = p0 + 1;
@@ -867,15 +872,14 @@ mod tests {
         writer.flush().expect("sort test operation");
 
         assert_eq!(writer.chunk_count(), 1);
-        assert_eq!(chunk_kind_for_id(dir.path(), 0), Some(ChunkFileKind::Multi));
+        assert_eq!(chunk_kind_for_id(&dir, 0), Some(ChunkFileKind::Multi));
 
-        let reader = SortReader::<ByteOrder>::from_dir(dir.path(), Some(1), ChunkCompression::None)
+        let reader = SortReader::<ByteOrder>::from_dir(&dir, Some(1), ChunkCompression::None)
             .expect("sort test operation");
         assert_eq!(collect_keys(reader), vec![k0, k1, k1b]);
 
-        let mut reader =
-            SortReader::<ByteOrder>::from_dir(dir.path(), Some(1), ChunkCompression::None)
-                .expect("sort test operation");
+        let mut reader = SortReader::<ByteOrder>::from_dir(&dir, Some(1), ChunkCompression::None)
+            .expect("sort test operation");
         let partitions = reader.take_partitions();
         assert_eq!(partitions.len(), 2);
         assert_eq!(partitions[0].index, p0);
@@ -918,7 +922,10 @@ mod tests {
 
     #[test]
     fn payload_partition_writer_coalesces_sections_into_one_file() {
-        let dir = tempfile::tempdir().expect("create tempdir");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "payload_partition_writer_coalesces_sections_into_one_file",
+        );
         let p0 = PARTITION_BASES[14];
         let p1 = p0 + 1;
         let k0 = make_sort_key(partition_start(p0), 0, 0);
@@ -931,7 +938,7 @@ mod tests {
             records.push(payload_ref(key, off, 8));
         }
 
-        let sink = SortWriter::<ByteOrder>::new(dir.path(), 1_000_000, ChunkCompression::None)
+        let sink = SortWriter::<ByteOrder>::new(&dir, 1_000_000, ChunkCompression::None)
             .expect("sort test operation")
             .chunk_sink();
         let paths = write_partitioned_payload_chunks(&mut records, &payload, &sink)
@@ -939,15 +946,14 @@ mod tests {
 
         assert_eq!(paths.len(), 1);
         assert_eq!(sink.chunk_count(), 1);
-        assert_eq!(chunk_kind_for_id(dir.path(), 0), Some(ChunkFileKind::Multi));
-        let reader = SortReader::<ByteOrder>::from_dir(dir.path(), Some(1), ChunkCompression::None)
+        assert_eq!(chunk_kind_for_id(&dir, 0), Some(ChunkFileKind::Multi));
+        let reader = SortReader::<ByteOrder>::from_dir(&dir, Some(1), ChunkCompression::None)
             .expect("sort test operation");
         assert_eq!(collect_keys(reader), vec![k0, k1]);
     }
 
-    fn compressed_multi_round_trip(compression: ChunkCompression) {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let mut writer = SortWriter::<ByteOrder>::new(dir.path(), 1_000_000, compression)
+    fn compressed_multi_round_trip(dir: &Path, compression: ChunkCompression) {
+        let mut writer = SortWriter::<ByteOrder>::new(dir, 1_000_000, compression)
             .expect("sort test operation");
 
         let p0 = PARTITION_BASES[14];
@@ -967,13 +973,13 @@ mod tests {
         writer.flush().expect("sort test operation");
 
         assert_eq!(writer.chunk_count(), 1);
-        assert_eq!(chunk_kind_for_id(dir.path(), 0), Some(ChunkFileKind::Multi));
+        assert_eq!(chunk_kind_for_id(dir, 0), Some(ChunkFileKind::Multi));
 
-        let reader = SortReader::<ByteOrder>::from_dir(dir.path(), Some(1), compression)
+        let reader = SortReader::<ByteOrder>::from_dir(dir, Some(1), compression)
             .expect("sort test operation");
         assert_eq!(collect_keys(reader), vec![k0, k1, k1b]);
 
-        let mut reader = SortReader::<ByteOrder>::from_dir(dir.path(), Some(1), compression)
+        let mut reader = SortReader::<ByteOrder>::from_dir(dir, Some(1), compression)
             .expect("sort test operation");
         let partitions = reader.take_partitions();
         assert_eq!(partitions.len(), 2);
@@ -1011,17 +1017,24 @@ mod tests {
 
     #[test]
     fn lz4_writer_coalesces_partition_sections_into_one_file() {
-        compressed_multi_round_trip(ChunkCompression::Lz4);
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "lz4_writer_coalesces_partition_sections_into_one_file",
+        );
+        compressed_multi_round_trip(&dir, ChunkCompression::Lz4);
     }
 
     #[test]
     fn snappy_writer_coalesces_partition_sections_into_one_file() {
-        compressed_multi_round_trip(ChunkCompression::Snappy);
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "snappy_writer_coalesces_partition_sections_into_one_file",
+        );
+        compressed_multi_round_trip(&dir, ChunkCompression::Snappy);
     }
 
-    fn compressed_single_chunk_round_trip(compression: ChunkCompression) {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let path = chunk_path(dir.path(), 0, partition_from_key(make_sort_key(1, 0, 0)));
+    fn compressed_single_chunk_round_trip(dir: &Path, compression: ChunkCompression) {
+        let path = chunk_path(dir, 0, partition_from_key(make_sort_key(1, 0, 0)));
         let first_key = make_sort_key(1, 0, 0);
         let second_key = make_sort_key(1, 0, 1);
         let small = vec![0x31; 128];
@@ -1050,7 +1063,7 @@ mod tests {
             vec![(first_key, small.clone()), (second_key, large.clone())]
         );
 
-        let payload_path = chunk_path(dir.path(), 1, partition_from_key(first_key));
+        let payload_path = chunk_path(dir, 1, partition_from_key(first_key));
         let payload = [large.as_slice(), small.as_slice()].concat();
         let mut payload_records = vec![
             payload_ref(second_key, 0, large.len()),
@@ -1070,17 +1083,28 @@ mod tests {
 
     #[test]
     fn lz4_single_chunk_writers_stream_large_payloads() {
-        compressed_single_chunk_round_trip(ChunkCompression::Lz4);
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "lz4_single_chunk_writers_stream_large_payloads",
+        );
+        compressed_single_chunk_round_trip(&dir, ChunkCompression::Lz4);
     }
 
     #[test]
     fn snappy_single_chunk_writers_stream_large_payloads() {
-        compressed_single_chunk_round_trip(ChunkCompression::Snappy);
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "snappy_single_chunk_writers_stream_large_payloads",
+        );
+        compressed_single_chunk_round_trip(&dir, ChunkCompression::Snappy);
     }
 
     #[test]
     fn lz4_payload_partition_writer_coalesces_sections_into_one_file() {
-        let dir = tempfile::tempdir().expect("create tempdir");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "lz4_payload_partition_writer_coalesces_sections_into_one_file",
+        );
         let p0 = PARTITION_BASES[14];
         let p1 = p0 + 1;
         let k0 = make_sort_key(partition_start(p0), 0, 0);
@@ -1093,23 +1117,26 @@ mod tests {
             records.push(payload_ref(key, off, 8));
         }
 
-        let sink = SortWriter::<ByteOrder>::new(dir.path(), 1_000_000, ChunkCompression::Lz4)
+        let sink = SortWriter::<ByteOrder>::new(&dir, 1_000_000, ChunkCompression::Lz4)
             .expect("sort test operation")
             .chunk_sink();
         let paths = write_partitioned_payload_chunks(&mut records, &payload, &sink)
             .expect("sort test operation");
 
         assert_eq!(paths.len(), 1);
-        assert_eq!(chunk_kind_for_id(dir.path(), 0), Some(ChunkFileKind::Multi));
-        let reader = SortReader::<ByteOrder>::from_dir(dir.path(), Some(1), ChunkCompression::Lz4)
+        assert_eq!(chunk_kind_for_id(&dir, 0), Some(ChunkFileKind::Multi));
+        let reader = SortReader::<ByteOrder>::from_dir(&dir, Some(1), ChunkCompression::Lz4)
             .expect("sort test operation");
         assert_eq!(collect_keys(reader), vec![k0, k1]);
     }
 
     #[test]
     fn multi_chunk_compression_mismatch_fails_loud() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let mut writer = SortWriter::<ByteOrder>::new(dir.path(), 1_000_000, ChunkCompression::Lz4)
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "multi_chunk_compression_mismatch_fails_loud",
+        );
+        let mut writer = SortWriter::<ByteOrder>::new(&dir, 1_000_000, ChunkCompression::Lz4)
             .expect("sort test operation");
 
         let p0 = PARTITION_BASES[14];
@@ -1125,11 +1152,10 @@ mod tests {
         }
         writer.flush().expect("sort test operation");
 
-        let err =
-            match SortReader::<ByteOrder>::from_dir(dir.path(), Some(1), ChunkCompression::None) {
-                Ok(_) => panic!("mismatched compression must not open"),
-                Err(err) => err,
-            };
+        let err = match SortReader::<ByteOrder>::from_dir(&dir, Some(1), ChunkCompression::None) {
+            Ok(_) => panic!("mismatched compression must not open"),
+            Err(err) => err,
+        };
         assert_eq!(err.kind(), ChunkStoreErrorKind::CompressionMismatch);
         assert!(
             err.to_string().contains("compress-sort-chunks"),
@@ -1139,12 +1165,11 @@ mod tests {
 
     #[test]
     fn single_chunk_sort() {
-        let dir = tempfile::tempdir().expect("create tempdir");
+        let dir = crate::SCRATCH.dir(module_path!(), "single_chunk_sort");
 
         // Use a large chunk size so everything fits in one chunk.
-        let mut writer =
-            SortWriter::<ByteOrder>::new(dir.path(), 1_000_000, ChunkCompression::None)
-                .expect("sort test operation");
+        let mut writer = SortWriter::<ByteOrder>::new(&dir, 1_000_000, ChunkCompression::None)
+            .expect("sort test operation");
 
         // Push 1000 records with random-ish keys.
         let mut expected_keys: Vec<u64> = Vec::with_capacity(1000);
@@ -1185,10 +1210,10 @@ mod tests {
 
     #[test]
     fn multi_chunk_sort() {
-        let dir = tempfile::tempdir().expect("create tempdir");
+        let dir = crate::SCRATCH.dir(module_path!(), "multi_chunk_sort");
 
         // Very small chunk size forces multiple chunks.
-        let mut writer = SortWriter::<ByteOrder>::new(dir.path(), 100, ChunkCompression::None)
+        let mut writer = SortWriter::<ByteOrder>::new(&dir, 100, ChunkCompression::None)
             .expect("sort test operation");
 
         let mut expected_keys: Vec<u64> = Vec::with_capacity(500);
@@ -1233,9 +1258,9 @@ mod tests {
 
     #[test]
     fn empty_input() {
-        let dir = tempfile::tempdir().expect("create tempdir");
+        let dir = crate::SCRATCH.dir(module_path!(), "empty_input");
 
-        let writer = SortWriter::<ByteOrder>::new(dir.path(), 1_000_000, ChunkCompression::None)
+        let writer = SortWriter::<ByteOrder>::new(&dir, 1_000_000, ChunkCompression::None)
             .expect("sort test operation");
         let mut reader = writer.finish().expect("sort test operation");
 
@@ -1244,10 +1269,10 @@ mod tests {
 
     #[test]
     fn duplicate_keys() {
-        let dir = tempfile::tempdir().expect("create tempdir");
+        let dir = crate::SCRATCH.dir(module_path!(), "duplicate_keys");
 
         // Very small chunk size to force multi-chunk even with few records.
-        let mut writer = SortWriter::<ByteOrder>::new(dir.path(), 50, ChunkCompression::None)
+        let mut writer = SortWriter::<ByteOrder>::new(&dir, 50, ChunkCompression::None)
             .expect("sort test operation");
 
         // 100 records all with the same key but different data.
@@ -1273,9 +1298,9 @@ mod tests {
 
     #[test]
     fn data_integrity() {
-        let dir = tempfile::tempdir().expect("create tempdir");
+        let dir = crate::SCRATCH.dir(module_path!(), "data_integrity");
 
-        let mut writer = SortWriter::<ByteOrder>::new(dir.path(), 200, ChunkCompression::None)
+        let mut writer = SortWriter::<ByteOrder>::new(&dir, 200, ChunkCompression::None)
             .expect("sort test operation");
 
         // Push records with keys and payload that can be verified.
@@ -1313,8 +1338,8 @@ mod tests {
 
     #[test]
     fn from_dir_accepts_matching_chunk_count() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let mut writer = SortWriter::<ByteOrder>::new(dir.path(), 100, ChunkCompression::None)
+        let dir = crate::SCRATCH.dir(module_path!(), "from_dir_accepts_matching_chunk_count");
+        let mut writer = SortWriter::<ByteOrder>::new(&dir, 100, ChunkCompression::None)
             .expect("sort test operation");
         for i in 0u64..200 {
             writer
@@ -1330,14 +1355,14 @@ mod tests {
         let _ = writer.finish().expect("sort test operation");
 
         // Exact match passes
-        let reader = SortReader::<ByteOrder>::from_dir(dir.path(), Some(n), ChunkCompression::None);
+        let reader = SortReader::<ByteOrder>::from_dir(&dir, Some(n), ChunkCompression::None);
         assert!(reader.is_ok());
     }
 
     #[test]
     fn from_dir_rejects_missing_expected_chunks() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let mut writer = SortWriter::<ByteOrder>::new(dir.path(), 100, ChunkCompression::None)
+        let dir = crate::SCRATCH.dir(module_path!(), "from_dir_rejects_missing_expected_chunks");
+        let mut writer = SortWriter::<ByteOrder>::new(&dir, 100, ChunkCompression::None)
             .expect("sort test operation");
         for i in 0u64..200 {
             writer
@@ -1351,8 +1376,7 @@ mod tests {
         let _ = writer.finish().expect("sort test operation");
 
         // Wrong count is rejected
-        let result =
-            SortReader::<ByteOrder>::from_dir(dir.path(), Some(n + 5), ChunkCompression::None);
+        let result = SortReader::<ByteOrder>::from_dir(&dir, Some(n + 5), ChunkCompression::None);
         let err = result
             .err()
             .expect("expected error for mismatched chunk count");
@@ -1366,8 +1390,11 @@ mod tests {
 
     #[test]
     fn from_dir_accepts_chunks_without_an_expected_count() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let mut writer = SortWriter::<ByteOrder>::new(dir.path(), 100, ChunkCompression::None)
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "from_dir_accepts_chunks_without_an_expected_count",
+        );
+        let mut writer = SortWriter::<ByteOrder>::new(&dir, 100, ChunkCompression::None)
             .expect("sort test operation");
         for i in 0u64..200 {
             writer
@@ -1380,16 +1407,15 @@ mod tests {
         let _ = writer.finish().expect("sort test operation");
 
         // None skips validation - always succeeds
-        let reader = SortReader::<ByteOrder>::from_dir(dir.path(), None, ChunkCompression::None);
+        let reader = SortReader::<ByteOrder>::from_dir(&dir, None, ChunkCompression::None);
         assert!(reader.is_ok());
     }
 
     #[test]
     fn flush_makes_chunk_count_accurate() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let mut writer =
-            SortWriter::<ByteOrder>::new(dir.path(), 10_000_000, ChunkCompression::None)
-                .expect("sort test operation");
+        let dir = crate::SCRATCH.dir(module_path!(), "flush_makes_chunk_count_accurate");
+        let mut writer = SortWriter::<ByteOrder>::new(&dir, 10_000_000, ChunkCompression::None)
+            .expect("sort test operation");
 
         // Push some records (below chunk threshold)
         for i in 0u64..100 {
@@ -1414,20 +1440,16 @@ mod tests {
         let count_before = writer.chunk_count();
         let _ = writer.finish().expect("sort test operation");
         // Can't check count after finish (consumed), but from_dir validates
-        let reader = SortReader::<ByteOrder>::from_dir(
-            dir.path(),
-            Some(count_before),
-            ChunkCompression::None,
-        );
+        let reader =
+            SortReader::<ByteOrder>::from_dir(&dir, Some(count_before), ChunkCompression::None);
         assert!(reader.is_ok(), "count before finish should match disk");
     }
 
     #[test]
     fn flush_then_push_then_finish() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let mut writer =
-            SortWriter::<ByteOrder>::new(dir.path(), 10_000_000, ChunkCompression::None)
-                .expect("sort test operation");
+        let dir = crate::SCRATCH.dir(module_path!(), "flush_then_push_then_finish");
+        let mut writer = SortWriter::<ByteOrder>::new(&dir, 10_000_000, ChunkCompression::None)
+            .expect("sort test operation");
 
         // First batch
         for i in 0u64..50 {
@@ -1460,12 +1482,11 @@ mod tests {
 
     #[test]
     fn adopt_sink_written_chunks_merges_records() {
-        let dir = tempfile::tempdir().expect("create tempdir");
+        let dir = crate::SCRATCH.dir(module_path!(), "adopt_sink_written_chunks_merges_records");
 
         // Main writer with one in-memory batch.
-        let mut writer =
-            SortWriter::<ByteOrder>::new(dir.path(), 10_000_000, ChunkCompression::None)
-                .expect("sort test operation");
+        let mut writer = SortWriter::<ByteOrder>::new(&dir, 10_000_000, ChunkCompression::None)
+            .expect("sort test operation");
         writer
             .push(SortRecord {
                 key: SortKey::from_raw(40),
@@ -1520,9 +1541,12 @@ mod tests {
     fn chunk_sink_avoids_collisions_between_producers_and_writer() {
         // Models phase12: producers and the drain writer share the chunk
         // store's sink, so no two writes claim the same chunk id.
-        let dir = tempfile::tempdir().expect("create tempdir");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "chunk_sink_avoids_collisions_between_producers_and_writer",
+        );
         // chunk_size 1 forces a flush on every push.
-        let mut writer = SortWriter::<ByteOrder>::new(dir.path(), 1, ChunkCompression::None)
+        let mut writer = SortWriter::<ByteOrder>::new(&dir, 1, ChunkCompression::None)
             .expect("sort test operation");
         let sink = writer.chunk_sink();
         let payload = 10u64.to_le_bytes();
@@ -1548,7 +1572,7 @@ mod tests {
         assert_eq!(writer.chunk_count(), 3, "3 distinct chunks allocated");
         for i in 0..3 {
             assert!(
-                chunk_kind_for_id(dir.path(), i).is_some(),
+                chunk_kind_for_id(&dir, i).is_some(),
                 "chunk id {i} missing - a flush collided and overwrote it"
             );
         }
@@ -1564,10 +1588,12 @@ mod tests {
 
     #[test]
     fn adopt_chunk_files_missing_or_corrupt_surfaces_error() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let mut writer =
-            SortWriter::<ByteOrder>::new(dir.path(), 10_000_000, ChunkCompression::None)
-                .expect("sort test operation");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "adopt_chunk_files_missing_or_corrupt_surfaces_error",
+        );
+        let mut writer = SortWriter::<ByteOrder>::new(&dir, 10_000_000, ChunkCompression::None)
+            .expect("sort test operation");
         writer
             .push(SortRecord {
                 key: SortKey::from_raw(1),
@@ -1575,7 +1601,7 @@ mod tests {
             })
             .expect("sort test operation");
 
-        let missing = chunk_path(dir.path(), 100, 0);
+        let missing = chunk_path(&dir, 100, 0);
         writer.adopt_chunk_files(vec![missing]);
         let missing_err = writer
             .finish()
@@ -1583,9 +1609,8 @@ mod tests {
             .expect("missing adopted chunk should fail");
         assert_eq!(missing_err.kind(), ChunkStoreErrorKind::Missing);
 
-        let mut writer2 =
-            SortWriter::<ByteOrder>::new(dir.path(), 10_000_000, ChunkCompression::None)
-                .expect("sort test operation");
+        let mut writer2 = SortWriter::<ByteOrder>::new(&dir, 10_000_000, ChunkCompression::None)
+            .expect("sort test operation");
         writer2
             .push(SortRecord {
                 key: SortKey::from_raw(2),
@@ -1594,7 +1619,7 @@ mod tests {
             .expect("sort test operation");
 
         // Corrupt chunk header (too short for u32 record count).
-        let corrupt = chunk_path(dir.path(), 101, 0);
+        let corrupt = chunk_path(&dir, 101, 0);
         std::fs::write(&corrupt, [0xAA, 0xBB]).expect("sort test operation");
         writer2.adopt_chunk_files(vec![corrupt]);
         let corrupt_err = writer2
@@ -1606,22 +1631,19 @@ mod tests {
 
     #[test]
     fn lazy_truncation_retains_chunk_provenance() {
-        let dir = tempfile::Builder::new()
-            .prefix("lazy-chunk")
-            .tempdir_in(".")
-            .expect("test directory");
+        let dir = crate::SCRATCH.dir(module_path!(), "lazy_truncation_retains_chunk_provenance");
         for compression in [
             ChunkCompression::None,
             ChunkCompression::Lz4,
             ChunkCompression::Snappy,
         ] {
-            let path = chunk_path(dir.path(), 0, 0);
+            let path = chunk_path(&dir, 0, 0);
             let mut records = [SortRecord {
                 key: make_sort_key(0, 0, 0),
                 data: Box::from([7u8]),
             }];
             write_sorted_chunk(&mut records, &path, compression).expect("write chunk");
-            let mut reader = SortReader::<ByteOrder>::from_dir(dir.path(), Some(1), compression)
+            let mut reader = SortReader::<ByteOrder>::from_dir(&dir, Some(1), compression)
                 .expect("admit header");
             let partition = reader.take_partitions().pop().expect("one partition");
             fs::write(&path, []).expect("truncate after admission");
@@ -1640,12 +1662,9 @@ mod tests {
 
     #[test]
     fn extra_chunks_are_a_typed_count_mismatch() {
-        let dir = tempfile::Builder::new()
-            .prefix("chunk-count")
-            .tempdir_in(".")
-            .expect("test directory");
-        fs::write(chunk_path(dir.path(), 0, 0), []).expect("write extra chunk");
-        let error = SortReader::<ByteOrder>::from_dir(dir.path(), Some(0), ChunkCompression::None)
+        let dir = crate::SCRATCH.dir(module_path!(), "extra_chunks_are_a_typed_count_mismatch");
+        fs::write(chunk_path(&dir, 0, 0), []).expect("write extra chunk");
+        let error = SortReader::<ByteOrder>::from_dir(&dir, Some(0), ChunkCompression::None)
             .err()
             .expect("extra chunk refused");
         assert_eq!(error.kind(), ChunkStoreErrorKind::CountMismatch);

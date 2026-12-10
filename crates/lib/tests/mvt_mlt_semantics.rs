@@ -10,6 +10,8 @@ use elivagar::{TileCompression, TilePayloadFormat, TilegenConfig};
 use pbfhogg::block_builder::{BlockBuilder, HeaderBuilder};
 use pbfhogg::writer::{Compression, PbfWriter};
 
+brokkr_test_scratch::declare!(SCRATCH, root = "../..");
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct SemanticTile(Vec<SemanticLayer>);
 
@@ -45,17 +47,12 @@ struct SemanticRing {
 
 #[test]
 fn mvt_and_mlt_encode_the_same_tile_semantics() {
-    let project_target = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target");
-    std::fs::create_dir_all(&project_target).expect("create project target directory");
-    let dir = tempfile::Builder::new()
-        .prefix("mvt_mlt_semantics_")
-        .tempdir_in(project_target)
-        .expect("create project-local temporary directory");
-    let pbf_path = dir.path().join("synthetic.osm.pbf");
+    let dir = SCRATCH.dir(module_path!(), "mvt_and_mlt_encode_the_same_tile_semantics");
+    let pbf_path = dir.join("synthetic.osm.pbf");
     write_synthetic_pbf(&pbf_path);
 
-    let mvt_path = run_tilegen(&pbf_path, dir.path(), "mvt", TilePayloadFormat::Mvt);
-    let mlt_path = run_tilegen(&pbf_path, dir.path(), "mlt", TilePayloadFormat::Mlt);
+    let mvt_path = run_tilegen(&pbf_path, &dir, "mvt", TilePayloadFormat::Mvt);
+    let mlt_path = run_tilegen(&pbf_path, &dir, "mlt", TilePayloadFormat::Mlt);
 
     let (mvt_tile_id, mvt_payload) = read_single_tile(&mvt_path);
     let (mlt_tile_id, mlt_payload) = read_single_tile(&mlt_path);

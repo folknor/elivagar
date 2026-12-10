@@ -296,9 +296,12 @@ mod tests {
         use super::super::shapefile::test_files::{
             write_test_polygon_shapefile, write_test_polygon_with_hole_shapefile,
         };
-        let dir = tempfile::tempdir().unwrap();
-        let full = dir.path().join("full.shp");
-        let simplified = dir.path().join("simplified.shp");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "each_distinct_pair_is_captured_once_and_roles_stay_in_the_key",
+        );
+        let full = dir.join("full.shp");
+        let simplified = dir.join("simplified.shp");
         write_test_polygon_shapefile(&full);
         write_test_polygon_with_hole_shapefile(&simplified);
         let capture = |simplified: Option<&Path>| {

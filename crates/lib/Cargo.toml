@@ -53,7 +53,9 @@ libc = "0.2"
 i_overlay = "9.2.0"
 serde_yaml = "0.9"
 pmtiles = { version = "0.28.1", default-features = false, features = ["write"] }
-tempfile = "3.27"
+# Test scratch under <workspace>/.brokkr/test-scratch, never the system temp
+# directory. Unpublished, so pinned by git rev; cargo strips it on publish.
+brokkr-test-scratch = { git = "https://github.com/folknor/brokkr.git", rev = "1b3e24665255a4c8723c22291ce3f93e2ff474a0" }
 
 [lints]
 workspace = true

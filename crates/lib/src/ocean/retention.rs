@@ -188,12 +188,15 @@ mod tests {
 
     #[test]
     fn ocean_artifact_retention_keeps_one_generation() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let output = dir.path().join("ocean-tiles.pmtiles");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "ocean_artifact_retention_keeps_one_generation",
+        );
+        let output = dir.as_path().join("ocean-tiles.pmtiles");
         std::fs::write(&output, b"outgoing artifact").expect("write artifact");
-        let old_retained = dir.path().join("ocean-tiles-v3-20260101.pmtiles");
+        let old_retained = dir.as_path().join("ocean-tiles-v3-20260101.pmtiles");
         std::fs::write(&old_retained, b"previous generation").expect("write retained");
-        let manual_keep = dir.path().join("ocean-tiles-dp-20260712.pmtiles");
+        let manual_keep = dir.as_path().join("ocean-tiles-dp-20260712.pmtiles");
         std::fs::write(&manual_keep, b"manual keep").expect("write manual keep");
 
         retain_outgoing_ocean_artifact(&output).expect("retention");
@@ -201,7 +204,7 @@ mod tests {
         assert!(output.exists(), "active artifact must survive retention");
         assert!(!old_retained.exists(), "older retained generation dropped");
         assert!(manual_keep.exists(), "names outside the scheme untouched");
-        let retained: Vec<String> = std::fs::read_dir(dir.path())
+        let retained: Vec<String> = std::fs::read_dir(dir.as_path())
             .expect("read dir")
             .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
             .filter(|n| is_retained_artifact_name(n, "ocean-tiles-v"))
@@ -215,14 +218,14 @@ mod tests {
             retained[0]
         );
         assert_eq!(
-            std::fs::read(dir.path().join(&retained[0])).expect("read retained"),
+            std::fs::read(dir.as_path().join(&retained[0])).expect("read retained"),
             b"outgoing artifact"
         );
 
         // Idempotent within one day: a second retention of the same outgoing
         // artifact replaces the retained link instead of accumulating copies.
         retain_outgoing_ocean_artifact(&output).expect("second retention");
-        let count = std::fs::read_dir(dir.path())
+        let count = std::fs::read_dir(dir.as_path())
             .expect("read dir")
             .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
             .filter(|n| is_retained_artifact_name(n, "ocean-tiles-v"))
@@ -232,10 +235,13 @@ mod tests {
 
     #[test]
     fn ocean_artifact_retention_preserves_previous_copy_when_link_cannot_be_created() {
-        let dir = tempfile::tempdir().expect("create artifact directory");
-        let output = dir.path().join("ocean-tiles.pmtiles");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "ocean_artifact_retention_preserves_previous_copy_when_link_cannot_be_created",
+        );
+        let output = dir.as_path().join("ocean-tiles.pmtiles");
         std::fs::write(&output, b"outgoing artifact").expect("write active artifact");
-        let old_retained = dir.path().join("ocean-tiles-v3-20260101.pmtiles");
+        let old_retained = dir.as_path().join("ocean-tiles-v3-20260101.pmtiles");
         std::fs::write(&old_retained, b"previous generation").expect("write retained artifact");
         let date = yyyymmdd_utc(
             std::fs::metadata(&output)
@@ -243,9 +249,7 @@ mod tests {
                 .modified()
                 .expect("mtime"),
         );
-        let blocked = dir
-            .path()
-            .join(format!("ocean-tiles-vunknown-unknown-{date}.pmtiles"));
+        let blocked = dir.join(format!("ocean-tiles-vunknown-unknown-{date}.pmtiles"));
         std::fs::create_dir(&blocked).expect("block retained link path");
 
         assert!(retain_outgoing_ocean_artifact(&output).is_err());
@@ -261,10 +265,13 @@ mod tests {
 
     #[test]
     fn ocean_artifact_retention_noop_without_artifact() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let output = dir.path().join("ocean-tiles.pmtiles");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "ocean_artifact_retention_noop_without_artifact",
+        );
+        let output = dir.as_path().join("ocean-tiles.pmtiles");
         retain_outgoing_ocean_artifact(&output).expect("retention on absent artifact");
-        let entries = std::fs::read_dir(dir.path()).expect("read dir").count();
+        let entries = std::fs::read_dir(dir.as_path()).expect("read dir").count();
         assert_eq!(entries, 0, "nothing created when no artifact exists");
     }
 }

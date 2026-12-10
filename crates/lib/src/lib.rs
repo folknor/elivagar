@@ -97,6 +97,11 @@ pub mod svg;
 pub(crate) mod telemetry;
 #[cfg(test)]
 pub(crate) mod test_support;
+// Every unit test's scratch: `SCRATCH.dir(module_path!(), "name")` is a fresh
+// directory under <workspace>/.brokkr/test-scratch, removed when the test
+// process exits. A (module, name) pair is claimable once per process.
+#[cfg(test)]
+brokkr_test_scratch::declare!(pub(crate) SCRATCH, root = "../..");
 pub mod tile_detail;
 pub(crate) mod tile_model;
 pub mod tiling;

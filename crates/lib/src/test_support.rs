@@ -89,9 +89,9 @@ pub(crate) fn next_random(state: &mut u64) -> u64 {
     value
 }
 
-pub(crate) fn way_block_for_members(ids: &[i64]) -> pbfhogg::PrimitiveBlock {
-    let dir = tempfile::tempdir().expect("create tempdir");
-    let path = dir.path().join("ways.osm.pbf");
+/// Write a way-only PBF to `path` (caller-owned, one distinct path per call)
+/// and decode its single block.
+pub(crate) fn way_block_for_members(path: &Path, ids: &[i64]) -> pbfhogg::PrimitiveBlock {
     let header = HeaderBuilder::new().optional_feature("LocationsOnWays");
     let mut builder = BlockBuilder::new();
     for &id in ids {
@@ -103,8 +103,8 @@ pub(crate) fn way_block_for_members(ids: &[i64]) -> pbfhogg::PrimitiveBlock {
             None,
         );
     }
-    write_synthetic_pbf(&path, PbfCompression::None, header, [builder]);
-    pbfhogg::ElementReader::from_path(&path)
+    write_synthetic_pbf(path, PbfCompression::None, header, [builder]);
+    pbfhogg::ElementReader::from_path(path)
         .expect("open pbf")
         .into_blocks_pipelined()
         .expect("start pipeline")

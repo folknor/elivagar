@@ -760,9 +760,12 @@ mod tests {
         use pbfhogg::writer::{Compression, PbfWriter};
         use std::fs::File;
 
-        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("tempdir");
-        let path = dir.path().join("input.osm.pbf");
-        let replacement = dir.path().join("replacement.osm.pbf");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "readers_and_hashes_keep_the_pinned_generation_after_a_rename",
+        );
+        let path = dir.join("input.osm.pbf");
+        let replacement = dir.join("replacement.osm.pbf");
         let write_pbf = |path: &std::path::Path, header: HeaderBuilder<'_>| {
             let file = File::create(path).expect("create PBF");
             let mut writer = PbfWriter::new(file, Compression::None);

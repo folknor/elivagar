@@ -920,8 +920,11 @@ mod tests {
 
     #[test]
     fn reads_projected_rings_grouped_into_outer_and_holes() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("hole.shp");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "reads_projected_rings_grouped_into_outer_and_holes",
+        );
+        let path = dir.join("hole.shp");
         write_test_polygon_with_hole_shapefile(&path);
         let (hits, polygons) = read_all(&path).unwrap();
         assert_eq!(hits, 1);
@@ -936,8 +939,8 @@ mod tests {
 
     #[test]
     fn rejects_holes_outside_the_assigned_outer() {
-        let dir = tempfile::tempdir().expect("create test directory");
-        let path = dir.path().join("misplaced_hole.shp");
+        let dir = crate::SCRATCH.dir(module_path!(), "rejects_holes_outside_the_assigned_outer");
+        let path = dir.join("misplaced_hole.shp");
         let outer = vec![
             (0.0, 0.0),
             (0.0, 4000.0),
@@ -974,8 +977,11 @@ mod tests {
 
     #[test]
     fn keeps_legacy_grouping_for_a_zero_area_outer_that_collapses() {
-        let dir = tempfile::tempdir().expect("create test directory");
-        let path = dir.path().join("collapsed_outer.shp");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "keeps_legacy_grouping_for_a_zero_area_outer_that_collapses",
+        );
+        let path = dir.join("collapsed_outer.shp");
         let outer = vec![(0.0, 0.0); 4];
         let hole = vec![
             (1000.0, 1000.0),
@@ -1005,8 +1011,11 @@ mod tests {
 
     #[test]
     fn a_later_ring_wound_like_an_outer_starts_a_second_polygon() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("two.shp");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "a_later_ring_wound_like_an_outer_starts_a_second_polygon",
+        );
+        let path = dir.join("two.shp");
         // Clockwise in EPSG:3857, the ESRI outer winding.
         let square = |x0: f64, y0: f64, x1: f64, y1: f64| {
             vec![(x0, y0), (x0, y1), (x1, y1), (x1, y0), (x0, y0)]
@@ -1025,8 +1034,11 @@ mod tests {
 
     #[test]
     fn a_rejected_record_is_not_read_past_its_bounds() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("rejected.shp");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "a_rejected_record_is_not_read_past_its_bounds",
+        );
+        let path = dir.join("rejected.shp");
         write_test_polygon_shapefile(&path);
         let mut shp = fs::read(&path).unwrap();
         // Corrupt the part index: an accepted record fails on it.
@@ -1054,8 +1066,11 @@ mod tests {
 
     #[test]
     fn a_bad_shape_type_fails_even_when_the_record_would_be_rejected() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("type.shp");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "a_bad_shape_type_fails_even_when_the_record_would_be_rejected",
+        );
+        let path = dir.join("type.shp");
         write_test_polygon_shapefile(&path);
         let mut shp = fs::read(&path).unwrap();
         write_u32_le(&mut shp, 108, 3);
@@ -1072,8 +1087,8 @@ mod tests {
 
     #[test]
     fn rejects_short_shx_header() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ocean_bad_shx.shp");
+        let dir = crate::SCRATCH.dir(module_path!(), "rejects_short_shx_header");
+        let path = dir.join("ocean_bad_shx.shp");
         write_test_polygon_shapefile(&path);
         fs::write(path.with_extension("shx"), [0u8; 64]).unwrap();
         let source = capture(&path);
@@ -1086,8 +1101,11 @@ mod tests {
 
     #[test]
     fn a_bad_index_is_reported_before_any_record_is_read() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("index_first.shp");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "a_bad_index_is_reported_before_any_record_is_read",
+        );
+        let path = dir.join("index_first.shp");
         write_test_polygon_shapefile(&path);
         fs::write(path.with_extension("shx"), [0u8; 64]).unwrap();
         fs::write(&path, []).unwrap();
@@ -1098,8 +1116,8 @@ mod tests {
 
     #[test]
     fn errors_when_shx_missing() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ocean_missing_shx.shp");
+        let dir = crate::SCRATCH.dir(module_path!(), "errors_when_shx_missing");
+        let path = dir.join("ocean_missing_shx.shp");
         write_test_polygon_shapefile(&path);
         fs::remove_file(path.with_extension("shx")).unwrap();
         let err = ShapefileSource::capture(&ShapefilePair::from_shp(&path))
@@ -1110,8 +1128,8 @@ mod tests {
 
     #[test]
     fn rejects_truncated_shp_record() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ocean_truncated_shp.shp");
+        let dir = crate::SCRATCH.dir(module_path!(), "rejects_truncated_shp_record");
+        let path = dir.join("ocean_truncated_shp.shp");
         write_test_polygon_shapefile(&path);
         let mut shp_data = fs::read(&path).unwrap();
         shp_data.truncate(120);
@@ -1123,8 +1141,8 @@ mod tests {
 
     #[test]
     fn rejects_negative_shx_offset() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("ocean_negative_offset.shp");
+        let dir = crate::SCRATCH.dir(module_path!(), "rejects_negative_shx_offset");
+        let path = dir.join("ocean_negative_offset.shp");
         write_test_polygon_shapefile(&path);
         let mut shx = fs::read(path.with_extension("shx")).unwrap();
         write_u32_be(&mut shx, 100, u32::MAX);
@@ -1139,6 +1157,7 @@ mod tests {
 
     #[test]
     fn rejects_malformed_polygon_geometry() {
+        let root = crate::SCRATCH.dir(module_path!(), "rejects_malformed_polygon_geometry");
         for defect in [
             "type",
             "bounds",
@@ -1149,8 +1168,9 @@ mod tests {
             "closure",
             "outside_bounds",
         ] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("malformed.shp");
+            let dir = root.join(defect);
+            fs::create_dir(&dir).unwrap();
+            let path = dir.join("malformed.shp");
             write_test_polygon_shapefile(&path);
             let mut shp = fs::read(&path).unwrap();
             let rec = 108;
@@ -1189,8 +1209,8 @@ mod tests {
 
     #[test]
     fn hashes_the_buffers_it_holds() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("hash.shp");
+        let dir = crate::SCRATCH.dir(module_path!(), "hashes_the_buffers_it_holds");
+        let path = dir.join("hash.shp");
         write_test_polygon_shapefile(&path);
         let hashes = capture(&path).hashes();
         assert_eq!(hashes.shp_xxh128, Xxh128::hash_file(&path).unwrap().0);
@@ -1202,8 +1222,11 @@ mod tests {
 
     #[test]
     fn the_scan_digests_every_block_across_buffer_boundaries() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("blocks.shp");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "the_scan_digests_every_block_across_buffer_boundaries",
+        );
+        let path = dir.join("blocks.shp");
         let len = SCAN_BUFFER_BYTES + 2 * BLOCK_BYTES + 7;
         #[allow(clippy::cast_possible_truncation)]
         let bytes: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
@@ -1230,8 +1253,8 @@ mod tests {
 
     #[test]
     fn an_in_place_edit_after_capture_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("edited.shp");
+        let dir = crate::SCRATCH.dir(module_path!(), "an_in_place_edit_after_capture_is_refused");
+        let path = dir.join("edited.shp");
         write_test_polygon_shapefile(&path);
         let source = capture(&path);
         let mut shp = fs::read(&path).unwrap();
@@ -1255,12 +1278,15 @@ mod tests {
 
     #[test]
     fn a_replaced_path_does_not_reach_the_captured_source() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("replaced.shp");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "a_replaced_path_does_not_reach_the_captured_source",
+        );
+        let path = dir.join("replaced.shp");
         write_test_polygon_shapefile(&path);
         let source = capture(&path);
         let expected = format!("{:?}", read_source(&source).unwrap());
-        let other = dir.path().join("other.shp");
+        let other = dir.join("other.shp");
         write_test_polygon_with_hole_shapefile(&other);
         fs::rename(&other, &path).unwrap();
         assert_eq!(format!("{:?}", read_source(&source).unwrap()), expected);
@@ -1268,10 +1294,10 @@ mod tests {
 
     #[test]
     fn aliases_are_told_by_both_files_not_by_path() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("alias.shp");
+        let dir = crate::SCRATCH.dir(module_path!(), "aliases_are_told_by_both_files_not_by_path");
+        let path = dir.join("alias.shp");
         write_test_polygon_shapefile(&path);
-        let link = dir.path().join("link.shp");
+        let link = dir.join("link.shp");
         std::os::unix::fs::symlink(&path, &link).unwrap();
         std::os::unix::fs::symlink(path.with_extension("shx"), link.with_extension("shx")).unwrap();
         let open = |p: &Path| OpenedPair::open(&ShapefilePair::from_shp(p)).unwrap();

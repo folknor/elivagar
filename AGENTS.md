@@ -269,6 +269,12 @@ outer, CCW hole).
   dependency without a fresh A/B.
 - No `.unwrap()`; strict cast lints, annotate with `#[allow(clippy::cast_*)]`.
 - Shortbread spec fixtures: `crates/lib/tests/fixtures/` (YAML).
+- Test scratch comes from `brokkr-test-scratch` (git dev-dependency, pinned
+  by rev): `crate::SCRATCH.dir(module_path!(), "test_name")` in the library,
+  a `brokkr_test_scratch::declare!(SCRATCH, root = "../..")` per integration
+  target. It lands in `.brokkr/test-scratch/`; `tempfile` is not a
+  dependency. A (module, name) pair is claimable once per process, so a
+  helper several tests share takes the caller's path.
 - Test geometry must fit in one tile at the test zoom; a world-spanning
   polygon at z14 iterates 268M tiles and OOMs the machine.
 - A knob is a flag or an env var, never both. Env vars (`capture_env` stores

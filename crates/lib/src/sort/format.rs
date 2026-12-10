@@ -2162,12 +2162,12 @@ mod tests {
             });
         }
         sort_records_total::<ByteOrder>(&mut records);
-        let dir = tempfile::Builder::new()
-            .prefix("chunk-layout")
-            .tempdir_in(".")
-            .expect("create sort chunk test directory");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "sections_round_trip_keys_and_payloads_across_partitions",
+        );
         for (case, compression) in CODECS.into_iter().enumerate() {
-            let path = dir.path().join(format!("records-{case}.bin"));
+            let path = dir.join(format!("records-{case}.bin"));
             write_records(records.as_slice(), &path, compression, ByteOrder::TAG)
                 .expect("write sort chunk records");
             let mut read = Vec::new();
@@ -2223,14 +2223,14 @@ mod tests {
 
     #[test]
     fn piece_slices_concatenate_to_the_whole_section() {
-        let dir = tempfile::Builder::new()
-            .prefix("piece-slices")
-            .tempdir_in(".")
-            .expect("create test directory");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "piece_slices_concatenate_to_the_whole_section",
+        );
         let partition = z14_partition();
         let records = piece_fixture(partition);
         for compression in CODECS {
-            let path = dir.path().join("pieces.bin");
+            let path = dir.join("pieces.bin");
             write_records(records.as_slice(), &path, compression, ByteOrder::TAG)
                 .expect("write chunk");
             let [source] = sources(&path, compression).try_into().expect("one section");
@@ -2264,14 +2264,14 @@ mod tests {
 
     #[test]
     fn piece_readers_refuse_a_directory_the_stream_disagrees_with() {
-        let dir = tempfile::Builder::new()
-            .prefix("piece-directory")
-            .tempdir_in(".")
-            .expect("create test directory");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "piece_readers_refuse_a_directory_the_stream_disagrees_with",
+        );
         let partition = z14_partition();
         let records = piece_fixture(partition);
         for compression in CODECS {
-            let path = dir.path().join("directory.bin");
+            let path = dir.join("directory.bin");
             write_records(records.as_slice(), &path, compression, ByteOrder::TAG)
                 .expect("write chunk");
             let [source] = sources(&path, compression).try_into().expect("one section");
@@ -2300,10 +2300,10 @@ mod tests {
 
     #[test]
     fn compressed_frames_must_match_their_headers_and_end_marks() {
-        let dir = tempfile::Builder::new()
-            .prefix("frame-checks")
-            .tempdir_in(".")
-            .expect("create test directory");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "compressed_frames_must_match_their_headers_and_end_marks",
+        );
         let records: Vec<_> = (0..4u64)
             .map(|index| SortRecord {
                 key: SortKey::tile_start(index),
@@ -2311,7 +2311,7 @@ mod tests {
             })
             .collect();
         for compression in [ChunkCompression::Lz4, ChunkCompression::Snappy] {
-            let path = dir.path().join("frames.bin");
+            let path = dir.join("frames.bin");
             write_records(records.as_slice(), &path, compression, ByteOrder::TAG)
                 .expect("write chunk");
             let good = fs::read(&path).expect("read chunk");
@@ -2439,11 +2439,11 @@ mod tests {
             }
         }
 
-        let dir = tempfile::Builder::new()
-            .prefix("chunk-count")
-            .tempdir_in(".")
-            .expect("create test directory");
-        let path = dir.path().join("chunk.bin");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "chunk_writer_rejects_oversized_record_counts",
+        );
+        let path = dir.join("chunk.bin");
         for compression in CODECS {
             let err = write_records(&OversizedSource, &path, compression, ByteOrder::TAG)
                 .expect_err("record count exceeds the wire limit");
@@ -2459,11 +2459,11 @@ mod tests {
 
     #[test]
     fn chunk_readers_reject_in_range_order_regressions() {
-        let dir = tempfile::Builder::new()
-            .prefix("chunk-order")
-            .tempdir_in(".")
-            .expect("create test directory");
-        let path = dir.path().join("chunk.bin");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "chunk_readers_reject_in_range_order_regressions",
+        );
+        let path = dir.join("chunk.bin");
         for compression in CODECS {
             for (last_key, last_payload) in [(0, &[8][..]), (1, &[6][..])] {
                 let first_key = SortKey::from_raw(1);
@@ -2662,9 +2662,7 @@ mod order_format_tests {
 
     #[test]
     fn order_tag_refuses_foreign_store() {
-        let dir = tempfile::Builder::new()
-            .tempdir_in(".")
-            .expect("fixture directory");
+        let dir = crate::SCRATCH.dir(module_path!(), "order_tag_refuses_foreign_store");
         let key = SortKey::from_raw(0);
         let records = [SortRecord {
             key,
@@ -2681,9 +2679,9 @@ mod order_format_tests {
             ] {
                 for whole in [true, false] {
                     let path = if whole {
-                        chunk_path(dir.path(), 0, 0)
+                        chunk_path(&dir, 0, 0)
                     } else {
-                        multi_chunk_path(dir.path(), 0)
+                        multi_chunk_path(&dir, 0)
                     };
                     write_records(&records[..], &path, compression, written)
                         .expect("write tagged chunk");
@@ -2701,7 +2699,7 @@ mod order_format_tests {
                 }
             }
         }
-        let path = chunk_path(dir.path(), 0, 0);
+        let path = chunk_path(&dir, 0, 0);
         fs::write(&path, [1, 0, 0, 0, 0, 0, 0, 0]).expect("write old count prefix");
         let error = ChunkReader::open(&path, ChunkCompression::None, FeatureOrder::TAG)
             .err()
@@ -2711,14 +2709,15 @@ mod order_format_tests {
 
     #[test]
     fn partition_files_must_hold_exactly_their_partition() {
-        let dir = tempfile::Builder::new()
-            .tempdir_in(".")
-            .expect("fixture directory");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "partition_files_must_hold_exactly_their_partition",
+        );
         let records = [SortRecord {
             key: SortKey::from_raw(0),
             data: Box::from([0]),
         }];
-        let path = chunk_path(dir.path(), 0, 1);
+        let path = chunk_path(&dir, 0, 1);
         write_records(&records[..], &path, ChunkCompression::None, ByteOrder::TAG)
             .expect("write misnamed chunk");
         let error =

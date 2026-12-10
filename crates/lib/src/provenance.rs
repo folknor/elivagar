@@ -981,8 +981,8 @@ mod tests {
 
     #[test]
     fn hash_file_matches_xxh3_of_contents() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("input.bin");
+        let dir = crate::SCRATCH.dir(module_path!(), "hash_file_matches_xxh3_of_contents");
+        let path = dir.as_path().join("input.bin");
         let bytes = b"elivagar provenance".to_vec();
         std::fs::write(&path, &bytes).expect("write");
         let identity = hash_file(&path).expect("hash");
@@ -999,8 +999,8 @@ mod tests {
         // Content deliberately larger than one 8 MiB read and not a multiple
         // of it, so the streaming hasher crosses a buffer boundary and
         // finishes on a partial read. Must match the one-shot digest.
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("input.bin");
+        let dir = crate::SCRATCH.dir(module_path!(), "hash_file_streams_across_buffer_boundaries");
+        let path = dir.as_path().join("input.bin");
         let mut bytes = vec![0_u8; (8 << 20) + 4097];
         for (i, b) in bytes.iter_mut().enumerate() {
             #[allow(clippy::cast_possible_truncation)]
@@ -1019,8 +1019,8 @@ mod tests {
 
     #[test]
     fn background_hash_matches_synchronous_hash() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let path = dir.path().join("input.bin");
+        let dir = crate::SCRATCH.dir(module_path!(), "background_hash_matches_synchronous_hash");
+        let path = dir.as_path().join("input.bin");
         std::fs::write(&path, b"elivagar provenance").expect("write");
         let background = BackgroundHash::spawn(path.clone()).join().expect("join");
         let synchronous = hash_file(&path).expect("hash");

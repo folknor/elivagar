@@ -122,16 +122,14 @@ mod tests {
         point.point((0, 0));
         let mut bad_flags = encode_feature(7, point.view(), &[0]);
         bad_flags[17] |= 1;
-        let dir = tempfile::Builder::new()
-            .tempdir_in(".")
-            .expect("fixture directory");
+        let dir = crate::SCRATCH.dir(module_path!(), "malformed_record_fails_before_compare");
         for bad in [
             bad_flags,
             corrupt(|bytes| bytes[13] = 1),
             corrupt(|bytes| bytes[21..25].copy_from_slice(&i32::MAX.to_le_bytes())),
             corrupt(|bytes| *bytes.last_mut().expect("attribute count") = 1),
         ] {
-            let path = chunk_path(dir.path(), 0, 0);
+            let path = chunk_path(&dir, 0, 0);
             let key = SortKey::new(TileId::at(0, 0, 0), Layer::Streets, 0);
             // Write without sorting so the corrupt record reaches admission.
             write_chunk_records_presorted(
@@ -150,7 +148,7 @@ mod tests {
         }
 
         let key = SortKey::new(TileId::at(0, 0, 0), Layer::Streets, 0);
-        let chunk_file = chunk_path(dir.path(), 0, 0);
+        let chunk_file = chunk_path(&dir, 0, 0);
         let tied = [
             SortRecord { key, data: good },
             SortRecord {

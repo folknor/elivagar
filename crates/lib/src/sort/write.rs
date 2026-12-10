@@ -698,10 +698,13 @@ mod resume_tests {
 
     #[test]
     fn resume_keeps_checkpoint_chunks_and_deletes_leftovers() {
-        let dir = tempfile::tempdir().expect("create tempdir");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "resume_keeps_checkpoint_chunks_and_deletes_leftovers",
+        );
 
         // Write checkpoint chunks and stale chunks to disk.
-        let mut writer = SortWriter::<ByteOrder>::new(dir.path(), 120, ChunkCompression::None)
+        let mut writer = SortWriter::<ByteOrder>::new(&dir, 120, ChunkCompression::None)
             .expect("sort test operation");
         for i in 0u64..300 {
             writer
@@ -716,23 +719,23 @@ mod resume_tests {
         let _ = writer.finish().expect("sort test operation");
 
         // Resume from checkpoint that keeps only first 2 chunks.
-        let resumed = SortWriter::<ByteOrder>::resume(dir.path(), 120, 2, ChunkCompression::None)
+        let resumed = SortWriter::<ByteOrder>::resume(&dir, 120, 2, ChunkCompression::None)
             .expect("sort test operation");
         assert_eq!(resumed.chunk_count(), 2);
 
         // Chunk id 2 should have been deleted as stale leftover.
-        assert!(chunk_path_for_id(dir.path(), 2).is_none());
+        assert!(chunk_path_for_id(&dir, 2).is_none());
         // checkpoint chunks must still exist.
-        assert!(chunk_path_for_id(dir.path(), 0).is_some());
-        assert!(chunk_path_for_id(dir.path(), 1).is_some());
+        assert!(chunk_path_for_id(&dir, 0).is_some());
+        assert!(chunk_path_for_id(&dir, 1).is_some());
     }
 
     #[test]
     fn resume_rejects_missing_checkpoint_chunk() {
-        let dir = tempfile::tempdir().expect("create tempdir");
+        let dir = crate::SCRATCH.dir(module_path!(), "resume_rejects_missing_checkpoint_chunk");
 
         // Create two chunks, then remove chunk_0001 to simulate corrupted checkpoint state.
-        let mut writer = SortWriter::<ByteOrder>::new(dir.path(), 120, ChunkCompression::None)
+        let mut writer = SortWriter::<ByteOrder>::new(&dir, 120, ChunkCompression::None)
             .expect("sort test operation");
         for i in 0u64..200 {
             writer
@@ -744,10 +747,10 @@ mod resume_tests {
         }
         assert!(writer.chunk_count() >= 2);
         let _ = writer.finish().expect("sort test operation");
-        let missing_path = chunk_path_for_id(dir.path(), 1).expect("chunk 1 exists");
+        let missing_path = chunk_path_for_id(&dir, 1).expect("chunk 1 exists");
         std::fs::remove_file(missing_path).expect("sort test operation");
 
-        let err = SortWriter::<ByteOrder>::resume(dir.path(), 120, 2, ChunkCompression::None)
+        let err = SortWriter::<ByteOrder>::resume(&dir, 120, 2, ChunkCompression::None)
             .err()
             .expect("resume should fail");
         assert_eq!(err.kind(), ChunkStoreErrorKind::Missing);
@@ -756,8 +759,11 @@ mod resume_tests {
 
     #[test]
     fn resume_on_empty_directory_produces_no_partitions() {
-        let dir = tempfile::tempdir().expect("create tempdir");
-        let writer = SortWriter::<ByteOrder>::resume(dir.path(), 1024, 0, ChunkCompression::None)
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "resume_on_empty_directory_produces_no_partitions",
+        );
+        let writer = SortWriter::<ByteOrder>::resume(&dir, 1024, 0, ChunkCompression::None)
             .expect("sort test operation");
         assert_eq!(writer.chunk_count(), 0);
         let mut reader = writer.finish().expect("sort test operation");
@@ -766,10 +772,13 @@ mod resume_tests {
 
     #[test]
     fn resume_from_zero_prunes_stale_chunks_and_restarts_at_zero() {
-        let dir = tempfile::tempdir().expect("create tempdir");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "resume_from_zero_prunes_stale_chunks_and_restarts_at_zero",
+        );
 
         // Seed stale chunks from a previous interrupted run.
-        let mut seeded = SortWriter::<ByteOrder>::new(dir.path(), 120, ChunkCompression::None)
+        let mut seeded = SortWriter::<ByteOrder>::new(&dir, 120, ChunkCompression::None)
             .expect("sort test operation");
         for i in 0u64..200 {
             seeded
@@ -781,15 +790,14 @@ mod resume_tests {
         }
         assert!(seeded.chunk_count() >= 2, "expected stale chunks to exist");
         let _ = seeded.finish().expect("sort test operation");
-        assert!(chunk_path_for_id(dir.path(), 0).is_some());
+        assert!(chunk_path_for_id(&dir, 0).is_some());
 
         // Empty-checkpoint resume should prune all stale chunks and start clean.
-        let mut resumed =
-            SortWriter::<ByteOrder>::resume(dir.path(), 120, 0, ChunkCompression::None)
-                .expect("sort test operation");
+        let mut resumed = SortWriter::<ByteOrder>::resume(&dir, 120, 0, ChunkCompression::None)
+            .expect("sort test operation");
         assert_eq!(resumed.chunk_count(), 0);
-        assert!(chunk_path_for_id(dir.path(), 0).is_none());
-        assert!(chunk_path_for_id(dir.path(), 1).is_none());
+        assert!(chunk_path_for_id(&dir, 0).is_none());
+        assert!(chunk_path_for_id(&dir, 1).is_none());
 
         // New writes should restart at chunk id zero.
         resumed
@@ -799,26 +807,26 @@ mod resume_tests {
             })
             .expect("sort test operation");
         resumed.flush().expect("sort test operation");
-        assert!(chunk_path_for_id(dir.path(), 0).is_some());
+        assert!(chunk_path_for_id(&dir, 0).is_some());
     }
 
     #[test]
     fn resume_preserves_leftovers_when_retained_headers_are_invalid() {
-        let dir = tempfile::Builder::new()
-            .prefix("resume-headers")
-            .tempdir_in(".")
-            .expect("test directory");
-        let retained = multi_chunk_path(dir.path(), 0);
-        let leftover = multi_chunk_path(dir.path(), 1);
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "resume_preserves_leftovers_when_retained_headers_are_invalid",
+        );
+        let retained = multi_chunk_path(&dir, 0);
+        let leftover = multi_chunk_path(&dir, 1);
         fs::write(&retained, b"ELVGKBL1").expect("write retained magic");
         fs::write(&leftover, b"leftover").expect("write leftover");
-        let error = SortWriter::<ByteOrder>::resume(dir.path(), 1024, 1, ChunkCompression::None)
+        let error = SortWriter::<ByteOrder>::resume(&dir, 1024, 1, ChunkCompression::None)
             .err()
             .expect("compression mismatch");
         assert_eq!(error.kind(), ChunkStoreErrorKind::CompressionMismatch);
         assert!(leftover.exists());
         fs::write(&retained, b"short").expect("truncate retained chunk");
-        let error = SortWriter::<ByteOrder>::resume(dir.path(), 1024, 1, ChunkCompression::None)
+        let error = SortWriter::<ByteOrder>::resume(&dir, 1024, 1, ChunkCompression::None)
             .err()
             .expect("corrupt retained header");
         assert_eq!(error.kind(), ChunkStoreErrorKind::Corrupt);
@@ -832,8 +840,11 @@ mod spill_tests {
 
     #[test]
     fn a_failed_chunk_write_is_reported_and_terminal() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let chunks = dir.path().join("chunks");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "a_failed_chunk_write_is_reported_and_terminal",
+        );
+        let chunks = dir.join("chunks");
         let writer =
             SortWriter::<ByteOrder>::new(&chunks, 1 << 20, ChunkCompression::None).expect("writer");
         let spill = SpillCoalescer::new(writer.chunk_sink(), 1);
@@ -882,12 +893,9 @@ mod spill_tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_failed_residual_write_publishes_no_chunk() {
-        let dir = tempfile::Builder::new()
-            .prefix("spill-residual-failure")
-            .tempdir_in(".")
-            .expect("tempdir");
-        let writer = SortWriter::<ByteOrder>::new(dir.path(), 1 << 20, ChunkCompression::None)
-            .expect("writer");
+        let dir = crate::SCRATCH.dir(module_path!(), "a_failed_residual_write_publishes_no_chunk");
+        let writer =
+            SortWriter::<ByteOrder>::new(&dir, 1 << 20, ChunkCompression::None).expect("writer");
         let spill = SpillCoalescer::new(writer.chunk_sink(), 4096);
         let (big, big_payload) = two_partition_records(4096);
         spill.append(&big, &big_payload);
@@ -904,7 +912,7 @@ mod spill_tests {
         assert!(!spill.failed.load(std::sync::atomic::Ordering::Acquire));
 
         // The residual is chunk 1; its file is the full device.
-        let residual = multi_chunk_path(dir.path(), 1);
+        let residual = multi_chunk_path(&dir, 1);
         std::os::unix::fs::symlink("/dev/full", &residual).expect("symlink");
         let err = spill.finish().expect_err("the residual write fails");
         assert_eq!(err.raw_os_error(), Some(28), "{err}");
@@ -922,10 +930,9 @@ mod spill_tests {
 
     /// One spill of many partitions, with key ties, through `lanes` lanes.
     #[allow(clippy::cast_possible_truncation)]
-    fn spill_bytes(compression: ChunkCompression, lanes: usize) -> Vec<u8> {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let writer =
-            SortWriter::<FeatureOrder>::new(dir.path(), 1 << 20, compression).expect("writer");
+    fn spill_bytes(dir: &std::path::Path, compression: ChunkCompression, lanes: usize) -> Vec<u8> {
+        let dir = dir.join(format!("{compression:?}-{lanes}"));
+        let writer = SortWriter::<FeatureOrder>::new(&dir, 1 << 20, compression).expect("writer");
         let spill = SpillCoalescer::<FeatureOrder>::new(writer.chunk_sink(), usize::MAX)
             .with_write_lanes(lanes);
         let n = super::super::lanes::MIN_RECORDS_PER_LANE * 8 + 17;
@@ -969,15 +976,16 @@ mod spill_tests {
 
     #[test]
     fn lane_count_does_not_change_chunk_bytes() {
+        let dir = crate::SCRATCH.dir(module_path!(), "lane_count_does_not_change_chunk_bytes");
         for compression in [
             ChunkCompression::None,
             ChunkCompression::Lz4,
             ChunkCompression::Snappy,
         ] {
-            let serial = spill_bytes(compression, 1);
+            let serial = spill_bytes(&dir, compression, 1);
             for lanes in [2, 5, 8] {
                 assert!(
-                    spill_bytes(compression, lanes) == serial,
+                    spill_bytes(&dir, compression, lanes) == serial,
                     "{compression:?} on {lanes} lanes"
                 );
             }
@@ -988,9 +996,9 @@ mod spill_tests {
     /// the read bucket; after `end_read` the whole helper pool is back.
     #[test]
     fn read_phase_caps_lanes_and_buckets_spills() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let writer = SortWriter::<ByteOrder>::new(dir.path(), 1 << 20, ChunkCompression::None)
-            .expect("writer");
+        let dir = crate::SCRATCH.dir(module_path!(), "read_phase_caps_lanes_and_buckets_spills");
+        let writer =
+            SortWriter::<ByteOrder>::new(&dir, 1 << 20, ChunkCompression::None).expect("writer");
         let n = super::super::lanes::MIN_RECORDS_PER_LANE * 8;
         // Builders in reverse of phase12's order, and a budget the read
         // append trips, so the producer-triggered path is the one capped.

@@ -15,6 +15,8 @@ use std::fs::OpenOptions;
 use std::io::{self, Seek, SeekFrom, Write};
 use std::path::Path;
 
+brokkr_test_scratch::declare!(SCRATCH, root = "../..");
+
 use elivagar::archive::{
     Archive, BlobRef, Clustering, Compression as HeaderCompression, E7Bbox, E7Center, LonLatBbox,
     MapCenter, PmtilesConfig, PmtilesWriter, TileRuns, TileType,
@@ -249,8 +251,8 @@ fn test_header_fields() {
     let tile = gzip_bytes(&encode_mvt_tile(&["streets"]));
     writer.add_tile(2, 0, 0, &tile).unwrap();
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("header_test.pmtiles");
+    let dir = SCRATCH.dir(module_path!(), "test_header_fields");
+    let path = dir.join("header_test.pmtiles");
     writer.write_to(&path).unwrap();
 
     // Magic and version are checked by the decode itself.
@@ -320,8 +322,8 @@ fn test_tile_roundtrip() {
         writer.add_tile(z, x, y, &gzipped[i]).unwrap();
     }
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("roundtrip.pmtiles");
+    let dir = SCRATCH.dir(module_path!(), "test_tile_roundtrip");
+    let path = dir.join("roundtrip.pmtiles");
     writer.write_to(&path).unwrap();
 
     // Read back and verify every tile matches its original payload.
@@ -391,8 +393,8 @@ fn test_mvt_layer_decode() {
         writer.add_tile(z, x, y, &gzipped).unwrap();
     }
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("mvt_decode.pmtiles");
+    let dir = SCRATCH.dir(module_path!(), "test_mvt_layer_decode");
+    let path = dir.join("mvt_decode.pmtiles");
     writer.write_to(&path).unwrap();
 
     // Read back and decode MVT layers.
@@ -481,8 +483,8 @@ fn test_deduplication() {
     assert_eq!(writer.tile_count(), 5);
     assert_eq!(writer.unique_tile_count(), 2);
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("dedup.pmtiles");
+    let dir = SCRATCH.dir(module_path!(), "test_deduplication");
+    let path = dir.join("dedup.pmtiles");
     writer.write_to(&path).unwrap();
 
     // Read back header counts.
@@ -527,9 +529,9 @@ fn test_full_pipeline() {
         return;
     }
 
-    let dir = tempfile::tempdir().unwrap();
-    let output = dir.path().join("pipeline_test.pmtiles");
-    let tmp = dir.path().join("tmp");
+    let dir = SCRATCH.dir(module_path!(), "test_full_pipeline");
+    let output = dir.join("pipeline_test.pmtiles");
+    let tmp = dir.join("tmp");
     std::fs::create_dir_all(&tmp).unwrap();
 
     let config = elivagar::TilegenConfig {
@@ -698,8 +700,8 @@ fn test_verify_pass_synthetic() {
         writer.add_tile(z, x, y, &gzipped).unwrap();
     }
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("verify_pass.pmtiles");
+    let dir = SCRATCH.dir(module_path!(), "test_verify_pass_synthetic");
+    let path = dir.join("verify_pass.pmtiles");
     writer.write_to(&path).unwrap();
 
     let report = elivagar::verify::verify(&path).unwrap();
@@ -737,8 +739,8 @@ fn test_verify_fail_truncated_tile() {
     ];
     writer.add_tile(0, 0, 0, &broken_gzip).unwrap();
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("verify_fail.pmtiles");
+    let dir = SCRATCH.dir(module_path!(), "test_verify_fail_truncated_tile");
+    let path = dir.join("verify_fail.pmtiles");
     writer.write_to(&path).unwrap();
 
     let report = elivagar::verify::verify(&path).unwrap();
@@ -769,8 +771,8 @@ fn test_verify_fail_invalid_metadata_json() {
     let mvt = encode_mvt_tile(&["streets"]);
     writer.add_tile(0, 0, 0, &gzip_bytes(&mvt)).unwrap();
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("verify_bad_metadata_json.pmtiles");
+    let dir = SCRATCH.dir(module_path!(), "test_verify_fail_invalid_metadata_json");
+    let path = dir.join("verify_bad_metadata_json.pmtiles");
     writer.write_to(&path).unwrap();
 
     rewrite_metadata_json_in_place(&path, "{");
@@ -806,8 +808,11 @@ fn test_verify_fail_metadata_missing_vector_layers() {
     let mvt = encode_mvt_tile(&["streets"]);
     writer.add_tile(0, 0, 0, &gzip_bytes(&mvt)).unwrap();
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("verify_missing_vector_layers.pmtiles");
+    let dir = SCRATCH.dir(
+        module_path!(),
+        "test_verify_fail_metadata_missing_vector_layers",
+    );
+    let path = dir.join("verify_missing_vector_layers.pmtiles");
     writer.write_to(&path).unwrap();
 
     rewrite_metadata_json_in_place(&path, "{\"name\":\"Shortbread\",\"format\":\"pbf\"}");
@@ -846,8 +851,11 @@ fn test_verify_fail_metadata_vector_layers_schema() {
     let mvt = encode_mvt_tile(&["streets"]);
     writer.add_tile(0, 0, 0, &gzip_bytes(&mvt)).unwrap();
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("verify_bad_vector_layers_schema.pmtiles");
+    let dir = SCRATCH.dir(
+        module_path!(),
+        "test_verify_fail_metadata_vector_layers_schema",
+    );
+    let path = dir.join("verify_bad_vector_layers_schema.pmtiles");
     writer.write_to(&path).unwrap();
 
     // vector_layers exists, but entry is missing string "id".
@@ -887,8 +895,11 @@ fn test_metadata_rewrite_rejects_oversized_replacement() {
     let mvt = encode_mvt_tile(&["streets"]);
     writer.add_tile(0, 0, 0, &gzip_bytes(&mvt)).unwrap();
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("verify_oversize_metadata_rewrite.pmtiles");
+    let dir = SCRATCH.dir(
+        module_path!(),
+        "test_metadata_rewrite_rejects_oversized_replacement",
+    );
+    let path = dir.join("verify_oversize_metadata_rewrite.pmtiles");
     writer.write_to(&path).unwrap();
 
     let reader = Archive::open(&path).unwrap();
@@ -950,8 +961,8 @@ fn test_verify_fail_suspicious_geometry_delta() {
     let tile = encode_mvt_tile_with_layers(&[layer]);
     writer.add_tile(0, 0, 0, &gzip_bytes(&tile)).unwrap();
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("verify_bad_geom_delta.pmtiles");
+    let dir = SCRATCH.dir(module_path!(), "test_verify_fail_suspicious_geometry_delta");
+    let path = dir.join("verify_bad_geom_delta.pmtiles");
     writer.write_to(&path).unwrap();
 
     let report = elivagar::verify::verify(&path).unwrap();

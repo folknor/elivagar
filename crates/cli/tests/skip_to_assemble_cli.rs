@@ -10,6 +10,8 @@ use pbfhogg::MemberId;
 use pbfhogg::block_builder::{self, BlockBuilder, MemberData, Metadata};
 use pbfhogg::writer::{Compression as PbfCompression, PbfWriter};
 
+brokkr_test_scratch::declare!(SCRATCH, root = "../..");
+
 /// A current-format checkpoint that a default-flag `--skip-to assemble` run will accept.
 ///
 /// The producer config must equal what the CLI resolves, so it is built from
@@ -297,17 +299,20 @@ fn counter_value(fifo: &str, key: &str) -> Option<String> {
 
 #[test]
 fn skip_to_assemble_reuses_chunks_and_omits_phase3_metrics() {
-    let dir = tempfile::tempdir().expect("create tempdir");
-    let pbf_path = dir.path().join("input.osm.pbf");
-    let output_path = dir.path().join("out.pmtiles");
-    let tmp_dir = dir.path().join("tmp");
+    let dir = SCRATCH.dir(
+        module_path!(),
+        "skip_to_assemble_reuses_chunks_and_omits_phase3_metrics",
+    );
+    let pbf_path = dir.join("input.osm.pbf");
+    let output_path = dir.join("out.pmtiles");
+    let tmp_dir = dir.join("tmp");
     write_tiny_pbf(&pbf_path);
 
     let pbf_s = pbf_path.to_string_lossy().into_owned();
     let out_s = output_path.to_string_lossy().into_owned();
     let tmp_s = tmp_dir.to_string_lossy().into_owned();
 
-    let first_fifo_path = dir.path().join("first.fifo");
+    let first_fifo_path = dir.join("first.fifo");
     let (first, first_fifo) = run_elivagar_with_fifo(
         &[
             "run",
@@ -342,7 +347,7 @@ fn skip_to_assemble_reuses_chunks_and_omits_phase3_metrics() {
     assert!(counter_value(&first_fifo, "tile_max_bytes").is_some());
     assert!(counter_value(&first_fifo, "oversize_top_1_bytes").is_some());
 
-    let second_fifo_path = dir.path().join("second.fifo");
+    let second_fifo_path = dir.join("second.fifo");
     let (second, second_fifo) = run_elivagar_with_fifo(
         &[
             "run",
@@ -405,16 +410,12 @@ fn skip_to_assemble_reuses_chunks_and_omits_phase3_metrics() {
 /// real dataset: usage errors, help, and a refused resume.
 #[test]
 fn exit_codes_follow_the_failure_class() {
-    let dir = tempfile::tempdir().expect("create tempdir");
-    let pbf_path = dir.path().join("input.osm.pbf");
+    let dir = SCRATCH.dir(module_path!(), "exit_codes_follow_the_failure_class");
+    let pbf_path = dir.join("input.osm.pbf");
     write_tiny_pbf(&pbf_path);
     let pbf_s = pbf_path.to_string_lossy().into_owned();
-    let out_s = dir
-        .path()
-        .join("out.pmtiles")
-        .to_string_lossy()
-        .into_owned();
-    let tmp_s = dir.path().join("tmp").to_string_lossy().into_owned();
+    let out_s = dir.join("out.pmtiles").to_string_lossy().into_owned();
+    let tmp_s = dir.join("tmp").to_string_lossy().into_owned();
 
     assert_eq!(run_elivagar(&["--help"]).status.code(), Some(0));
     assert_eq!(run_elivagar(&["--version"]).status.code(), Some(0));
@@ -452,10 +453,13 @@ fn exit_codes_follow_the_failure_class() {
 
 #[test]
 fn skip_to_assemble_fails_on_missing_or_stale_chunk_state() {
-    let dir = tempfile::tempdir().expect("create tempdir");
-    let pbf_path = dir.path().join("input.osm.pbf");
-    let output_path = dir.path().join("out.pmtiles");
-    let tmp_dir = dir.path().join("tmp");
+    let dir = SCRATCH.dir(
+        module_path!(),
+        "skip_to_assemble_fails_on_missing_or_stale_chunk_state",
+    );
+    let pbf_path = dir.join("input.osm.pbf");
+    let output_path = dir.join("out.pmtiles");
+    let tmp_dir = dir.join("tmp");
     let chunks_dir = tmp_dir.join("sort_chunks");
     std::fs::create_dir_all(&chunks_dir).expect("create chunks dir");
     write_tiny_pbf(&pbf_path);
@@ -524,17 +528,20 @@ fn skip_to_assemble_fails_on_missing_or_stale_chunk_state() {
 
 #[test]
 fn missing_ref_metrics_emitted_in_full_run_and_omitted_on_skip_to_sort() {
-    let dir = tempfile::tempdir().expect("create tempdir");
-    let pbf_path = dir.path().join("missing_refs.osm.pbf");
-    let output_path = dir.path().join("out.pmtiles");
-    let tmp_dir = dir.path().join("tmp");
+    let dir = SCRATCH.dir(
+        module_path!(),
+        "missing_ref_metrics_emitted_in_full_run_and_omitted_on_skip_to_sort",
+    );
+    let pbf_path = dir.join("missing_refs.osm.pbf");
+    let output_path = dir.join("out.pmtiles");
+    let tmp_dir = dir.join("tmp");
     write_missing_ref_pbf(&pbf_path);
 
     let pbf_s = pbf_path.to_string_lossy().into_owned();
     let out_s = output_path.to_string_lossy().into_owned();
     let tmp_s = tmp_dir.to_string_lossy().into_owned();
 
-    let first_fifo_path = dir.path().join("missing-first.fifo");
+    let first_fifo_path = dir.join("missing-first.fifo");
     let (first, first_fifo) = run_elivagar_with_fifo(
         &[
             "run",
@@ -571,7 +578,7 @@ fn missing_ref_metrics_emitted_in_full_run_and_omitted_on_skip_to_sort() {
         );
     }
 
-    let second_fifo_path = dir.path().join("missing-second.fifo");
+    let second_fifo_path = dir.join("missing-second.fifo");
     let (second, second_fifo) = run_elivagar_with_fifo(
         &[
             "run",

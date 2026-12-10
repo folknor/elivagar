@@ -413,8 +413,11 @@ mod tests {
 
     #[test]
     fn missing_and_malformed_artifacts_have_typed_reasons() {
-        let dir = tempfile::tempdir().expect("artifact directory");
-        let path = dir.path().join("artifact.pmtiles");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "missing_and_malformed_artifacts_have_typed_reasons",
+        );
+        let path = dir.join("artifact.pmtiles");
         let missing = OceanArtifact::admit(&path, 6, || panic!("must not hash"))
             .err()
             .expect("missing artifact");
@@ -434,8 +437,8 @@ mod tests {
 
     #[test]
     fn ocean_artifact_rejects_runs_reaching_z15() {
-        let dir = tempfile::tempdir().expect("create artifact directory");
-        let path = dir.path().join("ocean.pmtiles");
+        let dir = crate::SCRATCH.dir(module_path!(), "ocean_artifact_rejects_runs_reaching_z15");
+        let path = dir.join("ocean.pmtiles");
         let key = OceanArtifactKey {
             source: OceanSourceKey::from_hashes(
                 OceanShapefileHashes {
@@ -515,8 +518,11 @@ mod tests {
 
     #[test]
     fn ocean_artifact_admission_refuses_a_level_or_key_mismatch_before_reading_runs() {
-        let dir = tempfile::tempdir().expect("create artifact directory");
-        let path = dir.path().join("ocean.pmtiles");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "ocean_artifact_admission_refuses_a_level_or_key_mismatch_before_reading_runs",
+        );
+        let path = dir.join("ocean.pmtiles");
         let key = OceanArtifactKey {
             source: OceanSourceKey::from_hashes(
                 OceanShapefileHashes {

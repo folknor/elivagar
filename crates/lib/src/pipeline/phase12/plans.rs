@@ -209,12 +209,13 @@ mod tests {
 
     #[test]
     fn bitmap_membership_is_positional() {
-        let three = way_block_for_members(&[10, 11, 12]);
+        let dir = crate::SCRATCH.dir(module_path!(), "bitmap_membership_is_positional");
+        let three = way_block_for_members(&dir.join("three.osm.pbf"), &[10, 11, 12]);
         assert_eq!(
             members_of(&three, &MembersForBlock::Bitmap(&[0x05])),
             [true, false, true]
         );
-        let nine = way_block_for_members(&(1..=9).collect::<Vec<_>>());
+        let nine = way_block_for_members(&dir.join("nine.osm.pbf"), &(1..=9).collect::<Vec<_>>());
         assert_eq!(
             members_of(&nine, &MembersForBlock::Bitmap(&[0, 1])),
             [false, false, false, false, false, false, false, false, true]
@@ -223,7 +224,8 @@ mod tests {
 
     #[test]
     fn bitmap_and_set_arms_agree() {
-        let block = way_block_for_members(&[10, 11, 12]);
+        let dir = crate::SCRATCH.dir(module_path!(), "bitmap_and_set_arms_agree");
+        let block = way_block_for_members(&dir.join("ways.osm.pbf"), &[10, 11, 12]);
         let expected: rustc_hash::FxHashSet<i64> = [11].into_iter().collect();
         assert_eq!(
             members_of(&block, &MembersForBlock::Bitmap(&[0x02])),
@@ -233,7 +235,8 @@ mod tests {
 
     #[test]
     fn block_pins_follow_the_pin_source() {
-        let block = way_block_for_members(&[10, 11, 12]);
+        let dir = crate::SCRATCH.dir(module_path!(), "block_pins_follow_the_pin_source");
+        let block = way_block_for_members(&dir.join("ways.osm.pbf"), &[10, 11, 12]);
         let mut scratch = Vec::new();
         // Each fixture way has its own two refs: nothing is shared.
         let BlockPins::BlockLocal(shared) = block_pins(&block, PinSource::BlockLocal, &mut scratch)

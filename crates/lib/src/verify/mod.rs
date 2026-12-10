@@ -884,8 +884,8 @@ mod tests {
         let good = gzip.finish().expect("finish");
         let (z, x, y) = tile_coord(190);
         writer.add_tile(z, x, y, &good).expect("last tile");
-        let dir = tempfile::tempdir().expect("project temporary directory");
-        let path = dir.path().join("cap.pmtiles");
+        let dir = crate::SCRATCH.dir(module_path!(), "diagnostic_cap_does_not_stop_traversal");
+        let path = dir.as_path().join("cap.pmtiles");
         writer.write_to(&path).expect("archive");
         let report = verify(&path).expect("completed verification");
         assert_eq!(report.tiles_checked, 106);
@@ -1180,8 +1180,11 @@ mod tests {
         for &(x, y) in pair {
             writer.add_tile(2, x, y, &gzip).expect("add tile");
         }
-        let dir = tempfile::tempdir().expect("temporary directory");
-        let path = dir.path().join("mixed-seam-run.pmtiles");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "verify_counts_run_tiles_and_groups_seam_geometry_errors",
+        );
+        let path = dir.as_path().join("mixed-seam-run.pmtiles");
         writer.write_to(&path).expect("write archive");
 
         let report = verify(&path).expect("verify archive");
@@ -1250,8 +1253,11 @@ mod tests {
         for &(x, y) in pair {
             writer.add_tile(2, x, y, &gzip).expect("add tile");
         }
-        let dir = tempfile::tempdir().expect("temporary directory");
-        let path = dir.path().join("shared-error-run.pmtiles");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "verify_replays_shared_geometry_error_for_every_run_tile",
+        );
+        let path = dir.as_path().join("shared-error-run.pmtiles");
         writer.write_to(&path).expect("write archive");
 
         let report = verify(&path).expect("verify archive");

@@ -78,8 +78,8 @@ fn header_coordinates_round_to_nearest_e7() {
     .expect("valid archive config");
     let mut writer = PmtilesWriter::new(config);
     writer.add_tile(0, 0, 0, &[1]).unwrap();
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("e7.pmtiles");
+    let dir = crate::SCRATCH.dir(module_path!(), "header_coordinates_round_to_nearest_e7");
+    let path = dir.as_path().join("e7.pmtiles");
     writer.write_to(&path).unwrap();
     let header = header_of(&std::fs::read(&path).unwrap());
     assert_eq!(
@@ -501,7 +501,7 @@ fn test_no_run_for_different_data() {
 
 #[test]
 fn write_to_streaming_produces_valid_header() {
-    let dir = tempfile::tempdir().expect("create tempdir");
+    let dir = crate::SCRATCH.dir(module_path!(), "write_to_streaming_produces_valid_header");
     let config = PmtilesConfig::new(
         0,
         1,
@@ -519,7 +519,7 @@ fn write_to_streaming_produces_valid_header() {
     )
     .expect("valid archive config");
 
-    let out_path = dir.path().join("test_streaming.pmtiles");
+    let out_path = dir.as_path().join("test_streaming.pmtiles");
     let mut writer = PmtilesWriter::new_streaming(config, &out_path).unwrap();
 
     let tile_a = gzip_compress(b"tile-a").unwrap();
@@ -534,7 +534,7 @@ fn write_to_streaming_produces_valid_header() {
     assert_eq!(writer.unique_tile_count(), 3);
 
     writer.write_to(&out_path).unwrap();
-    let names: Vec<_> = std::fs::read_dir(dir.path())
+    let names: Vec<_> = std::fs::read_dir(dir.as_path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name())
         .collect();
@@ -556,7 +556,7 @@ fn write_to_streaming_produces_valid_header() {
 /// abandoned streaming writer leaves no partial behind.
 #[test]
 fn write_to_never_rewrites_an_existing_inode() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::SCRATCH.dir(module_path!(), "write_to_never_rewrites_an_existing_inode");
     let config = || {
         PmtilesConfig::new(
             0,
@@ -575,8 +575,8 @@ fn write_to_never_rewrites_an_existing_inode() {
         )
         .expect("valid archive config")
     };
-    let out_path = dir.path().join("out.pmtiles");
-    let link_path = dir.path().join("link.pmtiles");
+    let out_path = dir.as_path().join("out.pmtiles");
+    let link_path = dir.as_path().join("link.pmtiles");
     let old = b"previous archive bytes".to_vec();
     std::fs::write(&out_path, &old).unwrap();
     std::fs::hard_link(&out_path, &link_path).unwrap();
@@ -598,7 +598,7 @@ fn write_to_never_rewrites_an_existing_inode() {
     let mut abandoned = PmtilesWriter::new_streaming(config(), &out_path).unwrap();
     abandoned.add_tile(0, 0, 0, &tile).unwrap();
     drop(abandoned);
-    let mut names: Vec<_> = std::fs::read_dir(dir.path())
+    let mut names: Vec<_> = std::fs::read_dir(dir.as_path())
         .unwrap()
         .map(|entry| entry.unwrap().file_name().into_string().unwrap())
         .collect();
@@ -609,7 +609,7 @@ fn write_to_never_rewrites_an_existing_inode() {
 #[test]
 fn write_to_streaming_matches_in_memory() {
     // Both modes should produce byte-identical archives for the same input.
-    let dir = tempfile::tempdir().expect("create tempdir");
+    let dir = crate::SCRATCH.dir(module_path!(), "write_to_streaming_matches_in_memory");
     let make_config = || {
         PmtilesConfig::new(
             0,
@@ -638,11 +638,11 @@ fn write_to_streaming_matches_in_memory() {
     mem_writer.add_tile(0, 0, 0, &tile_a).unwrap();
     mem_writer.add_tile(1, 0, 0, &tile_b).unwrap();
     mem_writer.add_tile(1, 1, 0, &tile_c).unwrap();
-    let mem_path = dir.path().join("mem.pmtiles");
+    let mem_path = dir.as_path().join("mem.pmtiles");
     mem_writer.write_to(&mem_path).unwrap();
 
     // Streaming writer
-    let stream_path = dir.path().join("stream.pmtiles");
+    let stream_path = dir.as_path().join("stream.pmtiles");
     let mut stream_writer = PmtilesWriter::new_streaming(make_config(), &stream_path).unwrap();
     stream_writer.add_tile(0, 0, 0, &tile_a).unwrap();
     stream_writer.add_tile(1, 0, 0, &tile_b).unwrap();
@@ -690,8 +690,8 @@ fn write_to_produces_valid_header() {
     assert_eq!(writer.unique_tile_count(), 3);
 
     // Write to a temporary file and verify the header.
-    let dir = tempfile::tempdir().expect("create tempdir");
-    let out_path = dir.path().join("test_write_to.pmtiles");
+    let dir = crate::SCRATCH.dir(module_path!(), "write_to_produces_valid_header");
+    let out_path = dir.as_path().join("test_write_to.pmtiles");
 
     writer.write_to(&out_path).unwrap();
 
@@ -730,8 +730,8 @@ fn write_to_respects_tile_contract_in_header() {
     writer.set_tile_contract(TileDataFormat::Mlt, TileDataCompression::None);
     writer.add_tile(0, 0, 0, b"raw-mlt-payload").unwrap();
 
-    let dir = tempfile::tempdir().expect("create tempdir");
-    let out_path = dir.path().join("test_contract_header.pmtiles");
+    let dir = crate::SCRATCH.dir(module_path!(), "write_to_respects_tile_contract_in_header");
+    let out_path = dir.as_path().join("test_contract_header.pmtiles");
     writer.write_to(&out_path).unwrap();
     let bytes = std::fs::read(&out_path).unwrap();
 
@@ -1219,8 +1219,11 @@ fn dedup_checks_payload_bytes_before_reusing_an_offset() {
         },
     )
     .expect("valid archive config");
-    let dir = tempfile::tempdir().expect("create tempdir");
-    let path = dir.path().join("collision.pmtiles");
+    let dir = crate::SCRATCH.dir(
+        module_path!(),
+        "dedup_checks_payload_bytes_before_reusing_an_offset",
+    );
+    let path = dir.as_path().join("collision.pmtiles");
     let data = b"tile-b";
     let (hash, fingerprint) = PmtilesWriter::compute_dedup_hashes(data);
     let length = u32::try_from(data.len()).expect("payload length fits");
@@ -1272,8 +1275,11 @@ fn dedup_checks_payload_bytes_before_reusing_an_offset() {
 
 #[test]
 fn a_failed_dedup_read_back_is_an_error_not_a_miss() {
-    let dir = tempfile::tempdir().expect("create tempdir");
-    let path = dir.path().join("truncated.pmtiles");
+    let dir = crate::SCRATCH.dir(
+        module_path!(),
+        "a_failed_dedup_read_back_is_an_error_not_a_miss",
+    );
+    let path = dir.as_path().join("truncated.pmtiles");
     let config = PmtilesConfig::new(
         0,
         2,
@@ -1430,8 +1436,8 @@ fn data_section_is_4k_aligned() {
     writer.add_tile(0, 0, 0, &tile_a).unwrap();
     writer.add_tile(1, 0, 0, &tile_b).unwrap();
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("aligned.pmtiles");
+    let dir = crate::SCRATCH.dir(module_path!(), "data_section_is_4k_aligned");
+    let path = dir.as_path().join("aligned.pmtiles");
     writer.write_to(&path).unwrap();
 
     let bytes = std::fs::read(&path).unwrap();
@@ -1464,8 +1470,8 @@ fn root_only_layout_offsets_are_consistent() {
     let mut writer = PmtilesWriter::new(config);
     writer.add_tile(0, 0, 0, &[1, 2, 3, 4]).unwrap();
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("root_only.pmtiles");
+    let dir = crate::SCRATCH.dir(module_path!(), "root_only_layout_offsets_are_consistent");
+    let path = dir.as_path().join("root_only.pmtiles");
     writer.write_to(&path).unwrap();
 
     let bytes = std::fs::read(&path).unwrap();
@@ -1543,17 +1549,17 @@ fn root_leaf_boundary_switches_at_threshold() {
         .expect("valid archive config")
     };
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = crate::SCRATCH.dir(module_path!(), "root_leaf_boundary_switches_at_threshold");
 
     let mut at_threshold = PmtilesWriter::new(make_config());
     add_monotonic_unique_tiles(&mut at_threshold, 8, ROOT_THRESHOLD);
-    let at_threshold_path = dir.path().join("root_threshold.pmtiles");
+    let at_threshold_path = dir.as_path().join("root_threshold.pmtiles");
     at_threshold.write_to(&at_threshold_path).unwrap();
     let at_threshold_bytes = std::fs::read(&at_threshold_path).unwrap();
 
     let mut over_threshold = PmtilesWriter::new(make_config());
     add_monotonic_unique_tiles(&mut over_threshold, 8, ROOT_THRESHOLD + 1);
-    let over_threshold_path = dir.path().join("leaf_threshold.pmtiles");
+    let over_threshold_path = dir.as_path().join("leaf_threshold.pmtiles");
     over_threshold.write_to(&over_threshold_path).unwrap();
     let over_threshold_bytes = std::fs::read(&over_threshold_path).unwrap();
 
@@ -1622,8 +1628,8 @@ fn oversized_root_demotes_to_leaf_directories() {
         writer.add_tile(z, x, y, &payload).unwrap();
     }
 
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("oversized_root.pmtiles");
+    let dir = crate::SCRATCH.dir(module_path!(), "oversized_root_demotes_to_leaf_directories");
+    let path = dir.as_path().join("oversized_root.pmtiles");
     writer.write_to(&path).unwrap();
     let bytes = std::fs::read(&path).unwrap();
 

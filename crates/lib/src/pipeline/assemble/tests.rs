@@ -29,12 +29,11 @@ fn one_tile_sort_reader(chunks_dir: &std::path::Path) -> sort::SortReader<Featur
 
 #[test]
 fn tile_features_ordered_by_paint_rank() {
-    let dir = tempfile::tempdir().expect("create sort directory");
+    let dir = crate::SCRATCH.dir(module_path!(), "tile_features_ordered_by_paint_rank");
     // A one-record budget forces each adversarial producer append into a separate
     // chunk, so this exercises both chunk sorting and the k-way merge.
-    let mut writer =
-        sort::SortWriter::<FeatureOrder>::new(dir.path(), 1, sort::ChunkCompression::None)
-            .expect("create sort writer");
+    let mut writer = sort::SortWriter::<FeatureOrder>::new(&dir, 1, sort::ChunkCompression::None)
+        .expect("create sort writer");
     let tile_id = TileId::at(10, 1, 1);
     let ranks = [5u16, 0, 3, 2];
     for (osm_id, rank) in ranks.into_iter().enumerate() {
@@ -85,13 +84,14 @@ fn write_assembly_pbf(path: &std::path::Path) {
 #[allow(clippy::too_many_lines)]
 fn tileset_assembly_requires_consistent_provenance_and_preserves_extract_header_bounds() {
     use crate::geometry::projection::{Point, unproject};
-    let dir = tempfile::Builder::new()
-        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-        .expect("create tempdir");
+    let dir = crate::SCRATCH.dir(
+        module_path!(),
+        "tileset_assembly_requires_consistent_provenance_and_preserves_extract_header_bounds",
+    );
     let mut config = TilegenConfig {
-        pbf_path: dir.path().join("input.osm.pbf"),
-        output_path: dir.path().join("bounds.pmtiles"),
-        tmp_dir: dir.path().join("scratch"),
+        pbf_path: dir.join("input.osm.pbf"),
+        output_path: dir.join("bounds.pmtiles"),
+        tmp_dir: dir.join("scratch"),
         ..TilegenConfig::for_test()
     };
     write_assembly_pbf(&config.pbf_path);
@@ -102,7 +102,7 @@ fn tileset_assembly_requires_consistent_provenance_and_preserves_extract_header_
         max_x: 0.6,
         max_y: 0.5,
     };
-    let mut sort_reader = one_tile_sort_reader(&dir.path().join("chunks"));
+    let mut sort_reader = one_tile_sort_reader(&dir.join("chunks"));
     let provenance = || TilesetProvenance {
         input_identity: identity,
         effective: None,
@@ -168,9 +168,10 @@ fn tileset_assembly_requires_consistent_provenance_and_preserves_extract_header_
 #[test]
 #[allow(clippy::too_many_lines)]
 fn ocean_artifact_assembly_has_world_bounds_and_no_run_provenance() {
-    let dir = tempfile::Builder::new()
-        .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-        .expect("create tempdir");
+    let dir = crate::SCRATCH.dir(
+        module_path!(),
+        "ocean_artifact_assembly_has_world_bounds_and_no_run_provenance",
+    );
     let key = crate::ocean::OceanArtifactKey {
         source: crate::ocean::OceanSourceKey {
             full_shp_xxh128: crate::ocean::Xxh128::from_u128(1),
@@ -183,7 +184,7 @@ fn ocean_artifact_assembly_has_world_bounds_and_no_run_provenance() {
         },
         compression_level: 6,
     };
-    let output_path = dir.path().join("ocean.pmtiles");
+    let output_path = dir.join("ocean.pmtiles");
     // A key whose level or zoom range the artifact cannot honour is refused.
     let mut bad_level = key.clone();
     bad_level.compression_level = 11;
@@ -191,7 +192,7 @@ fn ocean_artifact_assembly_has_world_bounds_and_no_run_provenance() {
     let mut bad_zooms = key.clone();
     bad_zooms.source.max_zoom = 12;
     assert!(AssembleSpec::ocean_artifact(bad_zooms, &output_path).is_err());
-    let mut sort_reader = one_tile_sort_reader(&dir.path().join("chunks"));
+    let mut sort_reader = one_tile_sort_reader(&dir.join("chunks"));
     phase_assemble_with_ocean(
         &mut sort_reader,
         AssembleSpec::ocean_artifact(key.clone(), &output_path).expect("artifact spec"),
@@ -235,15 +236,18 @@ fn ocean_artifact_assembly_has_world_bounds_and_no_run_provenance() {
 
 #[test]
 fn phase_assemble_propagates_source_pbf_filename_to_metadata() {
-    let dir = tempfile::tempdir().expect("create tempdir");
-    let chunks_dir = dir.path().join("chunks");
-    let output_path = dir.path().join("phase_assemble_meta.pmtiles");
-    let tmp_dir = dir.path().join("tmp");
+    let dir = crate::SCRATCH.dir(
+        module_path!(),
+        "phase_assemble_propagates_source_pbf_filename_to_metadata",
+    );
+    let chunks_dir = dir.join("chunks");
+    let output_path = dir.join("phase_assemble_meta.pmtiles");
+    let tmp_dir = dir.join("tmp");
     std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
     let mut sort_reader = one_tile_sort_reader(&chunks_dir);
 
     let config = TilegenConfig {
-        pbf_path: dir.path().join("source-file.osm.pbf"),
+        pbf_path: dir.join("source-file.osm.pbf"),
         output_path: output_path.clone(),
         tmp_dir,
         ..TilegenConfig::for_test()
@@ -261,14 +265,17 @@ fn phase_assemble_propagates_source_pbf_filename_to_metadata() {
 
 #[test]
 fn phase_assemble_propagates_replication_timestamp_to_metadata() {
-    let dir = tempfile::tempdir().expect("create tempdir");
-    let chunks_dir = dir.path().join("chunks");
-    let output_path = dir.path().join("phase_assemble_meta_ts.pmtiles");
-    let tmp_dir = dir.path().join("tmp");
+    let dir = crate::SCRATCH.dir(
+        module_path!(),
+        "phase_assemble_propagates_replication_timestamp_to_metadata",
+    );
+    let chunks_dir = dir.join("chunks");
+    let output_path = dir.join("phase_assemble_meta_ts.pmtiles");
+    let tmp_dir = dir.join("tmp");
     std::fs::create_dir_all(&tmp_dir).expect("create tmp dir");
     let mut sort_reader = one_tile_sort_reader(&chunks_dir);
 
-    let pbf_path = dir.path().join("replication-source.osm.pbf");
+    let pbf_path = dir.join("replication-source.osm.pbf");
     write_synthetic_pbf(
         &pbf_path,
         PbfCompression::default(),
@@ -295,16 +302,19 @@ fn phase_assemble_propagates_replication_timestamp_to_metadata() {
 #[test]
 #[allow(clippy::too_many_lines)]
 fn phase_assemble_tile_format_sets_consistent_payload_contract() {
-    let dir = tempfile::tempdir().expect("create tempdir");
+    let dir = crate::SCRATCH.dir(
+        module_path!(),
+        "phase_assemble_tile_format_sets_consistent_payload_contract",
+    );
 
     // MVT contract: gzip-compressed MVT payload, explicit MVT tile type in header.
-    let mvt_chunks_dir = dir.path().join("chunks_mvt");
-    let mvt_output = dir.path().join("phase_assemble_contract_mvt.pmtiles");
-    let mvt_tmp = dir.path().join("tmp_mvt");
+    let mvt_chunks_dir = dir.join("chunks_mvt");
+    let mvt_output = dir.join("phase_assemble_contract_mvt.pmtiles");
+    let mvt_tmp = dir.join("tmp_mvt");
     std::fs::create_dir_all(&mvt_tmp).expect("create mvt tmp dir");
     let mut mvt_sort_reader = one_tile_sort_reader(&mvt_chunks_dir);
     let mvt_config = TilegenConfig {
-        pbf_path: dir.path().join("contract-mvt.osm.pbf"),
+        pbf_path: dir.join("contract-mvt.osm.pbf"),
         output_path: mvt_output.clone(),
         tmp_dir: mvt_tmp,
         ..TilegenConfig::for_test()
@@ -334,13 +344,13 @@ fn phase_assemble_tile_format_sets_consistent_payload_contract() {
     // that must hold in a default build.
     #[cfg(feature = "mlt")]
     {
-        let mlt_chunks_dir = dir.path().join("chunks_mlt");
-        let mlt_output = dir.path().join("phase_assemble_contract_mlt.pmtiles");
-        let mlt_tmp = dir.path().join("tmp_mlt");
+        let mlt_chunks_dir = dir.join("chunks_mlt");
+        let mlt_output = dir.join("phase_assemble_contract_mlt.pmtiles");
+        let mlt_tmp = dir.join("tmp_mlt");
         std::fs::create_dir_all(&mlt_tmp).expect("create mlt tmp dir");
         let mut mlt_sort_reader = one_tile_sort_reader(&mlt_chunks_dir);
         let mlt_config = TilegenConfig {
-            pbf_path: dir.path().join("contract-mlt.osm.pbf"),
+            pbf_path: dir.join("contract-mlt.osm.pbf"),
             output_path: mlt_output.clone(),
             tmp_dir: mlt_tmp,
             tile_format: TilePayloadFormat::Mlt,

@@ -418,8 +418,11 @@ mod tests {
     fn artifact_consumer_serves_every_owned_address_exactly_once() {
         use crate::geometry::projection::MercBbox;
 
-        let dir = tempfile::tempdir().expect("create artifact directory");
-        let path = dir.path().join("ocean.pmtiles");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "artifact_consumer_serves_every_owned_address_exactly_once",
+        );
+        let path = dir.join("ocean.pmtiles");
         let key = test_artifact_key();
         let runs = sparse_artifact_runs();
         write_sparse_artifact(&path, &key, &runs);
@@ -533,8 +536,11 @@ mod tests {
     fn a_pending_tile_that_encodes_to_nothing_keeps_its_artifact_ocean() {
         use crate::geometry::projection::MercBbox;
 
-        let dir = tempfile::tempdir().expect("create artifact directory");
-        let path = dir.path().join("ocean.pmtiles");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "a_pending_tile_that_encodes_to_nothing_keeps_its_artifact_ocean",
+        );
+        let path = dir.join("ocean.pmtiles");
         let key = test_artifact_key();
         let address = TileId::at(2, 1, 1);
         write_sparse_artifact(&path, &key, &[(address.raw(), 1)]);
@@ -677,14 +683,17 @@ mod tests {
     /// level. Zooms 2, 10 and 13 sit in the three compression-policy bands.
     #[test]
     fn appending_before_compression_matches_the_recompressing_splice() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "appending_before_compression_matches_the_recompressing_splice",
+        );
         let addresses = [
             TileId::at(2, 1, 1),
             TileId::at(10, 3, 5),
             TileId::at(13, 7, 2),
         ];
         let payload = ocean_payload();
-        let tiles = world_artifact(dir.path(), &addresses, &payload);
+        let tiles = world_artifact(&dir, &addresses, &payload);
         let ctx = ArtifactPartitionCtx::new(&tiles).unwrap();
         let field = ocean_layer_field(&payload).unwrap();
         let pending = || -> RawBatch {
@@ -725,9 +734,12 @@ mod tests {
     #[test]
     fn a_gap_interleaves_artifact_copies_and_fill_runs_by_address() {
         use crate::ocean::fills::{FillSpans, push_subtree_ranges};
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "a_gap_interleaves_artifact_copies_and_fill_runs_by_address",
+        );
         let artifact_tile = TileId::at(2, 1, 1);
-        let tiles = world_artifact(dir.path(), &[artifact_tile], &ocean_payload());
+        let tiles = world_artifact(&dir, &[artifact_tile], &ocean_payload());
         let ctx = ArtifactPartitionCtx::new(&tiles).unwrap();
         let mut ranges = Vec::new();
         for (x, y) in [(0, 0), (3, 3), (2, 0)] {
@@ -790,9 +802,12 @@ mod tests {
     /// disagree on ownership; appending would draw the ocean twice.
     #[test]
     fn computed_ocean_on_an_artifact_owned_tile_is_refused() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "computed_ocean_on_an_artifact_owned_tile_is_refused",
+        );
         let address = TileId::at(10, 3, 5);
-        let tiles = world_artifact(dir.path(), &[address], &ocean_payload());
+        let tiles = world_artifact(&dir, &[address], &ocean_payload());
         let ctx = ArtifactPartitionCtx::new(&tiles).unwrap();
         let mut pending = RawBatch::default();
         pending.begin_tile(address).unwrap();
@@ -814,8 +829,11 @@ mod tests {
     /// beside an artifact before doing work, even for an empty batch.
     #[test]
     fn the_encoder_refuses_an_artifact_outside_mvt_gzip() {
-        let dir = tempfile::tempdir().unwrap();
-        let tiles = world_artifact(dir.path(), &[TileId::at(2, 1, 1)], &ocean_payload());
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "the_encoder_refuses_an_artifact_outside_mvt_gzip",
+        );
+        let tiles = world_artifact(&dir, &[TileId::at(2, 1, 1)], &ocean_payload());
         let ctx = ArtifactPartitionCtx::new(&tiles).unwrap();
         for contract in [
             TileContract::Mvt {

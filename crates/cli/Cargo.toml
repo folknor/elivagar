@@ -30,7 +30,8 @@ rayon = "1.5"
 libc = "0.2"
 pbfhogg = "0.7.0"
 serde_json = "1"
-tempfile = "3.27"
+# See crates/lib/Cargo.toml.
+brokkr-test-scratch = { git = "https://github.com/folknor/brokkr.git", rev = "1b3e24665255a4c8723c22291ce3f93e2ff474a0" }
 
 [lints]
 workspace = true

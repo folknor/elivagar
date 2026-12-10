@@ -654,20 +654,17 @@ mod source_error_tests {
 
     #[test]
     fn relation_source_failure_retains_class_and_cause() {
-        let dir = tempfile::Builder::new()
-            .prefix("relation-source-error-")
-            .tempdir_in(env!("CARGO_MANIFEST_DIR"))
-            .expect("project-local test directory");
-        let way_index = crate::way_index::WayIndexWriter::create(dir.path())
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "relation_source_failure_retains_class_and_cause",
+        );
+        let way_index = crate::way_index::WayIndexWriter::create(&dir)
             .expect("way writer")
             .finish_writing()
             .expect("empty way reader");
-        let mut writer = SortWriter::<FeatureOrder>::new(
-            &dir.path().join("sort"),
-            1024,
-            sort::ChunkCompression::None,
-        )
-        .expect("sort writer");
+        let mut writer =
+            SortWriter::<FeatureOrder>::new(&dir.join("sort"), 1024, sort::ChunkCompression::None)
+                .expect("sort writer");
         let spill = sort::SpillCoalescer::<FeatureOrder>::new(writer.chunk_sink(), 1024);
         let source_error = PipelineError::failed("PBF read failed")
             .with_cause(std::io::Error::from_raw_os_error(5));
@@ -707,8 +704,11 @@ mod spill_tests {
 
     #[test]
     fn a_feature_can_flush_midway_without_splitting_its_fanout() {
-        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("test directory");
-        let writer = SortWriter::<FeatureOrder>::new(dir.path(), 1, sort::ChunkCompression::None)
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "a_feature_can_flush_midway_without_splitting_its_fanout",
+        );
+        let writer = SortWriter::<FeatureOrder>::new(&dir, 1, sort::ChunkCompression::None)
             .expect("sort writer");
         let spill = sort::SpillCoalescer::<FeatureOrder>::new(writer.chunk_sink(), 1);
         let prior_key = sort::SortKey::new(TileId::at(1, 0, 0), Layer::Streets, 0);

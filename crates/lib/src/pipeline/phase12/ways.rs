@@ -1103,9 +1103,12 @@ mod admission_tests {
         let mut ticket = admission.claim(32);
         ticket.add(32);
 
-        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("test directory");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "queued_way_puts_hold_admission_until_drained",
+        );
         let mut drained = WayDrained {
-            way_index: WayIndexWriter::create(dir.path()).expect("way index"),
+            way_index: WayIndexWriter::create(&dir).expect("way index"),
             tally: RecordTally::default(),
             features: 0,
             fanout: FanoutStats::new(),
@@ -1169,9 +1172,12 @@ mod spill_tests {
         let Some(pbfhogg::Element::Way(way)) = block.elements().next() else {
             panic!("expected a way");
         };
-        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("test directory");
-        let writer = SortWriter::<FeatureOrder>::new(dir.path(), 1, ChunkCompression::None)
-            .expect("sort writer");
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "one_way_spills_before_the_accumulator_finishes",
+        );
+        let writer =
+            SortWriter::<FeatureOrder>::new(&dir, 1, ChunkCompression::None).expect("sort writer");
         let spill = SpillCoalescer::<FeatureOrder>::new(writer.chunk_sink(), 1);
         let mut acc = WayAcc::new(&spill, 1);
         let ctx = WayCtx {

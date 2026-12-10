@@ -152,8 +152,8 @@ mod tests {
         assert!(FrameRange::new(6, 5).is_none());
     }
 
-    fn scratch_file(dir: &tempfile::TempDir, bytes: &[u8]) -> InputFile {
-        let path = dir.path().join("input.bin");
+    fn scratch_file(dir: &std::path::Path, bytes: &[u8]) -> InputFile {
+        let path = dir.join("input.bin");
         let mut file = File::create(&path).unwrap();
         file.write_all(bytes).unwrap();
         InputFile::open(path.as_path()).expect("open replay input")
@@ -161,7 +161,7 @@ mod tests {
 
     #[test]
     fn runs_read_back_to_back() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::SCRATCH.dir(module_path!(), "runs_read_back_to_back");
         let bytes: Vec<u8> = (0..=99).collect();
         let file = scratch_file(&dir, &bytes);
         let mut runs = FrameRuns::new(file, vec![frame(10, 13), frame(50, 52), frame(98, 100)]);
@@ -173,7 +173,7 @@ mod tests {
 
     #[test]
     fn a_run_past_the_file_end_is_unexpected_eof() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = crate::SCRATCH.dir(module_path!(), "a_run_past_the_file_end_is_unexpected_eof");
         let bytes: Vec<u8> = (0..20).collect();
         let file = scratch_file(&dir, &bytes);
         let mut runs = FrameRuns::new(file, vec![frame(15, 30)]);

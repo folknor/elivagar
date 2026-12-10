@@ -668,8 +668,8 @@ mod tests {
 
     #[test]
     fn create_and_get_empty() {
-        let dir = tempfile::tempdir().unwrap();
-        let idx = WayIndexWriter::create(dir.path())
+        let dir = crate::SCRATCH.dir(module_path!(), "create_and_get_empty");
+        let idx = WayIndexWriter::create(dir.as_path())
             .unwrap()
             .finish_writing()
             .unwrap();
@@ -678,8 +678,8 @@ mod tests {
 
     #[test]
     fn put_and_get() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut idx = WayIndexWriter::create(dir.path()).unwrap();
+        let dir = crate::SCRATCH.dir(module_path!(), "put_and_get");
+        let mut idx = WayIndexWriter::create(dir.as_path()).unwrap();
         let coords = [
             LatLonE7::new(10, 20),
             LatLonE7::new(30, 40),
@@ -693,8 +693,8 @@ mod tests {
 
     #[test]
     fn put_multiple_ways() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut idx = WayIndexWriter::create(dir.path()).unwrap();
+        let dir = crate::SCRATCH.dir(module_path!(), "put_multiple_ways");
+        let mut idx = WayIndexWriter::create(dir.as_path()).unwrap();
 
         let coords_a = [LatLonE7::new(1, 2)];
         let coords_b = [LatLonE7::new(10, 20), LatLonE7::new(30, 40)];
@@ -717,8 +717,8 @@ mod tests {
 
     #[test]
     fn finish_produces_readable_index() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut idx = WayIndexWriter::create(dir.path()).unwrap();
+        let dir = crate::SCRATCH.dir(module_path!(), "finish_produces_readable_index");
+        let mut idx = WayIndexWriter::create(dir.as_path()).unwrap();
         idx.put(
             WayId::new(7),
             0,
@@ -735,8 +735,8 @@ mod tests {
 
     #[test]
     fn get_nonexistent() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut idx = WayIndexWriter::create(dir.path()).unwrap();
+        let dir = crate::SCRATCH.dir(module_path!(), "get_nonexistent");
+        let mut idx = WayIndexWriter::create(dir.as_path()).unwrap();
         idx.put(WayId::new(1), 0, 0, &[LatLonE7::new(1, 2)])
             .unwrap();
         let idx = idx.finish_writing().unwrap();
@@ -747,8 +747,8 @@ mod tests {
     #[test]
     fn empty_way() {
         // put() with empty coords is a no-op - no entry written.
-        let dir = tempfile::tempdir().unwrap();
-        let mut idx = WayIndexWriter::create(dir.path()).unwrap();
+        let dir = crate::SCRATCH.dir(module_path!(), "empty_way");
+        let mut idx = WayIndexWriter::create(dir.as_path()).unwrap();
         let empty: [LatLonE7; 0] = [];
         idx.put(WayId::new(50), 0, 0, &empty).unwrap();
         let idx = idx.finish_writing().unwrap();
@@ -757,8 +757,8 @@ mod tests {
 
     #[test]
     fn roundtrip_delta_heavy() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut idx = WayIndexWriter::create(dir.path()).unwrap();
+        let dir = crate::SCRATCH.dir(module_path!(), "roundtrip_delta_heavy");
+        let mut idx = WayIndexWriter::create(dir.as_path()).unwrap();
         let coords = [
             LatLonE7::new(550_000_000, 120_000_000),
             LatLonE7::new(550_000_001, 120_000_000), // tiny delta
@@ -804,8 +804,8 @@ mod tests {
 
     #[test]
     fn way_index_round_trips_endpoint_refs() {
-        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).unwrap();
-        let mut writer = WayIndexWriter::create(dir.path()).unwrap();
+        let dir = crate::SCRATCH.dir(module_path!(), "way_index_round_trips_endpoint_refs");
+        let mut writer = WayIndexWriter::create(dir.as_path()).unwrap();
         let id = WayId::new(17);
         let coords = [LatLonE7::new(1, 2), LatLonE7::new(3, 4)];
         writer.put(id, i64::MIN, i64::MAX, &coords).unwrap();
@@ -825,8 +825,8 @@ mod tests {
     fn unsorted_way_ids() {
         // Ways may arrive out of order from parallel processing.
         // finish_writing sorts them for binary search.
-        let dir = tempfile::tempdir().unwrap();
-        let mut idx = WayIndexWriter::create(dir.path()).unwrap();
+        let dir = crate::SCRATCH.dir(module_path!(), "unsorted_way_ids");
+        let mut idx = WayIndexWriter::create(dir.as_path()).unwrap();
         idx.put(WayId::new(500), 0, 0, &[LatLonE7::new(50, 60)])
             .unwrap();
         idx.put(WayId::new(100), 0, 0, &[LatLonE7::new(10, 20)])
@@ -852,9 +852,8 @@ mod tests {
 
     #[test]
     fn finish_rejects_duplicate_way_ids() {
-        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))
-            .expect("create way index test directory");
-        let mut idx = WayIndexWriter::create(dir.path()).expect("create way index");
+        let dir = crate::SCRATCH.dir(module_path!(), "finish_rejects_duplicate_way_ids");
+        let mut idx = WayIndexWriter::create(dir.as_path()).expect("create way index");
         for (id, coord) in [(42, 10), (1, 20), (42, 30)] {
             idx.put(WayId::new(id), 0, 0, &[LatLonE7::new(coord, coord)])
                 .expect("append way geometry");
@@ -869,9 +868,14 @@ mod tests {
 
     #[test]
     fn merge_rejects_duplicate_way_ids_across_chunks() {
-        let dir = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))
-            .expect("create way index test directory");
-        let chunk_paths = [dir.path().join("first.bin"), dir.path().join("second.bin")];
+        let dir = crate::SCRATCH.dir(
+            module_path!(),
+            "merge_rejects_duplicate_way_ids_across_chunks",
+        );
+        let chunk_paths = [
+            dir.as_path().join("first.bin"),
+            dir.as_path().join("second.bin"),
+        ];
         for (path, ids) in chunk_paths.iter().zip([[1, 7], [3, 7]]) {
             let entries = ids.map(|id| WayEntry {
                 way_id: WayId::new(id),
@@ -881,7 +885,7 @@ mod tests {
             write_entries(&mut BufWriter::new(file), &entries).expect("write sorted chunk");
         }
 
-        let error = merge_offset_chunks(&chunk_paths, &dir.path().join("sorted.bin"))
+        let error = merge_offset_chunks(&chunk_paths, &dir.as_path().join("sorted.bin"))
             .expect_err("merge must reject duplicate IDs across chunks");
         assert_eq!(error.kind(), io::ErrorKind::InvalidData);
         assert_eq!(error.to_string(), "duplicate way ID 7 in way index");

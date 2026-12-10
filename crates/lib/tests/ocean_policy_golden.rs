@@ -5,6 +5,8 @@ use std::path::Path;
 
 use elivagar::archive::{Archive, Compression};
 
+brokkr_test_scratch::declare!(SCRATCH, root = "../..");
+
 struct OceanGolden {
     policy_version: u32,
     archive_xxh3_128: &'static str,
@@ -25,10 +27,13 @@ const OCEAN_GOLDEN: OceanGolden = OceanGolden {
 
 #[test]
 fn synthetic_ocean_archive_matches_policy_golden() {
-    let dir = tempfile::tempdir().expect("create temporary directory");
-    let shp_path = dir.path().join("synthetic_ocean.shp");
-    let archive_path = dir.path().join("synthetic_ocean.pmtiles");
-    let scratch_path = dir.path().join("scratch");
+    let dir = SCRATCH.dir(
+        module_path!(),
+        "synthetic_ocean_archive_matches_policy_golden",
+    );
+    let shp_path = dir.join("synthetic_ocean.shp");
+    let archive_path = dir.join("synthetic_ocean.pmtiles");
+    let scratch_path = dir.join("scratch");
 
     write_synthetic_ocean_shapefile(&shp_path);
     elivagar::ocean_build(
