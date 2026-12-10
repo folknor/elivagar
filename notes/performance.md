@@ -92,11 +92,26 @@ segments for the existing ordered assembler under its credit window) is
 the candidate.
 
 The relation prepass no longer gates the first way block on planet
-locations (under pbfhogg 0.7.0 it reads only the relation frames and
-finished 3.2 s into `a3060663`), so the planet node phase is now on the
-critical path and this is takeable; the 14 s figure above predates that and
-wants a fresh planet cell. On raw input the prize is bounded by the idle
-cores of a short node phase.
+locations (under pbfhogg 0.7.0 it reads only the relation frames), so the
+node phase is on the critical path. Fresh baseline (35d5165e, 12ecf29, 32
+threads): node phase about 10.5 s at about 12 of 32 cores, decoders parked,
+`node_block_send` 9.9 s, `phase12_node_blocks_ns` 55.8 thread-s.
+
+Widening the locations pool to the cores decode leaves (22) was sparred,
+built and measured, and lost: one run each (a37cd651 against 35d5165e),
+`node_block_send` fell to 2.8 s but `phase12_node_blocks_ns` rose to 83.8
+thread-s for the same nodes, `phase12_spill_read_ns` 106.7 to 129.9 s,
+`sort_chunk_write` 80 to 102 s, phase12 296.2 to 307.6 s, run 406.7 to
+419.5 s. Reverted. The node span excludes a worker's own append and spill,
+so the extra elapsed is processing slowed by what ran beside it; the
+detached spill and chunk-writer path is the first suspect, ahead of the
+coalescer's append lock. Before trying width, a shared Rayon pool or the
+one-scheduler shape again: alternate six and 22 on one host, capture first
+way dispatch and last node completion, and split append lock wait and copy
+from detached sort and write, by producer and time. Process write bytes by
+10 s rose 8.4 to 18.1 GB in the wide run, consistent with a faster node
+prefix whose gain the main read then lost. On raw input the prize is
+bounded by the idle cores of a short node phase.
 
 ## The main pass still walks each relation block once to count it
 

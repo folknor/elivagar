@@ -279,14 +279,16 @@ impl Resources {
             budget: self.way_budget.unwrap_or(default),
             max_inflight: self.threads.max(8),
             // Fixed node pools beside a Rayon pool that idles until the first
-            // way block. Running node blocks on the shared pool instead was
-            // weighed (2026-12-01) and deferred: on planet locations the six
-            // workers did bound the node phase (node_block_send 13.8 s, cell
-            // 0d9cea4e) but finished some 24 s before the relation prepass
-            // released the first way block, so a faster node phase only waits
-            // longer there. Raw denmark (a1dc6b7d) left about 8 cores idle
-            // for about 0.3 s, and its send wait also covers ordered-apply
-            // credits. Reopen once the prepass no longer gates the way phase.
+            // way block. On planet locations the six workers bound the node
+            // phase (node_block_send 9.9 s, about 12 of 32 cores, cell
+            // 35d5165e), but widening the pool to the 22 cores decode leaves
+            // was measured and lost: the router wait fell to 2.8 s while node
+            // block time rose about 50% and the read's spills and chunk writes
+            // slowed, phase12 296 to 308 s (a37cd651). Width is not the
+            // limit; what the extra workers contend on is unmeasured, and the
+            // notes say what to capture before trying width or a shared pool
+            // again. Raw denmark (a1dc6b7d) left about 8 cores idle for about
+            // 0.3 s, and its send wait also covers ordered-apply credits.
             node_workers: if locations_on_ways {
                 (self.threads / 4).clamp(2, 6)
             } else {
