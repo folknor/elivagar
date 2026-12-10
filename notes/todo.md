@@ -29,6 +29,12 @@ Meanwhile the comparison bench pins a 1.1-line shortbread-tilemaker
 (`crates/tools/src/tilemaker.rs`) against this 1.0 profile, so POI and
 street counts there are not like for like.
 
+Shortbread 1.2 also exists (the shortbread-docs `schema/1.2.md`, last
+changed 2026-11-02). Its boundary and water rules match 1.1 on the points
+checked (the `type=boundary` parent relation, reservoir and basin rows),
+but nothing here has compared the rest of it, and no profile or note
+mentions it.
+
 ## PMTiles `TileType` byte 6 for MapLibre Vector Tile
 
 The PMTiles v3 spec assigns tile type byte 6 to MapLibre Vector Tile.

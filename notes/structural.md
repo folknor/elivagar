@@ -34,6 +34,15 @@ with that decision in the consolidations file, now drained and deleted.
 
 Reported by every hunt.
 
+## STR-050 - The tooling crates depend on the whole generator library to read archives
+
+devkit and corpus link `elivagar` mainly to read PMTiles archives and their
+provenance, so every source change to the generator rebuilds the tooling's
+library dependency. Moving archive reading (and provenance parsing) into
+its own crate would free them from the generator. Raised by the codex
+partner while the serde_core alloc feature split was fixed; unpriced, and
+the public `archive` API (`docs/guide/install.md`) would move with it.
+
 ---
 
 # Follow-ups from relation assembly

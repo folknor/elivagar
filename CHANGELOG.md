@@ -130,6 +130,10 @@
 - `corpus bless` refuses a candidate unless its provenance records the
   elivagar build clean at a full commit id. A null or absent dirty flag,
   formerly a warning, and an `unknown` commit are now refused at the door.
+- `corpus bless` refuses an archive built by a `--skip-to` resume, or one
+  whose provenance lacks an explicit null `execution.resumed_from`: its
+  chunks may come from another binary than the build it names. Bless from
+  a full run.
 - The build stamp reads its commit, dirty flag and source digest against
   one commit id and records all three unknown when HEAD moves during the
   read, so a checkout or amend mid-build can no longer pair one commit

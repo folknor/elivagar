@@ -401,6 +401,12 @@ pub(crate) struct Resume {
 
 /// Admit a resume at `skip`, or refuse it with the reason. The one place a
 /// resume is compared against the run; each record is read once.
+///
+/// The producing build is deliberately neither recorded nor compared:
+/// resuming under a changed binary is what `--skip-to` is for. The archive
+/// says it was resumed (`execution.resumed_from`), and `corpus bless`
+/// refuses any resumed archive rather than trusting a build stamp, which
+/// with chained resumes would have to name each record's producer.
 pub(crate) fn admit(
     tmp_dir: &std::path::Path,
     skip: SkipTo,

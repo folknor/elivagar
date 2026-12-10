@@ -763,9 +763,35 @@ fn unblessable_build(build: &serde_json::Value) -> Option<String> {
     }
 }
 
+/// Why a candidate's metadata does not record a full run, or None when its
+/// provenance carries `execution.resumed_from` as an explicit null.
+///
+/// A `--skip-to` run assembles chunks an earlier invocation checkpointed,
+/// possibly under another binary, and neither the checkpoint nor `build`
+/// names that producer: `build` describes only the binary that resumed. So a
+/// resumed archive cannot back a baseline that names its build. Recording the
+/// producer per checkpoint record was weighed and refused: an ocean resume by
+/// one build between a PBF phase and an assemble resume by another mixes
+/// three, and a full run of the same commit yields the same tiles anyway.
+/// Absence is refused like a declared resume, read from the raw JSON so a
+/// missing member is not mistaken for null.
+fn unblessable_execution(metadata_json: &str) -> Option<String> {
+    let metadata: serde_json::Value = serde_json::from_str(metadata_json).ok()?;
+    match metadata.pointer("/elivagar/execution/resumed_from") {
+        Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(phase)) => Some(format!(
+            "candidate was resumed from {phase}: bless needs a full run"
+        )),
+        Some(other) => Some(format!(
+            "candidate records a malformed resume point: {other}"
+        )),
+        None => Some("candidate records no resume point, so no full run".to_string()),
+    }
+}
+
 /// Write (or rotate) the committed baseline from an archive. Guards enforced
 /// from the typed provenance: refuse builds not recorded clean at a full
-/// commit id, and non-locations archives.
+/// commit id, resumed runs, and non-locations archives.
 /// Replacing an existing baseline requires `rotate`; without it, the content
 /// delta is named and the write refused (exit 1, unadjudicated rotation).
 #[allow(clippy::too_many_lines)]
@@ -789,6 +815,9 @@ pub fn bless(
         Err(msg) => return Ok(archive_refused(msg)),
     };
     if let Some(msg) = unblessable_build(&contract.build) {
+        return Ok(archive_refused(msg));
+    }
+    if let Some(msg) = unblessable_execution(&a.metadata()?) {
         return Ok(archive_refused(msg));
     }
     let mut warnings = Vec::new();
@@ -927,6 +956,24 @@ mod unblessable_build_tests {
         ];
         for build in refused {
             assert!(unblessable_build(&build).is_some(), "{build}");
+        }
+    }
+
+    #[test]
+    fn only_an_explicit_full_run_is_blessable() {
+        let full = r#"{"elivagar": {"execution": {"resumed_from": null}}}"#;
+        assert_eq!(super::unblessable_execution(full), None);
+        let refused = [
+            r#"{"elivagar": {"execution": {"resumed_from": "assemble"}}}"#,
+            r#"{"elivagar": {"execution": {"resumed_from": 3}}}"#,
+            r#"{"elivagar": {"execution": {}}}"#,
+            r#"{"elivagar": {}}"#,
+        ];
+        for metadata in refused {
+            assert!(
+                super::unblessable_execution(metadata).is_some(),
+                "{metadata}"
+            );
         }
     }
 }

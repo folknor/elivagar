@@ -103,7 +103,8 @@ A rotation is one commit, and the commit IS the bless:
    SVGs in the same command. Without `--rotate`, bless refuses to
    replace an existing baseline. Bless admits only a build recorded
    clean at a full commit id (provenance `build.elivagar` with `dirty`
-   false and a 40- or 64-hex `commit`), and refuses non-locations and
+   false and a 40- or 64-hex `commit`) from a full run (an explicit null
+   `execution.resumed_from`), and refuses non-locations and
    non-MVT-gzip archives at the door. The digest, contract and leaves are committed
    together through a roll-forward journal, `<corpus>/.bless-journal`:
    a bless interrupted mid-write leaves the journal behind, `check` and
@@ -136,10 +137,17 @@ separate contract reader still requires that member, so archives omitting it
 are currently refused by the gate. Bless additionally requires the build to
 be recorded clean at a full commit id: a dirty, unknown or absent dirty flag,
 or an `unknown` commit, is refused, because the baseline names the build it
-came from and that build must be reproducible from a commit. That is an
-admission rule at bless only; `check` still never gates on `Build`, which
-mirrors the provenance rule that `Input` plus `Config` is the comparability
-contract while `Build` is diagnostic.
+came from and that build must be reproducible from a commit. For the same
+reason bless refuses a `--skip-to` archive, and one whose
+`execution.resumed_from` is absent or not null: a resume assembles chunks an
+earlier invocation wrote, perhaps under another binary, and `build` names
+only the binary that resumed. A full run of the same commit yields the same
+tiles, so the refusal costs a rerun, never a baseline. These are admission
+rules at bless only; `check` still never gates on `Build` or the resume
+point, which mirrors the provenance rule that `Input` plus `Config` is the
+comparability contract while `Build` is diagnostic. Admission reads the
+recorded provenance and does not prove it: `corpus mutate` copies metadata
+verbatim, so a mutated copy of a blessable archive still passes.
 
 The ocean identity follows the resolved mode: artifact mode carries the flat
 artifact key, including `OCEAN_POLICY_VERSION`; computed mode carries the

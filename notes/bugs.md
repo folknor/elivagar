@@ -36,16 +36,15 @@ or planetiler does.
 
 # Tooling
 
-## BUG-091 - corpus bless admits a resumed archive whose chunks another build made
+## BUG-094 - devkit tilegen --skip-to wipes the checkpoint it resumes from
 
-Bless requires the archive's build to be recorded clean at a full commit
-id, but a `--skip-to` run assembles phase12 chunks checkpointed by an
-earlier run, possibly of another binary. The checkpoint validates producer
-settings and input identity, and `execution.resumed_from` records the
-resume point, yet `build` names only the binary that resumed. A baseline
-blessed from such an archive claims a reproducibility its chunks do not
-have. Either bless refuses a non-null `resumed_from`, or the checkpoint
-records and checks the producing build's identity.
+`run_tilegen` in `crates/devkit/src/main.rs` calls `prepare_tilegen` on
+every run, which removes and recreates `data/tilegen_tmp`, the `--tmp-dir`
+it then passes to elivagar. A `brokkr run tilegen --skip-to ...` therefore
+finds no `checkpoint.txt` and is refused with exit 3, read from the code,
+not run. The `tilegen_tmp()` doc says elivagar empties it at every run
+start, true only of full runs. Skip the wipe when `--skip-to` is set, or
+drop `--skip-to` from the devkit surface and AGENTS.md.
 
 ## BUG-092 - Corpus and datasets unit tests reuse fixed scratch paths
 
