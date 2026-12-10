@@ -365,8 +365,13 @@ content digest of the source that was compiled, so two dirty builds of one
 commit are told apart. In a git checkout it covers the HEAD tree, the tracked
 patch, untracked non-ignored file contents (by length and mtime above a size
 cap) and the lockfile; a packaged crate, or a checkout without git metadata,
-is hashed as a file tree. A tree that cannot be read, or that moves between
-the recipe's two passes, records null. The recipe lives in
+is hashed as a file tree. In a git checkout both passes read against one
+commit id resolved before them, and that id is the recorded `commit`; a HEAD
+that names another commit afterwards fails the reading. A tree that cannot be
+read, that moves between the recipe's two passes, or whose HEAD moves during
+the read, records `commit` as `unknown` and `dirty` and the digest as null.
+The digest names content only, so a message-only amend keeps it while the
+commit changes. The recipe lives in
 `crates/lib/build/source_identity.rs`.
 
 The digest depends on the whole working tree, which no fixed watch list can
@@ -375,7 +380,9 @@ content computed outside cargo: before every cargo call brokkr runs
 `scripts/source_identity.py` (`[cargo_env]` in brokkr.toml) and exports a
 hash of the same inputs as `ELV_SOURCE_IDENTITY`, and `build.rs` declares
 `rerun-if-env-changed` on it. The two hashes are never compared; the trigger
-only has to change whenever the recipe's inputs do, and both read
+only has to change whenever the stamp's inputs do, so it also hashes the
+HEAD commit id and gives up, to its unique-per-call fallback, when HEAD moves
+while it reads. Both read
 `crates/lib/build/source_inputs.toml`, which `tests/source_identity.rs` pins
 they read identically. Without the variable (plain cargo, an old `brokkr
 --commit` worktree) or when the recipe fails, `build.rs` also watches an

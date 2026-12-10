@@ -23,7 +23,9 @@
 //!
 //! The recipe runs twice and the passes must agree; a tree edited while it is
 //! being hashed has no single state to name, so it is unidentifiable rather
-//! than a digest of a mixture. Every value is labelled and length-prefixed,
+//! than a digest of a mixture. Both passes read against one commit id resolved
+//! before them, and HEAD must still name it after, so the commit recorded
+//! beside the digest is the one the digest was read against. Every value is labelled and length-prefixed,
 //! so no two input sets serialize to the same byte stream.
 //!
 //! The digest is xxh3-128, not a cryptographic hash. It names a developer's
@@ -76,10 +78,17 @@ fn git_bytes(dir: &Path, inputs: &SourceInputs, args: &[&str]) -> Option<Vec<u8>
     out.status.success().then_some(out.stdout)
 }
 
-/// The full HEAD commit of the checkout at `dir`.
+/// The full commit id HEAD resolves to in the checkout at `dir`: 40 or 64
+/// lowercase hex digits, or None.
 pub fn commit(dir: &Path, inputs: &SourceInputs) -> Option<String> {
-    let text = String::from_utf8(git_bytes(dir, inputs, &["rev-parse", "HEAD"])?).ok()?;
-    Some(text.trim().to_string()).filter(|text| !text.is_empty())
+    let bytes = git_bytes(dir, inputs, &["rev-parse", "--verify", "HEAD^{commit}"])?;
+    let text = String::from_utf8(bytes).ok()?.trim().to_ascii_lowercase();
+    is_commit_id(&text).then_some(text)
+}
+
+/// Whether `text` is a full git object id (SHA-1 or SHA-256).
+pub fn is_commit_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// How a checkout is read.
@@ -111,23 +120,45 @@ pub struct Reading {
     /// Known for a git checkout only; a plain tree has no baseline to differ
     /// from.
     pub dirty: Option<bool>,
+    /// The commit the digest and dirty flag were read against: known for a
+    /// git checkout only.
+    pub commit: Option<String>,
 }
 
 /// The source identity of the checkout at `root`, run twice. `lockfile` is the
 /// lockfile the build resolved against.
+///
+/// In a git checkout HEAD is resolved once to a commit id, both passes read
+/// against that id rather than the live HEAD, and HEAD must still name it
+/// afterwards. The commit, digest and dirty flag therefore describe one
+/// state: a checkout or amend during the read, including one that moves HEAD
+/// away and back between the passes, is refused rather than pairing one
+/// commit with another's content.
 pub fn read(
     root: &Path,
     lockfile: &Path,
     layout: Layout,
     inputs: &SourceInputs,
 ) -> Result<Reading, String> {
-    let first = pass(root, lockfile, layout, inputs)?;
-    let second = pass(root, lockfile, layout, inputs)?;
+    let base = match layout {
+        Layout::Git => Some(
+            commit(root, inputs)
+                .ok_or_else(|| format!("git rev-parse HEAD failed in {}", root.display()))?,
+        ),
+        Layout::Tree => None,
+    };
+    let first = pass(root, lockfile, base.as_deref(), inputs)?;
+    let second = pass(root, lockfile, base.as_deref(), inputs)?;
     if first != second {
         return Err(format!(
             "source inputs changed between recipe passes at {}",
             root.display()
         ));
+    }
+    if let Some(base) = &base
+        && commit(root, inputs).as_ref() != Some(base)
+    {
+        return Err(format!("HEAD moved while {} was read", root.display()));
     }
     Ok(first)
 }
@@ -147,7 +178,7 @@ impl Hasher {
 fn pass(
     root: &Path,
     lockfile: &Path,
-    layout: Layout,
+    base: Option<&str>,
     inputs: &SourceInputs,
 ) -> Result<Reading, String> {
     let mut hasher = Hasher(xxhash_rust::xxh3::Xxh3::new());
@@ -160,12 +191,12 @@ fn pass(
         Err(error) => return Err(format!("reading {}: {error}", lockfile.display())),
     };
     hasher.feed("lockfile", &lock);
-    let dirty = match layout {
-        Layout::Git => {
+    let dirty = match base {
+        Some(base) => {
             hasher.feed("layout", b"git");
-            Some(feed_git(&mut hasher, root, inputs)?)
+            Some(feed_git(&mut hasher, root, base, inputs)?)
         }
-        Layout::Tree => {
+        None => {
             hasher.feed("layout", b"tree");
             feed_tree(&mut hasher, root, root, true, inputs)?;
             None
@@ -174,22 +205,32 @@ fn pass(
     Ok(Reading {
         digest: format!("{:032x}", hasher.0.digest128()),
         dirty,
+        commit: base.map(str::to_string),
     })
 }
 
-/// Returns whether the checkout differs from HEAD in any build input.
-fn feed_git(hasher: &mut Hasher, root: &Path, inputs: &SourceInputs) -> Result<bool, String> {
+/// Returns whether the checkout differs from commit `base` in any build
+/// input. The commit id itself is not hashed: the digest names content, so a
+/// message-only amend keeps it.
+fn feed_git(
+    hasher: &mut Hasher,
+    root: &Path,
+    base: &str,
+    inputs: &SourceInputs,
+) -> Result<bool, String> {
     let failed = |what: &str| format!("git {what} failed in {}", root.display());
-    let tree = git_bytes(root, inputs, &["rev-parse", "HEAD^{tree}"])
+    let tree_spec = format!("{base}^{{tree}}");
+    let tree = git_bytes(root, inputs, &["rev-parse", &tree_spec])
         .filter(|tree| !tree.trim_ascii().is_empty())
-        .ok_or_else(|| failed("rev-parse HEAD^{tree}"))?;
+        .ok_or_else(|| failed("rev-parse <commit>^{tree}"))?;
     hasher.feed("tree", tree.trim_ascii());
 
     let pathspecs = inputs.git_pathspecs();
-    let mut diff: Vec<&str> = DIFF_ARGS.to_vec();
+    let mut diff: Vec<&str> = vec!["diff", base];
+    diff.extend_from_slice(DIFF_ARGS);
     diff.push("--");
     diff.extend(pathspecs.iter().map(String::as_str));
-    let patch = git_bytes(root, inputs, &diff).ok_or_else(|| failed("diff HEAD"))?;
+    let patch = git_bytes(root, inputs, &diff).ok_or_else(|| failed("diff <commit>"))?;
     hasher.feed("worktree", &patch);
 
     let mut listing: Vec<&str> = UNTRACKED_ARGS.to_vec();
@@ -216,11 +257,10 @@ fn feed_git(hasher: &mut Hasher, root: &Path, inputs: &SourceInputs) -> Result<b
     Ok(!patch.is_empty() || !names.is_empty())
 }
 
-/// The tracked-content read. `--no-renames` keeps a rename a deletion plus an
-/// addition, so moving a source file to an excluded name still counts.
+/// The tracked-content read's options, following `diff <commit>`.
+/// `--no-renames` keeps a rename a deletion plus an addition, so moving a
+/// source file to an excluded name still counts.
 pub const DIFF_ARGS: &[&str] = &[
-    "diff",
-    "HEAD",
     "--binary",
     "--no-ext-diff",
     "--no-textconv",

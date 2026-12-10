@@ -255,6 +255,33 @@ fn a_rename_onto_an_excluded_name_still_counts() {
     assert_eq!(moved.dirty, Some(true));
 }
 
+/// The stamp records the commit beside the digest, so the trigger must move
+/// on a message-only amend while the content digest stays put.
+#[test]
+fn a_message_only_amend_moves_the_commit_and_trigger_not_the_digest() {
+    let root = SCRATCH.dir(
+        module_path!(),
+        "a_message_only_amend_moves_the_commit_and_trigger_not_the_digest",
+    );
+    sealed_git(&root, &["init", "-q"]);
+    write(&root, "src/x.rs", "fn x() {}\n");
+    sealed_git(&root, &["add", "-A"]);
+    sealed_git(&root, &["commit", "-q", "-m", "first"]);
+    let before = recipe(&root);
+    let before_trigger = trigger(&root);
+    let head = before
+        .commit
+        .clone()
+        .expect("a git reading names its commit");
+    assert!(source_identity::is_commit_id(&head));
+    sealed_git(&root, &["commit", "-q", "--amend", "-m", "second"]);
+    let after = recipe(&root);
+    assert_eq!(after.digest, before.digest);
+    assert_eq!(after.dirty, Some(false));
+    assert_ne!(after.commit, before.commit);
+    assert_ne!(trigger(&root), before_trigger);
+}
+
 #[test]
 fn a_plain_tree_is_hashed_by_content_without_its_exclusions() {
     let root = SCRATCH.dir(

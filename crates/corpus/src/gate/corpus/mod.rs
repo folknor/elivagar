@@ -735,8 +735,37 @@ fn contract_text(c: &ContractDoc, style: Option<serde_json::Value>) -> io::Resul
 // bless
 // ---------------------------------------------------------------------------
 
+/// Why a candidate's build block cannot back a baseline, or None when it
+/// records a clean build of a full commit id.
+///
+/// A baseline names the build it came from, so that build must be
+/// reproducible from a commit. A dirty flag that is true, null or absent, or
+/// a commit that is `unknown` or abbreviated (a package made outside git
+/// records `dirty: false` beside an unknown commit), leaves that unproven,
+/// and is refused rather than warned about.
+fn unblessable_build(build: &serde_json::Value) -> Option<String> {
+    let elivagar = build.get("elivagar");
+    match elivagar.and_then(|v| v.get("dirty")) {
+        Some(serde_json::Value::Bool(false)) => {}
+        Some(serde_json::Value::Bool(true)) => {
+            return Some("candidate build is dirty: elivagar".to_string());
+        }
+        _ => return Some("candidate build records no dirty flag: elivagar".to_string()),
+    }
+    let commit = elivagar
+        .and_then(|v| v.get("commit"))
+        .and_then(serde_json::Value::as_str);
+    match commit {
+        Some(c) if matches!(c.len(), 40 | 64) && c.bytes().all(|b| b.is_ascii_hexdigit()) => None,
+        _ => Some(format!(
+            "candidate build names no full commit id: elivagar commit {commit:?}"
+        )),
+    }
+}
+
 /// Write (or rotate) the committed baseline from an archive. Guards enforced
-/// from the typed provenance: refuse dirty builds and non-locations archives.
+/// from the typed provenance: refuse builds not recorded clean at a full
+/// commit id, and non-locations archives.
 /// Replacing an existing baseline requires `rotate`; without it, the content
 /// delta is named and the write refused (exit 1, unadjudicated rotation).
 #[allow(clippy::too_many_lines)]
@@ -759,15 +788,10 @@ pub fn bless(
         Ok(c) => c,
         Err(msg) => return Ok(archive_refused(msg)),
     };
-    let mut warnings = Vec::new();
-    match contract.build.get("elivagar").and_then(|v| v.get("dirty")) {
-        Some(serde_json::Value::Bool(true)) => {
-            return Ok(archive_refused("candidate build is dirty: elivagar"));
-        }
-        Some(serde_json::Value::Bool(false)) => {}
-        _ => warnings
-            .push("elivagar build dirty flag is null/absent: reproducibility unproven".to_string()),
+    if let Some(msg) = unblessable_build(&contract.build) {
+        return Ok(archive_refused(msg));
     }
+    let mut warnings = Vec::new();
     if contract
         .input
         .pointer("/features/locations_on_ways")
@@ -878,6 +902,33 @@ pub fn bless(
             ..Default::default()
         },
     ))
+}
+
+#[cfg(test)]
+mod unblessable_build_tests {
+    use super::unblessable_build;
+    use serde_json::json;
+
+    const ID: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    #[test]
+    fn only_a_clean_build_of_a_full_commit_is_blessable() {
+        let ok = json!({"elivagar": {"commit": ID, "dirty": false}});
+        assert_eq!(unblessable_build(&ok), None);
+        let refused = [
+            json!({"elivagar": {"commit": ID, "dirty": true}}),
+            json!({"elivagar": {"commit": ID, "dirty": null}}),
+            json!({"elivagar": {"commit": ID}}),
+            json!({}),
+            json!(null),
+            json!({"elivagar": {"commit": "unknown", "dirty": false}}),
+            json!({"elivagar": {"commit": &ID[..9], "dirty": false}}),
+            json!({"elivagar": {"dirty": false}}),
+        ];
+        for build in refused {
+            assert!(unblessable_build(&build).is_some(), "{build}");
+        }
+    }
 }
 
 #[cfg(test)]

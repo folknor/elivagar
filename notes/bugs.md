@@ -44,22 +44,16 @@ text, which adds the type gate.
 
 # Tooling
 
-## BUG-087 - The build stamp reads HEAD apart from the source digest
+## BUG-091 - corpus bless admits a resumed archive whose chunks another build made
 
-`crates/lib/build.rs` takes the commit with one `rev-parse HEAD` and the
-digest and dirty flag from the recipe's two agreeing passes. A checkout or
-amend between those reads stamps a digest beside the wrong commit. The
-devkit store's working-tree reading brackets the digest with two HEAD reads
-and refuses on a move; the stamp does not. The window is one build script
-run, so it is rare, but the stamp is what the store now matches against.
-
-## BUG-088 - corpus bless warns on, but accepts, a build of unknown dirtiness
-
-Bless refuses `dirty: true` and only warns on a null or absent flag. The
-devkit store no longer admits such a build, but `bless --file` can still
-hand one in, and a baseline blessed from it carries an unproven build. If
-blessing should require a known-clean build, the refusal belongs in bless
-itself (`crates/corpus/src/gate/corpus/mod.rs`).
+Bless requires the archive's build to be recorded clean at a full commit
+id, but a `--skip-to` run assembles phase12 chunks checkpointed by an
+earlier run, possibly of another binary. The checkpoint validates producer
+settings and input identity, and `execution.resumed_from` records the
+resume point, yet `build` names only the binary that resumed. A baseline
+blessed from such an archive claims a reproducibility its chunks do not
+have. Either bless refuses a non-null `resumed_from`, or the checkpoint
+records and checks the producing build's identity.
 
 ## BUG-089 - Devkit tests keep scratch in CARGO_TARGET_TMPDIR
 

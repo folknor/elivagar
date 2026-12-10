@@ -682,8 +682,9 @@ pub struct WorkingTree {
 }
 
 /// Read the working tree with the build stamp's recipe and its git context
-/// (inherited `GIT_*` variables removed). HEAD is read on both sides of the
-/// digest and must agree, so the commit and digest describe one state.
+/// (inherited `GIT_*` variables removed). The recipe pins its passes to one
+/// commit and refuses a HEAD that moved, so the commit and digest describe one
+/// state, exactly as the build stamp records them.
 pub fn working_tree(root: &Path) -> Result<WorkingTree, DevError> {
     use crate::source_identity::{self, Layout};
 
@@ -699,18 +700,14 @@ pub fn working_tree(root: &Path) -> Result<WorkingTree, DevError> {
         Layout::Git => {}
         Layout::Tree => return Err(fail("not a git checkout".into())),
     }
-    let head = || {
-        source_identity::commit(root, &inputs)
-            .ok_or_else(|| fail("git rev-parse HEAD failed".into()))
-    };
-    let before = head()?;
     let reading = source_identity::read(root, &root.join("Cargo.lock"), Layout::Git, &inputs)
         .map_err(fail)?;
-    if head()? != before {
-        return Err(fail("HEAD moved while it was read".into()));
-    }
+    let commit = reading
+        .commit
+        .as_deref()
+        .ok_or_else(|| fail("the git reading named no commit".into()))?;
     Ok(WorkingTree {
-        commit: crate::git::Commit::parse(&before).map_err(fail)?,
+        commit: crate::git::Commit::parse(commit).map_err(fail)?,
         dirty: reading.dirty.unwrap_or(true),
         digest: reading.digest,
     })

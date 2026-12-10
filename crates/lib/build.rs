@@ -187,6 +187,7 @@ fn main() {
         if let Err(cause) = &source {
             println!("cargo:warning=build provenance: source identity unavailable: {cause}");
         }
+        // The tree reading carries no commit; the commit is the package's.
         let stamp = Stamp {
             commit,
             dirty: Some(dirty),
@@ -203,12 +204,6 @@ fn main() {
         .as_ref()
         .map_err(Clone::clone)
         .and_then(|layout| source_identity::read(&root, &lock, *layout, &inputs));
-    // Asked only of a git checkout: without its own metadata, git would walk
-    // up into an enclosing repository and stamp that one's commit.
-    let commit = match layout {
-        Ok(Layout::Git) => source_identity::commit(&root, &inputs),
-        _ => None,
-    };
 
     println!("cargo:rerun-if-env-changed={TRIGGER_VAR}");
     if std::env::var_os(TRIGGER_VAR).is_none() || reading.is_err() {
@@ -228,9 +223,14 @@ fn main() {
         );
     }
 
-    let (dirty, source) = match reading {
-        Ok(reading) => (reading.dirty, Some(reading.digest)),
-        Err(_) => (None, None),
+    // The commit comes from the reading, never from a separate HEAD query:
+    // the recipe pins both passes to one commit id and refuses a HEAD that
+    // moved, so the three values name one state or are all unknown. A plain
+    // tree has no commit; asking git there would walk up into an enclosing
+    // repository and stamp that one's.
+    let (commit, dirty, source) = match reading {
+        Ok(reading) => (reading.commit, reading.dirty, Some(reading.digest)),
+        Err(_) => (None, None, None),
     };
     write_closure(
         &lock,

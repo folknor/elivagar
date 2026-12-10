@@ -11,7 +11,8 @@ This is a trigger, not the stamp. When build.rs reruns it computes the real
 `source_xxh3_128` digest from content itself (crates/lib/build/
 source_identity.rs); the two values are never compared, so this side uses
 stdlib SHA-256 and only has to change whenever the recipe's inputs do. It
-hashes what the recipe hashes - the HEAD tree, the `git diff HEAD` patch, the
+hashes the HEAD commit id, which the stamp records, plus what the recipe
+hashes - that commit's tree, the `git diff <commit>` patch, the
 contents of untracked non-ignored files with the same size cap, and
 Cargo.lock - with the same git arguments and the same exclusions, read from
 the shared data file crates/lib/build/source_inputs.toml. Content, never
@@ -45,9 +46,8 @@ INPUTS_PATH = ROOT / "crates" / "lib" / "build" / "source_inputs.toml"
 
 # Kept identical to DIFF_ARGS and UNTRACKED_ARGS in
 # crates/lib/build/source_identity.rs.
+# DIFF_ARGS follows `diff <commit>`.
 DIFF_ARGS = (
-    "diff",
-    "HEAD",
     "--binary",
     "--no-ext-diff",
     "--no-textconv",
@@ -221,11 +221,20 @@ def identity(root: pathlib.Path, inputs: SourceInputs) -> str | None:
     except OSError:
         return None
     pathspecs = inputs.git_pathspecs()
-    tree = git(root, inputs, "rev-parse", "HEAD^{tree}")
-    patch = git(root, inputs, *DIFF_ARGS, "--", *pathspecs)
+    # The commit id is hashed as well as its tree: the stamp records it, so a
+    # message-only amend must rerun build.rs even though the source digest
+    # stays equal. Every read is against this one id, and HEAD must still
+    # name it at the end, or a move during the read could return the old
+    # state's value and let cargo skip the rerun.
+    base = head_commit(root, inputs)
+    if base is None:
+        return None
+    tree = git(root, inputs, "rev-parse", f"{base}^{{tree}}")
+    patch = git(root, inputs, "diff", base, *DIFF_ARGS, "--", *pathspecs)
     untracked = git(root, inputs, *UNTRACKED_ARGS, "--", *pathspecs)
     if tree is None or not tree.strip() or patch is None or untracked is None:
         return None
+    hasher.update(b"commit\0" + base.encode() + b"\0")
     hasher.update(b"tree\0" + tree.strip() + b"\0")
     hasher.update(b"worktree\0")
     _feed(hasher, patch)
@@ -245,7 +254,20 @@ def identity(root: pathlib.Path, inputs: SourceInputs) -> str | None:
                 return None
         elif not _feed_file(hasher, path, inputs):
             return None
+    if head_commit(root, inputs) != base:
+        return None
     return hasher.hexdigest()
+
+
+def head_commit(root: pathlib.Path, inputs: SourceInputs) -> str | None:
+    """The full commit id HEAD resolves to, or None."""
+    out = git(root, inputs, "rev-parse", "--verify", "HEAD^{commit}")
+    if out is None:
+        return None
+    text = out.decode("ascii", "replace").strip().lower()
+    if len(text) not in (40, 64) or any(c not in "0123456789abcdef" for c in text):
+        return None
+    return text
 
 
 def main() -> int:

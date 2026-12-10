@@ -120,6 +120,13 @@
 
 ### Breaking
 
+- `corpus bless` refuses a candidate unless its provenance records the
+  elivagar build clean at a full commit id. A null or absent dirty flag,
+  formerly a warning, and an `unknown` commit are now refused at the door.
+- The build stamp reads its commit, dirty flag and source digest against
+  one commit id and records all three unknown when HEAD moves during the
+  read, so a checkout or amend mid-build can no longer pair one commit
+  with another's content. A message-only amend now reruns the stamp.
 - `archive::Archive::new` builds an archive over any `Source`, and
   `FileSource::new(File)` and `MemSource::new` build the shipped sources
   over a file or bytes the caller already holds (a memory map, say), so a
