@@ -34,20 +34,6 @@ with that decision in the consolidations file, now drained and deleted.
 
 Reported by every hunt.
 
-## STR-049 - serde_core alloc splits product and tooling builds
-
-The release fingerprints for `brokkr run tilegen --dry-run` and
-`brokkr run corpus --help` show different `elivagar` library artifacts.
-Both resolve `serde_json` with `float_roundtrip` and `raw_value` through
-`pbfhogg` 0.7.0. The corpus build also pulls in `toml`, which enables
-`serde_core/alloc`. The CLI build has only `serde_core`'s `result` and
-`std` features. The extra feature changes the `serde`, `serde_json`,
-and `pbfhogg` fingerprints that the library links against.
-
-Cargo caches both variants. Any attempt to share the library artifact
-between these builds should check the `serde_core` feature sets and the
-resulting release fingerprints.
-
 ---
 
 # Follow-ups from relation assembly
