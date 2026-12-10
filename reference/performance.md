@@ -1517,9 +1517,9 @@ Same host and spelling as the section above; one iteration per row.
   per-source record buffers.
 - The brokkr sidecar's `vol_cs` is the main task's count, which during
   assemble is the ordered writer, not the phase: about 1M on every arm,
-  so the writer still waits on batches. Twelve merge readers instead of
-  eight moved wall by 3 s, so reader count is not what holds assemble at
-  ~17.6 of 24 cores.
+  so the writer still waits on batches. Raising the merge-reader count
+  from eight to twelve cut assemble time by 3.9 s and wall time by about
+  3 s in these runs.
 - Ruled out, huge pages for the node and way stores: a locations build
   has no node store, and after `23a8683` loads the way index sequentially
   nothing in it is slow enough to pay for. Revisit only for a raw-input

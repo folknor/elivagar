@@ -59,16 +59,6 @@ Cargo caches both variants. Any attempt to share the library artifact
 between these builds should check the `serde_core` feature sets and the
 resulting release fingerprints.
 
-## The 2026-11-16 planet assemble core count names the wrong host
-
-`reference/performance.md`, "Planet assemble and close (2026-11-16, bygg,
-script bench)", says reader count is not what holds assemble at "~17.6 of
-24 cores". Those cells (`23e3f4a9`, `f5462f22`, `a2dfe2fa`) ran on bygg,
-which records `res_threads` 32, and their sidecars show no Avg Cores or
-user time, so the figure has no source in the stored cells. 24 threads is
-plantasjen's count. Find where 17.6 came from, or reword the sentence to
-drop the unsourced core count.
-
 ---
 
 # Follow-ups from relation assembly
