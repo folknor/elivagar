@@ -128,6 +128,82 @@ pub(crate) use types::{
 };
 
 // ---------------------------------------------------------------------------
+// Profile
+// ---------------------------------------------------------------------------
+
+/// The published Shortbread version a run follows. There is no default: a
+/// run names its profile, and the archive records it as `config.profile`.
+///
+/// The versions share every layer, wire id and paint order; they differ
+/// only in rules inside shared matchers, so each difference is a method
+/// here, asked at the rule it changes. 1.1 against 1.0, from the published
+/// texts: `pois` adds `amenity=fuel` and `leisure=park` and reads
+/// `playground` and `dog_park` under `leisure` (addresses follow, being the
+/// negation of `pois`); `water_lines` and their labels add `waterway=drain`;
+/// a disputed relation counts with `admin_level` unset, 2 or 4; `streets`
+/// replaces the raw `bicycle` and `horse` at z14 with four normalized access
+/// attributes from z13; and `name_<lang>` attributes accompany a `name`.
+/// The 1.2 text was an unreleased draft when 1.1 was added.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Profile {
+    /// Shortbread 1.0, exactly as published.
+    Shortbread1_0,
+    /// Shortbread 1.1, released 2026-08-18.
+    Shortbread1_1,
+}
+
+impl Profile {
+    /// Every profile.
+    pub const ALL: [Self; 2] = [Self::Shortbread1_0, Self::Shortbread1_1];
+
+    /// The spelling the CLI takes and provenance records.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shortbread1_0 => "shortbread-1.0",
+            Self::Shortbread1_1 => "shortbread-1.1",
+        }
+    }
+
+    /// The profile a recorded `config.profile` names. `shortbread` is the
+    /// spelling archives used before 1.1 existed, read as 1.0; new archives
+    /// never write it.
+    pub fn from_recorded(value: &str) -> Option<Self> {
+        match value {
+            "shortbread" => Some(Self::Shortbread1_0),
+            other => other.parse().ok(),
+        }
+    }
+
+    pub(crate) const fn is_1_1(self) -> bool {
+        matches!(self, Self::Shortbread1_1)
+    }
+}
+
+impl std::fmt::Display for Profile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl std::str::FromStr for Profile {
+    type Err = String;
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::ALL
+            .into_iter()
+            .find(|p| p.as_str() == value)
+            .ok_or_else(|| {
+                format!("unknown profile {value:?}: expected shortbread-1.0 or shortbread-1.1")
+            })
+    }
+}
+
+impl serde::Serialize for Profile {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Data types
 // ---------------------------------------------------------------------------
 
@@ -363,13 +439,26 @@ macro_rules! define_layers {
                 }
             }
 
-            pub(crate) const fn allowed_keys(self) -> &'static [AttrKey] {
-                self.spec().fields
+            /// The attribute keys the layer declares under `profile`. Only
+            /// `streets` differs between profiles (1.1's access attributes).
+            pub(crate) const fn allowed_keys(self, profile: Profile) -> &'static [AttrKey] {
+                match (self, profile) {
+                    (Self::Streets, Profile::Shortbread1_1) => streets::STREETS_FIELDS_1_1,
+                    _ => self.spec().fields,
+                }
             }
 
-            /// Canonical TileJSON field map. Numeric types share Number.
-            pub fn fields(self) -> std::collections::BTreeMap<String, String> {
-                self.allowed_keys().iter().map(|key| {
+            /// Whether the layer declares the same keys under every profile.
+            pub(crate) fn fields_are_profile_independent(self) -> bool {
+                Profile::ALL
+                    .iter()
+                    .all(|&p| self.allowed_keys(p) == self.allowed_keys(Profile::Shortbread1_0))
+            }
+
+            /// Canonical TileJSON field map under `profile`. Numeric types
+            /// share Number.
+            pub fn fields(self, profile: Profile) -> std::collections::BTreeMap<String, String> {
+                self.allowed_keys(profile).iter().map(|key| {
                     let ty = match key.value_type() {
                         ValueType::Str => "String",
                         ValueType::Int | ValueType::Float => "Number",
@@ -428,7 +517,9 @@ define_layers! {
         accepts = [OpenWay, ClosedWay], polygon_point = None,
         fields = [Kind, Tunnel, Bridge],
         matcher = Matcher::Rows(
-            TagMatcher::new(water::WATER_LINES, Shape::Line).with_attrs(water::append_flags),
+            TagMatcher::new(water::WATER_LINES, Shape::Line)
+                .rows_1_1(water::WATER_LINES_1_1)
+                .with_attrs(water::append_flags),
         ),
         paint_order = PaintOrder::LayerTag,
         descending_by = None;
@@ -440,6 +531,7 @@ define_layers! {
         fields = [Kind, Tunnel, Bridge, Name, NameEn, NameDe],
         matcher = Matcher::Rows(
             TagMatcher::new(water::WATER_LINES, Shape::Line)
+                .rows_1_1(water::WATER_LINES_1_1)
                 .named().with_attrs(water::append_flags),
         ),
         paint_order = PaintOrder::Unordered,
@@ -486,7 +578,7 @@ define_layers! {
         polygon_min_area = Standard,
         accepts = [OpenWay, ClosedWay], polygon_point = None,
         fields = [AdminLevel, Maritime, Disputed],
-        matcher = Matcher::Element(|tags, _, _, boundary, out| {
+        matcher = Matcher::Element(|tags, _, _, boundary, _, out| {
             boundaries::match_boundaries_line(tags, boundary, out);
         }),
         paint_order = PaintOrder::Unordered,
@@ -515,7 +607,7 @@ define_layers! {
         polygon_min_area = Standard,
         accepts = [ClosedWay, MultiPolygon], polygon_point = None,
         fields = [Kind],
-        matcher = Matcher::Element(|tags, geom, _, _, out| land::match_land(tags, geom, out)),
+        matcher = Matcher::Element(|tags, geom, _, _, _, out| land::match_land(tags, geom, out)),
         paint_order = PaintOrder::Attributes(land::recover_paint_rank),
         descending_by = None;
     Sites, "sites",
@@ -542,7 +634,9 @@ define_layers! {
         polygon_min_area = Standard,
         accepts = [Node, ClosedWay, MultiPolygon], polygon_point = Some(PolygonPointStrategy::CentroidIfConvex),
         fields = [Housename, Housenumber],
-        matcher = Matcher::Element(|tags, geom, _, _, out| land::match_addresses(tags, geom, out)),
+        matcher = Matcher::Element(|tags, geom, _, _, profile, out| {
+            land::match_addresses(tags, geom, profile, out);
+        }),
         paint_order = PaintOrder::Unordered,
         descending_by = None;
     Streets, "streets",
@@ -640,7 +734,9 @@ define_layers! {
         polygon_min_area = Standard,
         accepts = [Node, ClosedWay, MultiPolygon], polygon_point = Some(PolygonPointStrategy::PointOnSurface),
         fields = [Name, NameEn, NameDe, Housename, Housenumber, Amenity, Highway, Office, Leisure, ManMade, Tourism, Cuisine, Vending, Religion, Denomination, Sport, TowerType, Information, Shop, Emergency, Historic, Atm, RecyclingGlassBottles, RecyclingPaper, RecyclingClothes, RecyclingScrapMetal],
-        matcher = Matcher::Element(|tags, geom, _, _, out| pois::match_pois(tags, geom, out)),
+        matcher = Matcher::Element(|tags, geom, _, _, profile, out| {
+            pois::match_pois(tags, geom, profile, out);
+        }),
         paint_order = PaintOrder::Unordered,
         descending_by = None;
     Ocean, "ocean",
@@ -687,11 +783,11 @@ pub(crate) fn is_area_relation(tags: &Tags<'_>) -> bool {
 }
 
 /// The shared profile gate for storing and consuming area-relation member ways.
-pub(crate) fn area_relation_matches<'a>(tags: &Tags<'a>) -> Option<Hits<'a>> {
+pub(crate) fn area_relation_matches<'a>(tags: &Tags<'a>, profile: Profile) -> Option<Hits<'a>> {
     if !is_area_relation(tags) {
         return None;
     }
-    let matches = match_element(tags, OsmGeomType::MultiPolygon, None);
+    let matches = match_element(tags, OsmGeomType::MultiPolygon, None, profile);
     (!matches.is_empty()).then_some(matches)
 }
 
@@ -713,12 +809,14 @@ pub(crate) fn match_element<'a>(
     tags: &Tags<'a>,
     geom_type: OsmGeomType,
     boundary: Option<boundaries::BoundaryMeta>,
+    profile: Profile,
 ) -> Hits<'a> {
     match_way(
         tags,
         geom_type,
         geom_type == OsmGeomType::ClosedWay,
         boundary,
+        profile,
     )
 }
 
@@ -738,6 +836,7 @@ pub(crate) fn match_way<'a>(
     geom_type: OsmGeomType,
     source_closed: bool,
     boundary: Option<boundaries::BoundaryMeta>,
+    profile: Profile,
 ) -> Hits<'a> {
     debug_assert!(
         geom_type != OsmGeomType::ClosedWay || source_closed,
@@ -746,8 +845,15 @@ pub(crate) fn match_way<'a>(
     let mut out = Hits::new();
     for &layer in layers_for_geometry(geom_type) {
         let spec = layer.spec();
-        spec.matcher
-            .emit(layer, tags, geom_type, source_closed, boundary, &mut out);
+        spec.matcher.emit(
+            layer,
+            tags,
+            geom_type,
+            source_closed,
+            boundary,
+            profile,
+            &mut out,
+        );
     }
     // Relations take their area reading from their type; only a way's own
     // `area` tag picks between its line and area readings.
@@ -755,7 +861,7 @@ pub(crate) fn match_way<'a>(
         out.apply_closed_way_area_tag(tags.get(k!("area")));
     }
     #[cfg(test)]
-    out.check_matches(geom_type);
+    out.check_matches(geom_type, profile);
     out
 }
 

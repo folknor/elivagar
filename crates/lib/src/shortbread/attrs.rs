@@ -185,6 +185,8 @@ attr_keys! {
         Shop = 43, "shop";
         Emergency = 44, "emergency";
         Historic = 45, "historic";
+        Motorcar = 48, "motorcar";
+        Foot = 49, "foot";
     }
     IntKey => Int {
         AdminLevel = 4, "admin_level";
@@ -362,12 +364,21 @@ pub(crate) fn attr_float(key: FloatKey, val: f64) -> Attr<'static> {
     attr(key, AttrValue::Float(val))
 }
 
-pub(crate) fn name_attrs<'a>(tags: &Tags<'a>) -> SmallVec<[Attr<'a>; 8]> {
+/// `name`, `name_en` and `name_de`, each from its own tag only. Shortbread
+/// 1.0 lists the three independently. 1.1 replaces the fixed pair with
+/// `name_<lang>` attributes that accompany a `name` ("wherever a feature has
+/// a `name` attribute it also may have `name_xx`"), from an
+/// implementation-defined language list; this profile's list is `en` and
+/// `de`, so the declared fields are the same under both, and under 1.1 a
+/// translation without a nonempty `name` is not emitted.
+pub(crate) fn name_attrs<'a>(tags: &Tags<'a>, profile: super::Profile) -> SmallVec<[Attr<'a>; 8]> {
     let mut attrs = SmallVec::new();
     if let Some(v) = tags.get(k!("name"))
         && !v.is_empty()
     {
         attrs.push(attr_dyn(StrKey::Name, v));
+    } else if profile.is_1_1() {
+        return attrs;
     }
     if let Some(v) = tags.get(k!("name:en"))
         && !v.is_empty()
@@ -389,7 +400,7 @@ mod tests {
     #[test]
     fn names_keep_schema_order_and_skip_empty_values() {
         let tags = Tags::new(&[("name:de", "Deutsch"), ("name:en", ""), ("name", "Local")]);
-        let attrs = name_attrs(&tags);
+        let attrs = name_attrs(&tags, crate::shortbread::Profile::Shortbread1_0);
         let names: Vec<_> = attrs
             .iter()
             .map(|attr| (attr.key(), attr.value()))
@@ -408,5 +419,17 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    /// Under 1.1 the translations accompany a `name`; under 1.0 each stands
+    /// alone.
+    #[test]
+    fn translations_need_a_name_under_1_1() {
+        use crate::shortbread::Profile;
+        let translated = Tags::new(&[("name:en", "English"), ("name", "")]);
+        assert_eq!(name_attrs(&translated, Profile::Shortbread1_0).len(), 1);
+        assert!(name_attrs(&translated, Profile::Shortbread1_1).is_empty());
+        let named = Tags::new(&[("name", "Local"), ("name:en", "English")]);
+        assert_eq!(name_attrs(&named, Profile::Shortbread1_1).len(), 2);
     }
 }

@@ -171,6 +171,7 @@ fn run_tilegen(
         pbf_path: pbf_path.to_path_buf(),
         output_path: output_path.clone(),
         tmp_dir: dir.join(format!("{suffix}_tmp")),
+        profile: elivagar::shortbread::Profile::Shortbread1_0,
         min_zoom: 14,
         max_zoom: 14,
         ocean: None,

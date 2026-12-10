@@ -28,6 +28,8 @@ wire_kinds! {
         River = "river",
         Stream = "stream",
         Ditch = "ditch",
+        /// Shortbread 1.1 only.
+        Drain = "drain",
     }
 }
 
@@ -98,6 +100,15 @@ pub(super) const WATER_LINES: &[KindRow] = kind_rows![
     ("waterway", "ditch", WaterLineKind::Ditch, 14),
 ];
 
+/// Shortbread 1.1 adds `waterway=drain` at 14+; 1.0 defines no drain kind.
+pub(super) const WATER_LINES_1_1: &[KindRow] = kind_rows![
+    ("waterway", "canal", WaterLineKind::Canal),
+    ("waterway", "river", WaterLineKind::River),
+    ("waterway", "stream", WaterLineKind::Stream, 14),
+    ("waterway", "drain", WaterLineKind::Drain, 14),
+    ("waterway", "ditch", WaterLineKind::Ditch, 14),
+];
+
 pub(super) const DAMS: &[KindRow] = kind_rows![("waterway", "dam", DamKind::Dam)];
 
 pub(super) const PIERS: &[KindRow] = kind_rows![
@@ -106,7 +117,11 @@ pub(super) const PIERS: &[KindRow] = kind_rows![
     ("man_made", "groyne", PierKind::Groyne),
 ];
 
-pub(super) fn append_flags<'a>(tags: &Tags<'a>, attrs: &mut SmallVec<[Attr<'a>; 8]>) {
+pub(super) fn append_flags<'a>(
+    tags: &Tags<'a>,
+    _: super::Profile,
+    attrs: &mut SmallVec<[Attr<'a>; 8]>,
+) {
     if is_tunnel(tags) {
         attrs.push(attr_bool(BoolKey::Tunnel, true));
     }

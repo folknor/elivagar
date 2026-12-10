@@ -373,7 +373,7 @@ fn test_mvt_layer_decode() {
             .map(|layer| elivagar::archive::VectorLayer {
                 id: layer.name().to_owned(),
                 min_zoom: layer.min_zoom(),
-                fields: layer.fields(),
+                fields: layer.fields(elivagar::shortbread::Profile::Shortbread1_0),
             })
             .collect(),
     });
@@ -539,6 +539,7 @@ fn test_full_pipeline() {
         pbf_path: pbf_path.into(),
         output_path: output.clone(),
         tmp_dir: tmp,
+        profile: elivagar::shortbread::Profile::Shortbread1_0,
         min_zoom: 0,
         max_zoom: 14,
         ocean: None,
@@ -696,7 +697,8 @@ fn test_verify_pass_synthetic() {
 
     let coords = [(0u8, 0u32, 0u32), (1, 0, 0), (1, 0, 1)];
     for &(z, x, y) in &coords {
-        let mvt = encode_mvt_tile(&["streets", "water_polygons"]);
+        // No provenance, so only layers whose fields every profile shares.
+        let mvt = encode_mvt_tile(&["boundaries", "water_polygons"]);
         let gzipped = gzip_bytes(&mvt);
         writer.add_tile(z, x, y, &gzipped).unwrap();
     }
@@ -709,7 +711,7 @@ fn test_verify_pass_synthetic() {
     assert!(report.passed, "expected verify to pass");
     assert_eq!(report.tiles_checked, 3);
     assert!(report.tile_errors.is_empty());
-    assert!(report.layers_observed.contains("streets"));
+    assert!(report.layers_observed.contains("boundaries"));
     assert!(report.layers_observed.contains("water_polygons"));
 }
 

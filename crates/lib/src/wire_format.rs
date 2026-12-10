@@ -181,6 +181,8 @@ const KIND_VALUES: &[&str] = &[
     "farm",              // 126
     "island",            // 127
     "locality",          // 128
+    // Shortbread 1.1 water lines
+    "drain", // 129
 ];
 const _: () = assert!(KIND_VALUES.len() <= 256, "kind value ids are u8");
 

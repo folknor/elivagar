@@ -63,7 +63,7 @@ pub(super) const AERIALWAYS: &[KindRow] = kind_rows![
 // Ferries
 // ---------------------------------------------------------------------------
 
-pub(super) fn match_ferries<'a>(tags: &Tags<'a>, out: &mut Hits<'a>) {
+pub(super) fn match_ferries<'a>(tags: &Tags<'a>, profile: super::Profile, out: &mut Hits<'a>) {
     if !tags.has_value(k!("route"), "ferry") {
         return;
     }
@@ -73,7 +73,7 @@ pub(super) fn match_ferries<'a>(tags: &Tags<'a>, out: &mut Hits<'a>) {
         10
     };
     let mut attrs = smallvec![attr_kind(FerryKind::Ferry)];
-    attrs.extend(name_attrs(tags));
+    attrs.extend(name_attrs(tags, profile));
     out.push(LayerMatch {
         layer: Layer::Ferries,
         min_zoom,
@@ -118,9 +118,10 @@ pub(super) const PUBLIC_TRANSPORT: &[KindRow] = kind_rows![
 
 pub(super) fn append_public_transport_attrs<'a>(
     tags: &Tags<'a>,
+    profile: super::Profile,
     attrs: &mut SmallVec<[Attr<'a>; 8]>,
 ) {
-    attrs.extend(name_attrs(tags));
+    attrs.extend(name_attrs(tags, profile));
     if let Some(v) = tags.get(k!("iata")) {
         attrs.push(attr_dyn(StrKey::Iata, v));
     }

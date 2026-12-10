@@ -16,7 +16,8 @@
 
 Reads OSM PBF files and produces
 [PMTiles v3](https://github.com/protomaps/PMTiles) archives with the
-[Shortbread](https://shortbread-tiles.org/) schema (26 layers).
+[Shortbread](https://shortbread-tiles.org/) schema (26 layers), version 1.0
+or 1.1 as the run names it.
 
 Documentation: **[folknor.github.io/elivagar](https://folknor.github.io/elivagar/)**
 
@@ -33,12 +34,13 @@ Built with LLMs. See [LLM.md](LLM.md).
 ### Generate tiles
 
 ```
-elivagar run <input.osm.pbf> -o <output.pmtiles> [options]
+elivagar run <input.osm.pbf> -o <output.pmtiles> --profile shortbread-1.0 [options]
 ```
 
 | Flag | Description |
 |------|-------------|
 | `-o path` / `--output path` | Output PMTiles path (required) |
+| `--profile shortbread-1.0\|shortbread-1.1` | Shortbread version to follow (required, no default); recorded in the archive |
 | `--ocean SPEC` | Ocean input, repeatable. Omit entirely for no ocean. See below |
 | `--tmp-dir path` | Directory for temporary sort files (default: `data/tilegen_tmp`) |
 | `--skip-to ocean\|sort\|assemble` | Resume from a previous run's checkpoint |
@@ -73,7 +75,7 @@ Provenance records what the archive was built from and under which contract:
     Input:      north-america-seq4710-locations.osm.pbf
                 xxh3 8122bcc83873ef95349e6a3522827fd9  17.8 GB
                 features: sorted, locations-on-ways
-    Config:     shortbread, z0-z14, polygon simplify x1
+    Config:     shortbread-1.0, z0-z14, polygon simplify x1
                 tile: mvt gzip, base level 6, policy zoom-v1
                 fanout: none
     Ocean:      artifact, low zoom simplified, simplifier on
@@ -146,7 +148,7 @@ to be on disk.
 ### Example
 
 ```
-elivagar run denmark-latest.osm.pbf -o denmark.pmtiles \
+elivagar run denmark-latest.osm.pbf -o denmark.pmtiles --profile shortbread-1.0 \
   --ocean z0-z7:data/simplified-water-polygons-split-3857/simplified_water_polygons.shp \
   --ocean z8-z14:data/water-polygons-split-3857/water_polygons.shp \
   --ocean data/ocean-tiles.pmtiles

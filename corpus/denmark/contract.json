@@ -3,11 +3,11 @@
     "cargo_features": [
       "default"
     ],
-    "cargo_lock_xxh3_128": "27af3c0bc60d35e6e260b181ddc87992",
+    "cargo_lock_xxh3_128": "62e7f8c332c62c15ee470d18cd55a356",
     "elivagar": {
-      "commit": "a20e81e325b9e2253f6c0b3c1f306765442ab1b8",
+      "commit": "ce8a2f143de07671088bddb6d73b305b802b2b18",
       "dirty": false,
-      "source_xxh3_128": "9452dba0f03760d3be209e223164491d"
+      "source_xxh3_128": "64fa3801b23898fb921fac5b0a960811"
     },
     "pbfhogg_reader": {
       "version": "0.7.0"
@@ -33,7 +33,7 @@
       "runtime_simplification": true
     },
     "polygon_simplify_factor": 1.0,
-    "profile": "shortbread",
+    "profile": "shortbread-1.0",
     "tile": {
       "base_compression_level": 6,
       "compression": "gzip",

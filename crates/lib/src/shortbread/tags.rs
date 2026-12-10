@@ -52,6 +52,7 @@ macro_rules! keys {
 }
 
 keys! {
+    Access = "access",
     AddrHousename = "addr:housename",
     AddrHousenumber = "addr:housenumber",
     AdminLevel = "admin_level",
@@ -71,6 +72,7 @@ keys! {
     Denomination = "denomination",
     Disputed = "disputed",
     Emergency = "emergency",
+    Foot = "foot",
     Highway = "highway",
     Historic = "historic",
     Horse = "horse",
@@ -83,6 +85,7 @@ keys! {
     Maritime = "maritime",
     Military = "military",
     MotorVehicle = "motor_vehicle",
+    Motorcar = "motorcar",
     Name = "name",
     NameDe = "name:de",
     NameEn = "name:en",
@@ -108,6 +111,7 @@ keys! {
     Tracktype = "tracktype",
     Tunnel = "tunnel",
     Type = "type",
+    Vehicle = "vehicle",
     Vending = "vending",
     Water = "water",
     Waterway = "waterway",

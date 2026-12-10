@@ -83,6 +83,7 @@ pub(super) struct WayDispatchConfig {
     pub(super) locations_on_ways: bool,
     pub(super) admission: WayAdmission,
     pub(super) window: ZoomRange,
+    pub(super) profile: shortbread::Profile,
     pub(super) fanout_caps: [Option<std::num::NonZeroU32>; shortbread::Layer::count()],
     pub(super) polygon_simplify_factor: f64,
     pub(super) sort_chunk_budget: usize,
@@ -344,6 +345,7 @@ fn run_way_task(
     let ctx = WayCtx {
         node_reader: cfg.node_reader.as_deref(),
         window: cfg.window,
+        profile: cfg.profile,
         missing_ref_stats: &cfg.missing_ref_stats,
         fanout_caps: &cfg.fanout_caps,
         polygon_simplify_factor: cfg.polygon_simplify_factor,
@@ -542,6 +544,7 @@ fn drain_way_task_result(
 pub(super) struct WayCtx<'a> {
     pub(super) node_reader: Option<&'a NodeStoreReader>,
     pub(super) window: ZoomRange,
+    pub(super) profile: shortbread::Profile,
     pub(super) missing_ref_stats: &'a MissingRefStatsAtomic,
     pub(super) fanout_caps: &'a [Option<std::num::NonZeroU32>; shortbread::Layer::count()],
     pub(super) polygon_simplify_factor: f64,
@@ -636,15 +639,17 @@ fn process_way_into<'block>(
     let mut closed_probe = None;
     let mut open_probe = None;
     if !is_member && boundary.is_none() && !source_closed {
-        let open = shortbread::match_element(&tag_helper, OsmGeomType::OpenWay, None);
+        let open = shortbread::match_element(&tag_helper, OsmGeomType::OpenWay, None, ctx.profile);
         if open.is_empty() {
             return Ok(SKIPPED);
         }
         open_probe = Some(open);
     } else if !is_member && boundary.is_none() {
-        let closed = shortbread::match_element(&tag_helper, OsmGeomType::ClosedWay, None);
+        let closed =
+            shortbread::match_element(&tag_helper, OsmGeomType::ClosedWay, None, ctx.profile);
         let possible_feature = if closed.is_empty() {
-            let open = shortbread::match_element(&tag_helper, OsmGeomType::OpenWay, None);
+            let open =
+                shortbread::match_element(&tag_helper, OsmGeomType::OpenWay, None, ctx.profile);
             let admitted = !open.is_empty();
             open_probe = Some(open);
             admitted
@@ -804,8 +809,9 @@ fn process_way_into<'block>(
     } else {
         open_probe
     };
-    let hits = probe
-        .unwrap_or_else(|| shortbread::match_way(&tag_helper, geom_type, source_closed, boundary));
+    let hits = probe.unwrap_or_else(|| {
+        shortbread::match_way(&tag_helper, geom_type, source_closed, boundary, ctx.profile)
+    });
 
     if hits.is_empty() {
         return Ok(skipped);
@@ -981,6 +987,7 @@ mod boundary_synthesis_tests {
             &Tags::new(way_tags),
             OsmGeomType::OpenWay,
             meta.get(&42).copied(),
+            shortbread::Profile::Shortbread1_0,
         )
         .finish_without_area();
         matches.retain(|m| m.layer == Layer::Boundaries);
@@ -1019,6 +1026,7 @@ mod boundary_synthesis_tests {
                 ("admin_level", "2"),
             ]),
             [42],
+            shortbread::Profile::Shortbread1_0,
             &mut meta,
         );
         fold_relation(
@@ -1028,6 +1036,7 @@ mod boundary_synthesis_tests {
                 ("admin_level", "4"),
             ]),
             [42],
+            shortbread::Profile::Shortbread1_0,
             &mut meta,
         );
         let matches = synthesize(&[], &meta);
@@ -1047,6 +1056,7 @@ mod boundary_synthesis_tests {
                 ("admin_level", "2"),
             ]),
             [42],
+            shortbread::Profile::Shortbread1_0,
             &mut meta,
         );
         // Way carries no admin tags of its own: the member must still emit.
@@ -1065,6 +1075,7 @@ mod boundary_synthesis_tests {
                 ("admin_level", "2"),
             ]),
             [42],
+            shortbread::Profile::Shortbread1_0,
             &mut meta,
         );
         let matches = synthesize(&[("natural", "coastline")], &meta);
@@ -1086,11 +1097,13 @@ mod boundary_synthesis_tests {
                 ("admin_level", "2"),
             ]),
             [42],
+            shortbread::Profile::Shortbread1_0,
             &mut meta,
         );
         fold_relation(
             &Tags::new(&[("type", "boundary"), ("boundary", "disputed")]),
             [42],
+            shortbread::Profile::Shortbread1_0,
             &mut meta,
         );
         let matches = synthesize(&[], &meta);
@@ -1207,6 +1220,7 @@ mod spill_tests {
         let ctx = WayCtx {
             node_reader: None,
             window: ZoomRange::new(13, 14).expect("zoom range"),
+            profile: shortbread::Profile::Shortbread1_0,
             missing_ref_stats: &MissingRefStatsAtomic::default(),
             fanout_caps: &[None; Layer::count()],
             polygon_simplify_factor: 1.0,

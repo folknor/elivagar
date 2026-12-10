@@ -30,6 +30,7 @@ fn checkpoint_json(pbf_hash: &str) -> serde_json::Value {
         pbf_path: std::path::PathBuf::from("unused.osm.pbf"),
         output_path: std::path::PathBuf::from("unused.pmtiles"),
         tmp_dir: std::path::PathBuf::from("unused"),
+        profile: elivagar::shortbread::Profile::Shortbread1_0,
         min_zoom: 0,
         max_zoom: 14,
         ocean: None,
@@ -50,7 +51,7 @@ fn checkpoint_json(pbf_hash: &str) -> serde_json::Value {
         polygon_simplify_factor: elivagar::SimplifyFactor::default(),
     };
     serde_json::json!({
-        "version": 27,
+        "version": 28,
         "bounds": [0.0, 0.0, 1.0, 1.0],
         "chunks": 1,
         "input_xxh3_128": pbf_hash,
@@ -69,7 +70,7 @@ fn checkpoint_json(pbf_hash: &str) -> serde_json::Value {
 /// record is never read here: chunk-state validation refuses first.
 fn completion_json(chunks: usize) -> String {
     serde_json::json!({
-        "version": 27,
+        "version": 28,
         "chunks": chunks,
         "ocean": {"mode": "none"},
         "fill_spans": {"spans": 0, "xxh3_128": "00000000000000000000000000000000"},
@@ -298,6 +299,7 @@ fn counter_value(fifo: &str, key: &str) -> Option<String> {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)] // one checkpoint, every resume of it
 fn skip_to_assemble_reuses_chunks_and_omits_phase3_metrics() {
     let dir = SCRATCH.dir(
         module_path!(),
@@ -317,6 +319,8 @@ fn skip_to_assemble_reuses_chunks_and_omits_phase3_metrics() {
         &[
             "run",
             &pbf_s,
+            "--profile",
+            "shortbread-1.0",
             "--output",
             &out_s,
             "--tmp-dir",
@@ -352,6 +356,8 @@ fn skip_to_assemble_reuses_chunks_and_omits_phase3_metrics() {
         &[
             "run",
             &pbf_s,
+            "--profile",
+            "shortbread-1.0",
             "--output",
             &out_s,
             "--tmp-dir",
@@ -384,10 +390,30 @@ fn skip_to_assemble_reuses_chunks_and_omits_phase3_metrics() {
     assert!(counter_value(&second_fifo, "tile_max_bytes").is_some());
     assert!(counter_value(&second_fifo, "oversize_top_1_bytes").is_some());
 
+    // Chunks built under one profile are refused under the other.
+    let other_profile = run_elivagar(&[
+        "run",
+        &pbf_s,
+        "--output",
+        &out_s,
+        "--profile",
+        "shortbread-1.1",
+        "--tmp-dir",
+        &tmp_s,
+        "--threads",
+        "1",
+        "--skip-to",
+        "assemble",
+    ]);
+    assert_eq!(other_profile.status.code(), Some(3), "{other_profile:?}");
+    assert!(String::from_utf8_lossy(&other_profile.stderr).contains("profile"));
+
     let asserted = Command::new(env!("CARGO_BIN_EXE_elivagar"))
         .args([
             "run",
             &pbf_s,
+            "--profile",
+            "shortbread-1.0",
             "--output",
             &out_s,
             "--tmp-dir",
@@ -423,22 +449,37 @@ fn exit_codes_follow_the_failure_class() {
         run_elivagar(&["run", "--no-such-flag"]).status.code(),
         Some(64)
     );
-    let bad_ocean = run_elivagar(&["run", &pbf_s, "-o", &out_s, "--ocean", "z0-z3:x.shp"]);
+    let bad_ocean = run_elivagar(&[
+        "run",
+        &pbf_s,
+        "-o",
+        &out_s,
+        "--profile",
+        "shortbread-1.0",
+        "--ocean",
+        "z0-z3:x.shp",
+    ]);
     assert_eq!(bad_ocean.status.code(), Some(64), "{bad_ocean:?}");
     let bad_factor = run_elivagar(&[
         "run",
         &pbf_s,
+        "--profile",
+        "shortbread-1.0",
         "-o",
         &out_s,
         "--polygon-simplify-factor",
         "100",
     ]);
     assert_eq!(bad_factor.status.code(), Some(64), "{bad_factor:?}");
+    let no_profile = run_elivagar(&["run", &pbf_s, "-o", &out_s]);
+    assert_eq!(no_profile.status.code(), Some(64), "{no_profile:?}");
 
     // No checkpoint under the scratch directory: the resume is refused.
     let resume = run_elivagar(&[
         "run",
         &pbf_s,
+        "--profile",
+        "shortbread-1.0",
         "-o",
         &out_s,
         "--tmp-dir",
@@ -488,6 +529,8 @@ fn skip_to_assemble_fails_on_missing_or_stale_chunk_state() {
     let missing = run_elivagar(&[
         "run",
         &pbf_s,
+        "--profile",
+        "shortbread-1.0",
         "--output",
         &out_s,
         "--tmp-dir",
@@ -512,6 +555,8 @@ fn skip_to_assemble_fails_on_missing_or_stale_chunk_state() {
     let stale = run_elivagar(&[
         "run",
         &pbf_s,
+        "--profile",
+        "shortbread-1.0",
         "--output",
         &out_s,
         "--tmp-dir",
@@ -546,6 +591,8 @@ fn missing_ref_metrics_emitted_in_full_run_and_omitted_on_skip_to_sort() {
         &[
             "run",
             &pbf_s,
+            "--profile",
+            "shortbread-1.0",
             "--output",
             &out_s,
             "--tmp-dir",
@@ -583,6 +630,8 @@ fn missing_ref_metrics_emitted_in_full_run_and_omitted_on_skip_to_sort() {
         &[
             "run",
             &pbf_s,
+            "--profile",
+            "shortbread-1.0",
             "--output",
             &out_s,
             "--tmp-dir",

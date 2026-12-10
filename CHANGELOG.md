@@ -133,8 +133,28 @@
 - `water_polygons` and `water_polygons_labels` give `landuse=reservoir`
   and `basin` precedence over `natural=water`, `glacier`, `riverbank`,
   `dock` and `canal`. Resume checkpoints from older builds are refused.
+- Shortbread 1.1 is available as `--profile shortbread-1.1`: `pois` adds
+  `amenity=fuel` and `leisure=park` and reads `playground` and `dog_park`
+  under `leisure` (addresses follow), `water_lines` and their labels add
+  `waterway=drain` at z14, a disputed relation counts at `admin_level` 2 or
+  4 or unset, `streets` carries `motorcar`, `bicycle`, `foot` and `horse`
+  normalized to `yes`, `limited` or `no` from z13 on roads only, and
+  `name_en`/`name_de` accompany a `name`. 1.0 tile payloads are
+  unchanged; `config.profile` reads `shortbread-1.0` instead of
+  `shortbread`.
 
 ### Breaking
+
+- `elivagar run` requires `--profile shortbread-1.0|shortbread-1.1`; there
+  is no default. `TilegenConfig` gains a required `profile`
+  (`elivagar::shortbread::Profile`), and `Layer::fields` takes the profile.
+  The profile is part of the producer config, so a resume refuses chunks
+  built under the other one, and checkpoints from older builds are refused.
+  Devkit and bench tilegen blocks must name `profile`; the devkit archive
+  store admits `shortbread-1.0` builds only.
+- `verify` checks field maps against the profile the archive records, and
+  refuses provenance naming no known profile. An archive with no provenance
+  may carry only layers whose fields every profile shares.
 
 - `corpus bless` refuses a candidate unless its provenance records the
   elivagar build clean at a full commit id. A null or absent dirty flag,

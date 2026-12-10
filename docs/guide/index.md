@@ -2,21 +2,24 @@
 
 elivagar reads an OpenStreetMap PBF and writes a PMTiles v3 archive carrying
 the [Shortbread](https://shortbread-tiles.org/) schema - 26 layers, zoom 0 to
-14.
+14 - in version 1.0 or 1.1, whichever the run names.
 
 ## The shortest run
 
 ```sh
-elivagar run denmark-latest.osm.pbf -o denmark.pmtiles
+elivagar run denmark-latest.osm.pbf -o denmark.pmtiles --profile shortbread-1.0
 ```
 
-That produces a valid archive with no ocean. Coastlines come from shapefiles
+That produces a valid archive with no ocean. `--profile` is required: there
+is no default Shortbread version, and the archive records the one it
+follows. `shortbread-1.1` adds the fuel and park POIs, drains and normalized
+street access attributes, among the other changes of that release. Coastlines come from shapefiles
 you name explicitly, which is the subject of [Ocean Input](./ocean).
 
 ## The production shape
 
 ```sh
-elivagar run denmark-latest.osm.pbf -o denmark.pmtiles \
+elivagar run denmark-latest.osm.pbf -o denmark.pmtiles --profile shortbread-1.0 \
   --ocean z0-z7:data/simplified-water-polygons-split-3857/simplified_water_polygons.shp \
   --ocean z8-z14:data/water-polygons-split-3857/water_polygons.shp \
   --ocean data/ocean-tiles.pmtiles
@@ -43,7 +46,8 @@ different code path throughout while every gate stayed green.
 
 Hence: no auto-detection, `--ocean` names every ocean input, omitting it means
 no ocean, and a named input that cannot be honoured is an error rather than a
-fallback.
+fallback. The schema version follows the same rule: `--profile` has no
+default.
 
 The one piece of detection that survives is `--locations-on-ways`, because it
 reads the PBF header rather than the filesystem - a property of an input that

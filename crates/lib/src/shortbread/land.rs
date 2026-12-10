@@ -298,7 +298,7 @@ pub(super) const SITES: &[KindRow] = kind_rows![
 /// Shortbread 1.0 gives a building one attribute, the constant `dummy=1`.
 /// Heights and levels are not in the schema (the reference generators carry
 /// them only behind an opt-in), so they are not emitted.
-pub(super) fn match_buildings<'a>(tags: &Tags<'a>, out: &mut Hits<'a>) {
+pub(super) fn match_buildings<'a>(tags: &Tags<'a>, _: super::Profile, out: &mut Hits<'a>) {
     if let Some(v) = tags.get(k!("building"))
         && v != "no"
     {
@@ -320,13 +320,19 @@ pub(super) fn match_buildings<'a>(tags: &Tags<'a>, out: &mut Hits<'a>) {
 /// Uses specific value matching (via `pois::would_match_poi`) rather than bare
 /// key presence, so that e.g. `office=company` does not suppress addresses.
 /// Changes to the shared POI tag matcher also change address exclusions.
-/// POI zoom and geometry restrictions live in separate dispatch paths.
-fn is_poi_element(tags: &Tags<'_>) -> bool {
-    crate::pois::would_match_poi(tags)
+/// POI zoom and geometry restrictions live in separate dispatch paths. The
+/// POI lists are the profile's, so addresses follow the version too.
+fn is_poi_element(tags: &Tags<'_>, profile: super::Profile) -> bool {
+    crate::pois::would_match_poi(tags, profile)
 }
 
-pub(super) fn match_addresses<'a>(tags: &Tags<'a>, geom: OsmGeomType, out: &mut Hits<'a>) {
-    if is_poi_element(tags) {
+pub(super) fn match_addresses<'a>(
+    tags: &Tags<'a>,
+    geom: OsmGeomType,
+    profile: super::Profile,
+    out: &mut Hits<'a>,
+) {
+    if is_poi_element(tags, profile) {
         return;
     }
     let has_number = tags.has(k!("addr:housenumber"));

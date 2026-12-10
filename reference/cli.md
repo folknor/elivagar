@@ -107,6 +107,27 @@ Generate a PMTiles archive from an OSM PBF.
 | `-o`, `--output <PATH>` | output PMTiles path (required) |
 | `--tmp-dir <PATH>` | sort chunks and intermediates. Default `data/tilegen_tmp` |
 
+### Profile
+
+| flag | meaning |
+|---|---|
+| `--profile <P>` | the Shortbread version: `shortbread-1.0` or `shortbread-1.1` (required) |
+
+There is no default profile. A run names the published version it follows,
+and the archive records it as `config.profile`, so the corpus contract check
+refuses to compare archives of different versions (`regress` checks no
+contract; establish comparability with `inspect` first). The profile decides
+what phase12 writes, so it is part of the producer config a `--skip-to`
+resume must match. Both versions declare the same 26 layers. 1.1 differs from 1.0 as the
+published texts do: `pois` adds `amenity=fuel` and `leisure=park` and reads
+`playground` and `dog_park` under `leisure` (so `addresses` follows);
+`water_lines` and their labels add `waterway=drain` at z14; a disputed
+relation counts with `admin_level` unset, 2 or 4 (1.0 also takes 3);
+`streets` replaces the raw `bicycle` and `horse` at z14 with `motorcar`,
+`bicycle`, `foot` and `horse` normalized to `yes`, `limited` or `no` from z13,
+on roads only; and `name_en` and `name_de`, this implementation's language
+list, are emitted only beside a nonempty `name`.
+
 ### Ocean
 
 `--ocean <SPEC>` is repeatable and is the only ocean input. **Omit it entirely
@@ -584,7 +605,7 @@ The `elivagar` metadata member (`reference/metadata.md`, schema at
     Input:      north-america-seq4710-locations.osm.pbf
                 xxh3 8122bcc83873ef95349e6a3522827fd9  17.8 GB
                 features: sorted, locations-on-ways
-    Config:     shortbread, z0-z14, polygon simplify x1
+    Config:     shortbread-1.0, z0-z14, polygon simplify x1
                 tile: mvt gzip, base level 6, policy zoom-v1
                 fanout: none
     Ocean:      artifact, low zoom simplified, simplifier on
@@ -671,7 +692,14 @@ floating-point; the check is of keys and types, not of values, so a
 `buildings` feature missing its constant `dummy=1` is not caught here.
 Each metadata `vector_layers` entry must carry the complete canonical
 `fields` map. TileJSON advertises both numeric types as `Number`. The
-canonical maps follow the Shortbread 1.0 profile the producer emits, so an
+canonical maps are those of the profile the archive records in
+`elivagar.config.profile` (an archive from before 1.1 existed records
+`shortbread`, read as 1.0), read through the provenance extractor, so an
+unknown provenance schema, an incomplete block or a profile this build does
+not know is a metadata rejection. Only `streets` declares different fields per profile.
+An archive with no `elivagar` member, the world ocean artifact, is held to
+fields every profile shares, so a `streets` layer, declared or observed,
+fails there. The maps follow what the producer emits today, so an
 archive written before `pois` lost `natural` and `ele` and `buildings`
 traded `height`, `min_height` and `building:levels` for `dummy` fails
 against a newer `verify`.
@@ -732,7 +760,12 @@ the clean build of that commit; a build whose dirty flag is unknown is
 refused, and so is a build whose slot already holds another commit sharing
 the nine-digit name. Each refusal leaves the output in scratch. `tilegen
 --tilegen BLOCK` picks a host tilegen block other than `default`, as the
-bench does. `tilegen --skip-to ocean|sort|assemble` reuses the checkpoints
+bench does. Every block names its `profile`, which becomes `--profile`.
+Store slots carry no profile, so the store holds `shortbread-1.0` builds
+only: tilegen refuses a block of another profile before the run (the dry run
+included), and admission refuses an archive recording any other profile,
+leaving it in scratch. Build other profiles with `brokkr bench tilegen`,
+which writes inside its iteration directory. `tilegen --skip-to ocean|sort|assemble` reuses the checkpoints
 under `data/tilegen_tmp`. A full run clears that directory. A resume lands in
 the same slot as a full run of its commit, but never replaces a clean slot's
 recorded full run (an explicit null `execution.resumed_from`, the only run

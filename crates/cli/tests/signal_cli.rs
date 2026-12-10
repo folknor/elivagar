@@ -66,6 +66,7 @@ fn signalled_run_exits_with(dir: &Path, signo: libc::c_int) {
         .arg("--tmp-dir")
         .arg(dir.join("tmp"))
         .args(["--threads", "1"])
+        .args(["--profile", "shortbread-1.0"])
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()

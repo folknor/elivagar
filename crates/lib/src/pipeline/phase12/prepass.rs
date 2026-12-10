@@ -80,12 +80,17 @@ pub(super) struct Prepass {
 impl Prepass {
     /// `collect_members` is false under injected membership: only boundary
     /// metadata is gathered and `needed_ways` stays empty.
-    pub(super) fn spawn(pbf: PbfInput, decode_threads: usize, collect_members: bool) -> Self {
+    pub(super) fn spawn(
+        pbf: PbfInput,
+        decode_threads: usize,
+        collect_members: bool,
+        profile: shortbread::Profile,
+    ) -> Self {
         Self {
             handle: Some(std::thread::spawn(move || {
                 // Timed here so a failed prepass still reports its span.
                 let start = std::time::Instant::now();
-                let plan = prepass_relation_plan(&pbf, decode_threads, collect_members);
+                let plan = prepass_relation_plan(&pbf, decode_threads, collect_members, profile);
                 crate::telemetry::BusyCounter::PHASE12_PREPASS
                     .emit(u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX));
                 plan
@@ -127,6 +132,7 @@ fn prepass_relation_plan(
     pbf: &PbfInput,
     decode_threads: usize,
     collect_members: bool,
+    profile: shortbread::Profile,
 ) -> Result<RelationPlan, PipelineError> {
     let start = std::time::Instant::now();
     let reader = pbf
@@ -163,6 +169,7 @@ fn prepass_relation_plan(
                     MemberId::Way(way_id) => Some(way_id),
                     _ => None,
                 }),
+                profile,
                 &mut boundary_way_meta,
             );
             // Injected membership carries its own per-way bitmap, so the
@@ -170,7 +177,7 @@ fn prepass_relation_plan(
             if !collect_members || !shortbread::is_area_relation(&tag_helper) {
                 continue;
             }
-            let matched = shortbread::area_relation_matches(&tag_helper).is_some();
+            let matched = shortbread::area_relation_matches(&tag_helper, profile).is_some();
             if matched {
                 matched_relations += 1;
             }

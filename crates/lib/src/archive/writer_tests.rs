@@ -1,7 +1,10 @@
 use super::*;
 
 fn shortbread_all() -> Tileset {
-    crate::pipeline::shortbread_tileset(&crate::shortbread::Layer::ALL)
+    crate::pipeline::shortbread_tileset(
+        &crate::shortbread::Layer::ALL,
+        crate::shortbread::Profile::Shortbread1_0,
+    )
 }
 
 /// A writer with no tileset description declares no layers and omits the

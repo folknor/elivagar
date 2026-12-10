@@ -345,14 +345,6 @@ impl serde::Serialize for FanoutCaps {
     }
 }
 
-/// The tile schema profile. One variant today; an enum so a second profile is
-/// a type change rather than a string edit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Profile {
-    Shortbread,
-}
-
 /// The `config` half of the comparability contract.
 ///
 /// Built only by [`ContractConfig::new`], which destructures the whole
@@ -366,7 +358,6 @@ enum Profile {
 /// must match is a subset of the archive contract by construction.
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct ContractConfig {
-    profile: Profile,
     #[serde(flatten)]
     pub(crate) producer: ProducerConfig,
     pub(crate) tile: crate::pipeline::TileContract,
@@ -382,6 +373,7 @@ impl ContractConfig {
     pub(crate) fn new(config: &TilegenConfig, ocean: OceanContract) -> Self {
         let TilegenConfig {
             // Producer settings: see `ProducerConfig`.
+            profile: _,
             min_zoom: _,
             max_zoom: _,
             fanout_caps: crate::FanoutCaps { values: _ },
@@ -435,7 +427,6 @@ impl ContractConfig {
             | None => {}
         }
         Self {
-            profile: Profile::Shortbread,
             producer: ProducerConfig::new(config),
             tile: crate::pipeline::TileContract::from_fields(
                 config.tile_format,
@@ -453,6 +444,9 @@ impl ContractConfig {
 /// checkpoint, so both carry the same field names and values.
 #[derive(Debug, Clone, serde::Serialize)]
 pub(crate) struct ProducerConfig {
+    /// The Shortbread version decides what every matcher emits, so chunks
+    /// built under one cannot be assembled under the other.
+    profile: crate::shortbread::Profile,
     min_zoom: u8,
     max_zoom: u8,
     fanout_caps: FanoutCaps,
@@ -462,6 +456,10 @@ pub(crate) struct ProducerConfig {
 impl ProducerConfig {
     pub(crate) fn fanout_caps(&self) -> &[Option<std::num::NonZeroU32>; Layer::count()] {
         &self.fanout_caps.0
+    }
+
+    pub(crate) fn profile(&self) -> crate::shortbread::Profile {
+        self.profile
     }
 
     pub(crate) fn simplify_factor(&self) -> f64 {
@@ -474,6 +472,7 @@ impl ProducerConfig {
 
     fn new(config: &TilegenConfig) -> Self {
         Self {
+            profile: config.profile,
             min_zoom: config.min_zoom,
             max_zoom: config.max_zoom,
             fanout_caps: FanoutCaps(*config.fanout_caps.as_array()),
@@ -485,7 +484,8 @@ impl ProducerConfig {
 /// The producer config as checkpoint JSON.
 ///
 /// This is the subset a `--skip-to` run may NOT change, because the chunks on
-/// disk were produced under it and cannot be reinterpreted: zoom range decides
+/// disk were produced under it and cannot be reinterpreted: the profile decides
+/// every match, zoom range decides
 /// which zooms have records at all, fanout caps drop features per zoom, and the
 /// simplify factor decides which vertices survive.
 /// Resuming with any of these altered silently mixes two configs into one
@@ -501,7 +501,7 @@ impl ProducerConfig {
 ///
 /// This is the resume-compatibility subset only, not the archive
 /// comparability contract (`config` in the `elivagar` member, which adds
-/// the profile, tile encoding and ocean). Equal values here do not make two
+/// tile encoding and ocean). Equal values here do not make two
 /// archives comparable. Public, and typed on the public request, because a
 /// caller preparing a resume (the CLI integration tests forge checkpoints
 /// with it) must compute exactly what the pipeline will check.
@@ -778,8 +778,8 @@ mod tests {
     #[test]
     fn producer_config_is_flattened_into_the_contract_config() {
         let config = ContractConfig {
-            profile: Profile::Shortbread,
             producer: ProducerConfig {
+                profile: crate::shortbread::Profile::Shortbread1_1,
                 min_zoom: 2,
                 max_zoom: 13,
                 fanout_caps: FanoutCaps([None; Layer::count()]),
@@ -794,7 +794,7 @@ mod tests {
         let value = json_of(&config);
         assert_eq!(
             value.to_string(),
-            r#"{"fanout_caps":{},"max_zoom":13,"min_zoom":2,"ocean":{"artifact_key":null,"low_zoom_source":"none","mode":"none","runtime_simplification":true},"polygon_simplify_factor":1.5,"profile":"shortbread","tile":{"compression":"none","format":"mlt"}}"#,
+            r#"{"fanout_caps":{},"max_zoom":13,"min_zoom":2,"ocean":{"artifact_key":null,"low_zoom_source":"none","mode":"none","runtime_simplification":true},"polygon_simplify_factor":1.5,"profile":"shortbread-1.1","tile":{"compression":"none","format":"mlt"}}"#,
         );
         let producer = json_of(&config.producer);
         for (key, field) in producer.as_object().expect("object") {

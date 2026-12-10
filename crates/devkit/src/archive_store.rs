@@ -332,6 +332,7 @@ impl ArchiveStore {
             other => other,
         };
         let built = built_from(scratch_file).map_err(left)?;
+        check_stored_profile(&built, scratch_file)?;
         let key = ArchiveKey::new(dataset, variant, slot_token(&built).map_err(left)?)?;
         let destination = self.path_for(&key);
         // Asked before the rename, which replaces silently. Nothing else
@@ -596,6 +597,29 @@ pub struct BuiltFrom {
     pub source: Option<String>,
     /// Whether the archive records a full run.
     pub run: RecordedRun,
+    /// `config.profile`, as recorded; absent or not a string is `None`.
+    pub profile: Option<String>,
+}
+
+/// The only profile the store holds. Slots are keyed by dataset, variant and
+/// commit, so a build of another profile would share, and could replace,
+/// the Shortbread 1.0 build of the same revision that the corpus gate reads.
+/// Until the slot identity carries the profile, admission refuses any other.
+pub const STORED_PROFILE: &str = "shortbread-1.0";
+
+/// Refuse a build of any profile but [`STORED_PROFILE`] before it can
+/// take or evict a slot.
+fn check_stored_profile(built: &BuiltFrom, scratch_file: &Path) -> Result<(), DevError> {
+    if built.profile.as_deref() == Some(STORED_PROFILE) {
+        return Ok(());
+    }
+    Err(DevError::Config(format!(
+        "refusing to store a build of profile {:?}: the archive store keys slots by \
+         dataset, variant and commit only, so it holds {STORED_PROFILE} builds alone; \
+         output left in {}",
+        built.profile,
+        scratch_file.display()
+    )))
 }
 
 /// What an archive records about how its run began
@@ -692,6 +716,11 @@ pub fn built_from(archive: &Path) -> Result<BuiltFrom, DevError> {
             .and_then(|repo| repo.get("source_xxh3_128")?.as_str())
             .map(str::to_owned),
         run: recorded_run(&metadata),
+        profile: doc
+            .config
+            .get("profile")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned),
     })
 }
 

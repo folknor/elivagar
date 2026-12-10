@@ -510,14 +510,17 @@ pub(in crate::pipeline) fn phase_assemble_with_ocean(
     let ocean_tiles = match &spec.role {
         ArchiveRole::OceanArtifact { key } => {
             pmtiles.set_ocean_artifact_metadata(key.clone())?;
-            pmtiles.set_tileset(crate::pipeline::shortbread_tileset(&[
-                crate::shortbread::Layer::Ocean,
-            ]));
+            pmtiles.set_tileset(crate::pipeline::ocean_tileset());
             None
         }
-        ArchiveRole::Tileset { ocean_tiles, .. } => {
+        ArchiveRole::Tileset {
+            ocean_tiles,
+            contract,
+            ..
+        } => {
             pmtiles.set_tileset(crate::pipeline::shortbread_tileset(
                 &crate::shortbread::Layer::ALL,
+                contract.producer.profile(),
             ));
             ocean_tiles.as_deref()
         }

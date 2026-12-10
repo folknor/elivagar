@@ -33,7 +33,17 @@ fn match_with_relation(
     geom_type: OsmGeomType,
     boundary: Option<BoundaryMeta>,
 ) -> Vec<TestMatch> {
-    super::match_element(tags, geom_type, boundary)
+    match_profiled(tags, geom_type, boundary, Profile::Shortbread1_0)
+}
+
+/// [`match_with_relation`] under a named profile.
+fn match_profiled(
+    tags: &Tags<'_>,
+    geom_type: OsmGeomType,
+    boundary: Option<BoundaryMeta>,
+    profile: Profile,
+) -> Vec<TestMatch> {
+    super::match_element(tags, geom_type, boundary, profile)
         .into_owned()
         .into_provisional()
         .into_iter()
@@ -236,7 +246,7 @@ fn test_building_carries_only_dummy() {
         assert_eq!(bldg.attrs[0].1, AttrValue::Int(1), "{geom:?}");
         assert_eq!(bldg.geom_expect, GeomExpect::Polygon);
     }
-    let tileset = crate::pipeline::shortbread_tileset(&[Layer::Buildings]);
+    let tileset = crate::pipeline::shortbread_tileset(&[Layer::Buildings], Profile::Shortbread1_0);
     let fields: Vec<_> = tileset.vector_layers[0]
         .fields
         .iter()
@@ -325,7 +335,7 @@ fn test_layer_count() {
 fn all_layers_have_consistent_profile_and_vector_layer_descriptors() {
     use std::collections::BTreeSet;
 
-    let tileset = crate::pipeline::shortbread_tileset(&Layer::ALL);
+    let tileset = crate::pipeline::shortbread_tileset(&Layer::ALL, Profile::Shortbread1_0);
     assert_eq!(PROFILE.len(), Layer::ALL.len());
     assert_eq!(tileset.vector_layers.len(), Layer::ALL.len());
     assert_eq!(MAX_ZOOM, 14);
@@ -346,7 +356,11 @@ fn all_layers_have_consistent_profile_and_vector_layer_descriptors() {
         );
         assert_eq!(declaration.id, name);
         assert_eq!(declaration.min_zoom, layer.min_zoom(), "{name}");
-        assert_eq!(declaration.fields, layer.fields(), "{name}");
+        assert_eq!(
+            declaration.fields,
+            layer.fields(Profile::Shortbread1_0),
+            "{name}"
+        );
         assert_eq!(
             declaration.fields.len(),
             row.fields.len(),
@@ -1043,11 +1057,12 @@ fn check_spec_matches(
     let boundary = if expects_line {
         let mut parent = pairs.to_vec();
         parent.push(("type", "boundary"));
-        BoundaryMeta::from_relation(&Tags::new(&parent))
+        BoundaryMeta::from_relation(&Tags::new(&parent), Profile::Shortbread1_0)
     } else {
         None
     };
-    let mut hits = super::match_element(tags, geom, boundary).finish(|| area_m2);
+    let mut hits =
+        super::match_element(tags, geom, boundary, Profile::Shortbread1_0).finish(|| area_m2);
     // A zoom-only expectation asserts no visible feature. A named output's
     // at_zoom selects its attribute snapshot independently of its min_zoom.
     if let [output] = outputs
@@ -1175,7 +1190,8 @@ fn street_attributes_are_visible_at_their_declared_zoom_boundaries() {
         ("bicycle", "yes"),
         ("horse", "yes"),
     ]);
-    let hits = super::match_element(&tags, OsmGeomType::OpenWay, None).finish_without_area();
+    let hits = super::match_element(&tags, OsmGeomType::OpenWay, None, Profile::Shortbread1_0)
+        .finish_without_area();
     let [street] = hits.as_slice() else {
         panic!("expected one street match, got {}", hits.len());
     };
@@ -1944,7 +1960,7 @@ fn an_area_yes_boundary_member_keeps_only_its_relation_line() {
     // A ring, and a source-closed way too short to be one, alike.
     for geom in [OsmGeomType::ClosedWay, OsmGeomType::OpenWay] {
         let lines = |meta| {
-            super::match_way(&own, geom, true, meta)
+            super::match_way(&own, geom, true, meta, Profile::Shortbread1_0)
                 .into_provisional()
                 .into_iter()
                 .filter(|m| m.layer == Layer::Boundaries)
@@ -1976,7 +1992,8 @@ fn an_area_yes_boundary_member_keeps_only_its_relation_line() {
 fn water_polygons_and_labels_carry_the_measured_way_area() {
     let tags = Tags::new(&[("natural", "water"), ("name", "Lake")]);
     for geom in [OsmGeomType::ClosedWay, OsmGeomType::MultiPolygon] {
-        let hits = super::match_element(&tags, geom, None).finish(|| 1234.5);
+        let hits =
+            super::match_element(&tags, geom, None, Profile::Shortbread1_0).finish(|| 1234.5);
         for layer in [Layer::WaterPolygons, Layer::WaterPolygonsLabels] {
             let hit = hits.iter().find(|m| m.layer == layer).expect("water match");
             assert!(
@@ -1987,4 +2004,235 @@ fn water_polygons_and_labels_carry_the_measured_way_area() {
             );
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Shortbread 1.1
+// ---------------------------------------------------------------------------
+
+const V10: Profile = Profile::Shortbread1_0;
+const V11: Profile = Profile::Shortbread1_1;
+
+fn layer_of(matches: &[TestMatch], layer: Layer) -> Option<&TestMatch> {
+    matches.iter().find(|m| m.layer == layer)
+}
+
+/// The string value and first zoom of `key`, if emitted.
+fn str_attr<'m>(m: &'m TestMatch, key: &str) -> Option<(&'m str, u8)> {
+    m.attrs.iter().find_map(|(k, v, z)| {
+        (*k == key).then(|| match v {
+            AttrValue::Str(s) => (s.as_ref(), *z),
+            AttrValue::Kind(kind) => (kind.name(), *z),
+            other => panic!("{key} is not a string: {other:?}"),
+        })
+    })
+}
+
+#[test]
+fn v11_pois_add_fuel_and_park_and_move_playground_and_dog_park() {
+    let node = OsmGeomType::Node;
+    for (key, value, in_10, in_11) in [
+        ("amenity", "fuel", false, true),
+        ("leisure", "park", false, true),
+        ("amenity", "playground", true, false),
+        ("amenity", "dog_park", true, false),
+        ("leisure", "playground", false, true),
+        ("leisure", "dog_park", false, true),
+    ] {
+        let pairs = [(key, value), ("addr:housenumber", "3")];
+        let tags = Tags::new(&pairs);
+        for (profile, is_poi) in [(V10, in_10), (V11, in_11)] {
+            let matches = match_profiled(&tags, node, None, profile);
+            let poi = layer_of(&matches, Layer::Pois);
+            assert_eq!(poi.is_some(), is_poi, "{key}={value} {profile}");
+            if let Some(poi) = poi {
+                assert_eq!(str_attr(poi, key).map(|(v, _)| v), Some(value));
+            }
+            // Addresses are the negation of pois, under the same profile.
+            assert_eq!(
+                layer_of(&matches, Layer::Addresses).is_some(),
+                !is_poi,
+                "{key}={value} {profile}"
+            );
+        }
+    }
+    // A moved category leaves the element a POI by another listed key.
+    let tags = Tags::new(&[
+        ("amenity", "playground"),
+        ("shop", "supermarket"),
+        ("addr:housenumber", "3"),
+    ]);
+    let matches = match_profiled(&tags, node, None, V11);
+    let poi = layer_of(&matches, Layer::Pois).expect("still a shop");
+    assert!(str_attr(poi, "amenity").is_none());
+    assert!(layer_of(&matches, Layer::Addresses).is_none());
+}
+
+#[test]
+fn v11_water_lines_add_drain_at_z14() {
+    let line = OsmGeomType::OpenWay;
+    let unnamed = Tags::new(&[("waterway", "drain")]);
+    let named = Tags::new(&[("waterway", "drain"), ("name", "Grøft")]);
+    assert!(layer_of(&match_profiled(&named, line, None, V10), Layer::WaterLines).is_none());
+    let unnamed = match_profiled(&unnamed, line, None, V11);
+    let drain = layer_of(&unnamed, Layer::WaterLines).expect("a drain line");
+    assert_eq!(drain.min_zoom, 14);
+    assert_eq!(str_attr(drain, "kind").map(|(v, _)| v), Some("drain"));
+    assert!(layer_of(&unnamed, Layer::WaterLinesLabels).is_none());
+    let named = match_profiled(&named, line, None, V11);
+    assert_eq!(
+        layer_of(&named, Layer::WaterLines).map(|m| m.min_zoom),
+        Some(14)
+    );
+    assert_eq!(
+        layer_of(&named, Layer::WaterLinesLabels).map(|m| m.min_zoom),
+        Some(14)
+    );
+}
+
+#[test]
+fn v11_streets_carry_normalized_access_from_z13() {
+    let line = OsmGeomType::OpenWay;
+    let tags = Tags::new(&[
+        ("highway", "residential"),
+        ("motorcar", "destination"),
+        ("bicycle", "designated"),
+        ("foot", "yes"),
+        ("horse", "private"),
+    ]);
+    let v10 = match_profiled(&tags, line, None, V10);
+    let street = layer_of(&v10, Layer::Streets).expect("street");
+    assert_eq!(str_attr(street, "bicycle"), Some(("designated", 14)));
+    assert_eq!(str_attr(street, "horse"), Some(("private", 14)));
+    assert!(str_attr(street, "motorcar").is_none() && str_attr(street, "foot").is_none());
+
+    let v11 = match_profiled(&tags, line, None, V11);
+    let street = layer_of(&v11, Layer::Streets).expect("street");
+    assert_eq!(str_attr(street, "motorcar"), Some(("limited", 13)));
+    assert_eq!(str_attr(street, "bicycle"), Some(("yes", 13)));
+    assert_eq!(str_attr(street, "foot"), Some(("yes", 13)));
+    assert_eq!(str_attr(street, "horse"), Some(("no", 13)));
+    // The road itself still starts at its class zoom.
+    assert_eq!(street.min_zoom, 12);
+}
+
+#[test]
+fn v11_access_falls_back_along_each_chain() {
+    let line = OsmGeomType::OpenWay;
+    let access = |pairs: &[(&str, &str)], key: &str| -> Option<String> {
+        let matches = match_profiled(&Tags::new(pairs), line, None, V11);
+        let street = layer_of(&matches, Layer::Streets).expect("street");
+        str_attr(street, key).map(|(v, _)| v.to_owned())
+    };
+    let track = ("highway", "track");
+    for key in ["motorcar", "bicycle", "foot", "horse"] {
+        assert_eq!(
+            access(&[track, ("access", "permissive")], key).as_deref(),
+            Some("yes")
+        );
+        assert_eq!(access(&[track], key), None, "absent without tags");
+        assert_eq!(access(&[track, ("access", "unknown")], key), None);
+    }
+    let mixed = [
+        track,
+        ("access", "yes"),
+        ("vehicle", "no"),
+        ("motor_vehicle", "forestry"),
+    ];
+    assert_eq!(access(&mixed, "motorcar").as_deref(), Some("limited"));
+    assert_eq!(access(&mixed, "bicycle").as_deref(), Some("no"));
+    assert_eq!(access(&mixed, "foot").as_deref(), Some("yes"));
+    // An unmapped value is skipped, not taken.
+    let skipped = [
+        track,
+        ("motorcar", "unknown"),
+        ("motor_vehicle", "private"),
+        ("access", "yes"),
+    ];
+    assert_eq!(access(&skipped, "motorcar").as_deref(), Some("no"));
+}
+
+#[test]
+fn v11_access_is_only_on_the_highway_identity() {
+    let line = OsmGeomType::OpenWay;
+    for pairs in [
+        &[("railway", "rail"), ("access", "private")][..],
+        &[("aeroway", "runway"), ("access", "private")],
+        // An unlisted highway value leaves the railway identity.
+        &[
+            ("highway", "construction"),
+            ("railway", "tram"),
+            ("access", "no"),
+        ],
+    ] {
+        let matches = match_profiled(&Tags::new(pairs), line, None, V11);
+        let street = layer_of(&matches, Layer::Streets).expect("a streets feature");
+        for key in ["motorcar", "bicycle", "foot", "horse"] {
+            assert!(str_attr(street, key).is_none(), "{pairs:?} {key}");
+        }
+    }
+    // A listed highway wins the row even beside a railway tag.
+    let both = Tags::new(&[
+        ("highway", "service"),
+        ("railway", "tram"),
+        ("access", "no"),
+    ]);
+    let matches = match_profiled(&both, line, None, V11);
+    let street = layer_of(&matches, Layer::Streets).expect("street");
+    assert_eq!(str_attr(street, "foot").map(|(v, _)| v), Some("no"));
+}
+
+#[test]
+fn v11_disputed_level_3_no_longer_marks_an_administrative_line() {
+    let admin = [
+        ("type", "boundary"),
+        ("boundary", "administrative"),
+        ("admin_level", "2"),
+    ];
+    let disputed3 = [
+        ("type", "boundary"),
+        ("boundary", "disputed"),
+        ("admin_level", "3"),
+    ];
+    for (profile, expected) in [(V10, true), (V11, false)] {
+        let mut meta = BoundaryMeta::from_relation(&Tags::new(&admin), profile).expect("admin");
+        if let Some(d) = BoundaryMeta::from_relation(&Tags::new(&disputed3), profile) {
+            meta.fold_relation(d);
+        }
+        let matches = match_profiled(&Tags::new(&[]), OsmGeomType::OpenWay, Some(meta), profile);
+        let line = layer_of(&matches, Layer::Boundaries).expect("the admin line");
+        let disputed = line
+            .attrs
+            .iter()
+            .find(|(k, _, _)| *k == "disputed")
+            .map(|(_, v, _)| v.clone());
+        assert_eq!(disputed, Some(AttrValue::Bool(expected)), "{profile}");
+    }
+}
+
+#[test]
+fn v11_names_accompany_a_name() {
+    let node = OsmGeomType::Node;
+    // A POI needs no name, so its translations show the rule.
+    let poi = Tags::new(&[("amenity", "cafe"), ("name:en", "Cafe")]);
+    let v10 = match_profiled(&poi, node, None, V10);
+    let v11 = match_profiled(&poi, node, None, V11);
+    assert!(str_attr(layer_of(&v10, Layer::Pois).expect("poi"), "name_en").is_some());
+    assert!(str_attr(layer_of(&v11, Layer::Pois).expect("poi"), "name_en").is_none());
+}
+
+#[test]
+fn only_streets_fields_differ_between_profiles() {
+    for layer in Layer::ALL {
+        assert_eq!(
+            layer.fields_are_profile_independent(),
+            layer != Layer::Streets,
+            "{}",
+            layer.name()
+        );
+    }
+    let v10: Vec<_> = Layer::Streets.allowed_keys(V10).to_vec();
+    let mut v11: Vec<_> = Layer::Streets.allowed_keys(V11).to_vec();
+    v11.retain(|k| !matches!(k, AttrKey::Motorcar | AttrKey::Foot));
+    assert_eq!(v10, v11, "1.1 adds motorcar and foot and keeps the rest");
 }

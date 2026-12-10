@@ -13,7 +13,7 @@
 local M = {}
 
 local KEYS = {
-    ocean = true, compression_level = true, tile_format = true,
+    profile = true, ocean = true, compression_level = true, tile_format = true,
     tile_compression = true, compress_sort_chunks = true, in_memory = true,
     threads = true, sort_budget = true, way_budget = true,
     dedup_cap = true, fanout_cap_default = true,
@@ -163,6 +163,10 @@ function M.flags(name, block, entry, data)
     local function push(...)
         for _, a in ipairs({ ... }) do args[#args + 1] = a end
     end
+
+    -- Required: elivagar has no default profile, so neither does a block.
+    if block.profile == nil then fail(where(name, "profile") .. " is required") end
+    push("--profile", choice(name, "profile", block.profile, { "shortbread-1.0", "shortbread-1.1" }))
 
     if block.compression_level ~= nil then
         push("--compression-level", int_text(unsigned(name, "compression_level", block.compression_level, 10)))

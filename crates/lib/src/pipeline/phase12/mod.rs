@@ -193,6 +193,15 @@ struct RouteCtx<'a> {
     way_counters: Arc<WayCounters>,
 }
 
+impl RouteCtx<'_> {
+    fn node_rules(&self) -> nodes::NodeRules {
+        nodes::NodeRules {
+            window: self.window,
+            profile: self.config.contract.producer.profile(),
+        }
+    }
+}
+
 /// Block routing during the read: classifies each block and feeds the
 /// component that owns it, starting components lazily on their first block.
 struct Router<'a> {
@@ -280,7 +289,7 @@ impl Router<'_> {
                         *store,
                         ctx.admission.node_workers,
                         &ctx.spill,
-                        ctx.window,
+                        ctx.node_rules(),
                     )),
                     StoredNodes::Running(workers) => StoredNodes::Running(workers),
                     StoredNodes::Ended => {
@@ -300,7 +309,7 @@ impl Router<'_> {
             // tracking are order-free, so blocks fan out to a pool. The raw
             // path fans out too, with its store writes applied in order.
             NodeRoute::Inline { workers, count } => workers
-                .get_or_insert_with(|| NodeWorkers::inline(*count, &ctx.spill, ctx.window))
+                .get_or_insert_with(|| NodeWorkers::inline(*count, &ctx.spill, ctx.node_rules()))
                 .send(block),
         }
         Ok(())
@@ -373,6 +382,7 @@ impl Router<'_> {
             locations_on_ways: ctx.locations_on_ways,
             admission: ctx.admission,
             window: ctx.window,
+            profile: ctx.config.contract.producer.profile(),
             fanout_caps: *ctx.config.contract.producer.fanout_caps(),
             polygon_simplify_factor: ctx.config.contract.producer.simplify_factor(),
             sort_chunk_budget: ctx.sort_chunk_budget,
@@ -597,6 +607,7 @@ pub(super) fn phase_read_and_process(
             pbf.clone(),
             decode_threads,
             matches!(member_source, MemberSource::Plan),
+            config.contract.producer.profile(),
         ),
         way_index: Some(way_index),
         sort_writer,
@@ -700,6 +711,7 @@ pub(super) fn phase_read_and_process(
         &mut fanout,
         config.contract.producer.fanout_caps(),
         config.contract.producer.simplify_factor(),
+        config.contract.producer.profile(),
     )?;
     let rel_count = relation_tail.rel_count;
     features_emitted += relation_tail.features;

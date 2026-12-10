@@ -278,7 +278,7 @@ impl<'a> Hits<'a> {
                     }
                 }
                 #[cfg(test)]
-                check_declared_keys(&matched);
+                check_declared_keys(&matched, None);
                 matched
             })
             .collect()
@@ -333,9 +333,9 @@ impl<'a> FromIterator<LayerMatch<'a>> for Hits<'a> {
 
 impl<'a> Hits<'a> {
     #[cfg(test)]
-    pub(super) fn check_matches(&self, geom_type: OsmGeomType) {
+    pub(super) fn check_matches(&self, geom_type: OsmGeomType, profile: super::Profile) {
         for hit in &self.0 {
-            check_match(&hit.matched, geom_type);
+            check_match(&hit.matched, geom_type, profile);
         }
     }
 
@@ -360,11 +360,19 @@ pub(crate) enum RankError {
     UnknownLandKind,
 }
 
+/// Every key is declared by the layer under `profile`, or, where the
+/// profile is not known (finishing), under some profile.
 #[cfg(test)]
-fn check_declared_keys(matched: &LayerMatch<'_>) {
+fn check_declared_keys(matched: &LayerMatch<'_>, profile: Option<super::Profile>) {
     for attr in &matched.attrs {
+        let declared = match profile {
+            Some(profile) => matched.layer.allowed_keys(profile).contains(&attr.key()),
+            None => super::Profile::ALL
+                .iter()
+                .any(|&p| matched.layer.allowed_keys(p).contains(&attr.key())),
+        };
         assert!(
-            matched.layer.allowed_keys().contains(&attr.key()),
+            declared,
             "{} undeclared key {}",
             matched.layer.name(),
             attr.key().name()
@@ -374,7 +382,7 @@ fn check_declared_keys(matched: &LayerMatch<'_>) {
 
 /// Profile invariants every match holds, asserted on every test match.
 #[cfg(test)]
-fn check_match(matched: &LayerMatch<'_>, geom_type: OsmGeomType) {
+fn check_match(matched: &LayerMatch<'_>, geom_type: OsmGeomType, profile: super::Profile) {
     let name = matched.layer.name();
     assert!(
         matched.layer.accepts(geom_type),
@@ -386,7 +394,7 @@ fn check_match(matched: &LayerMatch<'_>, geom_type: OsmGeomType) {
         matched.min_zoom,
         matched.layer.min_zoom(),
     );
-    check_declared_keys(matched);
+    check_declared_keys(matched, Some(profile));
     for attr in &matched.attrs {
         assert!(
             attr.min_zoom() <= MAX_ZOOM,

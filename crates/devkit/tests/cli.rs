@@ -20,7 +20,7 @@ fn project(name: &str, extra: &str) -> PathBuf {
     let root = scratch(name);
     write(
         &root.join("brokkr.toml"),
-        &format!("[box]\n[box.tilegen.default]\n{DATASET}{extra}"),
+        &format!("[box]\n[box.tilegen.default]\nprofile = \"shortbread-1.0\"\n{DATASET}{extra}"),
     );
     write(&root.join("data/dk.osm.pbf"), "x");
     root
@@ -490,7 +490,9 @@ fn clean_leaves_tilegen_tmp_that_is_the_scratch_dir() {
     let root = scratch("cli-clean-tmp-is-scratch");
     write(
         &root.join("brokkr.toml"),
-        &format!("[box]\nscratch = \"data/tilegen_tmp\"\n[box.tilegen.default]\n{DATASET}"),
+        &format!(
+            "[box]\nscratch = \"data/tilegen_tmp\"\n[box.tilegen.default]\nprofile = \"shortbread-1.0\"\n{DATASET}"
+        ),
     );
     write(&root.join("data/tilegen_tmp/keep"), "x");
     let output = devkit(&root, &["clean"], None);
@@ -505,7 +507,7 @@ fn clean_refuses_a_target_that_holds_a_protected_dir() {
     write(
         &root.join("brokkr.toml"),
         &format!(
-            "[box]\noutput = \"data/corpus-calibrands/store\"\n[box.tilegen.default]\n{DATASET}"
+            "[box]\noutput = \"data/corpus-calibrands/store\"\n[box.tilegen.default]\nprofile = \"shortbread-1.0\"\n{DATASET}"
         ),
     );
     write(

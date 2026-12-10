@@ -89,6 +89,11 @@ struct RunArgs {
     #[arg(long, default_value = "data/tilegen_tmp")]
     tmp_dir: PathBuf,
 
+    /// The Shortbread version to follow: shortbread-1.0 or shortbread-1.1.
+    /// Required; recorded as the archive's `config.profile`.
+    #[arg(long, value_parser = parse_profile)]
+    profile: elivagar::shortbread::Profile,
+
     /// Ocean input. Repeatable; omit entirely for no ocean.
     ///
     ///   --ocean z0-z14:water_polygons.shp        one shapefile, all zooms
@@ -326,6 +331,10 @@ fn parse_dedup_cap(s: &str) -> Result<std::num::NonZeroUsize, String> {
     })
 }
 
+fn parse_profile(s: &str) -> Result<elivagar::shortbread::Profile, String> {
+    s.parse()
+}
+
 fn parse_threads(s: &str) -> Result<std::num::NonZeroUsize, String> {
     s.parse::<std::num::NonZeroUsize>()
         .map_err(|_| format!("invalid thread count '{s}', expected a positive integer"))
@@ -545,6 +554,7 @@ fn run(args: RunArgs) {
         pbf_path: args.input,
         output_path: args.output,
         tmp_dir: args.tmp_dir,
+        profile: args.profile,
         min_zoom: 0,
         max_zoom: elivagar::tiling::MAX_ZOOM,
         ocean: ocean_inputs,
@@ -601,6 +611,8 @@ mod tests {
                 "input.osm.pbf",
                 "-o",
                 "output.pmtiles",
+                "--profile",
+                "shortbread-1.0",
                 "--tile-compression",
                 "brotli",
                 "--compression-level",
@@ -616,6 +628,29 @@ mod tests {
             assert_eq!(args.compression_level, expected);
         }
         assert!(parse("12").is_err());
+    }
+
+    /// The profile has no default: a run that names none is a usage error,
+    /// and only the two published versions parse.
+    #[test]
+    fn run_requires_a_named_profile() {
+        let parse = |profile: Option<&str>| {
+            let mut argv = vec!["elivagar", "run", "input.osm.pbf", "-o", "output.pmtiles"];
+            if let Some(profile) = profile {
+                argv.extend(["--profile", profile]);
+            }
+            Cli::try_parse_from(argv)
+        };
+        assert!(parse(None).is_err());
+        assert!(parse(Some("shortbread")).is_err());
+        assert!(parse(Some("shortbread-1.2")).is_err());
+        for profile in elivagar::shortbread::Profile::ALL {
+            let cli = parse(Some(profile.as_str())).expect("a published profile");
+            let Command::Run(args) = cli.command else {
+                panic!("expected run subcommand");
+            };
+            assert_eq!(args.profile, profile);
+        }
     }
 
     #[test]

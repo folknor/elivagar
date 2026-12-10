@@ -119,7 +119,7 @@ the contract comparison is defined over named fields, not the whole object.
     },
 
     "config": {
-      "profile": "shortbread",
+      "profile": "shortbread-1.0",
       "min_zoom": 0,
       "max_zoom": 14,
       "tile": {
@@ -157,6 +157,12 @@ the contract comparison is defined over named fields, not the whole object.
 ```
 
 ### Field notes
+
+`config.profile` names the Shortbread version the run followed,
+`shortbread-1.0` or `shortbread-1.1`. Archives written before 1.1 existed
+record `shortbread`, which `verify` reads as 1.0; nothing writes it now. The
+value changed with no schema bump: the field still names the profile, and
+the corpus contract comparison refuses an old baseline on it until a rotation.
 
 `input.xxh3_128` matches the `xxhash` brokkr records per dataset variant in
 `brokkr.toml`, byte for byte, with no coordination between the two - the same
@@ -293,7 +299,7 @@ archive provenance use the same path enums.
 one archive and stamp it with provenance describing only the second.
 
 **Producer config.** The subset of settings that decide what phase12 writes
-into chunks - zoom range, fanout caps on supported OSM polygon layers,
+into chunks - the profile, zoom range, fanout caps on supported OSM polygon layers,
 `polygon_simplify_factor`. Unsupported layers' caps are ignored by the library
 and omitted from the contract; the CLI rejects them.
 Chunks cannot be reinterpreted under different values,

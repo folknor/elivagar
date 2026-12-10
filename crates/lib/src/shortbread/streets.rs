@@ -2,7 +2,8 @@
 // street_labels_points, streets_polygons_labels, bridges.
 
 use super::attrs::{
-    Attr, BoolKey, IntKey, StrKey, attr_bool, attr_dyn, attr_int, attr_kind, attr_owned, name_attrs,
+    Attr, AttrKey, BoolKey, IntKey, StrKey, attr_bool, attr_dyn, attr_int, attr_kind, attr_owned,
+    name_attrs,
 };
 use super::matcher::{KindRow, first_tag_match, kind_rows};
 use super::tags::{Key, Tags, k};
@@ -56,6 +57,14 @@ impl StreetClass {
     /// The class whose wire name is `name`, if the streets layers emit it.
     pub fn from_name(name: &str) -> Option<StreetClass> {
         Self::ALL.into_iter().find(|c| c.as_str() == name)
+    }
+
+    /// Whether the class comes from a `highway` row: neither a railway nor an
+    /// aeroway. Only such a feature carries Shortbread 1.1's access
+    /// attributes ("railways and aeroways do not have" them); a way tagged
+    /// both is the identity its winning row gave it.
+    pub const fn is_highway(self) -> bool {
+        !self.is_rail() && !matches!(self, StreetClass::Runway | StreetClass::Taxiway)
     }
 
     /// Whether the class is a railway, which carries the `rail` attribute and
@@ -260,7 +269,7 @@ fn street_match(tags: &Tags<'_>) -> Option<(StreetKind, u8)> {
     Some((kind, zoom))
 }
 
-pub(super) fn match_streets_line<'a>(tags: &Tags<'a>, out: &mut Hits<'a>) {
+pub(super) fn match_streets_line<'a>(tags: &Tags<'a>, profile: super::Profile, out: &mut Hits<'a>) {
     let (street, min_zoom) = match street_match(tags) {
         Some(v) => v,
         None => return,
@@ -309,11 +318,24 @@ pub(super) fn match_streets_line<'a>(tags: &Tags<'a>, out: &mut Hits<'a>) {
     if let Some(v) = tags.get(k!("service")) {
         attrs.push(attr_dyn(StrKey::Service, v).visible_from(11));
     }
-    if let Some(v) = tags.get(k!("bicycle")) {
-        attrs.push(attr_dyn(StrKey::Bicycle, v).visible_from(14));
-    }
-    if let Some(v) = tags.get(k!("horse")) {
-        attrs.push(attr_dyn(StrKey::Horse, v).visible_from(14));
+    if profile.is_1_1() {
+        if class.is_highway() {
+            for (key, chain) in ACCESS_CHAINS {
+                if let Some(value) = chain
+                    .iter()
+                    .find_map(|&tag| tags.get(tag).and_then(access_class))
+                {
+                    attrs.push(attr_dyn(key, value).visible_from(ACCESS_MIN_ZOOM_1_1));
+                }
+            }
+        }
+    } else {
+        if let Some(v) = tags.get(k!("bicycle")) {
+            attrs.push(attr_dyn(StrKey::Bicycle, v).visible_from(14));
+        }
+        if let Some(v) = tags.get(k!("horse")) {
+            attrs.push(attr_dyn(StrKey::Horse, v).visible_from(14));
+        }
     }
     let paint_rank = class.paint_rank(layer_tag(tags.get(k!("layer"))), is_link, tunnel, bridge);
     out.push(LayerMatch {
@@ -325,11 +347,67 @@ pub(super) fn match_streets_line<'a>(tags: &Tags<'a>, out: &mut Hits<'a>) {
     });
 }
 
+/// The streets fields under Shortbread 1.1: 1.0's with the raw `bicycle`
+/// and `horse` replaced by the four access attributes. The order is the
+/// schema table's.
+pub(super) const STREETS_FIELDS_1_1: &[AttrKey] = &[
+    AttrKey::Kind,
+    AttrKey::Link,
+    AttrKey::Rail,
+    AttrKey::Tunnel,
+    AttrKey::Bridge,
+    AttrKey::Oneway,
+    AttrKey::OnewayReverse,
+    AttrKey::Tracktype,
+    AttrKey::Surface,
+    AttrKey::Service,
+    AttrKey::Motorcar,
+    AttrKey::Bicycle,
+    AttrKey::Foot,
+    AttrKey::Horse,
+];
+
+/// Shortbread 1.1's access attributes appear from z13.
+const ACCESS_MIN_ZOOM_1_1: u8 = 13;
+
+/// Each 1.1 access attribute and the tags it reads, most specific first. The
+/// first tag whose value maps (see [`access_class`]) decides; a tag whose
+/// value does not map is skipped, as the text says ("other values are
+/// removed and not considered").
+const ACCESS_CHAINS: [(StrKey, &[Key]); 4] = [
+    (
+        StrKey::Motorcar,
+        &[
+            k!("motorcar"),
+            k!("motor_vehicle"),
+            k!("vehicle"),
+            k!("access"),
+        ],
+    ),
+    (
+        StrKey::Bicycle,
+        &[k!("bicycle"), k!("vehicle"), k!("access")],
+    ),
+    (StrKey::Foot, &[k!("foot"), k!("access")]),
+    (StrKey::Horse, &[k!("horse"), k!("access")]),
+];
+
+/// The Shortbread 1.1 access mapping.
+fn access_class(value: &str) -> Option<&'static str> {
+    match value {
+        "yes" | "designated" | "permissive" => Some("yes"),
+        "customers" | "destination" | "agricultural" | "forestry" | "delivery" | "discouraged"
+        | "permit" => Some("limited"),
+        "dismount" | "military" | "private" | "no" => Some("no"),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Street polygons
 // ---------------------------------------------------------------------------
 
-pub(super) fn match_street_polygons<'a>(tags: &Tags<'a>, out: &mut Hits<'a>) {
+pub(super) fn match_street_polygons<'a>(tags: &Tags<'a>, _: super::Profile, out: &mut Hits<'a>) {
     if let Some((class, min_zoom)) = street_polygon_match(tags) {
         let mut attrs = smallvec![attr_kind(class)];
         let tunnel = is_tunnel(tags);
@@ -383,7 +461,11 @@ fn street_polygon_match(tags: &Tags<'_>) -> Option<(StreetClass, u8)> {
 // Street labels
 // ---------------------------------------------------------------------------
 
-pub(super) fn match_street_labels_line<'a>(tags: &Tags<'a>, out: &mut Hits<'a>) {
+pub(super) fn match_street_labels_line<'a>(
+    tags: &Tags<'a>,
+    profile: super::Profile,
+    out: &mut Hits<'a>,
+) {
     let has_ref = tags.has(k!("ref"));
     if !has_name(tags) && !has_ref {
         return;
@@ -393,7 +475,7 @@ pub(super) fn match_street_labels_line<'a>(tags: &Tags<'a>, out: &mut Hits<'a>) 
         None => return,
     };
     let mut attrs = smallvec![kind.label_attr()];
-    attrs.extend(name_attrs(tags));
+    attrs.extend(name_attrs(tags, profile));
     // ref: semicolons become newlines
     if let Some(r) = tags.get(k!("ref")) {
         let replaced = r.replace(';', "\n");
@@ -522,11 +604,15 @@ pub(super) const STREET_LABEL_POINTS: &[KindRow] = kind_rows![(
     StreetLabelPointKind::MotorwayJunction
 )];
 
-pub(super) fn append_junction_attrs<'a>(tags: &Tags<'a>, attrs: &mut SmallVec<[Attr<'a>; 8]>) {
+pub(super) fn append_junction_attrs<'a>(
+    tags: &Tags<'a>,
+    profile: super::Profile,
+    attrs: &mut SmallVec<[Attr<'a>; 8]>,
+) {
     if let Some(v) = tags.get(k!("ref")) {
         attrs.push(attr_dyn(StrKey::Ref, v));
     }
-    attrs.extend(name_attrs(tags));
+    attrs.extend(name_attrs(tags, profile));
 }
 
 // ---------------------------------------------------------------------------

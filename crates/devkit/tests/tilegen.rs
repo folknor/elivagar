@@ -45,7 +45,7 @@ const DATASET: &str = "[box.datasets.dk.pbf.raw]\nfile = \"dk.osm.pbf\"\n";
 fn empty_block_is_the_bare_run() {
     let paths = project(
         "tg-empty",
-        &format!("[box.tilegen.default]\n{DATASET}"),
+        &format!("[box.tilegen.default]\nprofile = \"shortbread-1.0\"\n{DATASET}"),
         &["dk.osm.pbf"],
     );
     let tg = resolve_tilegen(&paths, DEFAULT_TILEGEN).expect("block");
@@ -59,13 +59,15 @@ fn empty_block_is_the_bare_run() {
             s(&paths.scratch_dir.join("bench-self-output.pmtiles")),
             "--tmp-dir".into(),
             s(&paths.data_dir.join("tilegen_tmp")),
+            "--profile".into(),
+            "shortbread-1.0".into(),
         ]
     );
 }
 
 #[test]
 fn full_block_golden_argv() {
-    let block = "[box.tilegen.default]\n\
+    let block = "[box.tilegen.default]\nprofile = \"shortbread-1.0\"\n\
         ocean = [\"z0-z7:low/low.shp\", \"z8-z14:high/high.shp\", \"ocean-tiles.pmtiles\"]\n\
         compression_level = 9\n\
         tile_format = \"mlt\"\n\
@@ -106,6 +108,8 @@ fn full_block_golden_argv() {
         s(&d.join("tilegen_tmp")),
         "--skip-to".into(),
         "sort".into(),
+        "--profile".into(),
+        "shortbread-1.0".into(),
         "--compression-level".into(),
         "9".into(),
         "--force-sorted".into(),
@@ -146,7 +150,7 @@ fn full_block_golden_argv() {
 
 #[test]
 fn variant_assertions_come_from_the_selected_variant_only() {
-    let block = "[box.tilegen.default]\n\
+    let block = "[box.tilegen.default]\nprofile = \"shortbread-1.0\"\n\
         [box.datasets.dk.pbf.raw]\nfile = \"dk.osm.pbf\"\n\
         [box.datasets.dk.pbf.locations]\nfile = \"dk-loc.osm.pbf\"\nlocations_on_ways = true\n\
         [box.datasets.dk.pbf.sorted]\nfile = \"dk-sorted.osm.pbf\"\nforce_sorted = true\n";
@@ -159,7 +163,7 @@ fn variant_assertions_come_from_the_selected_variant_only() {
     let tail = |variant: &str| -> Vec<String> {
         let pbf = resolve_pbf(&paths, "dk", variant).expect("pbf");
         assert_eq!(pbf.path, paths.data_dir.join(&pbf.entry.file));
-        run_args(&paths, &tg, &pbf, None).expect("args")[6..].to_vec()
+        run_args(&paths, &tg, &pbf, None).expect("args")[8..].to_vec()
     };
     assert!(tail("raw").is_empty());
     assert_eq!(tail("locations"), vec!["--locations-on-ways".to_owned()]);
@@ -170,13 +174,15 @@ fn variant_assertions_come_from_the_selected_variant_only() {
 fn shapefile_all_band_and_absolute_paths_render() {
     let paths = project(
         "tg-ocean-all",
-        &format!("[box.tilegen.default]\nocean = [\"z0-z14:w.shp\"]\n{DATASET}"),
+        &format!(
+            "[box.tilegen.default]\nprofile = \"shortbread-1.0\"\nocean = [\"z0-z14:w.shp\"]\n{DATASET}"
+        ),
         &["dk.osm.pbf", "w.shp"],
     );
     let tg = resolve_tilegen(&paths, DEFAULT_TILEGEN).expect("block");
     let args = run_args(&paths, &tg, &pbf(&paths), None).expect("args");
     assert_eq!(
-        args[6..],
+        args[8..],
         [
             "--ocean".to_owned(),
             format!("z0-z14:{}", s(&paths.data_dir.join("w.shp")))
@@ -187,17 +193,19 @@ fn shapefile_all_band_and_absolute_paths_render() {
     let abs = paths.data_dir.join("w.shp");
     let tg = TilegenConfig {
         ocean: vec![OceanSpec::ShapefileAll(s(&abs))],
-        ..TilegenConfig::default()
+        ..tg
     };
     let args = run_args(&paths, &tg, &pbf(&paths), None).expect("args");
-    assert_eq!(args[7], format!("z0-z14:{}", s(&abs)));
+    assert_eq!(args[9], format!("z0-z14:{}", s(&abs)));
 }
 
 #[test]
 fn missing_ocean_input_is_an_error_not_a_dropped_flag() {
     let paths = project(
         "tg-ocean-missing",
-        &format!("[box.tilegen.default]\nocean = [\"z0-z14:w.shp\", \"gone.pmtiles\"]\n{DATASET}"),
+        &format!(
+            "[box.tilegen.default]\nprofile = \"shortbread-1.0\"\nocean = [\"z0-z14:w.shp\", \"gone.pmtiles\"]\n{DATASET}"
+        ),
         &["dk.osm.pbf", "w.shp"],
     );
     let tg = resolve_tilegen(&paths, DEFAULT_TILEGEN).expect("block");
@@ -234,7 +242,11 @@ fn ocean_spec_parse_and_refusals() {
 
 /// Resolve `body` as `[box.tilegen.default]` and return the error message.
 fn block_error(name: &str, body: &str) -> String {
-    let paths = project(name, &format!("[box.tilegen.default]\n{body}"), &[]);
+    let paths = project(
+        name,
+        &format!("[box.tilegen.default]\nprofile = \"shortbread-1.0\"\n{body}"),
+        &[],
+    );
     message(resolve_tilegen(&paths, DEFAULT_TILEGEN))
 }
 
@@ -288,6 +300,33 @@ fn block_value_refusals() {
         let m = block_error(name, body);
         assert!(m.contains(needle), "{body}: {m}");
     }
+}
+
+/// A block names its profile: absent or unknown is refused, never defaulted.
+#[test]
+fn the_profile_is_required() {
+    let paths = project(
+        "tg-no-profile",
+        &format!("[box.tilegen.default]\n{DATASET}"),
+        &[],
+    );
+    let m = message(resolve_tilegen(&paths, DEFAULT_TILEGEN));
+    assert!(m.contains("missing field `profile`"), "{m}");
+    let paths = project(
+        "tg-bad-profile",
+        "[box.tilegen.default]\nprofile = \"shortbread\"\n",
+        &[],
+    );
+    let m = message(resolve_tilegen(&paths, DEFAULT_TILEGEN));
+    assert!(m.contains("unknown profile"), "{m}");
+    let paths = project(
+        "tg-v11",
+        &format!("[box.tilegen.default]\nprofile = \"shortbread-1.1\"\n{DATASET}"),
+        &["dk.osm.pbf"],
+    );
+    let tg = resolve_tilegen(&paths, DEFAULT_TILEGEN).expect("a 1.1 block parses");
+    let args = run_args(&paths, &tg, &pbf(&paths), None).expect("args");
+    assert_eq!(args[6..], ["--profile".to_owned(), "shortbread-1.1".into()]);
 }
 
 #[test]
@@ -387,7 +426,7 @@ fn pbf_xxhash_pin_is_checked() {
 fn ocean_paths(name: &str, ocean: &str, files: &[&str]) -> (Paths, TilegenConfig) {
     let paths = project(
         name,
-        &format!("[box.tilegen.default]\nocean = {ocean}\n"),
+        &format!("[box.tilegen.default]\nprofile = \"shortbread-1.0\"\nocean = {ocean}\n"),
         files,
     );
     let tg = resolve_tilegen(&paths, DEFAULT_TILEGEN).expect("block");

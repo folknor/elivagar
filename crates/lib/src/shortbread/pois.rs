@@ -8,18 +8,20 @@
 //! negation of the `pois` filter, so every value here decides where an
 //! address lands as well as whether a POI is drawn.
 //!
-//! The value lists are Shortbread 1.0's and nothing else; the spec fixture
-//! test compares [`CATEGORY_KEYS`] with the vendored schema in both
-//! directions. Values beyond the schema (peaks and passes with `ele`,
+//! The value lists are the published ones for each profile and nothing
+//! else; the spec fixture test compares the 1.0 lists ([`CATEGORY_KEYS`])
+//! with the vendored schema in both directions. 1.1 ([`CATEGORY_KEYS_1_1`])
+//! adds `amenity=fuel` and `leisure=park` and moves `playground` and
+//! `dog_park` from `amenity` to `leisure`. Values beyond the schema (peaks and passes with `ele`,
 //! charging stations, the OpenMapTiles POI classes this profile once carried)
 //! are deliberately absent: the reference generators emit plain Shortbread by
 //! default, and an extension belongs behind an explicit, documented opt-in,
-//! not in the default lists. `playground` and `dog_park` are read under
-//! `amenity`, where 1.0 lists them; 1.1 moved them to `leisure`.
+//! not in the default lists.
 //!
 //! Every key reads its first occurrence, as the other layers do: an element
 //! tagged `office=company` then `office=diplomatic` is not a POI.
 
+use super::Profile;
 use super::attrs::{Attr, BoolKey, StrKey, attr_bool, attr_dyn, name_attrs};
 use super::tags::{Key, Tags, k};
 use super::types::{Hits, Layer, LayerMatch, OsmGeomType};
@@ -31,14 +33,19 @@ use smallvec::SmallVec;
 
 /// Whether the tags make a POI, which excludes the element from the address
 /// layer. Only listed values count, not bare key presence.
-pub(crate) fn would_match_poi(tags: &Tags<'_>) -> bool {
-    CATEGORY_KEYS
+pub(crate) fn would_match_poi(tags: &Tags<'_>, profile: Profile) -> bool {
+    category_keys(profile)
         .iter()
         .any(|&(_, key, values)| listed(tags, key, values).is_some())
 }
 
-pub(super) fn match_pois<'a>(tags: &Tags<'a>, geom: OsmGeomType, out: &mut Hits<'a>) {
-    let categories = poi_categories(tags);
+pub(super) fn match_pois<'a>(
+    tags: &Tags<'a>,
+    geom: OsmGeomType,
+    profile: Profile,
+    out: &mut Hits<'a>,
+) {
+    let categories = poi_categories(tags, profile);
     if categories.iter().all(Option::is_none) {
         return;
     }
@@ -47,7 +54,7 @@ pub(super) fn match_pois<'a>(tags: &Tags<'a>, geom: OsmGeomType, out: &mut Hits<
         min_zoom: Layer::Pois.min_zoom(),
         geom_expect: Layer::Pois.point_geom_expect(geom),
         paint_rank: 0,
-        attrs: poi_attrs(&categories, tags),
+        attrs: poi_attrs(&categories, tags, profile),
     });
 }
 
@@ -55,9 +62,11 @@ pub(super) fn match_pois<'a>(tags: &Tags<'a>, geom: OsmGeomType, out: &mut Hits<
 // The category decision
 // ---------------------------------------------------------------------------
 
+type CategoryKeys = [(StrKey, Key, &'static [&'static str]); 9];
+
 /// The category keys in the schema's attribute order, the key each reads and
 /// the values Shortbread 1.0 lists for it.
-pub(super) const CATEGORY_KEYS: [(StrKey, Key, &[&str]); 9] = [
+pub(super) const CATEGORY_KEYS: CategoryKeys = [
     (StrKey::Amenity, k!("amenity"), AMENITY_VALUES),
     (StrKey::Leisure, k!("leisure"), LEISURE_VALUES),
     (StrKey::Tourism, k!("tourism"), TOURISM_VALUES),
@@ -69,6 +78,27 @@ pub(super) const CATEGORY_KEYS: [(StrKey, Key, &[&str]); 9] = [
     (StrKey::Office, k!("office"), OFFICE_VALUES),
 ];
 
+/// [`CATEGORY_KEYS`] under Shortbread 1.1: only the amenity and leisure
+/// lists differ.
+pub(super) const CATEGORY_KEYS_1_1: CategoryKeys = [
+    (StrKey::Amenity, k!("amenity"), AMENITY_VALUES_1_1),
+    (StrKey::Leisure, k!("leisure"), LEISURE_VALUES_1_1),
+    (StrKey::Tourism, k!("tourism"), TOURISM_VALUES),
+    (StrKey::Shop, k!("shop"), SHOP_VALUES),
+    (StrKey::ManMade, k!("man_made"), MAN_MADE_VALUES),
+    (StrKey::Historic, k!("historic"), HISTORIC_VALUES),
+    (StrKey::Emergency, k!("emergency"), EMERGENCY_VALUES),
+    (StrKey::Highway, k!("highway"), HIGHWAY_VALUES),
+    (StrKey::Office, k!("office"), OFFICE_VALUES),
+];
+
+const fn category_keys(profile: Profile) -> &'static CategoryKeys {
+    match profile {
+        Profile::Shortbread1_0 => &CATEGORY_KEYS,
+        Profile::Shortbread1_1 => &CATEGORY_KEYS_1_1,
+    }
+}
+
 const AMENITY: usize = 0;
 const LEISURE: usize = 1;
 const TOURISM: usize = 2;
@@ -77,8 +107,8 @@ const MAN_MADE: usize = 4;
 type Categories<'a> = [Option<&'a str>; CATEGORY_KEYS.len()];
 
 /// Each category key's listed value, by [`CATEGORY_KEYS`] position.
-fn poi_categories<'a>(tags: &Tags<'a>) -> Categories<'a> {
-    CATEGORY_KEYS.map(|(_, key, values)| listed(tags, key, values))
+fn poi_categories<'a>(tags: &Tags<'a>, profile: Profile) -> Categories<'a> {
+    category_keys(profile).map(|(_, key, values)| listed(tags, key, values))
 }
 
 /// The key's first value, if it is one of `allowed`.
@@ -88,14 +118,18 @@ fn listed<'a>(tags: &Tags<'a>, key: Key, allowed: &[&str]) -> Option<&'a str> {
 
 /// The schema's attribute order: categories, names, address, then the
 /// attributes a category value adds.
-fn poi_attrs<'a>(categories: &Categories<'a>, tags: &Tags<'a>) -> SmallVec<[Attr<'a>; 8]> {
+fn poi_attrs<'a>(
+    categories: &Categories<'a>,
+    tags: &Tags<'a>,
+    profile: Profile,
+) -> SmallVec<[Attr<'a>; 8]> {
     let mut attrs = SmallVec::new();
     for (&(attr_key, _, _), value) in CATEGORY_KEYS.iter().zip(categories) {
         if let Some(v) = value {
             attrs.push(attr_dyn(attr_key, v));
         }
     }
-    attrs.extend(name_attrs(tags));
+    attrs.extend(name_attrs(tags, profile));
     if let Some(v) = tags.get(k!("addr:housename")) {
         attrs.push(attr_dyn(StrKey::Housename, v));
     }
@@ -152,7 +186,7 @@ fn poi_attrs<'a>(categories: &Categories<'a>, tags: &Tags<'a>) -> SmallVec<[Attr
 }
 
 // ---------------------------------------------------------------------------
-// Value lists (Shortbread 1.0)
+// Value lists (Shortbread 1.0, and the two 1.1 changes)
 // ---------------------------------------------------------------------------
 
 static AMENITY_VALUES: &[&str] = &[
@@ -211,6 +245,61 @@ static AMENITY_VALUES: &[&str] = &[
     "waste_basket",
 ];
 
+static AMENITY_VALUES_1_1: &[&str] = &[
+    "arts_centre",
+    "atm",
+    "bank",
+    "bar",
+    "bench",
+    "bicycle_rental",
+    "biergarten",
+    "cafe",
+    "car_rental",
+    "car_sharing",
+    "car_wash",
+    "cinema",
+    "clinic",
+    "college",
+    "community_centre",
+    "courthouse",
+    "dentist",
+    "doctors",
+    "drinking_water",
+    "embassy",
+    "fast_food",
+    "fire_station",
+    "food_court",
+    "fountain",
+    "fuel",
+    "grave_yard",
+    "hospital",
+    "hunting_stand",
+    "library",
+    "marketplace",
+    "nightclub",
+    "nursing_home",
+    "pharmacy",
+    "place_of_worship",
+    "police",
+    "post_box",
+    "post_office",
+    "prison",
+    "pub",
+    "public_building",
+    "recycling",
+    "restaurant",
+    "school",
+    "shelter",
+    "telephone",
+    "theatre",
+    "toilets",
+    "townhall",
+    "university",
+    "vending_machine",
+    "veterinary",
+    "waste_basket",
+];
+
 static EMERGENCY_VALUES: &[&str] = &["defibrillator", "fire_hydrant", "phone"];
 
 static HIGHWAY_VALUES: &[&str] = &["emergency_access_point"];
@@ -231,6 +320,19 @@ static LEISURE_VALUES: &[&str] = &[
     "golf_course",
     "ice_rink",
     "pitch",
+    "sports_centre",
+    "stadium",
+    "swimming_pool",
+    "water_park",
+];
+
+static LEISURE_VALUES_1_1: &[&str] = &[
+    "dog_park",
+    "golf_course",
+    "ice_rink",
+    "park",
+    "pitch",
+    "playground",
     "sports_centre",
     "stadium",
     "swimming_pool",
@@ -318,7 +420,7 @@ mod tests {
 
     fn poi_attrs_of(pairs: &[(&str, &str)], geom: OsmGeomType) -> Option<Vec<(String, String)>> {
         let tags = Tags::new(pairs);
-        let matches = match_element(&tags, geom, None).into_provisional();
+        let matches = match_element(&tags, geom, None, Profile::Shortbread1_0).into_provisional();
         let poi = matches.iter().find(|m| m.layer == Layer::Pois)?;
         Some(
             poi.attrs
@@ -330,7 +432,7 @@ mod tests {
 
     fn has_address(pairs: &[(&str, &str)], geom: OsmGeomType) -> bool {
         let tags = Tags::new(pairs);
-        match_element(&tags, geom, None)
+        match_element(&tags, geom, None, Profile::Shortbread1_0)
             .into_provisional()
             .iter()
             .any(|m| m.layer == Layer::Addresses)
@@ -343,7 +445,8 @@ mod tests {
             (OsmGeomType::Node, GeomExpect::Point),
             (OsmGeomType::ClosedWay, GeomExpect::PolygonPointOnSurface),
         ] {
-            let matches = match_element(&tags, geom, None).into_provisional();
+            let matches =
+                match_element(&tags, geom, None, Profile::Shortbread1_0).into_provisional();
             let poi = matches
                 .iter()
                 .find(|matched| matched.layer == Layer::Pois)

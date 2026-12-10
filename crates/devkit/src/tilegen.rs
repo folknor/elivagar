@@ -281,9 +281,13 @@ impl<'de> Deserialize<'de> for OceanSpec {
 ///
 /// `BTreeMap` (not `HashMap`) keeps the expanded argv byte-identical across
 /// runs of the same block.
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TilegenConfig {
+    /// The Shortbread version, `shortbread-1.0` or `shortbread-1.1`.
+    /// Required: elivagar has no default profile, so neither does a block.
+    #[serde(deserialize_with = "deserialize_profile")]
+    pub profile: elivagar::shortbread::Profile,
     /// Ocean inputs. Absent or empty means no ocean.
     #[serde(default)]
     pub ocean: Vec<OceanSpec>,
@@ -318,6 +322,16 @@ pub struct TilegenConfig {
     pub allow_unsafe_flat_index: bool,
 }
 
+fn deserialize_profile<'de, D>(deserializer: D) -> Result<elivagar::shortbread::Profile, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    String::deserialize(deserializer)?
+        .parse()
+        .map_err(D::Error::custom)
+}
+
 /// Keys brokkr's schema still accepted that elivagar no longer honours.
 /// Refused by name rather than by `deny_unknown_fields`, so the message says
 /// why.
@@ -330,8 +344,8 @@ const RETIRED_KEYS: &[(&str, &str)] = &[(
 /// Resolve the named tilegen contract for the selected host.
 ///
 /// A host with no `[<host>.tilegen.*]` is an error, not an implicit bare run.
-/// A bare run - no ocean, stock everything - already has a spelling: an empty
-/// block.
+/// A bare run - no ocean, stock everything - already has a spelling: a block
+/// naming only its profile.
 pub fn resolve_tilegen(paths: &Paths, name: &str) -> Result<TilegenConfig, DevError> {
     let host = &paths.hostname;
     let blocks = match paths.host.get("tilegen") {
@@ -347,8 +361,8 @@ pub fn resolve_tilegen(paths: &Paths, name: &str) -> Result<TilegenConfig, DevEr
     .ok_or_else(|| {
         DevError::Config(format!(
             "no [{host}.tilegen.*] blocks in brokkr.toml; tilegen is configured \
-             entirely from a named block, so add [{host}.tilegen.{name}] (an empty \
-             block is a valid no-ocean, stock-everything contract)"
+             entirely from a named block, so add [{host}.tilegen.{name}] (a block \
+             naming only its profile is a valid no-ocean, stock-everything contract)"
         ))
     })?;
 
@@ -522,6 +536,8 @@ fn push_configured(
     args: &mut Vec<String>,
     ocean: impl Fn(&OceanSpec) -> Result<String, DevError>,
 ) -> Result<(), DevError> {
+    args.push("--profile".into());
+    args.push(tg.profile.to_string());
     if let Some(level) = tg.compression_level {
         args.push("--compression-level".into());
         args.push(level.to_string());

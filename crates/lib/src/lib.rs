@@ -18,6 +18,7 @@
 //!     pbf_path: "input.osm.pbf".into(),
 //!     output_path: "output.pmtiles".into(),
 //!     tmp_dir: "data/tilegen_tmp".into(),
+//!     profile: elivagar::shortbread::Profile::Shortbread1_0,
 //!     min_zoom: 0,
 //!     max_zoom: elivagar::tiling::MAX_ZOOM,
 //!     ocean: None,

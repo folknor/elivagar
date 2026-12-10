@@ -4,7 +4,7 @@
 local DATA = project_root .. "/data"
 local PBF = DATA .. "/dk.pbf"
 
-local PRODUCTION = { ocean = {
+local PRODUCTION = { profile = "shortbread-1.0", ocean = {
     "z0-z7:simplified-water-polygons-split-3857/simplified_water_polygons.shp",
     "z8-z14:water-polygons-split-3857/water_polygons.shp",
     "ocean-tiles.pmtiles",
@@ -43,7 +43,7 @@ test("the production block expands to the producer's ocean flags", function()
     assert(c.argv[1] == "run" and c.argv[2] == PBF, words(c))
     assert(c.argv[3] == "-o" and c.origins[4] == "output", words(c))
     assert(c.argv[5] == "--tmp-dir" and c.origins[6] == "scratch", words(c))
-    assert(after(c, 7) == "--ocean z0-z7:" .. DATA .. "/simplified-water-polygons-split-3857/simplified_water_polygons.shp"
+    assert(after(c, 7) == "--profile shortbread-1.0 --ocean z0-z7:" .. DATA .. "/simplified-water-polygons-split-3857/simplified_water_polygons.shp"
         .. " --ocean z8-z14:" .. DATA .. "/water-polygons-split-3857/water_polygons.shp"
         .. " --ocean " .. DATA .. "/ocean-tiles.pmtiles", words(c))
     assert(c.measured == true and c.hotpath == "tilegen", words(c))
@@ -51,26 +51,31 @@ test("the production block expands to the producer's ocean flags", function()
     assert(r.verdict == nil, tostring(r.verdict))
 end)
 
--- BARE stands for the empty block: a fixture's {} could reach the schema as
--- an array, and in_memory = false emits nothing.
-local BARE = { in_memory = false }
+-- BARE is the block naming only its profile, which every block must.
+local BARE = { profile = "shortbread-1.0" }
 
 test("a block of defaults is a bare no-ocean run", function()
     local r = invoke(BARE)
     assert(r.outcome == "completed", r.reason)
-    assert(#r.calls[1].argv == 6, words(r.calls[1]))
+    assert(after(r.calls[1], 7) == "--profile shortbread-1.0", words(r.calls[1]))
+end)
+
+test("a 1.1 block names its profile", function()
+    local r = invoke({ profile = "shortbread-1.1" })
+    assert(r.outcome == "completed", r.reason)
+    assert(after(r.calls[1], 7) == "--profile shortbread-1.1", words(r.calls[1]))
 end)
 
 test("every key lands in the producer's order and spelling", function()
     local r = invoke({
-        compression_level = 9, allow_unsafe_flat_index = true, tile_format = "mvt",
+        profile = "shortbread-1.0", compression_level = 9, allow_unsafe_flat_index = true, tile_format = "mvt",
         tile_compression = "gzip", compress_sort_chunks = "lz4", in_memory = true,
         threads = 8, sort_budget = "256M", way_budget = "1G",
         dedup_cap = 1000, fanout_cap_default = 4, fanout_caps = { water = 2, land = 3 },
         polygon_simplify_factor = 1.5, ocean = { "z0-z14:/abs/water.shp" },
     }, nil, nil, { locations_on_ways = true, force_sorted = true })
     assert(r.outcome == "completed", r.reason)
-    assert(after(r.calls[1], 7) == "--compression-level 9 --force-sorted --locations-on-ways"
+    assert(after(r.calls[1], 7) == "--profile shortbread-1.0 --compression-level 9 --force-sorted --locations-on-ways"
         .. " --allow-unsafe-flat-index --tile-format mvt --tile-compression gzip"
         .. " --compress-sort-chunks lz4 --in-memory -j 8 --sort-budget 268435456"
         .. " --way-budget 1073741824 --dedup-cap 1000"
@@ -125,8 +130,12 @@ end)
 -- keys, bad bands, out-of-range levels and budgets at config load, so a
 -- fixture holding one never reaches the script. These two it accepts.
 local REFUSED = {
-    { "the retired seam_reconcile_layers", { seam_reconcile_layers = { boundaries = 8 } } },
-    { "a simplify factor needing 17 digits", { polygon_simplify_factor = 0.1 + 0.2 } },
+    { "the retired seam_reconcile_layers",
+        { profile = "shortbread-1.0", seam_reconcile_layers = { boundaries = 8 } } },
+    { "a simplify factor needing 17 digits",
+        { profile = "shortbread-1.0", polygon_simplify_factor = 0.1 + 0.2 } },
+    { "no profile", { in_memory = false } },
+    { "an unknown profile", { profile = "shortbread" } },
 }
 
 for _, case in ipairs(REFUSED) do

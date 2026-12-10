@@ -154,6 +154,9 @@ pub struct TilegenConfig {
     pub output_path: PathBuf,
     /// Directory for temporary sort chunks and intermediate files.
     pub tmp_dir: PathBuf,
+    /// The Shortbread version the run follows; recorded as `config.profile`
+    /// and part of what a resume must match.
+    pub profile: crate::shortbread::Profile,
     /// First zoom of the archive, at most `max_zoom`.
     ///
     /// The zoom bounds are a truncation window over the profile range
@@ -252,6 +255,7 @@ impl TilegenConfig {
             pbf_path: PathBuf::from("unused.osm.pbf"),
             output_path: PathBuf::from("unused.pmtiles"),
             tmp_dir: PathBuf::from("unused"),
+            profile: crate::shortbread::Profile::Shortbread1_0,
             min_zoom: 0,
             max_zoom: crate::tiling::MAX_ZOOM,
             ocean: None,
@@ -280,7 +284,10 @@ const SORT_CHUNKS_DIR: &str = "sort_chunks";
 /// profile, not the container, owns the name, the `baselayer` type and which
 /// layers an archive declares (every layer for an extract, the ocean layer
 /// alone for the world ocean artifact).
-pub(crate) fn shortbread_tileset(layers: &[shortbread::Layer]) -> archive::Tileset {
+pub(crate) fn shortbread_tileset(
+    layers: &[shortbread::Layer],
+    profile: shortbread::Profile,
+) -> archive::Tileset {
     archive::Tileset {
         name: "Shortbread".to_owned(),
         layer_type: "baselayer".to_owned(),
@@ -289,10 +296,20 @@ pub(crate) fn shortbread_tileset(layers: &[shortbread::Layer]) -> archive::Tiles
             .map(|layer| archive::VectorLayer {
                 id: layer.name().to_owned(),
                 min_zoom: layer.min_zoom(),
-                fields: layer.fields(),
+                fields: layer.fields(profile),
             })
             .collect(),
     }
+}
+
+/// The tileset of the world ocean artifact, which holds the ocean layer
+/// alone and claims no profile: the ocean layer is the same under every one.
+pub(crate) fn ocean_tileset() -> archive::Tileset {
+    debug_assert!(shortbread::Layer::Ocean.fields_are_profile_independent());
+    shortbread_tileset(
+        &[shortbread::Layer::Ocean],
+        shortbread::Profile::Shortbread1_0,
+    )
 }
 
 /// Effective encoding, resolved from the public config without changing its API.

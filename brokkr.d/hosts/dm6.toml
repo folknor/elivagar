@@ -15,6 +15,7 @@ target = "nvme"
 # ocean-tiles.pmtiles registered because building one is an `ocean-build` run
 # per shapefile release, not per host; add the line here once it has one.
 [dm6.tilegen.default]
+profile = "shortbread-1.0"
 ocean = [
     "z0-z7:simplified-water-polygons-split-3857/simplified_water_polygons.shp",
     "z8-z14:water-polygons-split-3857/water_polygons.shp",

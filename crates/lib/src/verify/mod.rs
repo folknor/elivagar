@@ -28,7 +28,7 @@ use std::io;
 use std::path::Path;
 
 use crate::archive::Archive;
-use crate::shortbread::Layer;
+use crate::shortbread::{AttrKey, Layer, Profile};
 use crate::tiling::{ARCHIVE_MAX_ZOOM, TileId};
 use geometry::MVT_EXTENT;
 use tile::{CheckedLayer, parse_checked_tile};
@@ -336,7 +336,8 @@ pub fn verify_opts_unique(
     let parsed: serde_json::Value = serde_json::from_str(&metadata_json)
         .map_err(|e| VerifyError::Metadata(crate::DecodeError::caused("metadata JSON", e)))?;
 
-    let layers_declared = extract_declared_layers(&parsed)?;
+    let profile = recorded_profile(&parsed)?;
+    let layers_declared = extract_declared_layers(&parsed, profile)?;
 
     // -- Tile traversal --
     let runs = reader.read_all_runs()?;
@@ -420,14 +421,14 @@ pub fn verify_opts_unique(
                 }))
             };
         for (_tile_id, z, x, y, class) in validation_tiles {
-            let uncached_outcome =
-                unique_payloads.then(|| build_tile_outcome(&decompressed, class, geometry_stats));
+            let uncached_outcome = unique_payloads
+                .then(|| build_tile_outcome(&decompressed, class, geometry_stats, profile));
             let outcome: &CachedTileOutcome = if let Some(outcome) = uncached_outcome.as_ref() {
                 outcome
             } else {
-                payload_outcomes
-                    .entry(class)
-                    .or_insert_with(|| build_tile_outcome(&decompressed, class, geometry_stats))
+                payload_outcomes.entry(class).or_insert_with(|| {
+                    build_tile_outcome(&decompressed, class, geometry_stats, profile)
+                })
             };
 
             layers_observed.extend(outcome.layer_names.iter().cloned());
@@ -476,6 +477,7 @@ fn build_tile_outcome(
     data: &[u8],
     class: ValidationClass,
     collect_stats: bool,
+    profile: Option<Profile>,
 ) -> CachedTileOutcome {
     let mut outcome = CachedTileOutcome {
         layer_names: Vec::new(),
@@ -501,7 +503,7 @@ fn build_tile_outcome(
         outcome.layer_names.push(layer.message.name.to_string());
     }
 
-    if let Err(error) = validate_tile_layers(&tile, class) {
+    if let Err(error) = validate_tile_layers(&tile, class, profile) {
         outcome.findings.push(Arc::new(error));
     }
     ocean::check_rings(&tile, &mut outcome.findings);
@@ -517,19 +519,76 @@ fn build_tile_outcome(
 /// order: the first violation in that walk is the tile's one finding.
 /// Running the two checks as whole-tile passes instead would name a later
 /// layer's geometry fault ahead of an earlier layer's order fault.
-fn validate_tile_layers(tile: &[CheckedLayer<'_>], class: ValidationClass) -> Result<(), Finding> {
+fn validate_tile_layers(
+    tile: &[CheckedLayer<'_>],
+    class: ValidationClass,
+    profile: Option<Profile>,
+) -> Result<(), Finding> {
     for layer in tile {
         geometry::check_layer(layer, class)?;
         paint_order::check_layer(layer)?;
         paint_order::check_descending(layer)?;
-        check_layer_fields(layer)?;
+        check_layer_fields(layer, profile)?;
     }
     Ok(())
 }
 
-fn check_layer_fields(layer: &CheckedLayer<'_>) -> Result<(), Finding> {
+/// The keys a layer may carry under the archive's recorded profile. An
+/// archive with no `elivagar` member (the world ocean artifact) records no
+/// profile; it is held only to fields every profile agrees on, and a layer
+/// whose fields depend on the profile is refused there.
+fn declared_keys(layer: Layer, profile: Option<Profile>) -> Option<&'static [AttrKey]> {
+    match profile {
+        Some(profile) => Some(layer.allowed_keys(profile)),
+        None => layer
+            .fields_are_profile_independent()
+            .then(|| layer.allowed_keys(Profile::Shortbread1_0)),
+    }
+}
+
+/// The profile the archive records in `elivagar.config.profile`, or `None`
+/// for an archive with no `elivagar` member. Provenance that is present but
+/// names no known profile is a metadata error, never read as either.
+/// The member is read through the provenance extractor, so a schema this
+/// build does not know, or a block missing a section, is refused rather than
+/// read with today's meanings.
+fn recorded_profile(parsed: &serde_json::Value) -> Result<Option<Profile>, VerifyError> {
+    use crate::provenance::{ContractState, extract_contract_from_value};
+    let refuse =
+        |why: String| VerifyError::Metadata(crate::DecodeError::malformed("metadata schema", why));
+    let doc = match extract_contract_from_value(parsed) {
+        ContractState::Absent => return Ok(None),
+        ContractState::Contract(doc) => doc,
+        ContractState::UnknownSchema(schema) => {
+            return Err(refuse(format!(
+                "unknown elivagar provenance schema {schema}"
+            )));
+        }
+        ContractState::Incomplete(field) => {
+            return Err(refuse(format!("elivagar provenance has no {field}")));
+        }
+        ContractState::Invalid | ContractState::Unavailable(_) => {
+            return Err(refuse("elivagar provenance is not readable".to_owned()));
+        }
+    };
+    let recorded = doc
+        .config
+        .get("profile")
+        .and_then(serde_json::Value::as_str);
+    recorded
+        .and_then(Profile::from_recorded)
+        .map(Some)
+        .ok_or_else(|| {
+            VerifyError::Metadata(crate::DecodeError::malformed(
+                "metadata schema",
+                format!("elivagar.config.profile names no known profile: {recorded:?}"),
+            ))
+        })
+}
+
+fn check_layer_fields(layer: &CheckedLayer<'_>, profile: Option<Profile>) -> Result<(), Finding> {
     use crate::mvt::message::ValueMessage;
-    use crate::shortbread::{AttrKey, Layer, ValueType};
+    use crate::shortbread::ValueType;
     let reject = |detail: String| {
         Finding::Mvt(crate::DecodeError::malformed(
             format!("[{}] attribute schema", layer.message.name),
@@ -538,8 +597,11 @@ fn check_layer_fields(layer: &CheckedLayer<'_>) -> Result<(), Finding> {
     };
     let canonical =
         Layer::from_name(layer.message.name).ok_or_else(|| reject("unknown layer".to_owned()))?;
+    let allowed = declared_keys(canonical, profile).ok_or_else(|| {
+        reject("its fields depend on the profile, and the archive records none".to_owned())
+    })?;
     for name in &layer.message.keys {
-        if !AttrKey::from_name(name).is_some_and(|key| canonical.allowed_keys().contains(&key)) {
+        if !AttrKey::from_name(name).is_some_and(|key| allowed.contains(&key)) {
             return Err(reject(format!("undeclared key {name:?}")));
         }
     }
@@ -566,7 +628,10 @@ fn check_layer_fields(layer: &CheckedLayer<'_>) -> Result<(), Finding> {
     Ok(())
 }
 
-fn extract_declared_layers(parsed: &serde_json::Value) -> Result<Vec<String>, VerifyError> {
+fn extract_declared_layers(
+    parsed: &serde_json::Value,
+    profile: Option<Profile>,
+) -> Result<Vec<String>, VerifyError> {
     let vector_layers = parsed
         .get("vector_layers")
         .ok_or_else(|| {
@@ -597,7 +662,14 @@ fn extract_declared_layers(parsed: &serde_json::Value) -> Result<Vec<String>, Ve
                 format!("unknown layer {id:?}"),
             ))
         })?;
-        let expected = serde_json::json!(canonical.fields());
+        if declared_keys(canonical, profile).is_none() {
+            return Err(VerifyError::Metadata(crate::DecodeError::malformed(
+                "metadata schema",
+                format!("[{id}] fields depend on the profile, and the archive records none"),
+            )));
+        }
+        let expected =
+            serde_json::json!(canonical.fields(profile.unwrap_or(Profile::Shortbread1_0)));
         if layer.get("fields") != Some(&expected) {
             return Err(VerifyError::Metadata(crate::DecodeError::malformed(
                 "metadata schema",
@@ -669,7 +741,11 @@ mod tests {
     }
 
     fn validate_mvt_geometry(data: &[u8], class: ValidationClass) -> Result<(), Finding> {
-        validate_tile_layers(&parse_checked_tile(data).map_err(Finding::Mvt)?, class)
+        validate_tile_layers(
+            &parse_checked_tile(data).map_err(Finding::Mvt)?,
+            class,
+            Some(Profile::Shortbread1_0),
+        )
     }
 
     fn geometry_limit(error: &crate::DecodeError) -> Option<&GeometryLimitError> {
@@ -692,7 +768,7 @@ mod tests {
     }
 
     fn structure_findings(data: &[u8], class: ValidationClass) -> Vec<Arc<Finding>> {
-        build_tile_outcome(data, class, false).findings
+        build_tile_outcome(data, class, false, Some(Profile::Shortbread1_0)).findings
     }
 
     fn xy_to_tile_id(z: u8, x: u32, y: u32) -> u64 {
@@ -703,10 +779,10 @@ mod tests {
 
     #[test]
     fn metadata_requires_the_complete_canonical_field_map() {
-        let fields = crate::shortbread::Layer::BoundaryLabels.fields();
+        let fields = crate::shortbread::Layer::BoundaryLabels.fields(Profile::Shortbread1_0);
         let valid =
             serde_json::json!({"vector_layers": [{"id": "boundary_labels", "fields": fields}]});
-        assert!(extract_declared_layers(&valid).is_ok());
+        assert!(extract_declared_layers(&valid, None).is_ok());
         for fields in [
             serde_json::Value::Null,
             serde_json::json!({}),
@@ -716,11 +792,11 @@ mod tests {
         ] {
             let bad =
                 serde_json::json!({"vector_layers": [{"id": "boundary_labels", "fields": fields}]});
-            assert!(extract_declared_layers(&bad).is_err());
+            assert!(extract_declared_layers(&bad, None).is_err());
         }
         let mut extra = valid;
         extra["vector_layers"][0]["fields"]["unexpected"] = serde_json::json!("String");
-        assert!(extract_declared_layers(&extra).is_err());
+        assert!(extract_declared_layers(&extra, None).is_err());
     }
 
     #[test]
@@ -765,11 +841,68 @@ mod tests {
             let bytes = encode_tile(&[&layer]);
             let checked = parse_checked_tile(&bytes).expect("valid MVT");
             assert_eq!(
-                check_layer_fields(&checked[0]).is_ok(),
+                check_layer_fields(&checked[0], Some(Profile::Shortbread1_0)).is_ok(),
                 valid,
                 "{name}.{key}"
             );
         }
+    }
+
+    /// Streets declares different fields per profile: the recorded profile
+    /// picks the map, and an archive with no provenance cannot declare it.
+    #[test]
+    fn streets_fields_follow_the_recorded_profile() {
+        let streets = |profile| {
+            serde_json::json!({"vector_layers": [{"id": "streets",
+                "fields": Layer::Streets.fields(profile)}]})
+        };
+        let v10 = streets(Profile::Shortbread1_0);
+        let v11 = streets(Profile::Shortbread1_1);
+        assert!(extract_declared_layers(&v10, Some(Profile::Shortbread1_0)).is_ok());
+        assert!(extract_declared_layers(&v11, Some(Profile::Shortbread1_1)).is_ok());
+        assert!(extract_declared_layers(&v11, Some(Profile::Shortbread1_0)).is_err());
+        assert!(extract_declared_layers(&v10, Some(Profile::Shortbread1_1)).is_err());
+        assert!(extract_declared_layers(&v10, None).is_err());
+
+        let mut layer = FixtureLayer::new("streets");
+        let k = layer.intern_key("foot");
+        let v = layer.intern_value(Value::String("yes".to_owned()));
+        layer.add_feature(Feature {
+            id: None,
+            geom_type: GeomType::Point,
+            geometry: vec![9, 0, 0],
+            tags: vec![(k, v)],
+        });
+        let bytes = encode_tile(&[&layer]);
+        let checked = parse_checked_tile(&bytes).expect("valid MVT");
+        assert!(check_layer_fields(&checked[0], Some(Profile::Shortbread1_1)).is_ok());
+        assert!(check_layer_fields(&checked[0], Some(Profile::Shortbread1_0)).is_err());
+        assert!(check_layer_fields(&checked[0], None).is_err());
+    }
+
+    #[test]
+    fn the_profile_is_read_from_provenance() {
+        let with = |profile: serde_json::Value| {
+            recorded_profile(&serde_json::json!({"elivagar": {"schema": 1, "input": {},
+                "config": {"profile": profile}, "build": {}}}))
+        };
+        assert_eq!(recorded_profile(&serde_json::json!({})).ok(), Some(None));
+        assert_eq!(
+            with(serde_json::json!("shortbread-1.1")).ok(),
+            Some(Some(Profile::Shortbread1_1))
+        );
+        assert_eq!(
+            with(serde_json::json!("shortbread")).ok(),
+            Some(Some(Profile::Shortbread1_0))
+        );
+        assert!(with(serde_json::json!("shortbread-1.2")).is_err());
+        assert!(with(serde_json::Value::Null).is_err());
+        assert!(recorded_profile(&serde_json::json!({"elivagar": {}})).is_err());
+        assert!(
+            recorded_profile(&serde_json::json!({"elivagar": {"schema": 99, "input": {},
+                "config": {"profile": "shortbread-1.1"}, "build": {}}}))
+            .is_err()
+        );
     }
 
     #[test]
@@ -800,7 +933,8 @@ mod tests {
         assert!(
             matches!(&*finding, Finding::Payload(e) if e.kind() == crate::DecodeErrorKind::Malformed)
         );
-        let error = extract_declared_layers(&serde_json::json!({})).expect_err("missing schema");
+        let error =
+            extract_declared_layers(&serde_json::json!({}), None).expect_err("missing schema");
         assert!(
             matches!(&error, VerifyError::Metadata(e) if e.kind() == crate::DecodeErrorKind::Malformed)
         );
@@ -828,6 +962,7 @@ mod tests {
             &land_tile(&["forest", "residential"]),
             ValidationClass::for_tile(11, 1),
             false,
+            Some(Profile::Shortbread1_0),
         );
         assert!(matches!(
             &*outcome.findings[0],
@@ -844,6 +979,7 @@ mod tests {
             &land_tile(&["unknown"]),
             ValidationClass::for_tile(11, 1),
             false,
+            Some(Profile::Shortbread1_0),
         );
         assert!(matches!(
             &*outcome.findings[0],

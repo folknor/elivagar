@@ -120,7 +120,11 @@ const FILL_SPANS_FILE: &str = "ocean_fill_spans.bin";
 /// v27: boundary lines come only from `type=boundary` parent relations, and
 /// `landuse=reservoir` and `basin` win water_polygons kind over every other
 /// row. The dictionary is unchanged.
-pub(super) const CHECKPOINT_VERSION: u32 = 27;
+///
+/// v28: the profile (Shortbread 1.0 or 1.1) joins the producer config.
+/// The dictionary appends `drain` at 129 and attribute keys `motorcar` (48)
+/// and `foot` (49); a 1.0 run's records are unchanged.
+pub(super) const CHECKPOINT_VERSION: u32 = 28;
 
 /// What produced the PBF chunks, and what phase12 derived from the input.
 ///

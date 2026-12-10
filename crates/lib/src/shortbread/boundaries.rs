@@ -51,27 +51,33 @@ impl BoundaryMeta {
     /// and both reference generators (planetiler-shortbread and
     /// shortbread-tilemaker 1.0) gate both sides on it, as the 1.1 text
     /// later states.
-    pub(crate) fn from_relation(tags: &Tags<'_>) -> Option<Self> {
+    pub(crate) fn from_relation(tags: &Tags<'_>, profile: super::Profile) -> Option<Self> {
         if !tags.has_value(k!("type"), "boundary") {
             return None;
         }
         let meta = Self {
             min_admin_level: boundary_level(tags),
-            disputed: disputes_its_members(tags),
+            disputed: disputes_its_members(tags, profile),
         };
         (meta.min_admin_level.is_some() || meta.disputed).then_some(meta)
     }
 }
 
-/// Shortbread 1.0: a member of a `boundary=disputed` relation whose
-/// `admin_level` is unset or between 2 and 4 is disputed. A present value
-/// parses by the strict policy of [`AdminLevel::parse`], so an empty value or
-/// a list such as `2;4` disqualifies the relation.
-fn disputes_its_members(tags: &Tags<'_>) -> bool {
+/// A member of a `boundary=disputed` relation is disputed when the
+/// relation's `admin_level` is unset or, in Shortbread 1.0, between 2 and 4;
+/// 1.1 narrows that to 2 or 4. A present value parses by the strict policy of
+/// [`AdminLevel::parse`], so an empty value or a list such as `2;4`
+/// disqualifies the relation under both.
+fn disputes_its_members(tags: &Tags<'_>, profile: super::Profile) -> bool {
     tags.has_value(k!("boundary"), "disputed")
         && tags.get(k!("admin_level")).is_none_or(|raw| {
-            raw.parse::<u8>()
-                .is_ok_and(|level| (2..=4).contains(&level))
+            raw.parse::<u8>().is_ok_and(|level| {
+                if profile.is_1_1() {
+                    level == 2 || level == 4
+                } else {
+                    (2..=4).contains(&level)
+                }
+            })
         })
 }
 
@@ -123,10 +129,14 @@ pub(super) fn match_boundaries_line<'a>(
     }
 }
 
-pub(super) fn match_boundary_labels<'a>(tags: &Tags<'a>, out: &mut Hits<'a>) {
+pub(super) fn match_boundary_labels<'a>(
+    tags: &Tags<'a>,
+    profile: super::Profile,
+    out: &mut Hits<'a>,
+) {
     if let Some(admin_level) = boundary_level(tags) {
         let mut attrs = smallvec![attr_int(IntKey::AdminLevel, i64::from(admin_level as u8))];
-        attrs.extend(name_attrs(tags));
+        attrs.extend(name_attrs(tags, profile));
         // Default min_zoom is 5; the area rule applies the area overrides
         // once the emitter has measured the polygon.
         out.push_pending(
@@ -167,7 +177,8 @@ mod tests {
             let tags = Tags::new(&pairs);
             assert_eq!(boundary_level(&tags), expected);
             assert_eq!(
-                BoundaryMeta::from_relation(&tags).and_then(|m| m.min_admin_level),
+                BoundaryMeta::from_relation(&tags, super::super::Profile::Shortbread1_0)
+                    .and_then(|m| m.min_admin_level),
                 expected
             );
         }
@@ -186,7 +197,10 @@ mod tests {
             &[("type", "multipolygon"), ("boundary", "disputed")],
         ] {
             assert_eq!(
-                BoundaryMeta::from_relation(&Tags::new(pairs)),
+                BoundaryMeta::from_relation(
+                    &Tags::new(pairs),
+                    super::super::Profile::Shortbread1_0
+                ),
                 None,
                 "{pairs:?}"
             );
@@ -219,7 +233,10 @@ mod tests {
     #[test]
     fn disputed_relations_count_only_unset_or_levels_two_to_four() {
         let unset = [("boundary", "disputed")];
-        assert!(disputes_its_members(&Tags::new(&unset)));
+        assert!(disputes_its_members(
+            &Tags::new(&unset),
+            super::super::Profile::Shortbread1_0
+        ));
         for (raw, disputed) in [
             ("2", true),
             ("3", true),
@@ -237,11 +254,35 @@ mod tests {
                 ("admin_level", raw),
             ];
             let tags = Tags::new(&pairs);
-            assert_eq!(disputes_its_members(&tags), disputed, "admin_level={raw:?}");
-            assert_eq!(BoundaryMeta::from_relation(&tags).is_some(), disputed);
+            assert_eq!(
+                disputes_its_members(&tags, super::super::Profile::Shortbread1_0),
+                disputed,
+                "admin_level={raw:?}"
+            );
+            assert_eq!(
+                BoundaryMeta::from_relation(&tags, super::super::Profile::Shortbread1_0).is_some(),
+                disputed
+            );
         }
         let administrative = [("boundary", "administrative"), ("admin_level", "3")];
-        assert!(!disputes_its_members(&Tags::new(&administrative)));
+        assert!(!disputes_its_members(
+            &Tags::new(&[("boundary", "disputed"), ("admin_level", "3")]),
+            super::super::Profile::Shortbread1_1
+        ));
+        for level in ["2", "4"] {
+            assert!(disputes_its_members(
+                &Tags::new(&[("boundary", "disputed"), ("admin_level", level)]),
+                super::super::Profile::Shortbread1_1
+            ));
+        }
+        assert!(disputes_its_members(
+            &Tags::new(&unset),
+            super::super::Profile::Shortbread1_1
+        ));
+        assert!(!disputes_its_members(
+            &Tags::new(&administrative),
+            super::super::Profile::Shortbread1_0
+        ));
     }
 
     #[test]

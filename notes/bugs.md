@@ -20,6 +20,52 @@ that added this file. Performance findings are in `notes/performance.md`.
 
 ---
 
+# Profile
+
+## A bare closed canal is drawn as both a water area and a water line
+
+A closed `waterway=canal` way without an `area` tag comes out as a
+`water_polygons` canal at z10 and a `water_lines` canal at z9, by the
+general closed-way rule in `shortbread/types.rs`
+(`apply_closed_way_area_tag`), the same rule that gives dams and piers both
+readings. Rendered together they can draw a false channel or a false fill.
+Shortbread 1.0, 1.1 and the 1.2 draft are silent; Planetiler's Java profile
+makes it a line only, shortbread-tilemaker a polygon only, so the profile's
+rule (follow the references where the text is silent and they agree) does
+not decide it. OSM tagging guidance reads a bare closed `waterway=canal` as
+a line. Needs an owner decision: make OSM tagging semantics the tie-breaker
+where the text is silent and the references disagree (an output change and
+a corpus rotation), or keep both readings.
+
+---
+
+# Tooling
+
+## Every corpus rotation names its archive after a commit that no longer exists
+
+A landing that changes output must bless the corpus in the landing commit
+(AGENTS.md "Standing gate"), and bless admits only a build recorded clean at
+a full commit id. So the rotation can only be blessed from a build of an
+already-made commit, and the blessed corpus is then amended into that
+commit. The archive and the committed `corpus/denmark/contract.json`
+therefore name the pre-amend commit, which is not on main. Under the store
+rules (a slot names the commit in its own provenance; an amended commit is
+a different commit, `reference/cli.md`), `--commit` with the landing's hash
+finds no archive, and the archive is reachable only by a hash git no longer
+shows.
+
+Every rotation on 2026-12-10 did this: `denmark-locations-c01ee2ffc`
+(landed as c7bcfba, since evicted), `a66ac4536` (024f96f), `a20e81e32`
+(e02dc9c) and `ce8a2f143` (88d9926), the last three still in
+`data/tilegen/`. A rebuild at a landing's commit gives a correctly named
+archive but cannot change the baseline's recorded build without another
+rotation. Needs an owner decision on the workflow: for example, land the
+code first and rotate in a follow-up commit (which breaks "in the landing
+commit"), let bless admit a build whose only difference from HEAD is the
+corpus itself, or accept that `Build` is diagnostic and record the mapping.
+
+---
+
 # Emission and lines
 
 ## Point-on-surface breaks scanline ties toward the polygon's north edge

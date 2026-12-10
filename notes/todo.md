@@ -13,28 +13,33 @@ validator, since the MVT command grammar checks do not apply. Surfaced by the
 rather than a fix. MLT validation would also bring its output under a
 standing gate. The corpus baseline and earcut oracle currently cover MVT.
 
-## Shortbread 1.1 and opt-in extensions
+## Shortbread opt-in extensions and the profile's open edges
 
-The profile is exact Shortbread 1.0. Shortbread 1.1 (released 2026-08-17)
-adds `amenity=fuel` and `leisure=park` to `pois`, moves `playground` and
-`dog_park` to `leisure`, changes `streets` access attributes and
-`name_<lang>` handling, and narrows disputed boundaries.
-planetiler-shortbread produces 1.0 by default and 1.1 behind a flag;
-shortbread-tilemaker main is 1.1. Opt-in extensions (peaks with `ele` as a
-separate layer, 3D building heights, charging stations), which
-planetiler-shortbread carries as named experiments, would be designed
-together with any version switch, including how they route addresses.
+`--profile shortbread-1.0|shortbread-1.1` selects the published version
+(`shortbread::Profile`). What that landing left open:
 
-Meanwhile the comparison bench pins a 1.1-line shortbread-tilemaker
-(`crates/tools/src/tilemaker.rs`) against this 1.0 profile, so POI and
-street counts there are not like for like.
-
-Shortbread 1.2 also exists (the shortbread-docs page
-`shortbread-website/content/schema/1.2.md`; date it by that file's own
-commit history, not the repository's). Its boundary and water rules match 1.1 on the points
-checked (the `type=boundary` parent relation, reservoir and basin rows),
-but nothing here has compared the rest of it, and no profile or note
-mentions it.
+- Opt-in extensions (peaks and passes with `ele` as a separate layer, 3D
+  building heights, charging stations), which planetiler-shortbread carries
+  as named experiments recorded nowhere in its metadata. Here each would be
+  a separate named opt-in on top of the profile, recorded in `config` beside
+  `profile`, and designed with how it routes addresses (an element that
+  becomes an extension feature is not a POI, so `addresses` keeps it unless
+  the extension says otherwise). Not designed yet.
+- A configurable `name_<lang>` list under 1.1. The text lets an
+  implementation pick its list; this one is fixed at `en` and `de`.
+- The devkit archive store keys slots by dataset, variant and commit, so it
+  admits `shortbread-1.0` builds only (`archive_store::STORED_PROFILE`), and
+  1.1 builds go through `brokkr bench`. Holding both needs the profile in
+  the slot identity, its listing, retention and every resolver.
+- The comparison bench pins a 1.1-line shortbread-tilemaker
+  (`crates/tools/src/tilemaker.rs`) while the host blocks name 1.0, so POI
+  and street counts there are not like for like until a 1.1 block is
+  compared.
+- Shortbread 1.2 is a draft (`shortbread-website/content/schema/1.2.md`,
+  titled "1.2 DRAFT", created 2026-09-16 and last edited 2026-09-25 by that
+  file's own history). Against 1.1 it moves the `streets` `link` attribute
+  to 5+ and `service` to 10+, and nothing else. A profile for it waits for a
+  release.
 
 ## PMTiles `TileType` byte 6 for MapLibre Vector Tile
 

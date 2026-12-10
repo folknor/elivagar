@@ -13,7 +13,7 @@ local PRODUCTION = {
 
 local function host(ocean)
     return {
-        tilegen = { default = { ocean = ocean } },
+        tilegen = { default = { profile = "shortbread-1.0", ocean = ocean } },
         datasets = { denmark = { pbf = { raw = { file = "dk.pbf" } } } },
     }
 end
@@ -99,7 +99,7 @@ test("planetiler refuses at validate a block with no full-resolution shapefile",
     local r = run {
         bench = "planetiler",
         host = {
-            tilegen = { default = { in_memory = false } },
+            tilegen = { default = { profile = "shortbread-1.0" } },
             datasets = { denmark = { pbf = { raw = { file = "dk.pbf" } } } },
         },
         files = { [PBF] = "pbf" },

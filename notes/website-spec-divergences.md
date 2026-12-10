@@ -53,6 +53,6 @@ elivagar follows them.
 - A closed `waterway=canal` way without an `area` tag is both a
   `water_polygons` canal and a `water_lines` canal, by the general
   closed-way rule. Planetiler's Java profile makes it a line only,
-  shortbread-tilemaker a polygon only. OSM tagging guidance favours the
-  line reading; adopting it would be an owner decision to make tagging
-  semantics the tie-breaker.
+  shortbread-tilemaker a polygon only. Whether OSM tagging semantics
+  should make it a line only is an open owner decision, filed in
+  `notes/bugs.md`.

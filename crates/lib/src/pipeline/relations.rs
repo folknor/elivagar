@@ -92,6 +92,7 @@ pub(super) fn relation_tags<'a>(rel: &pbfhogg::Relation<'a>) -> SmallVec<[(&'a s
 pub(super) fn relation_job(
     rel: &pbfhogg::Relation<'_>,
     missing_ref_stats: &MissingRefStatsAtomic,
+    profile: shortbread::Profile,
 ) -> Result<Option<RelationJob>, PipelineError> {
     let tags = relation_tags(rel);
     let tag_helper = Tags::new(&tags);
@@ -101,7 +102,7 @@ pub(super) fn relation_job(
     };
     // Match while PBF borrows are alive; the matches own their strings only
     // once the relation is known to queue.
-    let Some(matches) = shortbread::area_relation_matches(&tag_helper) else {
+    let Some(matches) = shortbread::area_relation_matches(&tag_helper, profile) else {
         for member in rel.members() {
             member.role().map_err(bad_role)?;
         }
@@ -369,6 +370,7 @@ pub(super) fn process_relation_blocks(
     fanout_stats: &mut FanoutStats,
     fanout_caps: &[Option<std::num::NonZeroU32>; shortbread::Layer::count()],
     polygon_simplify_factor: f64,
+    profile: shortbread::Profile,
 ) -> Result<RelationTail, PipelineError> {
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -409,7 +411,7 @@ pub(super) fn process_relation_blocks(
                 .flat_map(|group| group.relations())
                 .filter_map(|rel| {
                     rel_count.fetch_add(1, Ordering::Relaxed);
-                    match relation_job(&rel, missing_ref_stats) {
+                    match relation_job(&rel, missing_ref_stats, profile) {
                         Ok(job) => job,
                         Err(error) => {
                             let mut slot = preparation_error
@@ -633,7 +635,11 @@ mod source_error_tests {
         let Some(pbfhogg::Element::Relation(rel)) = block.elements().next() else {
             panic!("expected a relation");
         };
-        let Err(error) = relation_job(&rel, &MissingRefStatsAtomic::default()) else {
+        let Err(error) = relation_job(
+            &rel,
+            &MissingRefStatsAtomic::default(),
+            shortbread::Profile::Shortbread1_0,
+        ) else {
             panic!("malformed role must fail the relation");
         };
         assert_eq!(error.kind(), crate::ErrorKind::InputRefused);
@@ -678,6 +684,7 @@ mod source_error_tests {
             &mut FanoutStats::new(),
             &[None; shortbread::Layer::count()],
             1.0,
+            shortbread::Profile::Shortbread1_0,
         );
         let error = match result {
             Err(error) => error,

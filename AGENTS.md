@@ -121,11 +121,13 @@ brokkr bench --test
 
 ### Tilegen config
 
-`tilegen` has no pipeline flags. Ocean inputs, format, budgets and geometry
-live in `[<host>.tilegen.<block>]` in `brokkr.d/hosts/<host>.toml` (schema in
+`tilegen` has no pipeline flags. The profile (required), ocean inputs,
+format, budgets and geometry live in `[<host>.tilegen.<block>]` in `brokkr.d/hosts/<host>.toml` (schema in
 `crates/devkit/src/tilegen.rs`). To A/B a setting, add a block. Nothing is
 inferred from the filesystem: an omittable flag is a hidden default, and
 auto-detected ocean inputs once made two identical-looking runs differ.
+The archive store holds `shortbread-1.0` builds only (slots carry no
+profile); build 1.1 through `brokkr bench`.
 `meta.*` kv pairs are for runtime observations only.
 
 ### Sidecar
@@ -255,7 +257,8 @@ Cross-module rules:
 Complete surface: `reference/cli.md`. Either a setting is explicit or it is
 not set.
 
-`elivagar run <INPUT> -o <OUTPUT> --ocean <SPEC>...`; omit `--ocean` for no
+`elivagar run <INPUT> -o <OUTPUT> --profile shortbread-1.0|shortbread-1.1
+--ocean <SPEC>...`; `--profile` has no default, omit `--ocean` for no
 ocean. Shapefile specs partition z0-z14 as `z0-z14:<shp>` or the
 `z0-z7:`/`z8-z14:` pair, nothing else. The `.pmtiles` artifact is a cache
 that needs the shapefiles beside it. Production:

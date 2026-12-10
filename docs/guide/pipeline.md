@@ -60,15 +60,16 @@ small.
 ## Resuming
 
 ```sh
-elivagar run input.osm.pbf -o out.pmtiles --skip-to assemble
+elivagar run input.osm.pbf -o out.pmtiles --profile shortbread-1.0 --skip-to assemble
 ```
 
 `--skip-to ocean` reuses the PBF chunks from a previous run, `--skip-to sort`
 reuses PBF and ocean chunks, `--skip-to assemble` jumps straight to tile
 assembly.
 
-A resume validates the checkpoint's input identity, producer config and sort
-chunk codec against the current run and refuses a mismatch, so `--skip-to`
+A resume validates the checkpoint's input identity, producer config (the
+profile included, so name the one that built the chunks) and sort chunk
+codec against the current run and refuses a mismatch, so `--skip-to`
 cannot silently blend two contracts into one archive. The checkpoint's extent
 includes inline coordinates from every way in locations mode, since untagged
 nodes may be absent. This buffered extent also sets the archive header's WGS84

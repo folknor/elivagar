@@ -117,16 +117,21 @@ fn layer_matches(
     let boundary = if layer == Layer::Boundaries {
         let mut parent = tags.clone();
         parent.push(("type", "boundary"));
-        BoundaryMeta::from_relation(&Tags::new(&parent))
+        BoundaryMeta::from_relation(&Tags::new(&parent), super::Profile::Shortbread1_0)
     } else {
         None
     };
-    match_element(&Tags::new(&tags), geom, boundary)
-        .into_owned()
-        .finish(|| area_m2)
-        .into_iter()
-        .filter(|hit| hit.layer == layer)
-        .collect()
+    match_element(
+        &Tags::new(&tags),
+        geom,
+        boundary,
+        super::Profile::Shortbread1_0,
+    )
+    .into_owned()
+    .finish(|| area_m2)
+    .into_iter()
+    .filter(|hit| hit.layer == layer)
+    .collect()
 }
 
 fn require_layer_match(
@@ -413,7 +418,13 @@ fn poi_category_table_is_the_schema_filter() {
                 OsmGeomType::ClosedWay,
                 OsmGeomType::MultiPolygon,
             ] {
-                let hits = match_element(&Tags::new(&pairs), geom, None).into_provisional();
+                let hits = match_element(
+                    &Tags::new(&pairs),
+                    geom,
+                    None,
+                    super::Profile::Shortbread1_0,
+                )
+                .into_provisional();
                 let poi = hits
                     .iter()
                     .find(|hit| hit.layer == Layer::Pois)
@@ -509,7 +520,13 @@ fn row_dispatch_preserves_hit_order_and_duplicate_value_policy() {
         ("bridge", "yes"),
         ("landuse", "forest"),
     ]);
-    let hits = match_element(&tags, OsmGeomType::ClosedWay, None).into_provisional();
+    let hits = match_element(
+        &tags,
+        OsmGeomType::ClosedWay,
+        None,
+        super::Profile::Shortbread1_0,
+    )
+    .into_provisional();
     let order: Vec<_> = hits
         .iter()
         .map(|m| (m.layer, m.geom_expect, m.min_zoom))

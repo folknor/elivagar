@@ -199,6 +199,17 @@ fn run_tilegen(
     let paths = config::load(cli.host.as_deref())?;
     // Block first, as brokkr resolved it before the input.
     let tg = tilegen::resolve_tilegen(&paths, block)?;
+    // Refused before the run as well as at admission, so a dry run says so
+    // and no build is spent on an archive the store would not take.
+    if tg.profile.as_str() != archive_store::STORED_PROFILE {
+        return Err(DevError::Config(format!(
+            "[<host>.tilegen.{block}] names profile {}, and the archive store holds {} \
+             builds only (its slots carry no profile); build other profiles with brokkr \
+             bench, which writes outside the store",
+            tg.profile,
+            archive_store::STORED_PROFILE
+        )));
+    }
     let pbf = tilegen::resolve_pbf(&paths, dataset, variant)?;
     let args = tilegen::run_args(&paths, &tg, &pbf, skip_to)?;
     // Refused before the run, not after it: a key brokkr could not name would

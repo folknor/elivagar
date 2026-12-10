@@ -16,6 +16,7 @@ fn finished_boundary_label(admin_level: &str, area_m2: f64) -> LayerMatch<'stati
         &shortbread::Tags::new(&pairs),
         shortbread::OsmGeomType::ClosedWay,
         None,
+        shortbread::Profile::Shortbread1_0,
     )
     .into_owned()
     .finish(|| area_m2)
@@ -79,6 +80,7 @@ fn finishing_measures_area_only_for_area_rules() {
         &shortbread::Tags::new(&building),
         shortbread::OsmGeomType::ClosedWay,
         None,
+        shortbread::Profile::Shortbread1_0,
     )
     .finish(|| panic!("a building has no area rule"));
     let building = matches
@@ -94,6 +96,7 @@ fn finishing_measures_area_only_for_area_rules() {
         &shortbread::Tags::new(&label),
         shortbread::OsmGeomType::ClosedWay,
         None,
+        shortbread::Profile::Shortbread1_0,
     )
     .finish(|| {
         calls.set(calls.get() + 1);
@@ -254,9 +257,12 @@ fn relation_boundary_area_subtracts_holes_before_selecting_label_zoom() {
         ];
         let relation = PreparedRelation {
             osm_id: 42,
-            matches: shortbread::area_relation_matches(&shortbread::Tags::new(&tags))
-                .expect("boundary matches")
-                .into_owned(),
+            matches: shortbread::area_relation_matches(
+                &shortbread::Tags::new(&tags),
+                shortbread::Profile::Shortbread1_0,
+            )
+            .expect("boundary matches")
+            .into_owned(),
             member_ways,
         };
         let mut sink = RecordSink::new();

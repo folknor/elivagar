@@ -27,8 +27,9 @@ provenance.
 
 Producers using `archive::VectorLayer` supply `fields: BTreeMap<String,
 String>` with TileJSON types `String`, `Number` or `Boolean`.
-`shortbread::Layer::fields()` returns the canonical map for that layer;
-integer and floating-point attributes both advertise `Number`.
+`shortbread::Layer::fields(profile)` returns the canonical map for that layer
+under a `shortbread::Profile`; integer and floating-point attributes both
+advertise `Number`.
 
 Archive read operations (including header decode and tile-contract checks)
 and `tile_detail` decoders return `DecodeError`, with `kind()` and `locus()`.
@@ -39,7 +40,9 @@ classification. Conversion into `std::io::Error` retains the typed cause for
 adapters. Directory encoding and writer configuration keep their I/O surface.
 
 
-`TilegenConfig::ocean` is `Option<OceanInputs>`: the full-resolution shapefile
+`TilegenConfig::profile` is a `shortbread::Profile`, `Shortbread1_0` or
+`Shortbread1_1`, with no default; `Profile::from_str` takes the CLI
+spelling. `TilegenConfig::ocean` is `Option<OceanInputs>`: the full-resolution shapefile
 is required when ocean is enabled, with optional simplified and artifact paths.
 `OceanInputs::parse_specs` accepts the CLI's repeatable ocean syntax.
 Use `SimplifyFactor::new` for a finite multiplier in 0.1..=10 (default 1),

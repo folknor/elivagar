@@ -81,7 +81,7 @@ pub fn provenance_metadata(commit: &str) -> String {
 /// `source_xxh3_128` value.
 pub fn build_metadata(commit: &str, dirty: &str, source: &str) -> String {
     format!(
-        r#"{{"elivagar":{{"schema":1,"input":{{}},"config":{{}},"build":{{"elivagar":{{"commit":"{commit}","dirty":{dirty},"source_xxh3_128":{source}}}}}}}}}"#
+        r#"{{"elivagar":{{"schema":1,"input":{{}},"config":{{"profile":"shortbread-1.0"}},"build":{{"elivagar":{{"commit":"{commit}","dirty":{dirty},"source_xxh3_128":{source}}}}}}}}}"#
     )
 }
 
@@ -89,7 +89,7 @@ pub fn build_metadata(commit: &str, dirty: &str, source: &str) -> String {
 /// JSON `execution.resumed_from` value (`null` for a full run).
 pub fn run_metadata(commit: &str, dirty: &str, resumed_from: &str) -> String {
     format!(
-        r#"{{"elivagar":{{"schema":1,"input":{{}},"config":{{}},"build":{{"elivagar":{{"commit":"{commit}","dirty":{dirty},"source_xxh3_128":null}}}},"execution":{{"resumed_from":{resumed_from}}}}}}}"#
+        r#"{{"elivagar":{{"schema":1,"input":{{}},"config":{{"profile":"shortbread-1.0"}},"build":{{"elivagar":{{"commit":"{commit}","dirty":{dirty},"source_xxh3_128":null}}}},"execution":{{"resumed_from":{resumed_from}}}}}}}"#
     )
 }
 

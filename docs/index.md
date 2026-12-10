@@ -43,7 +43,7 @@ elivagar turns an OpenStreetMap PBF into a
 one file you can serve directly.
 
 ```
-elivagar run denmark-latest.osm.pbf -o denmark.pmtiles \
+elivagar run denmark-latest.osm.pbf -o denmark.pmtiles --profile shortbread-1.0 \
   --ocean z0-z7:data/simplified-water-polygons-split-3857/simplified_water_polygons.shp \
   --ocean z8-z14:data/water-polygons-split-3857/water_polygons.shp \
   --ocean data/ocean-tiles.pmtiles

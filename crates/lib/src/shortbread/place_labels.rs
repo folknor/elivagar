@@ -26,7 +26,7 @@ wire_kinds! {
     }
 }
 
-pub(super) fn match_place_labels<'a>(tags: &Tags<'a>, out: &mut Hits<'a>) {
+pub(super) fn match_place_labels<'a>(tags: &Tags<'a>, profile: super::Profile, out: &mut Hits<'a>) {
     if !has_name(tags) {
         return;
     }
@@ -36,7 +36,7 @@ pub(super) fn match_place_labels<'a>(tags: &Tags<'a>, out: &mut Hits<'a>) {
     };
     if let Some((kind, min_zoom, pop_default)) = place_label_info(tags, place) {
         let mut attrs = smallvec![attr_kind(kind)];
-        attrs.extend(name_attrs(tags));
+        attrs.extend(name_attrs(tags, profile));
         let population = tags
             .get(k!("population"))
             .and_then(parse_i64)

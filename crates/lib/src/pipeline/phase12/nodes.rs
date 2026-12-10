@@ -148,7 +148,7 @@ impl NodeWorkers {
         store: NodeStore,
         count: usize,
         spill: &Arc<SpillCoalescer<FeatureOrder>>,
-        window: ZoomRange,
+        rules: NodeRules,
     ) -> Self {
         let count = count.max(1);
         let (credit_tx, credit_rx) = std::sync::mpsc::channel();
@@ -174,7 +174,7 @@ impl NodeWorkers {
                 (Some(ordered), Some(notice))
             })
             .collect();
-        let mut workers = Self::spawn(workers, spill, window);
+        let mut workers = Self::spawn(workers, spill, rules);
         workers.ordered = Some(Ordered {
             assembler,
             credits: credit_rx,
@@ -187,21 +187,21 @@ impl NodeWorkers {
     pub(super) fn inline(
         count: usize,
         spill: &Arc<SpillCoalescer<FeatureOrder>>,
-        window: ZoomRange,
+        rules: NodeRules,
     ) -> Self {
         Self::spawn(
             std::iter::repeat_with(|| (None, None))
                 .take(count)
                 .collect(),
             spill,
-            window,
+            rules,
         )
     }
 
     fn spawn(
         workers: Vec<(Option<OrderedWorker>, Option<PanicNotice>)>,
         spill: &Arc<SpillCoalescer<FeatureOrder>>,
-        window: ZoomRange,
+        rules: NodeRules,
     ) -> Self {
         let (tx, rx) =
             std::sync::mpsc::sync_channel::<(u64, PrimitiveBlock)>(NODE_BLOCK_CHANNEL_CAP);
@@ -213,7 +213,7 @@ impl NodeWorkers {
                 let spill = Arc::clone(spill);
                 std::thread::spawn(move || {
                     let _notice = notice;
-                    let mut worker = NodeWorker::new(ordered, window);
+                    let mut worker = NodeWorker::new(ordered, rules);
                     worker.run(&rx, &spill);
                     worker
                 })
@@ -317,10 +317,18 @@ struct OrderedWorker {
     assembler: Arc<Mutex<Assembler>>,
 }
 
+/// What every node is matched and emitted under: the run's zoom window and
+/// profile.
+#[derive(Clone, Copy)]
+pub(super) struct NodeRules {
+    pub(super) window: ZoomRange,
+    pub(super) profile: shortbread::Profile,
+}
+
 /// One node worker's state, handed back when it is joined.
 struct NodeWorker {
     ordered: Option<OrderedWorker>,
-    window: ZoomRange,
+    rules: NodeRules,
     node_count: u64,
     features_emitted: u64,
     extent: CoordinateExtent,
@@ -335,10 +343,10 @@ struct NodeWorker {
 }
 
 impl NodeWorker {
-    fn new(ordered: Option<OrderedWorker>, window: ZoomRange) -> Self {
+    fn new(ordered: Option<OrderedWorker>, rules: NodeRules) -> Self {
         Self {
             ordered,
-            window,
+            rules,
             node_count: 0,
             features_emitted: 0,
             extent: CoordinateExtent::default(),
@@ -479,7 +487,7 @@ impl NodeWorker {
             lat_e7,
             lon_e7,
             tag_buf,
-            self.window,
+            self.rules,
             &mut self.sink,
             &mut self.point,
         )?;
@@ -502,12 +510,12 @@ pub(super) fn process_node(
     lat_e7: i32,
     lon_e7: i32,
     tags: &[(&str, &str)],
-    window: ZoomRange,
+    rules: NodeRules,
     sink: &mut RecordSink,
     point: &mut PointEmitScratch,
 ) -> Result<u64, PipelineError> {
     let tag_helper = Tags::new(tags);
-    let hits = shortbread::match_element(&tag_helper, OsmGeomType::Node, None);
+    let hits = shortbread::match_element(&tag_helper, OsmGeomType::Node, None, rules.profile);
     if hits.is_empty() {
         return Ok(0);
     }
@@ -515,7 +523,7 @@ pub(super) fn process_node(
 
     let p = geometry::projection::project_e7(lat_e7, lon_e7);
     let ctx = EmitCtx {
-        window,
+        window: rules.window,
         // Node rules emit points, so every fanout slot is uncapped.
         fanout_caps: &[None; shortbread::Layer::count()],
         polygon_simplify_factor: 1.0,

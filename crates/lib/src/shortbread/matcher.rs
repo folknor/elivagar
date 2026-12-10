@@ -1,3 +1,4 @@
+use super::Profile;
 use super::attrs::{Attr, attr_kind_id, name_attrs};
 use super::boundaries;
 use super::has_name;
@@ -10,12 +11,18 @@ pub(super) type TagRow<T> = (Key, &'static str, T);
 pub(super) type KindRow = TagRow<(KindId, Option<u8>)>;
 type MatchAttrs<'a> = SmallVec<[Attr<'a>; 8]>;
 /// Tags, the geometry type that selected the layer set, whether the element
-/// is a way whose first and last refs are one node (see `match_way`), and
-/// the boundary relations' fold onto a member way.
-type ElementMatcher =
-    for<'a> fn(&Tags<'a>, OsmGeomType, bool, Option<boundaries::BoundaryMeta>, &mut Hits<'a>);
+/// is a way whose first and last refs are one node (see `match_way`), the
+/// boundary relations' fold onto a member way, and the run's profile.
+type ElementMatcher = for<'a> fn(
+    &Tags<'a>,
+    OsmGeomType,
+    bool,
+    Option<boundaries::BoundaryMeta>,
+    Profile,
+    &mut Hits<'a>,
+);
 /// Appends attributes borrowed from the element's tags.
-type AttrsFn = for<'a> fn(&Tags<'a>, &mut MatchAttrs<'a>);
+type AttrsFn = for<'a> fn(&Tags<'a>, Profile, &mut MatchAttrs<'a>);
 
 macro_rules! kind_rows {
     ($(($key:literal, $value:literal, $kind:path $(, $zoom:literal)?)),+ $(,)?) => {
@@ -28,12 +35,15 @@ pub(super) use kind_rows;
 
 pub(super) enum Matcher {
     Rows(TagMatcher),
-    Tags(for<'a> fn(&Tags<'a>, &mut Hits<'a>)),
+    Tags(for<'a> fn(&Tags<'a>, Profile, &mut Hits<'a>)),
     Element(ElementMatcher),
     External,
 }
 
 impl Matcher {
+    // One dispatch over the element's facts; a struct for them would be
+    // built and taken apart at every layer of every element.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn emit<'a>(
         &self,
         layer: Layer,
@@ -41,12 +51,13 @@ impl Matcher {
         geom: OsmGeomType,
         source_closed: bool,
         boundary: Option<boundaries::BoundaryMeta>,
+        profile: Profile,
         out: &mut Hits<'a>,
     ) {
         match self {
-            Self::Rows(matcher) => matcher.emit(layer, tags, geom, out),
-            Self::Tags(matcher) => matcher(tags, out),
-            Self::Element(matcher) => matcher(tags, geom, source_closed, boundary, out),
+            Self::Rows(matcher) => matcher.emit(layer, tags, geom, profile, out),
+            Self::Tags(matcher) => matcher(tags, profile, out),
+            Self::Element(matcher) => matcher(tags, geom, source_closed, boundary, profile, out),
             Self::External => unreachable!("external layers do not accept OSM geometry"),
         }
     }
@@ -61,6 +72,8 @@ pub(super) enum Shape {
 
 pub(super) struct TagMatcher {
     rows: &'static [KindRow],
+    /// The rows under Shortbread 1.1, where they differ from `rows`.
+    rows_1_1: Option<&'static [KindRow]>,
     shape: Shape,
     any_value: bool,
     require_name: bool,
@@ -77,6 +90,7 @@ impl TagMatcher {
     pub(super) const fn new(rows: &'static [KindRow], shape: Shape) -> Self {
         Self {
             rows,
+            rows_1_1: None,
             shape,
             any_value: false,
             require_name: false,
@@ -89,6 +103,12 @@ impl TagMatcher {
     /// Refine the matched kind with a second look at the tags.
     pub(super) const fn refine_kind(mut self, refine: RefineFn) -> Self {
         self.refine = Some(refine);
+        self
+    }
+
+    /// Match `rows` under Shortbread 1.1 instead.
+    pub(super) const fn rows_1_1(mut self, rows: &'static [KindRow]) -> Self {
+        self.rows_1_1 = Some(rows);
         self
     }
 
@@ -115,23 +135,34 @@ impl TagMatcher {
         self
     }
 
-    fn emit<'a>(&self, layer: Layer, tags: &Tags<'a>, geom: OsmGeomType, out: &mut Hits<'a>) {
+    fn emit<'a>(
+        &self,
+        layer: Layer,
+        tags: &Tags<'a>,
+        geom: OsmGeomType,
+        profile: Profile,
+        out: &mut Hits<'a>,
+    ) {
         if self.require_name && !has_name(tags) {
             return;
         }
+        let rows = match self.rows_1_1 {
+            Some(rows) if profile.is_1_1() => rows,
+            _ => self.rows,
+        };
         let matched = if self.any_value {
-            first_tag_match(tags, self.rows)
+            first_tag_match(tags, rows)
         } else {
-            first_value_match(tags, self.rows)
+            first_value_match(tags, rows)
         };
         if let Some((kind, zoom)) = matched {
             let kind = self.refine.map_or(kind, |refine| refine(tags, kind));
             let mut attrs = smallvec![attr_kind_id(kind)];
             if self.require_name {
-                attrs.extend(name_attrs(tags));
+                attrs.extend(name_attrs(tags, profile));
             }
             if let Some(append) = self.attrs {
-                append(tags, &mut attrs);
+                append(tags, profile, &mut attrs);
             }
             let geom_expect = match self.shape {
                 Shape::Point => layer.point_geom_expect(geom),
