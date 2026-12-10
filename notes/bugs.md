@@ -22,41 +22,23 @@ that added this file. Performance findings are in `notes/performance.md`.
 
 # Profile
 
-The POI, building and land layers were brought to Shortbread 1.0 in one
-landing. These are the departures that work found in other layers and left
-for their own decision. Both reference generators (`research/planetiler`
-with `planetiler-shortbread`, `research/shortbread-tilemaker` at v1.0.2)
-were read for each.
+Where the published Shortbread 1.0 text is silent, the profile and both
+reference generators (`research/planetiler` with `planetiler-shortbread`,
+`research/shortbread-tilemaker`) still differ.
 
-## BUG-083 - water_polygons emits riverbank and water where Shortbread 1.0 says river
+## BUG-090 - Boundary and water precedence departures the 1.0 text leaves open
 
-`shortbread/water.rs` emits `kind=riverbank` for `waterway=riverbank` and
-`kind=water` for `natural=water` with `water=river`. Published 1.0 gives
-`kind=river` for both, and both references emit `river`
-(planetiler-shortbread `WaterPolygons.java`, shortbread-tilemaker
-CHANGELOG 1.0.1). A test in `shortbread_tests.rs` pins `riverbank`. Fixing
-it changes output and rotates the corpus.
-
-## BUG-084 - sites omits amenity=school, and disputed boundaries ignore admin_level
-
-Both references put `amenity=school` in `sites`; the vendored
-`shortbread.yml` and `land.rs` `SITES` do not, so the vendored sample may
-be older than the published schema. Separately, `boundaries.rs` marks a
-member way disputed for any `boundary=disputed` relation, where
-planetiler-shortbread requires admin_level unset or 2 to 4 (the fixture
-itself carries a TODO for that condition). Both need the published 1.0 text
-checked before deciding.
-
-## BUG-085 - The vendored Shortbread fixture is older than upstream and lacks buildings dummy
-
-`crates/lib/tests/fixtures/shortbread.yml` and `shortbread.spec.yml` came
-from a Planetiler checkout via nidhogg and record no version or source
-commit. They define no `buildings` attribute, while published 1.0 and both
-references emit `dummy=1` (the producer now does, tested by hand in
-`shortbread_tests.rs`, not from the fixture). The spec examples quote the
-housenumber as an integer where upstream now quotes a string, which
-`check_spec_attrs` special-cases. Re-vendoring from a named upstream
-commit, recording it, would let the harness carry these instead.
+Three behaviours differ from both references with no 1.0 sentence to
+settle them. Boundary relations count toward `boundaries` without a
+`type=boundary` gate (`pipeline/phase12/prepass.rs`, `boundaries.rs`),
+where both references require it. A way's own `boundary=administrative`
+plus `admin_level` draws a line with no parent relation, where both
+references draw only relation members; the Planetiler sample schema matches
+way tags as elivagar does. In `water_polygons`, the row order in
+`water.rs` makes `natural=water` win over `landuse=reservoir` or `basin`,
+where both references give reservoir and basin priority. Each is an output
+change and a corpus rotation; decide against the references and the 1.1
+text, which adds the type gate.
 
 ---
 

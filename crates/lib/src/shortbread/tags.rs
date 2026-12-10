@@ -109,6 +109,7 @@ keys! {
     Tunnel = "tunnel",
     Type = "type",
     Vending = "vending",
+    Water = "water",
     Waterway = "waterway",
     Wetland = "wetland",
 }

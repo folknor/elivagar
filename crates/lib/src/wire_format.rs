@@ -35,7 +35,9 @@ const _: () = assert!(
 // record's value type byte against that declaration.
 
 /// Static value ID table for "kind" attribute values from the Shortbread schema.
-/// Index = value_id (u8). New values MUST be appended (never reorder).
+/// Index = value_id (u8). Any edit, an append included, renumbers or adds
+/// ids, so it moves `CHECKPOINT_VERSION`; a v-bump may also drop a value
+/// the profile no longer emits.
 ///
 /// This is a compression dictionary, not the schema: the vocabularies live
 /// with their matchers as `wire_kinds!` enums in `shortbread`, and each
@@ -43,13 +45,12 @@ const _: () = assert!(
 /// the profile emits cannot miss it and the encoder always writes the
 /// interned form. The decoder still accepts a raw string (type 0) for `kind`.
 /// A change to the table changes sort-record bytes, which tie-break equal
-/// sort keys, so it moves `CHECKPOINT_VERSION`. `sports_centre` is the OSM
-/// spelling and is never emitted; sites emits `sports_center`.
+/// sort keys, so it moves `CHECKPOINT_VERSION`.
 const KIND_VALUES: &[&str] = &[
     // Water
     "water",      // 0
     "glacier",    // 1
-    "riverbank",  // 2
+    "school",     // 2, a sites kind in the slot water's retired riverbank held
     "dock",       // 3
     "canal",      // 4
     "reservoir",  // 5
@@ -180,8 +181,6 @@ const KIND_VALUES: &[&str] = &[
     "farm",              // 126
     "island",            // 127
     "locality",          // 128
-    // Appended: a sites kind the table missed.
-    "sports_center", // 129
 ];
 const _: () = assert!(KIND_VALUES.len() <= 256, "kind value ids are u8");
 

@@ -112,7 +112,11 @@ const FILL_SPANS_FILE: &str = "ocean_fill_spans.bin";
 /// v25: the profile follows Shortbread 1.0's POI, building and land
 /// definitions. Attribute key ids 47 to 51 are replaced by `dummy` at 47 and
 /// the `cliff` kind leaves the dictionary, moving `sports_center` to 129.
-pub(super) const CHECKPOINT_VERSION: u32 = 25;
+///
+/// v26: water_polygons, sites and disputed boundaries follow Shortbread 1.0.
+/// Dictionary id 2 changes from `riverbank` to `school` and `sports_center`
+/// leaves it, sites emitting the interned `sports_centre`.
+pub(super) const CHECKPOINT_VERSION: u32 = 26;
 
 /// What produced the PBF chunks, and what phase12 derived from the input.
 ///

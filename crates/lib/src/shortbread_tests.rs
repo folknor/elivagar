@@ -701,14 +701,14 @@ fn test_sites_matches_osm_sports_centre_and_emits_profile_kind() {
             .find(|(key, _, _)| *key == "kind")
             .unwrap()
             .1,
-        AttrValue::Str(Cow::Borrowed("sports_center")),
+        AttrValue::Str(Cow::Borrowed("sports_centre")),
     );
 
     let fixture_spelling = Tags::new(&[("leisure", "sports_center")]);
     let matches = match_element(&fixture_spelling, OsmGeomType::ClosedWay);
     assert!(
         matches.iter().all(|m| m.layer != Layer::Sites),
-        "sports_center is the fixture kind spelling, not the OSM tag value",
+        "sports_center is the sample schema's misspelling, not the OSM tag value",
     );
 }
 
@@ -970,7 +970,7 @@ fn known_extra_spec_hits(name: &str, geom: OsmGeomType) -> &'static [(Layer, Geo
     }
 }
 
-fn check_spec_attrs(name: &str, context: &str, output: &serde_yaml::Value, matched: &LayerMatch) {
+fn check_spec_attrs(context: &str, output: &serde_yaml::Value, matched: &LayerMatch) {
     let zoom = spec_zoom(&output["at_zoom"]).unwrap_or(MAX_ZOOM);
     let mut attrs = std::collections::BTreeMap::new();
     for attr in matched.attrs.iter().filter(|attr| attr.visible_at(zoom)) {
@@ -985,25 +985,10 @@ fn check_spec_attrs(name: &str, context: &str, output: &serde_yaml::Value, match
             let key = key.as_str().expect("attribute key");
             let actual = attrs.remove(key);
             let expected = yaml_to_attr_value(value);
-            match (name, matched.layer, key, expected) {
-                // Shortbread 1.0 types housenumber as a string, and OSM tag
-                // values are text ("12B", "0012"). The example's expected
-                // value is an unquoted YAML scalar, so it parses as an integer.
-                (
-                    "address polygon with house number",
-                    Layer::Addresses,
-                    "housenumber",
-                    AttrValue::Int(123),
-                ) => {
-                    assert_eq!(
-                        actual,
-                        Some(&AttrValue::Str(Cow::Borrowed("123"))),
-                        "{context}: {key}",
-                    );
-                }
+            match expected {
                 // A missing false flag has the same meaning to the tile consumer.
-                (_, _, _, AttrValue::Bool(false)) if actual.is_none() => {}
-                (_, _, _, expected) => {
+                AttrValue::Bool(false) if actual.is_none() => {}
+                expected => {
                     let equal = match actual {
                         Some(AttrValue::Kind(kind)) => {
                             expected == AttrValue::Str(Cow::Borrowed(kind.name()))
@@ -1091,7 +1076,7 @@ fn check_spec_matches(
                 hit.geom_expect,
             );
         }
-        check_spec_attrs(name, &context, output, &hit);
+        check_spec_attrs(&context, output, &hit);
     }
     let extra: Vec<_> = hits
         .iter()
@@ -1356,7 +1341,70 @@ fn test_b7_water_fallthrough_multi_tag() {
         .iter()
         .find(|(k, _, _)| *k == "kind")
         .expect("should have kind attr");
-    assert_eq!(kind.1, AttrValue::Str(Cow::Borrowed("riverbank")));
+    assert_eq!(kind.1, AttrValue::Str(Cow::Borrowed("river")));
+}
+
+/// Shortbread 1.0 names both river predicates `river` in water_polygons and
+/// its labels; ordinary water and the row order elsewhere stay.
+#[test]
+fn water_polygon_rivers_follow_shortbread_one() {
+    for (pairs, expected) in [
+        (&[("waterway", "riverbank")][..], "river"),
+        (&[("natural", "water"), ("water", "river")][..], "river"),
+        (
+            &[("natural", "water"), ("waterway", "riverbank")][..],
+            "river",
+        ),
+        (&[("natural", "water"), ("water", "lake")][..], "water"),
+        (&[("natural", "water")][..], "water"),
+        (
+            &[("natural", "glacier"), ("waterway", "riverbank")][..],
+            "glacier",
+        ),
+        (&[("water", "river")][..], ""),
+    ] {
+        let mut named = pairs.to_vec();
+        named.push(("name", "Gudenaa"));
+        let tags = Tags::new(&named);
+        for geom in [OsmGeomType::ClosedWay, OsmGeomType::MultiPolygon] {
+            let matches = match_element(&tags, geom);
+            for layer in [Layer::WaterPolygons, Layer::WaterPolygonsLabels] {
+                let kind = matches.iter().find(|m| m.layer == layer).map(|m| {
+                    m.attrs
+                        .iter()
+                        .find(|(k, _, _)| *k == "kind")
+                        .expect("kind attr")
+                        .1
+                        .clone()
+                });
+                let expected =
+                    (!expected.is_empty()).then_some(AttrValue::Str(Cow::Borrowed(expected)));
+                assert_eq!(kind, expected, "{pairs:?} {geom:?} {layer:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn sites_carry_school_and_the_published_sports_centre_kind() {
+    for (tag, expected) in [
+        (("amenity", "school"), "school"),
+        (("leisure", "sports_centre"), "sports_centre"),
+    ] {
+        let pairs = [tag];
+        let tags = Tags::new(&pairs);
+        let matches = match_element(&tags, OsmGeomType::ClosedWay);
+        let site = matches
+            .iter()
+            .find(|m| m.layer == Layer::Sites)
+            .expect("site match");
+        let kind = site
+            .attrs
+            .iter()
+            .find(|(k, _, _)| *k == "kind")
+            .expect("kind");
+        assert_eq!(kind.1, AttrValue::Str(Cow::Borrowed(expected)));
+    }
 }
 
 #[test]

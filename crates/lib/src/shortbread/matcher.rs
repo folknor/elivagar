@@ -66,7 +66,12 @@ pub(super) struct TagMatcher {
     require_name: bool,
     way_area: bool,
     attrs: Option<AttrsFn>,
+    refine: Option<RefineFn>,
 }
+
+/// Rewrites the winning row's kind from tags beyond the row's own pair,
+/// keeping the row's eligibility and zoom.
+type RefineFn = fn(&Tags<'_>, KindId) -> KindId;
 
 impl TagMatcher {
     pub(super) const fn new(rows: &'static [KindRow], shape: Shape) -> Self {
@@ -77,7 +82,14 @@ impl TagMatcher {
             require_name: false,
             way_area: false,
             attrs: None,
+            refine: None,
         }
+    }
+
+    /// Refine the matched kind with a second look at the tags.
+    pub(super) const fn refine_kind(mut self, refine: RefineFn) -> Self {
+        self.refine = Some(refine);
+        self
     }
 
     /// Accept listed values even after an earlier tag with the same key.
@@ -113,6 +125,7 @@ impl TagMatcher {
             first_value_match(tags, self.rows)
         };
         if let Some((kind, zoom)) = matched {
+            let kind = self.refine.map_or(kind, |refine| refine(tags, kind));
             let mut attrs = smallvec![attr_kind_id(kind)];
             if self.require_name {
                 attrs.extend(name_attrs(tags));

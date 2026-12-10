@@ -394,7 +394,11 @@ workspace and should remain untracked.
 
 - [Shortbread](https://shortbread-tiles.org/) by Geofabrik is the tile schema
   elivagar implements, version 1.0; the schema sample the tests check it
-  against is vendored in `crates/lib/tests/fixtures/`.
+  against is vendored unmodified in `crates/lib/tests/fixtures/` from
+  Planetiler's `planetiler-custommap/src/main/resources/samples/`
+  (`shortbread.yml` and `shortbread.spec.yml`) at commit `2be0236e5`. The
+  sample departs from the published 1.0 text in places, and there the
+  published text wins.
 - [PMTiles](https://github.com/protomaps/PMTiles) by Protomaps is the output
   container. The v3 writer here is hand-rolled, but the spec is theirs.
 - [pbfhogg](https://github.com/folknor/pbfhogg) is the PBF reader, and the

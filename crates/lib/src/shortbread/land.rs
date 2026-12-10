@@ -262,7 +262,7 @@ wire_kinds! {
     /// `kind` of sites.
     pub(super) enum SiteKind {
         DangerArea = "danger_area",
-        SportsCenter = "sports_center",
+        SportsCentre = "sports_centre",
         Construction = "construction",
         BicycleParking = "bicycle_parking",
         College = "college",
@@ -270,13 +270,17 @@ wire_kinds! {
         Parking = "parking",
         Prison = "prison",
         University = "university",
+        School = "school",
     }
 }
 
-// Match the OSM spelling sports_centre and emit the Shortbread kind sports_center.
+// Shortbread 1.0's sites table, kinds as published: the sports centre kind is
+// `sports_centre`, the OSM spelling. The Planetiler sample schema in the test
+// fixtures spells it `sports_center` and omits `school`; the published text
+// wins.
 pub(super) const SITES: &[KindRow] = kind_rows![
     ("military", "danger_area", SiteKind::DangerArea),
-    ("leisure", "sports_centre", SiteKind::SportsCenter),
+    ("leisure", "sports_centre", SiteKind::SportsCentre),
     ("landuse", "construction", SiteKind::Construction),
     ("amenity", "bicycle_parking", SiteKind::BicycleParking),
     ("amenity", "college", SiteKind::College),
@@ -284,6 +288,7 @@ pub(super) const SITES: &[KindRow] = kind_rows![
     ("amenity", "parking", SiteKind::Parking),
     ("amenity", "prison", SiteKind::Prison),
     ("amenity", "university", SiteKind::University),
+    ("amenity", "school", SiteKind::School),
 ];
 
 // ---------------------------------------------------------------------------

@@ -11,8 +11,16 @@ Boundary labels give it in hectares, as the sample schema does.
 
 ## Where the vendored sample schema differs from the spec, the spec wins
 
-- `addresses` and `pois` `housenumber` is a string; the sample spec's
-  integer `123` is an unquoted YAML scalar.
+- `water_polygons`: `waterway=riverbank`, and `natural=water` with
+  `water=river`, are kind `river`; the sample emits the matched value
+  (`riverbank`, `water`).
+- `sites` includes `amenity=school`, and the sports centre kind is
+  `sports_centre`; the sample omits school and keys on the misspelling
+  `sports_center`.
+- `buildings` carry `dummy=1`; the sample defines no attribute.
+- `boundaries` `disputed` also comes from a `boundary=disputed` parent
+  relation with `admin_level` unset or 2 to 4; the sample reads only the
+  way's `disputed=yes`.
 - `water_lines` and `water_lines_labels` `tunnel`/`bridge` are ungated; the
   sample schema's z11 comes from an attribute anchor shared with `streets`.
 - The sample examples list no line outputs for closed ways because

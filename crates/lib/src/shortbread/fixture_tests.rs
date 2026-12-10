@@ -291,6 +291,12 @@ fn check_feature(layer: Layer, geom: OsmGeomType, feature: &Value) {
                 "{layer:?} {geom:?}: {case:?}",
             );
         }
+        // The Planetiler sample keys sports centres on its kind misspelling
+        // `sports_center`, which never occurs as an OSM value; the profile
+        // matches the OSM spelling and emits the published kind
+        // `sports_centre` (pinned in the profile's own tests, as are the
+        // school site, the river kind and the buildings `dummy`, none of
+        // which the sample carries).
         if layer == Layer::Sites && absent {
             let osm_spelling = vec![("leisure", Cow::Borrowed("sports_centre"))];
             require_layer_match(layer, geom, &osm_spelling, 0.0);

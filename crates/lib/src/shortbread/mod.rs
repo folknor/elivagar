@@ -402,7 +402,9 @@ define_layers! {
         accepts = [ClosedWay, MultiPolygon], polygon_point = None,
         fields = [Kind, WayArea],
         matcher = Matcher::Rows(
-            TagMatcher::new(water::WATER_POLYGONS, Shape::Polygon).way_area(),
+            TagMatcher::new(water::WATER_POLYGONS, Shape::Polygon)
+                .refine_kind(water::water_polygon_kind)
+                .way_area(),
         ),
         paint_order = PaintOrder::Unordered,
         descending_by = None;
@@ -414,6 +416,7 @@ define_layers! {
         fields = [Kind, Name, NameEn, NameDe, WayArea],
         matcher = Matcher::Rows(
             TagMatcher::new(water::WATER_POLYGONS, Shape::Point)
+                .refine_kind(water::water_polygon_kind)
                 .named().way_area(),
         ),
         paint_order = PaintOrder::Unordered,

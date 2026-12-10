@@ -109,6 +109,14 @@
   `orchard`, `vineyard`, `allotments`, `plant_nursery`,
   `greenhouse_horticulture`, `recreation_ground` and `village_green`
   start at z11, as Shortbread 1.0 gives them.
+- `water_polygons` and `water_polygons_labels` give `waterway=riverbank`,
+  and `natural=water` with `water=river`, kind `river` instead of
+  `riverbank` and `water`.
+- `sites` include `amenity=school`, and sports centres carry the published
+  kind `sports_centre` instead of `sports_center`.
+- A `boundary=disputed` relation marks its member lines disputed only when
+  its `admin_level` is unset or 2 to 4, and a way's own `disputed=yes`
+  now holds on an `area=yes` way drawn by its parent relations.
 
 ### Breaking
 

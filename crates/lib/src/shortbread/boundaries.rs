@@ -48,10 +48,22 @@ impl BoundaryMeta {
     pub(crate) fn from_relation(tags: &Tags<'_>) -> Option<Self> {
         let meta = Self {
             min_admin_level: boundary_level(tags),
-            disputed: tags.has_value(k!("boundary"), "disputed"),
+            disputed: disputes_its_members(tags),
         };
         (meta.min_admin_level.is_some() || meta.disputed).then_some(meta)
     }
+}
+
+/// Shortbread 1.0: a member of a `boundary=disputed` relation whose
+/// `admin_level` is unset or between 2 and 4 is disputed. A present value
+/// parses by the strict policy of [`AdminLevel::parse`], so an empty value or
+/// a list such as `2;4` disqualifies the relation.
+fn disputes_its_members(tags: &Tags<'_>) -> bool {
+    tags.has_value(k!("boundary"), "disputed")
+        && tags.get(k!("admin_level")).is_none_or(|raw| {
+            raw.parse::<u8>()
+                .is_ok_and(|level| (2..=4).contains(&level))
+        })
 }
 
 fn boundary_level(tags: &Tags<'_>) -> Option<AdminLevel> {
@@ -97,9 +109,9 @@ fn line_for<'a>(tags: &Tags<'a>, meta: BoundaryMeta) -> Option<LayerMatch<'a>> {
 ///
 /// `own_line` is false for a way tagged `area=yes` whose first and last
 /// refs are one node, however few points it has, which may not be
-/// read as a line on its own account: only its parent relations' levels and
-/// dispute flag draw it, while edge properties such as `maritime` still come
-/// from the way.
+/// read as a line on its own account: only its parent relations' levels
+/// draw it, while edge properties such as `maritime` and its own
+/// `disputed=yes` still come from the way.
 pub(super) fn match_boundaries_line<'a>(
     tags: &Tags<'a>,
     relation: Option<BoundaryMeta>,
@@ -109,7 +121,10 @@ pub(super) fn match_boundaries_line<'a>(
     let matched = if own_line {
         boundary_line(tags, relation)
     } else {
-        relation.and_then(|meta| line_for(tags, meta))
+        relation.and_then(|mut meta| {
+            meta.disputed |= tags.has_value(k!("disputed"), "yes");
+            line_for(tags, meta)
+        })
     };
     if let Some(matched) = matched {
         out.push(matched);
@@ -164,5 +179,48 @@ mod tests {
                 expected.map(AdminLevel::min_zoom)
             );
         }
+    }
+
+    #[test]
+    fn disputed_relations_count_only_unset_or_levels_two_to_four() {
+        let unset = [("boundary", "disputed")];
+        assert!(disputes_its_members(&Tags::new(&unset)));
+        for (raw, disputed) in [
+            ("2", true),
+            ("3", true),
+            ("4", true),
+            ("02", true),
+            ("1", false),
+            ("5", false),
+            ("", false),
+            ("2;4", false),
+            ("2.0", false),
+        ] {
+            let pairs = [("boundary", "disputed"), ("admin_level", raw)];
+            let tags = Tags::new(&pairs);
+            assert_eq!(disputes_its_members(&tags), disputed, "admin_level={raw:?}");
+            assert_eq!(BoundaryMeta::from_relation(&tags).is_some(), disputed);
+        }
+        let administrative = [("boundary", "administrative"), ("admin_level", "3")];
+        assert!(!disputes_its_members(&Tags::new(&administrative)));
+    }
+
+    #[test]
+    fn a_relation_drawn_line_keeps_the_way_own_dispute() {
+        let relation = Some(BoundaryMeta {
+            min_admin_level: Some(AdminLevel::Country),
+            disputed: false,
+        });
+        let pairs = [("disputed", "yes"), ("area", "yes")];
+        let tags = Tags::new(&pairs);
+        let mut hits = Hits::new();
+        match_boundaries_line(&tags, relation, false, &mut hits);
+        let hits = hits.into_provisional();
+        let line = hits.first().expect("the relation draws the line");
+        assert!(
+            line.attrs
+                .iter()
+                .any(|a| *a == attr_bool(BoolKey::Disputed, true))
+        );
     }
 }

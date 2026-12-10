@@ -3,8 +3,9 @@
 
 use super::attrs::{Attr, BoolKey, attr_bool};
 use super::matcher::{KindRow, kind_rows};
-use super::tags::Tags;
+use super::tags::{Tags, k};
 use super::{is_bridge, is_tunnel};
+use crate::wire_format::KindId;
 use smallvec::SmallVec;
 
 wire_kinds! {
@@ -12,7 +13,7 @@ wire_kinds! {
     pub(super) enum WaterPolygonKind {
         Water = "water",
         Glacier = "glacier",
-        Riverbank = "riverbank",
+        River = "river",
         Dock = "dock",
         Canal = "canal",
         Reservoir = "reservoir",
@@ -46,15 +47,32 @@ wire_kinds! {
     }
 }
 
+/// Shortbread 1.0 names both `waterway=riverbank` and `natural=water` with
+/// `water=river` kind `river`, and gives no tie-breaker between overlapping
+/// rows, so the row order below decides which key wins (a `natural=glacier`
+/// riverbank is a glacier, a `natural=water` reservoir is water); only a win
+/// for `natural=water` is refined, by [`water_polygon_kind`].
 pub(super) const WATER_POLYGONS: &[KindRow] = kind_rows![
     ("natural", "water", WaterPolygonKind::Water),
     ("natural", "glacier", WaterPolygonKind::Glacier),
-    ("waterway", "riverbank", WaterPolygonKind::Riverbank),
+    ("waterway", "riverbank", WaterPolygonKind::River),
     ("waterway", "dock", WaterPolygonKind::Dock, 10),
     ("waterway", "canal", WaterPolygonKind::Canal, 10),
     ("landuse", "reservoir", WaterPolygonKind::Reservoir),
     ("landuse", "basin", WaterPolygonKind::Basin),
 ];
+
+/// `natural=water` is a river when it carries `water=river` or also
+/// `waterway=riverbank`. Like the row table, each key reads its first value.
+pub(super) fn water_polygon_kind(tags: &Tags<'_>, kind: KindId) -> KindId {
+    if kind == WaterPolygonKind::Water.kind_id()
+        && (tags.get(k!("water")) == Some("river") || tags.get(k!("waterway")) == Some("riverbank"))
+    {
+        WaterPolygonKind::River.kind_id()
+    } else {
+        kind
+    }
+}
 
 pub(super) const WATER_LINES: &[KindRow] = kind_rows![
     ("waterway", "canal", WaterLineKind::Canal),
