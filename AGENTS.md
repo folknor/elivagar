@@ -43,7 +43,6 @@ brokkr results [UUID] [--compare A B] [--command C] [--param K=V]
 brokkr sidecar <UUID> [--human] [--stalls] [--counters] [--markers]
                [--durations] [--samples ...] [--stat FIELD]
 brokkr sidecar --compare A B
-brokkr sidecar dirty
 brokkr clean [--dry-run]        # brokkr's scratch and leases; ours: brokkr run clean
 brokkr history [--failed] [--since D] [--slow MS] [-n N]
 brokkr fmt
@@ -297,8 +296,7 @@ outer, CCW hole).
 
 Numbers, machines and reading discipline: `reference/performance.md`.
 `brokkr bench` stores runs outside git in the configured results server or
-the per-user `bench.db`. The tracked `.brokkr/results.db` holds legacy
-typed-command history, and brokkr plans to retire its reader. Copy numbers
+the per-user `bench.db`. Copy numbers
 a spec cites into the spec or `reference/performance.md`.
 
 ```

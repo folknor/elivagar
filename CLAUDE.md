@@ -57,11 +57,9 @@ Do not use your Memory functionality. Durable context belongs in CLAUDE.md or th
 
 ### Never destroy state you did not create
 
-- `.brokkr/results.db` and lockfiles (`Cargo.lock`) ride along with any commit
-  per AGENTS.md and this file - a dirty results.db is the EXPECTED state, to be
-  staged into the accompanying commit, never questioned as a mess and never
-  discarded. There is no "clean tree" to protect from it; it belongs in the
-  commit.
+- Lockfiles (`Cargo.lock`) ride along with any commit per this file - a dirty
+  lockfile is the EXPECTED state, to be staged into the accompanying commit,
+  never questioned as a mess and never discarded.
 
 ### Subagents
 

@@ -29,7 +29,7 @@ followed, and both bit.
 The run's meaning lived in the filesystem rather than the invocation. Two runs
 of the same binary on the same PBF produced different ocean geometry depending
 on whether a file happened to exist, with nothing in the recorded command line
-saying which. `.brokkr/results.db` stores the literal subprocess invocation in
+saying which. brokkr's results store the literal subprocess invocation in
 `cli_args`, so no bench row could be classified after the fact as
 artifact-active or computed - the comparison simply could not be made from the
 record.

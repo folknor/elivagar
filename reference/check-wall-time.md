@@ -48,7 +48,7 @@ build per sweep. The edit loop runs the focused test more often, so the profile 
 at the default.
 
 **Build identity.** `crates/lib/build.rs` stamps a content digest of the
-whole tracked tree, less markdown and `.brokkr/results.db`, into the
+whole tracked tree, less markdown, into the
 library. Any other tracked edit, a comment in `brokkr.d/programs.toml`
 included, recompiles the library and every crate depending on it, about
 5s on a check. piners' fix, reading the identity only at executable entry

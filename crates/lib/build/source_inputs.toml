@@ -37,10 +37,8 @@ git_metadata_directory = ".git"
 # every build dirty and recompile the crate on every doc edit.
 excluded_suffixes = [".md"]
 
-# Repository-relative paths that are not build inputs. results.db is
-# rewritten by every measured brokkr run; counting it would recompile the
-# crate after every benchmark.
-excluded_paths = [".brokkr/results.db"]
+# Repository-relative paths that are not build inputs.
+excluded_paths = []
 
 # Root-level names skipped when a checkout without git metadata is hashed as
 # a plain tree. Same-named nested directories remain inputs.

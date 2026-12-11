@@ -11,7 +11,7 @@
 //! edits of one tracked file apart. A checkout without git metadata (a
 //! packaged crate, a source tarball) is hashed as a plain file tree.
 //!
-//! Paths the shared inputs exclude (markdown, `.brokkr/results.db`) are left
+//! Paths the shared inputs exclude (markdown) are left
 //! out of every read, as git pathspecs and in tree walks alike. With them out,
 //! the dirty rule is simply "the tracked patch or the untracked listing is
 //! non-empty", so the rule and the digest cannot disagree about what counts.

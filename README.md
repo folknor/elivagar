@@ -268,7 +268,7 @@ Denmark against other tools, plantasjen, best of 3:
 
 Those competitor runs are stale and predate several campaigns on our side;
 re-run them before quoting a ratio. These numbers came from the retired typed
-`brokkr tilegen --bench`, whose rows stay in `.brokkr/results.db`; re-measure
+`brokkr tilegen --bench`, whose rows live on the brokkr results server; re-measure
 with `brokkr bench tilegen --dataset D` (runs land in brokkr's bench store,
 read with `brokkr results`; per-phase detail via `brokkr sidecar`), and the
 competitors with `brokkr bench planetiler` and `brokkr bench tilemaker` after

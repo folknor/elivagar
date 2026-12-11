@@ -73,7 +73,7 @@ and golden tests pin the projection table, inverse projection and ring area
 bits.
 
 Anything that fails this test does not belong in the archive. It belongs in
-`.brokkr/sidecar.db`, which exists for exactly that class of data.
+brokkr's sidecar store, which exists for exactly that class of data.
 
 ## Labels versus identities
 
@@ -403,10 +403,9 @@ writes the `build` values once, already typed, as generated Rust that
 provenance fresh; they are not independent proof of the code that ran.
 
 `dirty` and the digest use brokkr's definition of a change, not git's: the
-paths `source_inputs.toml` names (`*.md`, `.brokkr/results.db`) enter
-neither. A dirty `results.db` is this repo's expected state and markdown
-never affects the binary, so counting either would mark nearly every build
-dirty and make the flag meaningless. A source file renamed to markdown still
+paths `source_inputs.toml` names (`*.md`) enter neither. Markdown never
+affects the binary, so counting it would mark nearly every build dirty and
+make the flag meaningless. A source file renamed to markdown still
 counts, through its deletion.
 
 ## Consumer contract

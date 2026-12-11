@@ -2,8 +2,7 @@
 
 The durable measurement record for elivagar performance work. Specs written
 against `reference/technical-implementation-spec.md` cite THIS document plus
-brokkr's bench store (read with `brokkr results`, which also reads the
-typed-command history in `.brokkr/results.db`) as the measurement record: the
+brokkr's bench store (read with `brokkr results`) as the measurement record: the
 pre-change baseline (host +
 commit hash) a keep/revert verdict is read against comes from here, and after a
 landing the post-change numbers are recorded here the same way.
@@ -21,9 +20,9 @@ landing the post-change numbers are recorded here the same way.
 - Bench runs (`brokkr bench`, registered in `brokkr.d/benches.toml`) live in
   brokkr's bench store or results server, not in git. Each stores its bound
   params, every child's argv and its measurement; query with `brokkr
-  results`. Rows of the superseded typed commands stay in
-  `.brokkr/results.db` (SQLite, tracked in git) with their literal
-  subprocess invocation, found with `brokkr results --grep`.
+  results`. Rows of the superseded typed commands moved to the results
+  server with their literal subprocess invocation, found with `brokkr
+  results --grep`.
 
 ## Hosts
 

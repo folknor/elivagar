@@ -1,7 +1,6 @@
 target
 data
-.brokkr/*
-!.brokkr/results.db
+.brokkr/
 .plans
 .codex
 .claude

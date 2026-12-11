@@ -140,7 +140,6 @@ fn trigger_and_recipe_change_on_the_same_edits() {
     sealed_git(&root, &["init", "-q"]);
     write(&root, "src/lib.rs", "pub fn a() {}\n");
     write(&root, "README.md", "readme\n");
-    write(&root, ".brokkr/results.db", "rows-1");
     write(&root, "Cargo.lock", "lock-1\n");
     write(&root, ".gitignore", "ignored/\n");
     sealed_git(&root, &["add", "-A"]);
@@ -152,7 +151,7 @@ fn trigger_and_recipe_change_on_the_same_edits() {
 
     // (label, edit, recipe digest should change, dirty after)
     type Edit = fn(&Path);
-    let steps: [(&str, Edit, bool, bool); 10] = [
+    let steps: [(&str, Edit, bool, bool); 9] = [
         (
             "markdown edit",
             |r| write(r, "README.md", "changed\n"),
@@ -162,12 +161,6 @@ fn trigger_and_recipe_change_on_the_same_edits() {
         (
             "new markdown",
             |r| write(r, "notes/x.md", "n\n"),
-            false,
-            false,
-        ),
-        (
-            "results.db",
-            |r| write(r, ".brokkr/results.db", "rows-2"),
             false,
             false,
         ),
@@ -336,7 +329,6 @@ fn the_shared_file_parses_and_malformed_files_are_refused() {
     assert_eq!(inputs.git_metadata_directory, ".git");
     assert!(inputs.excludes_path(b"README.md"));
     assert!(inputs.excludes_path(b"docs/guide/a.md"));
-    assert!(inputs.excludes_path(b".brokkr/results.db"));
     assert!(!inputs.excludes_path(b"src/lib.rs"));
 
     let layout = |extra: &str| {

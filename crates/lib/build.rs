@@ -22,7 +22,7 @@
 //! tracked patch, untracked non-ignored file contents and the lockfile; a
 //! packaged crate (`.cargo_vcs_info.json` present) or a checkout without git
 //! metadata is hashed as a file tree. The paths named in
-//! `build/source_inputs.toml` (markdown, `.brokkr/results.db`) are not build
+//! `build/source_inputs.toml` (markdown) are not build
 //! inputs and enter neither the digest nor the dirty flag. A tree that cannot
 //! be read, or moves between the recipe's two passes, records null.
 //!
